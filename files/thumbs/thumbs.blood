@@ -1,0 +1,104 @@
+/// Small pictures of large ones, decoded in Blood: JPEG, PNG, WebP, GIF, BMP, QOI and PPM.
+namespace thumbs
+
+/// `px` is red, green, blue, alpha. `full_w` and `full_h`: how large the original is, as it's seen.
+pub struct Shot { w: u32, h: u32, full_w: u32, full_h: u32, px: Vec<u8> }
+
+/// Files with these endings are worth trying.
+pub fn can(name: [u8]) -> bool {
+    let ends: [[u8]; 9] = [b".jpg", b".jpeg", b".png", b".webp", b".gif", b".bmp", b".qoi", b".ppm", b".jfif"]
+    let low: Vec<u8> = []
+    for c in name[(if name.len() > 5 { name.len() - 5 } else { 0 })..name.len()] { low.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    for e in ends { if low.view_of().ends_with(e) { return true } }
+    false
+}
+
+/// Larger files than this aren't read for a small picture.
+const HEAVY: u64 = 96 << 20
+/// So many points at most are held at once: 200 MB.
+const MOST: u64 = 50_000_000
+
+/// The picture in the file at `path`, no larger than `most` either way. None when it can't be read.
+pub fn of(path: [u8], most: u32) -> Option<Shot> needs { std.os.Libc } {
+    let bytes = disk.read_upto(path, HEAVY) ?? []
+    if bytes.len() == 0 || bytes.len() >= HEAVY { return .None }
+    (try shrink(bytes, most)).ok()
+}
+
+/// The same from the bytes of a file.
+pub fn shrink(bytes: [u8], most: u32) -> Shot fails { image.Error } {
+    // A JPEG can be read at a half, a quarter or an eighth, which costs that much less.
+    let huge = image.Caps { max_pixels: 400_000_000 }
+    let head = image.inspect(bytes, huge)?
+    let long = std.num.max(head.w, head.h)
+    let whole = if head.format == .Jpeg {
+        let part: u32 = 8
+        // Twice as large as wanted at least: the rest is smoothed.
+        while part > 1 && long * (part / 2) / 8 >= most * 2 { part /= 2 }
+        if head.w.to_u64() * head.h.to_u64() * part.to_u64() * part.to_u64() / 64 > MOST { fail image.Error.Unsupported }
+        image.jpeg_decode(bytes, huge, part)?
+    } else { image.decode(bytes, image.Caps { max_pixels: MOST })? }
+    let turn = if head.format == .Jpeg { turned(bytes) } else { 1 }
+    let (w, h) = fit(whole.w, whole.h, most)
+    let small = if w == whole.w && h == whole.h { move whole } else { image.resample(whole, w, h, .Box)? }
+    let across = turn >= 5
+    let px = if turn == 1 { std.mem.take(mut small.pixels) } else { turned_by(small, turn) }
+    Shot { w: if across { h } else { w }, h: if across { w } else { h }, full_w: if across { head.h } else { head.w }, full_h: if across { head.w } else { head.h }, px: move px }
+}
+
+/// As large as it fits, never larger than it is.
+pub fn fit(w: u32, h: u32, most: u32) -> (u32, u32) {
+    if w <= most && h <= most { return (w, h) }
+    if w >= h { (most, std.num.max((h.to_u64() * most.to_u64() + w.to_u64() / 2) / w.to_u64(), 1).to_u32()) }
+    else { (std.num.max((w.to_u64() * most.to_u64() + h.to_u64() / 2) / h.to_u64(), 1).to_u32(), most) }
+}
+
+/// How the camera was held, 1 to 8 as Exif has it: 1 is upright, from 5 on it lies on its side.
+fn turned(b: [u8]) -> u32 {
+    let at: u64 = 2
+    while at + 4 < b.len() && b[at] == 0xFF {
+        let len = b[at + 2].to_u64() << 8 | b[at + 3].to_u64()
+        if b[at + 1] == 0xDA || len < 2 { break }
+        let from = at + 4
+        let end = std.num.min(at + 2 + len, b.len())
+        if b[at + 1] == 0xE1 && from + 14 < end && b[from..(from + 4)] == b"Exif" {
+            let t = b[(from + 6)..end]
+            let little = t[0] == 'I'
+            let dir = whole(t, 4, 4, little)
+            let n = whole(t, dir, 2, little)
+            for i in 0..n {
+                let e = dir + 2 + i * 12
+                if whole(t, e, 2, little) == 0x112 {
+                    let o = whole(t, e + 8, 2, little)
+                    return if o >= 1 && o <= 8 { o.to_u32() } else { 1 }
+                }
+            }
+        }
+        at += 2 + len
+    }
+    1
+}
+
+/// A number of `n` bytes; 0 beyond the end.
+priv fn whole(b: [u8], at: u64, n: u64, little: bool) -> u64 {
+    if at + n > b.len() { return 0 }
+    let v: u64 = 0
+    for i in 0..n { v = v << 8 | b[if little { at + n - 1 - i } else { at + i }].to_u64() }
+    v
+}
+
+priv fn turned_by(s: image.Image, how: u32) -> Vec<u8> {
+    let (w, h) = (s.w.to_u64(), s.h.to_u64())
+    let (ow, oh) = if how >= 5 { (h, w) } else { (w, h) }
+    let out = std.Vec.zeroed_u8(ow * oh * 4)
+    for y in 0..oh { for x in 0..ow {
+        let (sx, sy) = match how {
+            2 => (w - 1 - x, y), 3 => (w - 1 - x, h - 1 - y), 4 => (x, h - 1 - y)
+            5 => (y, x), 6 => (y, h - 1 - x), 7 => (w - 1 - y, h - 1 - x), 8 => (w - 1 - y, x), _ => (x, y)
+        }
+        let from = (sy * w + sx) * 4
+        let to = (y * ow + x) * 4
+        for c in 0..4u64 { out[to + c] = s.pixels[from + c] }
+    } }
+    move out
+}
