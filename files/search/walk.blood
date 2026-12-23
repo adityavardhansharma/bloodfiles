@@ -38,6 +38,8 @@ pub struct Job {
     pub is_root: bool = false
     /// With links followed: (device, inode) of the folders above.
     pub above: Vec<(u64, u64)> = []
+    /// Entries the index has already answered for: sorted names, left out here.
+    pub known: Vec<Vec<u8>> = []
 }
 
 priv fn Job.new(path: [u8], leaf: u64, depth: u32, rules: u32, move above: Vec<(u64, u64)>) -> Job {
@@ -45,6 +47,14 @@ priv fn Job.new(path: [u8], leaf: u64, depth: u32, rules: u32, move above: Vec<(
     p.push_bytes(path)
     p.push_byte(0)
     Job { path: move p, leaf, depth, rules, above }
+}
+
+/// A folder to read from disk that a search through the index came to.
+pub fn Job.inside(path: [u8], depth: u32, rules: u32, is_root: bool, move known: Vec<Vec<u8>>) -> Job {
+    let j = Job.new(path, 0, depth, rules, [])
+    j.is_root = is_root
+    j.known = move known
+    j
 }
 
 /// Where a walk starts.
@@ -124,6 +134,20 @@ priv fn listed_in(names: Vec<Vec<u8>>, n: [u8]) -> bool {
     false
 }
 
+priv fn in_sorted(names: Vec<Vec<u8>>, n: [u8]) -> bool {
+    let lo: u64 = 0
+    let hi = names.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.bytes.cmp(names[mid], n) {
+            .Equal => { return true }
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+        }
+    }
+    false
+}
+
 /// Reads one folder: hits and folders to enter go into `b`.
 priv fn read_dir(s: Search, r: Rules, p: Plan, job: Job, mut w: Scratch, mut b: Batch, found: std.sync.Atomic<u64>) needs { std.os.Libc } {
     let f = s.filters
@@ -167,6 +191,7 @@ priv fn read_dir(s: Search, r: Rules, p: Plan, job: Job, mut w: Scratch, mut b: 
                 let name = w.listing.name(e)
                 let hidden = name[0] == '.'
                 if hidden && !p.hidden && !p.ignoring { continue }
+                if job.known.len() > 0 && in_sorted(job.known, name) { continue }
                 w.abs.truncate(stem)
                 w.abs.push_bytes(name)
                 if s.skip_paths.len() > 0 && listed_in(s.skip_paths, w.abs) { continue }
@@ -358,8 +383,8 @@ pub layer Taker.Keep: Taker {
     fn taken() -> u64 { 0 }
 }
 
-/// Walks the folders in `jobs` and all below them. What `Taker` gives back is kept in `out`.
-pub fn walk(s: Search, r: Rules, root: [u8], root_no: u16, move jobs: Vec<Job>, found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks, Taker } {
+/// Walks the folders in `jobs` and all below them. `board` has the rules they need. What `Taker` gives back is kept in `out`.
+pub fn walk(s: Search, r: Rules, root: [u8], root_no: u16, move jobs: Vec<Job>, move board: Board, found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks, Taker } {
     let f = s.filters
     let p = Plan {
         root: root_no
@@ -369,7 +394,8 @@ pub fn walk(s: Search, r: Rules, root: [u8], root_no: u16, move jobs: Vec<Job>, 
         follow: f.follow
         hidden: f.hidden
     }
-    if f.max_depth == 0 { return }
+    if f.max_depth == 0 || jobs.len() == 0 { return }
+    let shared = std.sync.Mutex.new(move board)
     // Alone at first.
     let b = Batch {}
     let width = std.tasks.Tasks.width()
@@ -384,7 +410,10 @@ pub fn walk(s: Search, r: Rules, root: [u8], root_no: u16, move jobs: Vec<Job>, 
         let job = b.left.pop_back()
         match move job {
             .None => { break }
-            .Some(j) => { read_dir(s, r, p, j, mut w, mut b, found) }
+            .Some(j) => {
+                j.rules = b.known.receive(j.rules, shared)
+                read_dir(s, r, p, j, mut w, mut b, found)
+            }
         }
         // Opening a folder costs about as much as reading 16 entries.
         read += w.listing.entries.len() + 16
@@ -392,7 +421,7 @@ pub fn walk(s: Search, r: Rules, root: [u8], root_no: u16, move jobs: Vec<Job>, 
     }
     pass_on(mut b)
     if b.left.len() > 0 {
-        let t = Team { given: std.sync.Channel.unbounded<Job>(), unread: std.sync.Atomic.new<u64>(b.left.len()), idle: std.sync.Atomic.new<u32>(0), board: std.sync.Mutex.new(Board.new()) }
+        let t = Team { given: std.sync.Channel.unbounded<Job>(), unread: std.sync.Atomic.new<u64>(b.left.len()), idle: std.sync.Atomic.new<u32>(0), board: move shared }
         while b.left.len() > 0 { give(mut b, w, t) }
         for more in move std.tasks.run_workers<Batch>(width, |_i: u64| -> Batch { work(s, r, p, width, t, found) }) {
             out.parts.append_move(move more.parts)
@@ -403,6 +432,8 @@ pub fn walk(s: Search, r: Rules, root: [u8], root_no: u16, move jobs: Vec<Job>, 
         let _ = std.sync.Atomic.into_inner(move unread)
         let _ = std.sync.Atomic.into_inner(move idle)
         let _ = std.sync.Mutex.into_inner(move board)
+    } else {
+        let _ = std.sync.Mutex.into_inner(move shared)
     }
     w.close()
     out.parts.append_move(move b.parts)
@@ -414,5 +445,5 @@ pub fn search_live(s: Search, root: [u8], root_no: u16, homes: Homes, found: std
     let buf: Vec<u8> = []
     for i in 0..s.filters.ignore_contain.len() { if holds(root, s.filters.ignore_contain[i], mut buf) { return } }
     let (r, at) = Rules.new(s.ignore, root, s.excludes, s.ignore_files, homes)
-    walk(s, r, root, root_no, [Job.root(root, at)], found, mut out)
+    walk(s, r, root, root_no, [Job.root(root, at)], Board.new(), found, mut out)
 }
