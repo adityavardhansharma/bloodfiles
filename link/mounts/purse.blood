@@ -1,0 +1,113 @@
+/// Passwords of servers, in the system's own keyring: whichever program the desktop has for the
+/// Secret Service keeps them, and they're written the way Nautilus and EchoFiles write theirs, so
+/// that each knows the others' ones.
+namespace mounts
+
+const KEEPER: str = "org.freedesktop.secrets"
+const TOP: str = "/org/freedesktop/secrets"
+
+pub struct Purse { b: bus.Bus, talk: str }
+
+/// `None` when the desktop has no keyring.
+pub fn Purse.open() -> Option<Purse> needs { std.os.Libc, std.sys.Env } {
+    Purse.join(bus.address(false))
+}
+
+/// The same, at this address.
+pub fn Purse.join(at: str) -> Option<Purse> needs { std.os.Libc } {
+    let b = bus.Bus.join(at)?
+    let m = b.ask(KEEPER, TOP, "org.freedesktop.Secret.Service", "OpenSession", [bus.text("plain"), bus.any(bus.text(""))], 3000)?
+    let talk = m.arg(1).str()
+    if talk == "" { return .None }
+    .Some(Purse { b: move b, talk })
+}
+
+priv fn add(mut to: Vec<bus.Value>, k: str, v: str) { if v != "" { to.push(.Group { pair: true, items: [bus.text(k), bus.text(v)] }) } }
+
+/// What tells one server's password from another's. `all`: with what's only there to be complete.
+priv fn marks(a: reach.Address, user: str, all: bool) -> bus.Value {
+    let items: Vec<bus.Value> = []
+    if all { add(mut items, "xdg:schema", "org.gnome.keyring.NetworkPassword") }
+    add(mut items, "server", a.host)
+    add(mut items, "protocol", match a.speech { .Dav => "dav", .Davs => "davs", _ => a.speech.scheme() })
+    add(mut items, "user", user)
+    add(mut items, "domain", a.domain)
+    if a.port != 0 && a.port != a.speech.port() { add(mut items, "port", "${a.port}") }
+    .List { of: "{ss}", items: move items }
+}
+
+/// Asks the user, through the keyring's own window, for what it needs. Whether they agreed.
+priv fn Purse.prompt(mut p: Purse, path: str) -> bool needs { std.os.Libc } {
+    if path == "/" || path == "" { return true }
+    p.b.listen("interface='org.freedesktop.Secret.Prompt',path='$path'")
+    let _ = p.b.call(KEEPER, path, "org.freedesktop.Secret.Prompt", "Prompt", [bus.text("")])
+    let end = std.perf.now_ns() + 120_000_000_000
+    while p.b.fd >= 0 && std.perf.now_ns() < end {
+        for m in p.b.news() { if m.name == "Completed" && m.path == path { return m.arg(0).int() == 0 } }
+        p.b.rest(500)
+    }
+    false
+}
+
+/// The entries for a server, opened if they were locked.
+priv fn Purse.entries(mut p: Purse, a: reach.Address, user: str) -> Vec<str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    let got = p.b.ask(KEEPER, TOP, "org.freedesktop.Secret.Service", "SearchItems", [marks(a, user, false)], 3000)
+    let Some(m) = move got else { return move out }
+    for x in m.arg(0).items() { out.push(x.str()) }
+    if out.len() == 0 && m.arg(1).items().len() > 0 {
+        let shut = m.arg(1)
+        let r = p.b.ask(KEEPER, TOP, "org.freedesktop.Secret.Service", "Unlock", [shut.clone()], 3000)
+        if move r is .Some(r) && p.prompt(r.arg(1).str()) { for x in shut.items() { out.push(x.str()) } }
+    }
+    move out
+}
+
+/// The password of a server, if it's kept.
+pub fn Purse.find(mut p: Purse, a: reach.Address, user: str) -> Option<str> needs { std.os.Libc } {
+    for e in p.entries(a, user) {
+        let got = p.b.ask(KEEPER, e, "org.freedesktop.Secret.Item", "GetSecret", [.Path(p.talk.clone())], 3000)
+        if move got is .Some(m) {
+            // A secret is its session, how it's locked, itself, and what kind of text it is.
+            let s = m.arg(0).items()
+            if s.len() < 3 { continue }
+            let word: Vec<u8> = []
+            for x in s[2].items() { word.push(x.int().to_u8()) }
+            if word.len() > 0 { return .Some(std.text.from_utf8_lossy(word)) }
+        }
+    }
+    .None
+}
+
+/// Keeps it, in place of an older one.
+pub fn Purse.keep(mut p: Purse, a: reach.Address, user: str, word: str) -> bool needs { std.os.Libc } {
+    let bytes: Vec<bus.Value> = []
+    for c in std.bytes.of_str(word) { bytes.push(.Byte(c)) }
+    let what = bus.dict([bus.entry("org.freedesktop.Secret.Item.Label", bus.text("$user on ${a.host}")), bus.entry("org.freedesktop.Secret.Item.Attributes", marks(a, user, true))])
+    let secret = bus.Value.Group { pair: false, items: [.Path(p.talk.clone()), .List { of: "y", items: [] }, .List { of: "y", items: move bytes }, bus.text("text/plain")] }
+    let all: Vec<bus.Value> = [move what, move secret, .Bool(true)]
+    for i in 0..2u64 {
+        let got = p.b.ask(KEEPER, "$TOP/aliases/default", "org.freedesktop.Secret.Collection", "CreateItem", all.clone(), 5000)
+        if move got is .Some(m) { return p.prompt(m.arg(1).str()) }
+        if i == 1 { break }
+        // It's locked: the user opens it.
+        let r = p.b.ask(KEEPER, TOP, "org.freedesktop.Secret.Service", "Unlock", [.List { of: "o", items: [.Path("$TOP/aliases/default")] }], 3000)
+        let Some(r) = move r else { return false }
+        if !p.prompt(r.arg(1).str()) { return false }
+    }
+    false
+}
+
+/// Forgets it.
+pub fn Purse.drop(mut p: Purse, a: reach.Address, user: str) needs { std.os.Libc } {
+    for e in p.entries(a, user) {
+        let got = p.b.ask(KEEPER, e, "org.freedesktop.Secret.Item", "Delete", [], 3000)
+        if move got is .Some(m) { let _ = p.prompt(m.arg(0).str()) }
+    }
+}
+
+pub fn Purse.close(move p: Purse) needs { std.os.Libc } {
+    let Purse { b, .. } = move p
+    let b = move b
+    b.shut()
+}
