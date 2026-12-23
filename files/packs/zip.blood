@@ -31,6 +31,12 @@ fn zip_items(fd: i32, size: u64) -> std.Result<Vec<Item>, i32> needs { kernel.Ca
     if at > size || len > size - at { return .Err(BROKEN) }
     let c = std.Vec.zeroed_u8(len)
     if !read_at(fd, mut c, at) { return .Err(5) }
+    contents(c, n)
+}
+
+/// Reads `n` entries of the list itself.
+priv fn contents(c: Vec<u8>, n: u64) -> std.Result<Vec<Item>, i32> {
+    let len = c.len()
     let out: Vec<Item> = []
     let p: u64 = 0
     for _ in 0..n {
@@ -408,4 +414,52 @@ fn zip_up(all: Vec<Input>, fd: i32, press: Press, meter: ops.Meter, width: u64, 
     put(mut c, std.num.min(at, 0xffff_ffff), 4)
     put(mut c, 0, 2)
     write_at(fd, c, at)
+}
+
+/// A zip that's held in memory, for documents that are one.
+pub struct Bag { data: Vec<u8>, items: Vec<Item>, names: Map<str, u64> }
+
+pub fn bag(move data: Vec<u8>) -> Option<Bag> {
+    if data.len() < 22 { return .None }
+    let e = data.len() - 22
+    let last = if e > 65535 { e - 65535 } else { 0 }
+    while u32_at(data, e) != 0x06054b50 {
+        if e == last { return .None }
+        e -= 1
+    }
+    let (n, len, at) = (u16_at(data, e + 10), u32_at(data, e + 12), u32_at(data, e + 16))
+    if at > data.len() || len > data.len() - at { return .None }
+    let got = contents(data.view_range(at, at + len).to_vec(), n)
+    let Ok(items) = move got else { return .None }
+    let names = Map.new<str, u64>()
+    for i in 0..items.len() { let _ = names.insert(std.text.from_utf8_lossy(items[i].name), i) }
+    .Some(Bag { data: move data, items: move items, names: move names })
+}
+
+pub fn Bag.find(b: Bag, name: [u8]) -> Option<u64> { b.names.lookup(std.text.from_utf8_lossy(name)) }
+
+/// Entries of documents larger than this are refused.
+const LARGEST: u64 = 256 << 20
+
+/// What's in an entry, unpacked.
+pub fn Bag.take(b: Bag, n: u64) -> Option<Vec<u8>> {
+    if n >= b.items.len() { return .None }
+    let i: view Item = b.items[n]
+    if i.locked || i.at + 30 > b.data.len() || u32_at(b.data, i.at) != 0x04034b50 || i.size > LARGEST { return .None }
+    let from = i.at + 30 + u16_at(b.data, i.at + 26) + u16_at(b.data, i.at + 28)
+    if from > b.data.len() || i.packed > b.data.len() - from { return .None }
+    let packed = b.data.view_range(from, from + i.packed)
+    if i.method == 0 { return .Some(packed.to_vec()) }
+    if i.method != 8 || i.size > i.packed * 1100 + 65536 { return .None }
+    let out: Vec<u8> = []
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let got = try std.compress.deflate.inflate_with_scratch_into(packed, std.compress.deflate.Options { max_out: i.size, max_blocks: std.u64.MAX, size_hint: i.size }, mut scratch, mut out)
+    if got is .Err(_) { return .None }
+    .Some(move out)
+}
+
+/// The entry called `name`; nothing when there's none.
+pub fn Bag.open(b: Bag, name: [u8]) -> Vec<u8> {
+    let Some(i) = b.find(name) else { return [] }
+    b.take(i) ?? []
 }
