@@ -1,0 +1,116 @@
+/// For programs that have this one built in, such as the window: the same commands and the same
+/// answers, without a process.
+namespace efblood
+
+/// What a command had to say.
+pub struct Said { pub code: u8, pub out: Vec<u8>, pub err: Vec<u8> }
+
+/// What answers depend on from the environment.
+pub fn around() -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for n in ["HOME", "USER", "TZ", "EFBLOOD_ALONE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"] { if std.sys.Env.var(n) is .Some(v) { out.push((n.clone(), v)) } }
+    move out
+}
+
+/// Runs `find` with these arguments and gives back what it prints. The keeper answers when there is
+/// one. `vars`: from [`around`], read once, since several threads may not read them.
+pub fn find_quietly(argv: Vec<Vec<u8>>, vars: Vec<(str, str)>) -> Said needs { std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, ipc.Messages } {
+    let map = (try std.sys.EnvMap.from(vars)).ok() ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move map), Keeping } {
+        let whole: Vec<Vec<u8>> = [std.bytes.of_str("find")]
+        for x in argv { whole.push(x.clone()) }
+        let code = answered(whole) ?? {
+            let places = settings.Places.find()
+            let set = (try settings.Settings.load(places)).ok() ?? settings.Settings {}
+            find_main(.Ef, argv, place_of(move places, move set, []))
+        }
+        Said { code, out: Kept.printed(), err: Kept.said() }
+    }
+}
+
+/// Words found in a file: the first place they're at, and what the disk says about the file.
+pub struct Held { pub path: Vec<u8>, pub line: Vec<u8>, pub meta: disk.Meta }
+
+/// Where found files go as they're found, for whom, and the bell to ring.
+pub struct Post { pub to: std.sync.Channel<(u64, Vec<Held>)>, pub newest: std.sync.Atomic<u64>, pub bell: kernel.Bell }
+
+/// More than this nobody reads.
+const PLENTY: u64 = 2000
+
+/// Looks for words in everything in and under `dirs`, and posts the files that have them. Stops
+/// when somebody asks for something newer than `mine`. How many there are.
+pub fn holding(what: str, dirs: Vec<Vec<u8>>, hidden: bool, post: Post, mine: u64) -> u64 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let h = Hunt { todo: std.sync.Channel.unbounded<(Vec<u8>, bool)>(), left: std.sync.Atomic.new<u64>(dirs.len()), found: std.sync.Atomic.new<u64>(0), what: what.clone(), secret: [], names: false, hidden }
+    for d in dirs { let _ = h.todo.try_send((d.clone(), true)) }
+    scope {
+        let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..std.num.max(std.tasks.Tasks.width(), 1) { hands.push(fork { h.gather(post, mine) }) }
+        for x in move hands { std.tasks.Task.join_ok(move x) }
+    }
+    let Hunt { todo, left, found, .. } = move h
+    std.sync.Channel.release(move todo)
+    let _ = std.sync.Atomic.into_inner(move left)
+    std.sync.Atomic.into_inner(move found)
+}
+
+/// What's found is posted this often (ns).
+const OFTEN: u64 = 60_000_000
+
+priv fn Hunt.gather(h: Hunt, post: Post, mine: u64) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let buf: Vec<u8> = []
+    let out: Vec<u8> = []
+    let mail: Vec<Held> = []
+    let sent = std.sys.Clock.now()
+    loop {
+        let got = try h.todo.recv()
+        let Ok(x) = move got else { break }
+        let (path, _) = move x
+        let on = post.newest.load(.Relaxed) == mine && h.found.load(.Relaxed) < PLENTY
+        let read = try disk.list_path(path, false)
+        if on { if read is .Ok(l) {
+            let full = path.clone()
+            if full[full.len() - 1] != '/' { full.push('/') }
+            let base = full.len()
+            for e in l.entries {
+                let name = l.name(e)
+                if !h.hidden && name[0] == '.' || e.kind != .File && e.kind != .Dir { continue }
+                full.truncate(base)
+                full.push_bytes(name)
+                if e.kind == .Dir {
+                    if known_clutter(name) { continue }
+                    let _ = h.left.fetch_add(1, .Relaxed)
+                    let _ = h.todo.try_send((full.clone(), true))
+                    continue
+                }
+                if post.newest.load(.Relaxed) != mine { break }
+                out.clear()
+                if h.hold(full, mut buf, mut out) == 0 { continue }
+                let _ = h.found.fetch_add(1, .Relaxed)
+                if disk.lstat(full) is .Some(meta) { mail.push(Held { path: full.clone(), line: first_line(out, full.len()), meta }) }
+                if std.sys.Clock.now() - sent > OFTEN {
+                    let _ = post.to.try_send((mine, std.mem.take(mut mail)))
+                    post.bell.ring()
+                    sent = std.sys.Clock.now()
+                }
+            }
+        } }
+        if h.left.fetch_sub(1, .AcqRel) == 1 { std.sync.Channel.close(h.todo) }
+    }
+    if mail.len() > 0 {
+        let _ = post.to.try_send((mine, move mail))
+        post.bell.ring()
+    }
+}
+
+/// Folders of things nobody wrote: they're many, and never what's looked for.
+priv fn known_clutter(name: [u8]) -> bool { match shown(name) { "node_modules" | "target" | "__pycache__" | "vendor" => true, _ => false } }
+
+/// The words of the first `path:number: words`, without the space before them.
+priv fn first_line(out: Vec<u8>, path: u64) -> Vec<u8> {
+    let at = out.view_of().find_byte(path + 1, out.len(), ':') + 1
+    let end = out.view_of().find_byte(std.num.min(at, out.len()), out.len(), 10)
+    while at < end && out[at] <= 32 { at += 1 }
+    let line: Vec<u8> = []
+    for c in out.view_range(std.num.min(at, end), std.num.min(end, at + 240)) { line.push(if c < 32 { 32 } else { c }) }
+    move line
+}
