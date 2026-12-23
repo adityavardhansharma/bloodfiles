@@ -1,0 +1,526 @@
+/// The fonts of a page: from the codes in its text to shapes, widths and letters.
+namespace paper
+
+enum Face {
+    None
+    True { f: type.Font }
+    Cff { c: Cff }
+    One { o: One }
+    /// Every glyph is a little page.
+    Drawn { procs: Vec<Obj>, res: Obj, turn: Turn }
+}
+
+/// A shape that was needed before, one em being 1.
+struct Shape { glyph: u64, path: Path }
+
+struct Font {
+    id: u64
+    face: Face
+    /// Codes of more than one byte.
+    wide: bool
+    map: CMap
+    /// By code: the glyph, how far the pen moves, and the letter.
+    glyphs: Vec<u32>
+    moves: Vec<f32>
+    letters: Vec<u32>
+    /// What `glyphs` says for fonts of more than 256 codes, when it isn't the number itself.
+    places: Vec<u8>
+    by_cid: std.Map<u32, u32>
+    usual: f32
+    far: std.Map<u32, f32>
+    said: std.Map<u32, u32>
+    /// Not in the file; another stands in for it, and is made as wide as this one says.
+    spare: bool
+    shapes: Vec<Shape>
+    slots: std.Map<u64, u64>
+    /// Down the page instead of along it.
+    down: bool
+    slant: bool
+}
+
+/// From codes to numbers of glyphs.
+struct CMap { same: bool, down: bool, spans: Vec<(u64, u32, u32)>, runs: Vec<(u32, u32, u32)> }
+
+fn CMap.new() -> CMap { CMap { same: true, down: false, spans: [], runs: [] } }
+
+fn code_of(b: [u8]) -> u32 { big(b, 0, std.num.min(b.len(), 4)).to_u32() }
+
+/// Reads a map. For one to letters, `to` takes them.
+priv fn CMap.read(d: [u8], mut to: std.Map<u32, u32>, deep: u32) -> CMap needs { std.os.Libc } {
+    let m = CMap { same: false, down: false, spans: [], runs: [] }
+    let at: u64 = 0
+    let args: Vec<Obj> = []
+    let steps: u64 = 0
+    while steps < 4_000_000 {
+        steps += 1
+        let o = read(d, mut at, false, 0)
+        if o is .End { break }
+        let w = match o { .Word { w } => w, _ => {
+            args.push(move o)
+            continue
+        } }
+        // The last letters say which: ...cidrange, ...bfchar, ...codespacerange.
+        if w == word(b"begincod") || w == word(b"beginbfc") || w == word(b"beginbfr") || w == word(b"begincid") { args = [] }
+        else if w == word(b"usecmap") {
+            if args.len() > 0 && deep < 4 {
+                let base = CMap.named(args[args.len() - 1].bytes(), deep + 1)
+                m.spans = base.spans.clone()
+                m.runs = base.runs.clone()
+            }
+        } else if w == word(b"endcodes") {
+            for i in 0..args.len() / 2 {
+                let a = args[2 * i].bytes()
+                if a.len() > 0 && a.len() <= 4 { m.spans.push((a.len(), code_of(a), code_of(args[2 * i + 1].bytes()))) }
+            }
+        } else if w == word(b"endbfcha") {
+            for i in 0..args.len() / 2 { let _ = to.insert(code_of(args[2 * i].bytes()), letter_of(args[2 * i + 1].bytes())) }
+        } else if w == word(b"endbfran") {
+            for i in 0..args.len() / 3 {
+                let a = code_of(args[3 * i].bytes())
+                let b = code_of(args[3 * i + 1].bytes())
+                match args[3 * i + 2] {
+                    .List { v } => { for k in 0..v.len() { let _ = to.insert(a + k.to_u32(), letter_of(v[k].bytes())) } }
+                    x => {
+                        let u = letter_of(x.bytes())
+                        if b >= a && b - a < 65536 { for k in 0..(b - a + 1) { let _ = to.insert(a + k, u + k) } }
+                    }
+                }
+            }
+        } else if w == word(b"endcidch") {
+            for i in 0..args.len() / 2 {
+                let a = code_of(args[2 * i].bytes())
+                m.runs.push((a, a, args[2 * i + 1].whole(0).to_u32()))
+            }
+        } else if w == word(b"endcidra") {
+            for i in 0..args.len() / 3 { m.runs.push((code_of(args[3 * i].bytes()), code_of(args[3 * i + 1].bytes()), args[3 * i + 2].whole(0).to_u32())) }
+        } else if w == word(b"def") {
+            let n = args.len()
+            if n >= 2 { if args[n - 2].is_name(b"WMode") { m.down = args[n - 1].whole(0) == 1 } }
+        } else if args.len() < 4 { continue }
+        args = []
+    }
+    m.runs.sort_by_key(|r| r.0)
+    m
+}
+
+priv fn letter_of(b: [u8]) -> u32 {
+    if b.len() >= 4 && b[0] >= 0xD8 && b[0] < 0xDC { return (0x10000 + ((big(b, 0, 2) - 0xD800) << 10) + (big(b, 2, 2) & 0x3FF)).to_u32() }
+    big(b, 0, std.num.min(b.len(), 2)).to_u32()
+}
+
+/// A map everyone is expected to have: codes that are numbers already, or one from the list on this computer.
+priv fn CMap.named(n: [u8], deep: u32) -> CMap needs { std.os.Libc } {
+    if n == b"Identity-H" || n == b"Identity-V" || n.len() == 0 || n.len() > 64 {
+        let m = CMap.new()
+        m.down = n == b"Identity-V"
+        return m
+    }
+    for c in n { if c == '/' || c == '.' { return CMap.new() } }
+    let sets: [[u8]; 4] = [b"Adobe-Japan1", b"Adobe-GB1", b"Adobe-CNS1", b"Adobe-Korea1"]
+    for set in sets {
+        let path = b"/usr/share/poppler/cMap/".to_vec()
+        path.push_bytes(set)
+        path.push('/')
+        path.push_bytes(n)
+        let d = disk.read_upto(path, 4 << 20) ?? []
+        if d.len() == 0 { continue }
+        let none = std.Map.new<u32, u32>()
+        let m = CMap.read(d, mut none, deep)
+        if n.ends_with(b"-V") { m.down = true }
+        return m
+    }
+    CMap.new()
+}
+
+/// The next code in a text, and its glyph's number.
+fn CMap.next(m: CMap, b: [u8], mut at: u64) -> (u32, u32) {
+    if m.same {
+        let c = big(b, at, 2).to_u32()
+        at += 2
+        return (c, c)
+    }
+    let c: u32 = 0
+    let len: u64 = 0
+    for n in 1..5u64 {
+        if at + n > b.len() { break }
+        c = c << 8 | b[at + n - 1].to_u32()
+        for s in m.spans { if s.0 == n && len == 0 {
+            // Every byte lies in its own range.
+            let within = true
+            for k in 0..n {
+                let by = (8 * k).to_u32()
+                let x = c >> by & 255
+                if x < (s.1 >> by & 255) || x > (s.2 >> by & 255) { within = false }
+            }
+            if within { len = n }
+        } }
+        if len > 0 { break }
+    }
+    if len == 0 {
+        len = std.num.min(if m.spans.len() > 0 { m.spans[0].0 } else { 2 }, b.len() - at)
+        c = big(b, at, len).to_u32()
+    }
+    at += len
+    let lo: u64 = 0
+    let hi = m.runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = m.runs[mid]
+        if c < r.0 { hi = mid } else if c > r.1 { lo = mid + 1 } else { return (c, r.2 + c - r.0) }
+    }
+    (c, if m.runs.len() == 0 { c } else { 0 })
+}
+
+/// Fonts that look like the ones every reader is expected to have, by kind: plain, with feet, of one
+/// width, signs, ornaments. Four of each: upright, bold, slanted, both.
+priv fn spare_for(name: [u8], flags: u64) -> (Vec<Vec<u8>>, bool) {
+    let low: Vec<u8> = []
+    for c in name { low.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    let has = low.view_of()
+    let bold = holds(has, b"bold") || holds(has, b"black") || holds(has, b"heavy") || holds(has, b"demi") || flags >> 18 & 1 != 0
+    let slant = holds(has, b"italic") || holds(has, b"oblique") || flags >> 6 & 1 != 0
+    if holds(has, b"zapfdingbats") || holds(has, b"dingbat") { return ([b"/usr/share/fonts/gsfonts/D050000L.otf".to_vec()], false) }
+    if has.starts_with(b"symbol") { return ([b"/usr/share/fonts/gsfonts/StandardSymbolsPS.otf".to_vec()], false) }
+    let mono = holds(has, b"cour") || holds(has, b"mono") || holds(has, b"consol") || holds(has, b"menlo") || flags & 1 != 0
+    let sans = holds(has, b"arial") || holds(has, b"helvet") || holds(has, b"sans") || holds(has, b"calibri") || holds(has, b"verdana") || holds(has, b"tahoma")
+    let feet = !sans && (holds(has, b"times") || holds(has, b"serif") || holds(has, b"georgia") || holds(has, b"garamond") || holds(has, b"roman") || holds(has, b"palat") || holds(has, b"book") || holds(has, b"minion") || holds(has, b"cambria") || flags >> 1 & 1 != 0)
+    let (a, b, c): ([u8], [u8], [u8]) = if mono { (b"LiberationMono", b"NimbusMonoPS", b"DroidSansMono") } else if feet { (b"LiberationSerif", b"NimbusRoman", b"NotoSerif") } else { (b"LiberationSans", b"NimbusSans", b"Roboto") }
+    let style: [u8] = if bold && slant { b"-BoldItalic" } else if bold { b"-Bold" } else if slant { b"-Italic" } else { b"-Regular" }
+    let out: Vec<Vec<u8>> = []
+    let all: [([u8], [u8], [u8]); 4] = [(b"/usr/share/fonts/liberation/", a, b".ttf"), (b"/usr/share/fonts/truetype/liberation/", a, b".ttf"), (b"/usr/share/fonts/gsfonts/", b, b".otf"), (b"/system/fonts/", c, b".ttf")]
+    for (folder, face, end) in all {
+        let p = folder.to_vec()
+        p.push_bytes(face)
+        p.push_bytes(style)
+        p.push_bytes(end)
+        out.push(move p)
+    }
+    out.push(b"/system/fonts/Roboto-Regular.ttf".to_vec())
+    (move out, slant)
+}
+
+priv fn holds(d: [u8], what: [u8]) -> bool { d.len() >= what.len() && seek(d, what, 0, d.len()) < d.len() }
+
+/// The program of a font, whatever kind it is.
+priv fn face_of(move d: Vec<u8>) -> Face {
+    if d.len() < 8 { return .None }
+    let four = big(d, 0, 4)
+    if four == 0x4F54_544F || (d[0] == 1 && d[1] == 0 && four != 0x0001_0000) {
+        return match Cff.open(move d) { .Some(c) => .Cff { c: move c }, .None => .None }
+    }
+    if d[0] == '%' || d[0] == 128 { return match One.open(d) { .Some(o) => .One { o: move o }, .None => .None } }
+    match type.Font.bare(move d, 400.0) { .Some(f) => .True { f: move f }, .None => .None }
+}
+
+/// Reads the font `o`; `id` is its object's, or 0.
+fn Doc.font(mut doc: Doc, o: Obj, id: u64, names: Names) -> Font needs { std.os.Libc } {
+    let kind = doc.at(o, b"Subtype")
+    let f = Font {
+        id, face: .None, wide: false, map: CMap.new(), glyphs: std.Vec.filled<u32>(256, 0), moves: std.Vec.filled<f32>(256, 0.0), letters: std.Vec.filled<u32>(256, 0), places: []
+        by_cid: std.Map.new<u32, u32>(), usual: 1.0, far: std.Map.new<u32, f32>(), said: std.Map.new<u32, u32>(), spare: false, shapes: [], slots: std.Map.new<u64, u64>(), down: false, slant: false
+    }
+    let u = doc.at(o, b"ToUnicode")
+    if u is .Stream { d: _, from: _, to: _, id: _ } {
+        let (d, _) = doc.unpack(u)
+        let _ = CMap.read(d, mut f.said, 0)
+    }
+    if kind.is_name(b"Type0") {
+        doc.wide_font(o, mut f, names)
+        return f
+    }
+    // How wide every glyph is.
+    let first = doc.at(o, b"FirstChar").whole(0)
+    let list = doc.nums(o, b"Widths")
+    let about = doc.at(o, b"FontDescriptor")
+    let missing = doc.at(about, b"MissingWidth").num(0.0)
+    let drawn = kind.is_name(b"Type3")
+    for c in 0..256u64 { f.moves[c] = ((if c >= first && c - first < list.len() { list[c - first] } else { missing }) / (if drawn { 1.0 } else { 1000.0 })).to_f32() }
+    // Which letter, and by which name, every code is.
+    let e = doc.at(o, b"Encoding")
+    let base = if e is .Name { n: _ } { e.clone() } else { doc.at(e, b"BaseEncoding") }
+    let flags = doc.at(about, b"Flags").whole(0)
+    let table: Option<[u16; 256]> = if base.is_name(b"WinAnsiEncoding") { .Some(WIN) } else if base.is_name(b"MacRomanEncoding") { .Some(MAC) } else if base.is_name(b"StandardEncoding") { .Some(STANDARD) } else { .None }
+    let called = std.Vec.filled<Vec<u8>>(256, [])
+    let code: u64 = 0
+    for x in doc.at(e, b"Differences").list() { match doc.solve(x.clone()) {
+        .Num { x } => { code = if x >= 0.0 { x.to_u64() } else { 0 } }
+        .Name { n } => {
+            if code < 256 { called[code] = n.clone() }
+            code += 1
+        }
+        _ => {}
+    } }
+    if drawn {
+        let procs = doc.at(o, b"CharProcs")
+        let v: Vec<Obj> = []
+        for c in 0..256u64 {
+            v.push(if called[c].len() > 0 { procs.raw(called[c]) } else { .Nil })
+            f.letters[c] = names.letter(called[c])
+        }
+        let turn = turn_from(doc.nums(o, b"FontMatrix"))
+        // Widths are in the little pages' own measure.
+        for c in 0..256u64 { f.moves[c] *= turn.a.abs().to_f32() }
+        f.face = .Drawn { procs: move v, res: doc.at(o, b"Resources"), turn }
+        return f
+    }
+    f.face = doc.program(about)
+    let name = doc.at(o, b"BaseFont").bytes()
+    if f.face is .None {
+        f.spare = true
+        let (paths, slant) = spare_for(name, flags)
+        for p in paths { if f.face is .None { f.face = face_of(disk.read_upto(p, 16 << 20) ?? []) } }
+        f.slant = slant && paths.len() < 2
+    }
+    for c in 0..256u64 {
+        let u: u32 = match table { .Some(t) => t[c].to_u32(), .None => STANDARD[c].to_u32() }
+        if called[c].len() > 0 { u = names.letter(called[c]) }
+        f.letters[c] = u
+    }
+    let symbols = flags & 4 != 0 && flags & 32 == 0
+    let new = std.Vec.filled<u32>(256, 0)
+    let own: Vec<f32> = std.Vec.filled<f32>(256, 0.0)
+    match f.face {
+        .True { f: t } => {
+            for c in 0..256u64 {
+                let k = c.to_u32()
+                let g: u32 = 0
+                if called[c].len() > 0 || (table is .Some(_) && !symbols) || f.spare {
+                    if f.letters[c] != 0 { g = t.coded(3, 1, f.letters[c]) }
+                    if g == 0 && f.letters[c] != 0 { g = t.glyph(f.letters[c]) }
+                    if g == 0 && called[c].len() > 0 { g = t.named(called[c]) }
+                    if g == 0 && f.letters[c] != 0 { for m in 0..256u64 { if MAC[m].to_u32() == f.letters[c] && g == 0 { g = t.coded(1, 0, m.to_u32()) } } }
+                }
+                if g == 0 { g = t.coded(3, 0, k) }
+                if g == 0 { g = t.coded(3, 0, 0xF000 + k) }
+                if g == 0 { g = t.coded(1, 0, k) }
+                if g == 0 && !f.spare && called[c].len() == 0 { g = t.coded(3, 1, if f.letters[c] != 0 { f.letters[c] } else { k }) }
+                if g == 0 { g = glyph_number(called[c]) }
+                new[c] = g
+                own[c] = t.advance(g) / t.units
+            }
+        }
+        .Cff { c: t } => {
+            let by = std.Map.new<Vec<u8>, u32>()
+            let like = std.Map.new<u32, u32>()
+            if !t.cid { for g in 1..t.chars.n {
+                let n = t.name(names, g)
+                let u = names.letter(n)
+                if u != 0 && !like.contains(u) { let _ = like.insert(u, g.to_u32()) }
+                let _ = by.insert(move n, g.to_u32())
+            } }
+            for c in 0..256u64 {
+                let g: u32 = 0
+                if called[c].len() > 0 { g = by.get(called[c].clone()) ?? 0 }
+                if g == 0 && (called[c].len() > 0 || table is .Some(_) || f.spare) && f.letters[c] != 0 { g = like.get(f.letters[c]) ?? 0 }
+                if g == 0 && called[c].len() == 0 { g = t.codes[c] }
+                // No code of its own: the standard one.
+                if g == 0 && called[c].len() == 0 && f.letters[c] != 0 { g = like.get(f.letters[c]) ?? 0 }
+                if g == 0 && t.cid { g = c.to_u32() }
+                new[c] = g
+                if table is .None && called[c].len() == 0 && g != 0 && !t.cid {
+                    let u = names.letter(t.name(names, g.to_u64()))
+                    if u != 0 { f.letters[c] = u }
+                }
+            }
+        }
+        .One { o: t } => {
+            for c in 0..256u64 {
+                let n = if called[c].len() > 0 { called[c].clone() } else if table is .None { t.names[c].clone() } else { [] }
+                let i: Option<u64> = if n.len() > 0 { t.find(n) } else { .None }
+                if n.len() > 0 && called[c].len() == 0 { f.letters[c] = names.letter(n) }
+                if i is .None && f.letters[c] != 0 { for k in 0..t.chars.len() { if i is .None && names.letter(t.chars[k].0) == f.letters[c] { i = .Some(k) } } }
+                // One more than its place, so that 0 is none.
+                new[c] = match i { .Some(k) => k.to_u32() + 1, .None => 0 }
+            }
+        }
+        _ => {}
+    }
+    f.glyphs = move new
+    // The fonts everyone has come without widths.
+    if list.len() == 0 { for c in 0..256u64 { if own[c] > 0.0 { f.moves[c] = own[c] } else if f.moves[c] == 0.0 { f.moves[c] = 0.55 } } }
+    f
+}
+
+/// "g12", "glyph12", "cid12", "index12": the number itself.
+priv fn glyph_number(n: [u8]) -> u32 {
+    let i = n.len()
+    while i > 0 && is_digit(n[i - 1]) { i -= 1 }
+    if i == n.len() || i == 0 || n.len() - i > 5 { return 0 }
+    let s = n[0..i]
+    if s != b"g" && s != b"glyph" && s != b"cid" && s != b"index" && s != b"gid" { return 0 }
+    let at = i
+    number(n, mut at).to_u32()
+}
+
+/// The font's program, if the file has it.
+priv fn Doc.program(mut doc: Doc, about: Obj) -> Face {
+    let keys: [[u8]; 3] = [b"FontFile2", b"FontFile3", b"FontFile"]
+    for key in keys {
+        let s = doc.at(about, key)
+        if s.is_nil() { continue }
+        let (d, _) = doc.unpack(s)
+        let f = face_of(move d)
+        if !(f is .None) { return f }
+    }
+    .None
+}
+
+/// A font of many glyphs, with codes of two bytes most often.
+priv fn Doc.wide_font(mut doc: Doc, o: Obj, mut f: Font, names: Names) needs { std.os.Libc } {
+    f.wide = true
+    let kids = doc.at(o, b"DescendantFonts").list()
+    let kid: Obj = if kids.len() > 0 { doc.solve(kids[0].clone()) } else { .Nil }
+    let about = doc.at(kid, b"FontDescriptor")
+    f.face = doc.program(about)
+    let e = doc.at(o, b"Encoding")
+    f.map = if e is .Name { n } { CMap.named(n, 0) } else {
+        let (d, _) = doc.unpack(e)
+        let none = std.Map.new<u32, u32>()
+        CMap.read(d, mut none, 0)
+    }
+    f.down = f.map.down
+    f.usual = (doc.at(kid, b"DW").num(1000.0) / 1000.0).to_f32()
+    let w = doc.at(kid, b"W").list()
+    let i: u64 = 0
+    while i + 1 < w.len() {
+        let from = doc.solve(w[i].clone()).whole(0)
+        match doc.solve(w[i + 1].clone()) {
+            .List { v } => {
+                for k in 0..v.len() { let _ = f.far.insert((from + k).to_u32(), (doc.solve(v[k].clone()).num(0.0) / 1000.0).to_f32()) }
+                i += 2
+            }
+            to => {
+                if i + 2 >= w.len() { break }
+                let x = (doc.solve(w[i + 2].clone()).num(0.0) / 1000.0).to_f32()
+                for c in from..std.num.min(to.whole(0) + 1, from + 65536) { let _ = f.far.insert(c.to_u32(), x) }
+                i += 3
+            }
+        }
+    }
+    let places = doc.at(kid, b"CIDToGIDMap")
+    if places is .Stream { d: _, from: _, to: _, id: _ } {
+        let (d, _) = doc.unpack(places)
+        f.places = move d
+    }
+    if f.face is .Cff { c } { if c.cid { for g in 0..c.set.len() { let _ = f.by_cid.insert(c.set[g], g.to_u32()) } } }
+    if f.face is .None {
+        f.spare = true
+        let (paths, _) = spare_for(doc.at(o, b"BaseFont").bytes(), doc.at(about, b"Flags").whole(0))
+        for p in paths { if f.face is .None { f.face = face_of(disk.read_upto(p, 16 << 20) ?? []) } }
+    }
+}
+
+/// One thing to draw from a text: its code, its glyph, how far the pen moves, whether it's a space
+/// of one byte.
+@derive(Copy)
+struct Sign { code: u32, glyph: u64, by: f32, space: bool }
+
+fn Font.signs(f: Font, b: [u8]) -> Vec<Sign> {
+    let out: Vec<Sign> = Vec.with_capacity(b.len())
+    if !f.wide {
+        for c in b {
+            let i = c.to_u64()
+            out.push(Sign { code: c.to_u32(), glyph: f.glyphs[i].to_u64(), by: f.moves[i], space: c == 32 })
+        }
+        return out
+    }
+    let at: u64 = 0
+    while at < b.len() {
+        let from = at
+        let (code, cid) = f.map.next(b, mut at)
+        let g = if f.places.len() > 0 { big(f.places, 2 * cid.to_u64(), 2) } else if f.by_cid.len() > 0 { (f.by_cid.get(cid) ?? 0).to_u64() } else if f.spare {
+            let u = f.said.get(code) ?? 0
+            if f.face is .True { f: t } { t.glyph(u).to_u64() } else { 0 }
+        } else { cid.to_u64() }
+        out.push(Sign { code, glyph: g, by: f.far.get(cid) ?? f.usual, space: at - from == 1 && code == 32 })
+    }
+    out
+}
+
+fn Font.letter(f: Font, code: u32) -> u32 {
+    let u = f.said.get(code) ?? 0
+    if u != 0 || f.wide { return u }
+    f.letters[code.to_u64() & 255]
+}
+
+/// Makes sure the shape of a glyph is there, and says where.
+fn Font.shape(mut f: Font, glyph: u64, by: f32, names: Names) -> u64 {
+    let known = f.slots.get(glyph) ?? std.u64.MAX
+    if known != std.u64.MAX { return known }
+    let p = Path.new()
+    let em: f64 = 1000.0
+    let own: f32 = 0.0
+    let scale: Vec<f64> = []
+    match f.face {
+        .True { f: t } => {
+            p = from_points(t.outline(glyph.to_u32()))
+            em = t.units.to_f64()
+            own = t.advance(glyph.to_u32()) / t.units
+        }
+        .Cff { c } => {
+            p = c.shape(glyph, names)
+            scale = c.scale.clone()
+        }
+        .One { o } => {
+            if glyph > 0 && glyph <= o.chars.len() { p = o.shape(glyph - 1, names) }
+            scale = o.scale.clone()
+        }
+        _ => {}
+    }
+    let t = if scale.len() == 6 { turn_from(scale) } else { Turn { a: 1.0 / em, b: 0.0, c: 0.0, d: 1.0 / em, e: 0.0, f: 0.0 } }
+    // One that stands in is made as wide as the one it stands for.
+    if f.spare && own > 0.0 && by > 0.0 && (own - by).abs() > 0.02 * by { t.a *= (by / own).to_f64() }
+    for i in 0..p.pts.len() {
+        let (x, y) = p.pts[i]
+        p.pts[i] = (x * t.a + y * t.c + t.e, x * t.b + y * t.d + t.f)
+    }
+    f.shapes.push(Shape { glyph, path: move p })
+    let at = f.shapes.len() - 1
+    let _ = f.slots.insert(glyph, at)
+    at
+}
+
+priv fn spot(pts: Vec<type.Point>, i: u64) -> (f64, f64) { (pts[i].x.to_f64(), pts[i].y.to_f64()) }
+
+/// TrueType's way of bending lines, in PDF's.
+priv fn from_points(pts: Vec<type.Point>) -> Path {
+    let out = Path.new()
+    let first: u64 = 0
+    for i in 0..pts.len() {
+        if !pts[i].last && i + 1 < pts.len() { continue }
+        let n = i + 1 - first
+        if n >= 2 {
+            let start: u64 = 0
+            while start < n && !pts[first + start].on { start += 1 }
+            let off = start == n
+            if off { start = 0 }
+            let begin = if off {
+                let (a, b) = (spot(pts, first), spot(pts, first + n - 1))
+                ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5)
+            } else { spot(pts, first + start) }
+            out.to(begin.0, begin.1)
+            let pen = begin
+            let bend: Option<(f64, f64)> = if off { .Some(spot(pts, first)) } else { .None }
+            for k in 1..(n + 1) {
+                let last = k == n
+                let p = if last { begin } else { spot(pts, first + (start + k) % n) }
+                let on = last || pts[first + (start + k) % n].on
+                match bend {
+                    .None => { if on {
+                        if !last { out.line(p.0, p.1) }
+                        pen = p
+                    } else { bend = .Some(p) } }
+                    .Some(c) => {
+                        let to = if on { p } else { ((c.0 + p.0) * 0.5, (c.1 + p.1) * 0.5) }
+                        out.curve((pen.0 + (c.0 - pen.0) * 2.0 / 3.0, pen.1 + (c.1 - pen.1) * 2.0 / 3.0), (to.0 + (c.0 - to.0) * 2.0 / 3.0, to.1 + (c.1 - to.1) * 2.0 / 3.0), to)
+                        pen = to
+                        bend = if on { .None } else { .Some(p) }
+                    }
+                }
+            }
+            out.shut()
+        }
+        first = i + 1
+    }
+    out
+}

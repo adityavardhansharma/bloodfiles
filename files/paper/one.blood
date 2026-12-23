@@ -1,0 +1,243 @@
+/// Fonts of the first kind: PostScript, half of it locked with a key everyone knows.
+namespace paper
+
+struct One { chars: Vec<(Vec<u8>, Vec<u8>)>, subrs: Vec<Vec<u8>>, names: Vec<Vec<u8>>, scale: Vec<f64> }
+
+priv fn unlocked(d: [u8], key: u32, skip: u64) -> Vec<u8> {
+    let r = key
+    let out: Vec<u8> = []
+    for i in 0..d.len() {
+        let c = d[i].to_u32()
+        if i >= skip { out.push((c ^ r >> 8).to_u8()) }
+        r = ((c + r) * 52845 + 22719) & 0xFFFF
+    }
+    out
+}
+
+fn One.open(d: [u8]) -> Option<One> {
+    let d = d.to_vec()
+    // Some have a head of six bytes before every part.
+    if d.len() > 6 && d[0] == 128 {
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        while at + 6 <= d.len() && d[at] == 128 && d[at + 1] != 3 {
+            let n = d[at + 2].to_u64() | d[at + 3].to_u64() << 8 | d[at + 4].to_u64() << 16 | d[at + 5].to_u64() << 24
+            out.push_bytes(d[(at + 6)..std.num.min(at + 6 + n, d.len())])
+            at += 6 + n
+        }
+        d = move out
+    }
+    let e = seek(d, b"eexec", 0, d.len())
+    if e >= d.len() { return .None }
+    let from = e + 5
+    while from < d.len() && is_space(d[from]) { from += 1 }
+    if from + 8 > d.len() { return .None }
+    let hexed = true
+    for i in 0..4u64 { if hex_of(d[from + i]) > 15 { hexed = false } }
+    let body = if hexed { unlocked(ascii_hex(d[from..d.len()]), 55665, 4) } else { unlocked(d[from..d.len()], 55665, 4) }
+    let one = One { chars: [], subrs: [], names: std.Vec.filled<Vec<u8>>(256, []), scale: [] }
+    let m = seek(d, b"/FontMatrix", 0, e)
+    if m < e {
+        let at = m + 11
+        for x in read(d, mut at, false, 0).list() { one.scale.push(x.num(0.0)) }
+        // Small numbers written with a power of ten don't read as plain ones.
+        if one.scale.len() != 6 || one.scale[0].abs() < 1.0e-9 { one.scale = [] }
+    }
+    let at = seek(d, b"/Encoding", 0, e)
+    while at < e {
+        at = seek(d, b"dup", at, e)
+        if at >= e { break }
+        at += 3
+        let k = read(d, mut at, false, 0)
+        let n = read(d, mut at, false, 0)
+        if n is .Name { n: name } { if k.whole(256) < 256 { one.names[k.whole(0)] = name.clone() } }
+    }
+    let skip: u64 = 4
+    let l = seek(body, b"/lenIV", 0, body.len())
+    if l < body.len() {
+        let at = l + 6
+        skip = read(body, mut at, false, 0).whole(4)
+    }
+    let chars = seek(body, b"/CharStrings", 0, body.len())
+    let p = seek(body, b"/Subrs", 0, chars)
+    // Some have the pieces after the glyphs.
+    let stop = if p < chars { chars } else { body.len() }
+    if p < chars { while one.subrs.len() < 65536 {
+        p = seek(body, b"dup", p, stop)
+        if p >= stop { break }
+        p += 3
+        let k = read(body, mut p, false, 0).whole(65536)
+        if bytes_after(body, mut p) is .Some((a, b)) {
+            if k < 65536 {
+                while one.subrs.len() <= k { one.subrs.push([]) }
+                one.subrs[k] = unlocked(body[a..b], 4330, skip)
+            }
+        }
+    } }
+    p = chars + 12
+    while p < body.len() {
+        p = body.view_of().find_byte(p, body.len(), '/')
+        if p >= body.len() { break }
+        let n = read(body, mut p, false, 0).bytes()
+        if bytes_after(body, mut p) is .Some((a, b)) { one.chars.push((move n, unlocked(body[a..b], 4330, skip))) }
+    }
+    if one.chars.len() == 0 { .None } else { .Some(move one) }
+}
+
+/// "123 RD ", and then so many bytes.
+priv fn bytes_after(d: [u8], mut at: u64) -> Option<(u64, u64)> {
+    let p = skip_space(d, at)
+    if p >= d.len() || !is_digit(d[p]) { return .None }
+    let n = number(d, mut p).to_u64()
+    p = skip_space(d, p)
+    while p < d.len() && !is_space(d[p]) { p += 1 }
+    p += 1
+    if n > 65536 || p + n > d.len() { return .None }
+    at = p + n
+    .Some((p, p + n))
+}
+
+fn One.find(o: One, name: [u8]) -> Option<u64> {
+    for i in 0..o.chars.len() { if o.chars[i].0.view_of() == name { return .Some(i) } }
+    .None
+}
+
+/// What the program of a glyph of this kind keeps besides the pen.
+struct Bent { on: bool, pts: Vec<(f64, f64)>, back: Vec<f64> }
+
+fn One.shape(o: One, i: u64, names: Names) -> Path {
+    let h = Hand.new()
+    let b = Bent { on: false, pts: [], back: [] }
+    o.run(o.chars[i].1, 0, mut h, mut b)
+    if h.box.len() == 5 {
+        // An accented letter: the letter, and the accent moved over it.
+        let base = STANDARD[h.box[3].to_u64() & 255].to_u32()
+        let over = STANDARD[h.box[4].to_u64() & 255].to_u32()
+        let (dx, dy) = (h.box[1] + h.x - h.box[0], h.box[2])
+        let out = Path.new()
+        for (u, x, y) in [(base, 0.0f64, 0.0f64), (over, dx, dy)] {
+            for k in 0..o.chars.len() { if k != i && names.letter(o.chars[k].0) == u {
+                let g = Hand.new()
+                let c = Bent { on: false, pts: [], back: [] }
+                o.run(o.chars[k].1, 0, mut g, mut c)
+                if g.box.len() > 0 { break }
+                if g.open { g.out.shut() }
+                out.steps.push_bytes(g.out.steps)
+                for q in g.out.pts { out.pts.push((q.0 + x, q.1 + y)) }
+                break
+            } }
+        }
+        return out
+    }
+    if h.open { h.out.shut() }
+    move h.out
+}
+
+priv fn One.run(o: One, d: [u8], deep: u32, mut h: Hand, mut b: Bent) {
+    let at: u64 = 0
+    while at < d.len() && !h.done {
+        h.steps += 1
+        if h.steps > 200_000 { return }
+        let c = d[at].to_u64()
+        at += 1
+        if c >= 32 {
+            let v: f64 = 0.0
+            if c <= 246 { v = c.to_f64() - 139.0 } else if c <= 250 {
+                v = (c.to_f64() - 247.0) * 256.0 + big(d, at, 1).to_f64() + 108.0
+                at += 1
+            } else if c <= 254 {
+                v = -(c.to_f64() - 251.0) * 256.0 - big(d, at, 1).to_f64() - 108.0
+                at += 1
+            } else {
+                v = big(d, at, 4).to_f64()
+                if v > 2147483647.0 { v -= 4294967296.0 }
+                at += 4
+            }
+            if h.stack.len() < 200 { h.stack.push(v) }
+            continue
+        }
+        let s = h.stack.clone()
+        let n = s.len()
+        if c == 10 {
+            if n == 0 { continue }
+            h.stack.truncate(n - 1)
+            let k = s[n - 1]
+            if k >= 0.0 && k.to_u64() < o.subrs.len() && deep < 12 { o.run(o.subrs[k.to_u64()], deep + 1, mut h, mut b) }
+            continue
+        }
+        if c == 11 { return }
+        if c == 12 {
+            let e = big(d, at, 1)
+            at += 1
+            if e == 12 {
+                if n >= 2 {
+                    h.stack.truncate(n - 2)
+                    h.stack.push(if s[n - 1] != 0.0 { s[n - 2] / s[n - 1] } else { 0.0 })
+                }
+                continue
+            }
+            if e == 16 {
+                // Something for the printer. What it's given comes back, but for bends.
+                if n < 2 { continue }
+                let what = s[n - 1].to_i64()
+                let count = std.num.min(std.num.max(s[n - 2], 0.0).to_u64(), n - 2)
+                b.back = s[(n - 2 - count)..(n - 2)].to_vec()
+                h.stack.truncate(n - 2 - count)
+                if what == 1 {
+                    b.on = true
+                    b.pts = []
+                }
+                if what == 0 && b.on {
+                    b.on = false
+                    if b.pts.len() >= 7 {
+                        h.out.curve(b.pts[1], b.pts[2], b.pts[3])
+                        h.out.curve(b.pts[4], b.pts[5], b.pts[6])
+                    }
+                    b.back = [h.y, h.x]
+                }
+                continue
+            }
+            if e == 17 {
+                let k = b.back.len()
+                h.stack.push(if k > 0 { b.back[k - 1] } else { 0.0 })
+                if k > 0 { b.back.truncate(k - 1) }
+                continue
+            }
+            if e == 6 && n >= 5 {
+                h.box = s[(n - 5)..n].to_vec()
+                h.done = true
+            }
+            if e == 7 && n >= 4 {
+                h.x = s[0]
+                h.y = s[1]
+            }
+            h.stack.clear()
+            continue
+        }
+        match c {
+            13 => { if n >= 2 { h.x = s[0] } }
+            14 => { h.done = true }
+            9 => {
+                if h.open { h.out.shut() }
+                h.open = false
+            }
+            21 | 22 | 4 => { if n >= 1 {
+                let dx = if c == 21 { if n >= 2 { s[n - 2] } else { 0.0 } } else if c == 22 { s[n - 1] } else { 0.0 }
+                let dy = if c == 22 { 0.0 } else { s[n - 1] }
+                if b.on {
+                    h.x += dx
+                    h.y += dy
+                    b.pts.push((h.x, h.y))
+                } else { h.go(dx, dy) }
+            } }
+            5 => { if n >= 2 { h.line(s[0], s[1]) } }
+            6 => { if n >= 1 { h.line(s[0], 0.0) } }
+            7 => { if n >= 1 { h.line(0.0, s[0]) } }
+            8 => { if n >= 6 { h.six(0) } }
+            30 => { if n >= 4 { h.curve(0.0, s[0], s[1], s[2], s[3], 0.0) } }
+            31 => { if n >= 4 { h.curve(s[0], 0.0, s[1], s[2], 0.0, s[3]) } }
+            _ => {}
+        }
+        h.stack.clear()
+    }
+}

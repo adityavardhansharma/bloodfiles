@@ -1,0 +1,416 @@
+/// Glyphs as Adobe writes them: little programs of the second kind, in a font of its own format.
+namespace paper
+
+/// A list of pieces: where its places are written, and where the pieces are.
+@derive(Copy)
+struct Index { n: u64, size: u64, at: u64, data: u64, end: u64 }
+
+struct Cff {
+    d: Vec<u8>
+    chars: Index
+    global: Index
+    /// By part of the font: its own pieces of program.
+    locals: Vec<Index>
+    /// By glyph: which part it belongs to; empty when there's one.
+    parts: Vec<u8>
+    /// By glyph: the number of its name, or its number in the document.
+    set: Vec<u32>
+    strings: Index
+    codes: Vec<u32>
+    cid: bool
+    scale: Vec<f64>
+}
+
+fn index_at(d: [u8], at: u64) -> Index {
+    let n = big(d, at, 2)
+    if n == 0 || at + 3 > d.len() { return Index { n: 0, size: 1, at, data: at, end: at + 2 } }
+    let size = d[at + 2].to_u64()
+    if size < 1 || size > 4 { return Index { n: 0, size: 1, at, data: at, end: d.len() } }
+    let data = at + 3 + (n + 1) * size - 1
+    Index { n, size, at: at + 3, data, end: data + big(d, at + 3 + n * size, size) }
+}
+
+fn Index.item(x: Index, d: [u8], i: u64) -> (u64, u64) {
+    if i >= x.n { return (0, 0) }
+    let a = x.data + big(d, x.at + i * x.size, x.size)
+    let b = x.data + big(d, x.at + (i + 1) * x.size, x.size)
+    if a <= b && b <= d.len() { (a, b) } else { (0, 0) }
+}
+
+/// The numbers under operator `op` in a dictionary.
+priv fn entry(d: [u8], from: u64, to: u64, op: u64) -> Vec<f64> {
+    let v: Vec<f64> = []
+    let at = from
+    while at < to {
+        let b = d[at].to_u64()
+        at += 1
+        if b <= 21 {
+            let o = b
+            if b == 12 && at < to {
+                o = 1200 + d[at].to_u64()
+                at += 1
+            }
+            if o == op { return v }
+            v = []
+        } else if b == 28 {
+            let x = big(d, at, 2).to_f64()
+            v.push(if x > 32767.0 { x - 65536.0 } else { x })
+            at += 2
+        } else if b == 29 {
+            let x = big(d, at, 4).to_f64()
+            v.push(if x > 2147483647.0 { x - 4294967296.0 } else { x })
+            at += 4
+        } else if b == 30 {
+            let s: Vec<u8> = []
+            let going = true
+            while going && at < to {
+                for h in [d[at] >> 4, d[at] & 15] {
+                    if h < 10 { s.push('0' + h) } else if h == 10 { s.push('.') } else if h == 11 { s.push('E') } else if h == 12 { s.push_bytes(b"E-") } else if h == 14 { s.push('-') } else if h == 15 {
+                        going = false
+                        break
+                    }
+                }
+                at += 1
+            }
+            v.push(real(s))
+        } else if b >= 32 && b <= 246 { v.push(b.to_f64() - 139.0) } else if b >= 247 && b <= 250 {
+            v.push((b.to_f64() - 247.0) * 256.0 + big(d, at, 1).to_f64() + 108.0)
+            at += 1
+        } else if b >= 251 && b <= 254 {
+            v.push(-(b.to_f64() - 251.0) * 256.0 - big(d, at, 1).to_f64() - 108.0)
+            at += 1
+        }
+    }
+    []
+}
+
+/// A number that may have a power of ten behind it.
+fn real(s: [u8]) -> f64 {
+    let at: u64 = 0
+    let e = s.find_byte(0, s.len(), 'E')
+    let x = number(s[0..e], mut at)
+    if e + 1 < s.len() {
+        let p: u64 = 0
+        let k = number(s[(e + 1)..s.len()], mut p)
+        x = x * std.f64.pow(10.0, k)
+    }
+    x
+}
+
+priv fn first(v: Vec<f64>, or: u64) -> u64 { if v.len() > 0 && v[0] > 0.0 { v[0].to_u64() } else { or } }
+
+fn Cff.open(move data: Vec<u8>) -> Option<Cff> {
+    let d = data.view_of()
+    let base: u64 = 0
+    // Inside another kind of file.
+    if d.len() > 12 && d[0..4] == b"OTTO" {
+        for i in 0..big(d, 4, 2) { if big(d, 12 + 16 * i, 4) == 0x4346_4620 { base = big(d, 12 + 16 * i + 8, 4) } }
+        if base == 0 || base >= d.len() { return .None }
+        return Cff.open(d[base..d.len()].to_vec())
+    }
+    if d.len() < 8 || d[0] != 1 { return .None }
+    let names = index_at(d, d[2].to_u64())
+    let tops = index_at(d, names.end)
+    let strings = index_at(d, tops.end)
+    let global = index_at(d, strings.end)
+    let (a, b) = tops.item(d, 0)
+    if b == 0 { return .None }
+    let chars = index_at(d, first(entry(d, a, b, 17), d.len()))
+    if chars.n == 0 { return .None }
+    let cid = entry(d, a, b, 1230).len() > 0
+    let locals: Vec<Index> = []
+    let parts: Vec<u8> = []
+    let scale = entry(d, a, b, 1207)
+    if cid {
+        let all = index_at(d, first(entry(d, a, b, 1236), d.len()))
+        for i in 0..all.n {
+            let (x, y) = all.item(d, i)
+            locals.push(local(d, entry(d, x, y, 18)))
+            if scale.len() < 6 { scale = entry(d, x, y, 1207) }
+        }
+        let at = first(entry(d, a, b, 1237), 0)
+        if at > 0 && at < d.len() {
+            parts = std.Vec.zeroed_u8(chars.n)
+            if d[at] == 0 { for g in 0..std.num.min(chars.n, d.len() - at - 1) { parts[g] = d[at + 1 + g] } } else if d[at] == 3 {
+                for r in 0..big(d, at + 1, 2) {
+                    let e = at + 3 + 3 * r
+                    for g in big(d, e, 2)..std.num.min(big(d, e + 3, 2), chars.n) { parts[g] = big(d, e + 2, 1).to_u8() }
+                }
+            }
+        }
+    } else { locals.push(local(d, entry(d, a, b, 18))) }
+    // Which glyph has which name.
+    let set: Vec<u32> = [0]
+    let c = first(entry(d, a, b, 15), 0)
+    if c <= 2 { for g in 1..chars.n { set.push(g.to_u32()) } } else if c < d.len() {
+        let f = d[c]
+        let at = c + 1
+        while set.len() < chars.n && at < d.len() {
+            let s = big(d, at, 2)
+            at += 2
+            let more: u64 = 0
+            if f == 1 {
+                more = big(d, at, 1)
+                at += 1
+            } else if f == 2 {
+                more = big(d, at, 2)
+                at += 2
+            }
+            for i in 0..(more + 1) { if set.len() < chars.n { set.push((s + i).to_u32()) } }
+        }
+    }
+    // Which code has which glyph.
+    let codes = std.Vec.filled<u32>(256, 0)
+    let e = first(entry(d, a, b, 16), 0)
+    if e > 1 && e < d.len() {
+        let n = big(d, e + 1, 1)
+        if d[e] & 127 == 0 { for i in 0..n { codes[big(d, e + 2 + i, 1)] = (i + 1).to_u32() } } else {
+            let g: u32 = 1
+            for i in 0..n {
+                let from = big(d, e + 2 + 2 * i, 1)
+                for k in 0..(big(d, e + 3 + 2 * i, 1) + 1) {
+                    if from + k < 256 { codes[from + k] = g }
+                    g += 1
+                }
+            }
+        }
+    }
+    .Some(Cff { d: move data, chars, global, locals: move locals, parts: move parts, set: move set, strings, codes: move codes, cid, scale: move scale })
+}
+
+/// The pieces of program that belong to a private dictionary, given its size and place.
+priv fn local(d: [u8], v: Vec<f64>) -> Index {
+    let none = Index { n: 0, size: 1, at: 0, data: 0, end: 0 }
+    if v.len() < 2 || v[1] < 0.0 || v[0] < 0.0 { return none }
+    let at = v[1].to_u64()
+    let end = std.num.min(at + v[0].to_u64(), d.len())
+    if at >= end { return none }
+    let s = entry(d, at, end, 19)
+    if s.len() == 0 || s[0] <= 0.0 { none } else { index_at(d, at + s[0].to_u64()) }
+}
+
+/// The name of a glyph.
+fn Cff.name(c: Cff, names: Names, g: u64) -> Vec<u8> {
+    if g >= c.set.len() { return [] }
+    let s = c.set[g].to_u64()
+    if s < names.common.len() { return names.common[s].clone() }
+    let (a, b) = c.strings.item(c.d, s - names.common.len())
+    c.d[a..b].to_vec()
+}
+
+/// A glyph being drawn by its program.
+struct Hand { out: Path, x: f64, y: f64, stack: Vec<f64>, hints: u64, open: bool, first: bool, done: bool, steps: u64, box: Vec<f64> }
+
+fn Hand.new() -> Hand { Hand { out: Path.new(), x: 0.0, y: 0.0, stack: [], hints: 0, open: false, first: true, done: false, steps: 0, box: [] } }
+
+fn Hand.go(mut h: Hand, dx: f64, dy: f64) {
+    if h.open { h.out.shut() }
+    h.open = true
+    h.x += dx
+    h.y += dy
+    h.out.to(h.x, h.y)
+}
+
+fn Hand.line(mut h: Hand, dx: f64, dy: f64) {
+    h.x += dx
+    h.y += dy
+    h.out.line(h.x, h.y)
+}
+
+fn Hand.curve(mut h: Hand, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
+    let p = (h.x + a, h.y + b)
+    let q = (p.0 + c, p.1 + d)
+    h.x = q.0 + e
+    h.y = q.1 + f
+    h.out.curve(p, q, (h.x, h.y))
+}
+
+priv fn deepless(b: Vec<f64>) -> bool { b[2] >= 0.0 && b[2] < 256.0 && b[3] >= 0.0 && b[3] < 256.0 }
+
+fn Cff.shape(c: Cff, g: u64, names: Names) -> Path {
+    let h = Hand.new()
+    let part = if g < c.parts.len() { c.parts[g].to_u64() } else { 0 }
+    let local = if part < c.locals.len() { c.locals[part] } else { Index { n: 0, size: 1, at: 0, data: 0, end: 0 } }
+    let (a, b) = c.chars.item(c.d, g)
+    c.run(a, b, local, 0, mut h)
+    if h.open { h.out.shut() }
+    if h.box.len() == 4 && deepless(h.box) {
+        // An accent over a letter, both by their place in the standard code.
+        for (code, dx, dy) in [(h.box[2], 0.0f64, 0.0f64), (h.box[3], h.box[0], h.box[1])] {
+            let u = STANDARD[code.to_u64()].to_u32()
+            for k in 0..c.chars.n { if k != g && names.letter(c.name(names, k)) == u {
+                let (x, y) = c.chars.item(c.d, k)
+                let o = Hand.new()
+                c.run(x, y, local, 0, mut o)
+                if o.open { o.out.shut() }
+                h.out.steps.push_bytes(o.out.steps)
+                for q in o.out.pts { h.out.pts.push((q.0 + dx, q.1 + dy)) }
+                break
+            } }
+        }
+    }
+    move h.out
+}
+
+/// The first number is the width when there's one more than the operator takes.
+fn Hand.width(mut h: Hand, takes: u64) -> u64 {
+    let extra: u64 = if h.first && h.stack.len() > takes { 1 } else { 0 }
+    h.first = false
+    extra
+}
+
+priv fn bias(n: u64) -> i64 { if n < 1240 { 107 } else if n < 33900 { 1131 } else { 32768 } }
+
+priv fn Cff.run(c: Cff, from: u64, to: u64, local: Index, deep: u32, mut h: Hand) {
+    let d = c.d.view_of()
+    let at = from
+    while at < to && !h.done {
+        h.steps += 1
+        if h.steps > 200_000 { return }
+        let b = d[at].to_u64()
+        at += 1
+        if b >= 32 || b == 28 {
+            let v: f64 = 0.0
+            if b == 28 {
+                v = big(d, at, 2).to_f64()
+                if v > 32767.0 { v -= 65536.0 }
+                at += 2
+            } else if b <= 246 { v = b.to_f64() - 139.0 } else if b <= 250 {
+                v = (b.to_f64() - 247.0) * 256.0 + big(d, at, 1).to_f64() + 108.0
+                at += 1
+            } else if b <= 254 {
+                v = -(b.to_f64() - 251.0) * 256.0 - big(d, at, 1).to_f64() - 108.0
+                at += 1
+            } else {
+                v = big(d, at, 4).to_f64()
+                if v > 2147483647.0 { v -= 4294967296.0 }
+                v /= 65536.0
+                at += 4
+            }
+            if h.stack.len() < 200 { h.stack.push(v) }
+            continue
+        }
+        let n = h.stack.len()
+        match b {
+            1 | 3 | 18 | 23 => {
+                let _ = h.width(n / 2 * 2)
+                h.hints += n / 2
+            }
+            19 | 20 => {
+                let _ = h.width(n / 2 * 2)
+                h.hints += n / 2
+                at += (h.hints + 7) / 8
+            }
+            21 => { if n >= 2 {
+                let _ = h.width(2)
+                h.go(h.stack[n - 2], h.stack[n - 1])
+            } }
+            22 => { if n >= 1 {
+                let _ = h.width(1)
+                h.go(h.stack[n - 1], 0.0)
+            } }
+            4 => { if n >= 1 {
+                let _ = h.width(1)
+                h.go(0.0, h.stack[n - 1])
+            } }
+            5 => { for i in 0..n / 2 { h.line(h.stack[2 * i], h.stack[2 * i + 1]) } }
+            6 | 7 => { for i in 0..n { if (i % 2 == 0) == (b == 6) { h.line(h.stack[i], 0.0) } else { h.line(0.0, h.stack[i]) } } }
+            8 => { for i in 0..n / 6 { h.six(6 * i) } }
+            24 => { if n >= 2 {
+                for i in 0..(n - 2) / 6 { h.six(6 * i) }
+                h.line(h.stack[n - 2], h.stack[n - 1])
+            } }
+            25 => { if n >= 6 {
+                for i in 0..(n - 6) / 2 { h.line(h.stack[2 * i], h.stack[2 * i + 1]) }
+                h.six(n - 6)
+            } }
+            26 | 27 => {
+                let i = n % 4
+                let side: f64 = if i == 1 { h.stack[0] } else { 0.0 }
+                if i > 1 { i = 0 }
+                while i + 4 <= n {
+                    let (p, q, r, s) = (h.stack[i], h.stack[i + 1], h.stack[i + 2], h.stack[i + 3])
+                    if b == 26 { h.curve(side, p, q, r, 0.0, s) } else { h.curve(p, side, q, r, s, 0.0) }
+                    side = 0.0
+                    i += 4
+                }
+            }
+            30 | 31 => { h.turns(b == 31) }
+            10 | 29 => { if n > 0 {
+                let set = if b == 10 { local } else { c.global }
+                let k = h.stack[n - 1].to_i64() + bias(set.n)
+                h.stack.truncate(n - 1)
+                if k >= 0 && deep < 12 {
+                    let (x, y) = set.item(d, k.to_u64())
+                    c.run(x, y, local, deep + 1, mut h)
+                }
+                continue
+            } }
+            11 => { return }
+            14 => {
+                h.done = true
+                // An accent on a letter, both by their place in the standard code.
+                if n >= 4 { h.box = [h.stack[n - 4], h.stack[n - 3], h.stack[n - 2], h.stack[n - 1]] }
+                return
+            }
+            12 => {
+                let o = big(d, at, 1)
+                at += 1
+                h.extra(o)
+                if o < 34 { continue }
+            }
+            _ => {}
+        }
+        h.stack.clear()
+    }
+}
+
+fn Hand.six(mut h: Hand, i: u64) { h.curve(h.stack[i], h.stack[i + 1], h.stack[i + 2], h.stack[i + 3], h.stack[i + 4], h.stack[i + 5]) }
+
+/// Curves that start flat and end upright, and the next the other way round.
+fn Hand.turns(mut h: Hand, flat: bool) {
+    let n = h.stack.len()
+    let i: u64 = 0
+    let flat = flat
+    while i + 4 <= n {
+        let (p, q, r, s) = (h.stack[i], h.stack[i + 1], h.stack[i + 2], h.stack[i + 3])
+        let more: f64 = if n - i == 5 { h.stack[i + 4] } else { 0.0 }
+        if flat { h.curve(p, 0.0, q, r, more, s) } else { h.curve(0.0, p, q, r, s, more) }
+        flat = !flat
+        i += 4
+    }
+}
+
+/// The rare ones: two curves in one, and sums.
+fn Hand.extra(mut h: Hand, o: u64) {
+    let s = h.stack.clone()
+    let n = s.len()
+    match o {
+        35 => { if n >= 12 {
+            h.six(0)
+            h.six(6)
+        } }
+        34 => { if n >= 7 {
+            h.curve(s[0], 0.0, s[1], s[2], s[3], 0.0)
+            h.curve(s[4], 0.0, s[5], -s[2], s[6], 0.0)
+        } }
+        36 => { if n >= 9 {
+            h.curve(s[0], s[1], s[2], s[3], s[4], 0.0)
+            h.curve(s[5], 0.0, s[6], s[7], s[8], -(s[1] + s[3] + s[7]))
+        } }
+        37 => { if n >= 11 {
+            let dx = s[0] + s[2] + s[4] + s[6] + s[8]
+            let dy = s[1] + s[3] + s[5] + s[7] + s[9]
+            h.curve(s[0], s[1], s[2], s[3], s[4], s[5])
+            if dx.abs() > dy.abs() { h.curve(s[6], s[7], s[8], s[9], s[10], -dy) } else { h.curve(s[6], s[7], s[8], s[9], -dx, s[10]) }
+        } }
+        _ => { if n >= 2 {
+            let (a, b) = (s[n - 2], s[n - 1])
+            let r: Option<f64> = match o { 10 => .Some(a + b), 11 => .Some(a - b), 12 => .Some(if b != 0.0 { a / b } else { 0.0 }), 24 => .Some(a * b), _ => .None }
+            if r is .Some(x) {
+                h.stack.truncate(n - 2)
+                h.stack.push(x)
+            }
+        } }
+    }
+}
