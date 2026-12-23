@@ -463,6 +463,8 @@ Measure both projects on the same machine, with the same method, at the end of e
 | Everything in Projects, no rules (`fd -u .`) | 82 | 105 | 119 | Yes |
 | Projects with ignore rules (`fd .`) | 20 | 27 | 35 | Yes |
 | Home with ignore rules (`fd .`) | 10 | to measure | 21 | |
+| Index Projects (152,134 entries) | 48 | 78 | | Yes |
+| Index `/usr` (319,070 entries) | 61 | 113 | | Yes |
 | Best matches for a word in Projects (`find readme`) | needs the index | 6 | | Not yet |
 
 The 638 ms and 221 MB figures come from the EchoFiles README. The Blood goals are starting targets, chosen before we have any large Blood build.
