@@ -1,0 +1,149 @@
+/// RSA keys and signatures, and a certificate that a key signs for itself.
+namespace sign
+
+/// `n` is the product of two primes, `d` undoes 65537.
+pub struct Key { pub n: Vec<u32>, pub d: Vec<u32> }
+
+const E: u64 = 65537
+
+/// `text` in the form a key is kept in: two numbers in hex.
+pub fn Key.read(text: str) -> Option<Key> {
+    let p = text.trim().split(" ")
+    if p.len() != 2 { return .None }
+    let n = unhex(p[0])?
+    let d = unhex(p[1])?
+    if n.len() != 256 || d.len() != 256 { return .None }
+    .Some(Key { n: from_be(n), d: from_be(d) })
+}
+
+pub fn Key.written(k: Key) -> str { "${hex(to_be(k.n, 256))} ${hex(to_be(k.d, 256))}" }
+
+priv fn hex(b: Vec<u8>) -> str {
+    let out: Vec<u8> = []
+    for x in b { for d in [x >> 4, x & 15] { out.push(if d < 10 { '0' + d } else { 'a' + d - 10 }) } }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn unhex(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let got = try out.push_hex_decoded(s)
+    if got is .Ok(_) { .Some(move out) } else { .None }
+}
+
+/// Miller and Rabin's test, for so many bases that chance plays no part.
+fn prime(n: Vec<u32>) -> bool needs { std.sys.Random } fails { std.os.Errno } {
+    for p in [3u64, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113] { if rest(n, p) == 0 { return false } }
+    let less1 = n.clone()
+    less1[0] -= 1
+    let d = less1.clone()
+    let twos: u64 = 0
+    while d[0] & 1 == 0 {
+        d = divided(d, 2)
+        twos += 1
+    }
+    let one: Vec<u32> = std.Vec.filled<u32>(n.len(), 0)
+    one[0] = 1
+    let two = one.clone()
+    two[0] = 2
+    for _ in 0..24u64 {
+        let base = random(n.len())?
+        base[n.len() - 1] >>= 1
+        if !less(base, n) || less(base, two) { continue }
+        let x = power(base, d, n)
+        if x == one || x == less1 { continue }
+        let fine = false
+        for _ in 1..twos {
+            x = power(x, two, n)
+            if x == less1 {
+                fine = true
+                break
+            }
+        }
+        if !fine { return false }
+    }
+    true
+}
+
+priv fn random(limbs: u64) -> Vec<u32> needs { std.sys.Random } fails { std.os.Errno } {
+    from_be(std.sys.Random.bytes(limbs * 4)?)
+}
+
+/// A prime of 1024 bits, its highest two set, that isn't 1 more than a multiple of E.
+priv fn a_prime() -> Vec<u32> needs { std.sys.Random } fails { std.os.Errno } {
+    loop {
+        let p = random(32)?
+        p[31] |= 3 << 30
+        p[0] |= 1
+        if rest(p, E) != 1 && prime(p)? { return move p }
+    }
+}
+
+/// A new key of 2048 bits.
+pub fn Key.make() -> Key needs { std.sys.Random } fails { std.os.Errno } {
+    let p = a_prime()?
+    let q = a_prime()?
+    let n = mul(p, q)
+    p[0] -= 1
+    q[0] -= 1
+    let phi = mul(p, q)
+    // d = (1 + k * phi) / E for the k that makes it whole.
+    let r = rest(phi, E)
+    let k: u64 = 1
+    while (1 + k * r) % E != 0 { k += 1 }
+    let up = mul(phi, [k.to_u32()])
+    // phi is even, so one more doesn't carry.
+    up[0] += 1
+    let d = divided(up, E)
+    d.truncate(64)
+    Key { n: move n, d: move d }
+}
+
+/// What DER calls a thing: its kind, its length, itself.
+priv fn der(kind: u8, inner: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    let n = inner.len()
+    if n < 128 { out.push(n.to_u8()) } else if n < 256 { out.push_bytes([0x81, n.to_u8()]) } else { out.push_bytes([0x82, (n >> 8).to_u8(), (n & 255).to_u8()]) }
+    out.push_bytes(inner)
+    move out
+}
+
+priv fn row(kind: u8, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for p in parts { all.push_bytes(p) }
+    der(kind, all)
+}
+
+const SHA256: [u8; 19] = [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20]
+
+/// PKCS #1 v1.5 with SHA-256.
+pub fn Key.sign(k: Key, what: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = [0, 1]
+    while m.len() < 256 - 52 { m.push(255) }
+    m.push(0)
+    m.push_bytes(SHA256)
+    m.push_bytes(std.crypto.sha256(what))
+    to_be(power(from_be(m), k.d, k.n), 256)
+}
+
+/// The public half: SubjectPublicKeyInfo.
+pub fn Key.public(k: Key) -> Vec<u8> {
+    let n: Vec<u8> = [0]
+    n.push_bytes(to_be(k.n, 256))
+    let numbers = row(0x30, [der(2, n), der(2, [1, 0, 1])])
+    let bits: Vec<u8> = [0]
+    bits.push_bytes(numbers)
+    // rsaEncryption
+    row(0x30, [row(0x30, [der(6, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1]), der(5, [])]), der(3, bits)])
+}
+
+/// A certificate for this key by this key, good until 2100.
+pub fn Key.certificate(k: Key, name: str) -> Vec<u8> {
+    // sha256WithRSAEncryption
+    let how = row(0x30, [der(6, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 11]), der(5, [])])
+    let who = row(0x30, [row(0x31, [row(0x30, [der(6, [0x55, 4, 3]), der(12, std.bytes.of_str(name))])])])
+    let till = row(0x30, [der(0x17, b"250101000000Z"), der(0x18, b"21000101000000Z")])
+    let body = row(0x30, [der(0xa0, der(2, [2])), der(2, [1]), how.clone(), who.clone(), move till, who.clone(), k.public()])
+    let bits: Vec<u8> = [0]
+    bits.push_bytes(k.sign(body))
+    row(0x30, [move body, move how, der(3, bits)])
+}

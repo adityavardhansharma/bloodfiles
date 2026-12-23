@@ -1,0 +1,145 @@
+/// Large numbers, as `u32` limbs with the lowest first.
+namespace sign
+
+/// From bytes with the highest first.
+pub fn from_be(b: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.filled<u32>((b.len() + 3) / 4, 0)
+    for i in 0..b.len() { out[i / 4] |= b[b.len() - 1 - i].to_u32() << (i % 4 * 8).to_u32() }
+    move out
+}
+
+/// `len` bytes with the highest first.
+pub fn to_be(n: Vec<u32>, len: u64) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(len)
+    for i in 0..len { if i / 4 < n.len() { out[len - 1 - i] = (n[i / 4] >> (i % 4 * 8).to_u32() & 255).to_u8() } }
+    move out
+}
+
+fn less(a: Vec<u32>, b: Vec<u32>) -> bool {
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+/// `a -= b`, for two of one length; what's borrowed beyond them is dropped.
+fn take(mut a: Vec<u32>, b: Vec<u32>) {
+    let borrow: u32 = 0
+    for i in 0..a.len() {
+        let (x, y) = (a[i], b[i])
+        a[i] = x.wrapping_sub(y).wrapping_sub(borrow)
+        borrow = if x < y || x == y && borrow == 1 { 1 } else { 0 }
+    }
+}
+
+pub fn mul(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.filled<u32>(a.len() + b.len(), 0)
+    for i in 0..a.len() {
+        let carry: u64 = 0
+        for j in 0..b.len() {
+            let t = a[i].to_u64() * b[j].to_u64() + out[i + j].to_u64() + carry
+            out[i + j] = (t & 0xffffffff).to_u32()
+            carry = t >> 32
+        }
+        out[i + b.len()] = carry.to_u32()
+    }
+    move out
+}
+
+/// The rest of dividing by a small number.
+fn rest(n: Vec<u32>, by: u64) -> u64 {
+    let r: u64 = 0
+    let i = n.len()
+    while i > 0 {
+        i -= 1
+        r = (r << 32 | n[i].to_u64()) % by
+    }
+    r
+}
+
+/// `n / by`, for a small `by`.
+fn divided(n: Vec<u32>, by: u64) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.filled<u32>(n.len(), 0)
+    let r: u64 = 0
+    let i = n.len()
+    while i > 0 {
+        i -= 1
+        let x = r << 32 | n[i].to_u64()
+        out[i] = (x / by).to_u32()
+        r = x % by
+    }
+    move out
+}
+
+/// Multiplying within an odd `m`, by Montgomery's method.
+struct Mont { m: Vec<u32>, inv: u32, rr: Vec<u32> }
+
+fn Mont.new(m: Vec<u32>) -> Mont {
+    // The inverse of m within 2^32, twice as many bits right each time.
+    let inv: u32 = 1
+    for _ in 0..5u64 { inv = inv.wrapping_mul((2u32).wrapping_sub(m[0].wrapping_mul(inv))) }
+    // 2^(2 * 32 * n) within m, one doubling at a time.
+    let r: Vec<u32> = std.Vec.filled<u32>(m.len(), 0)
+    r[0] = 1
+    for _ in 0..(64 * m.len()) {
+        let top = r[r.len() - 1] >> 31
+        let i = r.len()
+        while i > 0 {
+            i -= 1
+            r[i] = r[i] << 1 | (if i > 0 { r[i - 1] >> 31 } else { 0 })
+        }
+        if top != 0 || !less(r, m) { take(mut r, m) }
+    }
+    Mont { m: m.clone(), inv: (0u32).wrapping_sub(inv), rr: move r }
+}
+
+fn Mont.mul(c: Mont, a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let n = c.m.len()
+    let t: Vec<u32> = std.Vec.filled<u32>(n + 2, 0)
+    for i in 0..n {
+        let carry: u64 = 0
+        for j in 0..n {
+            let x = a[i].to_u64() * b[j].to_u64() + t[j].to_u64() + carry
+            t[j] = (x & 0xffffffff).to_u32()
+            carry = x >> 32
+        }
+        let x = t[n].to_u64() + carry
+        t[n] = (x & 0xffffffff).to_u32()
+        t[n + 1] = (x >> 32).to_u32()
+        let q = t[0].wrapping_mul(c.inv)
+        carry = (q.to_u64() * c.m[0].to_u64() + t[0].to_u64()) >> 32
+        for j in 1..n {
+            let x = q.to_u64() * c.m[j].to_u64() + t[j].to_u64() + carry
+            t[j - 1] = (x & 0xffffffff).to_u32()
+            carry = x >> 32
+        }
+        let x = t[n].to_u64() + carry
+        t[n - 1] = (x & 0xffffffff).to_u32()
+        t[n] = t[n + 1] + (x >> 32).to_u32()
+    }
+    let over = t[n] != 0
+    let out: Vec<u32> = []
+    for i in 0..n { out.push(t[i]) }
+    if over || !less(out, c.m) { take(mut out, c.m) }
+    move out
+}
+
+/// `base ^ e` within an odd `m`; `base` is less than `m` and as long. Every bit costs the same
+/// work, whatever it is.
+pub fn power(base: Vec<u32>, e: Vec<u32>, m: Vec<u32>) -> Vec<u32> {
+    let c = Mont.new(m)
+    let one: Vec<u32> = std.Vec.filled<u32>(m.len(), 0)
+    one[0] = 1
+    let r = c.mul(one, c.rr)
+    let x = c.mul(base, c.rr)
+    let i = e.len() * 32
+    while i > 0 {
+        i -= 1
+        let twice = c.mul(r, r)
+        let more = c.mul(twice, x)
+        r = if e[i / 32] >> (i % 32).to_u32() & 1 == 1 { move more } else { move twice }
+    }
+    c.mul(r, one)
+}
