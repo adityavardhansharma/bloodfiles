@@ -1,0 +1,454 @@
+/// Servers in the sidebar: connected by a click, let go of by another, kept there if one likes.
+/// Connecting happens on a thread; what it needs to know comes back here as questions.
+namespace blood_file
+
+/// A server that's connected, or kept to be.
+struct Server {
+    address: str
+    name: str
+    /// Where it is, and the folder it opens with; nothing while it isn't connected.
+    root: Vec<u8>
+    start: Vec<u8>
+    kept: bool
+}
+
+/// What's being asked, and by whom.
+@derive(Copy)
+struct Door { v: mounts.Visit, tried: bool }
+
+struct Net {
+    all: Vec<Server>
+    /// The address that's being connected to. It opens once it's there, unless this changed.
+    going: str
+    /// It was typed into the sheet, so it may be kept.
+    typed: bool
+    door: Option<Door>
+    /// What the address is taken for when it doesn't say.
+    speech: u64
+    keep: bool
+    remember: bool
+    /// The sheet gives this server another name, and takes no address.
+    naming: str
+    /// The server the menu was opened on.
+    on: str
+}
+
+fn Net.none() -> Net { Net { all: [], going: "", typed: false, door: .None, speech: 0, keep: true, remember: true, naming: "", on: "" } }
+
+enum NetIt { Speech { n: u64 }, Keep, Remember, Go, Click { address: str }, Leave { address: str }, Menu { address: str, at: (f32, f32) } }
+
+/// What a click may mean, in words, and as addresses have it.
+const SPEAKS: [str; 4] = ["SSH", "Windows", "WebDAV", "FTP"]
+const SPOKEN: [reach.Speech; 4] = [.Sftp, .Smb, .Davs, .Ftp]
+const SPEAK_WHY: [str; 4] = ["Any computer one can log in to with SSH. Keys that ssh uses are used here too.", "Folders shared by Windows, Samba and most boxes with disks in them.", "Nextcloud, ownCloud and other web servers, over an encrypted line.", "Old servers. Encrypted when the server can, and it says so when it can't."]
+
+fn net_path() -> Vec<u8> { std.bytes.of_str("net:") }
+
+priv fn address_of(text: str) -> Option<reach.Address> { (try reach.Address.read(text, .Sftp)).ok() }
+
+/// The server a folder is on.
+fn App.server_of(a: App, path: [u8]) -> Option<u64> {
+    for i in 0..a.net.all.len() {
+        let r = a.net.all[i].root.view_of()
+        if r.len() > 0 && (path == r || disk.is_under(path, r)) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn App.server(a: App, address: str) -> Option<u64> {
+    for i in 0..a.net.all.len() { if a.net.all[i].address == address { return .Some(i) } }
+    .None
+}
+
+/// What's connected, together with what's kept.
+fn App.servers(mut a: App, there: Vec<mounts.Mount>) {
+    let out: Vec<Server> = []
+    let used: Vec<bool> = []
+    for _ in there { used.push(false) }
+    for s in a.set.servers {
+        let one = Server { address: s.uri.clone(), name: "${s.name ?? ""}", root: [], start: [], kept: true }
+        if address_of(s.uri) is .Some(x) {
+            if one.name == "" { one.name = x.name() }
+            for i in 0..there.len() { if there[i].address == mounts.line_of(x) {
+                one.root = there[i].at.clone()
+                one.start = if x.path == "" { there[i].start.clone() } else { disk.join(there[i].at, std.bytes.of_str(x.path)) }
+                used[i] = true
+            } }
+        }
+        out.push(move one)
+    }
+    for i in 0..there.len() { if !used[i] {
+        let name = if address_of(there[i].address) is .Some(x) { x.name() } else { there[i].address.clone() }
+        out.push(Server { address: there[i].address.clone(), name, root: there[i].at.clone(), start: there[i].start.clone(), kept: false })
+    } }
+    // Whoever looks at a server that's gone goes home.
+    let gone: Vec<Vec<u8>> = []
+    for x in a.net.all { if x.root.len() > 0 {
+        let still = false
+        for y in out { if y.root.view_of() == x.root.view_of() { still = true } }
+        if !still { gone.push(x.root.clone()) }
+    } }
+    a.net.all = move out
+    for g in gone { a.go_home_from(g) }
+}
+
+/// Opens home where something inside `root` was open.
+priv fn App.go_home_from(mut a: App, root: [u8]) {
+    let home = a.home.clone()
+    for t in 0..a.tabs.len() { for s in 0..a.tabs[t].panes.len() {
+        if a.tabs[t].panes[s].path.view_of() == root || disk.is_under(a.tabs[t].panes[s].path, root) {
+            let ticket = a.ticket()
+            a.tabs[t].panes[s].path = home.clone()
+            a.tabs[t].panes[s].wanted = ""
+            let hidden = a.hidden
+            let job = a.tabs[t].panes[s].ask(ticket, hidden)
+            a.jobs.push(move job)
+        }
+    } }
+}
+
+/// Opens the sheet that asks for an address. `text`: what's in it already.
+fn App.ask_server(mut a: App, text: str, mut cmds: ui.Cmds<Msg>) {
+    a.wrong = ""
+    a.net.naming = ""
+    a.net.going = ""
+    a.over = .Connect
+    a.over_at = std.u64.MAX
+    a.start_typing(.Address, text, mut cmds)
+}
+
+/// Connects, or opens what's connected.
+fn App.connect(mut a: App, address: str) needs { kernel.Calls } {
+    if a.server(address) is .Some(i) && a.net.all[i].start.len() > 0 {
+        let to = a.net.all[i].start.clone()
+        return a.open(to, true, "")
+    }
+    a.net.going = address.clone()
+    a.net.typed = a.over == .Connect
+    a.said += 1
+    a.bad = false
+    a.undoable = false
+    a.wrong = ""
+    if a.over != .Connect { a.note = "Connecting…" }
+    a.views.push(.Call { address: address.clone() })
+}
+
+fn App.net_do(mut a: App, do: NetIt, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc } {
+    match do {
+        .Speech { n } => {
+            a.net.speech = n
+            a.wrong = ""
+        }
+        .Keep => a.net.keep = !a.net.keep
+        .Remember => a.net.remember = !a.net.remember
+        .Click { address } => a.connect(address)
+        .Leave { address } => a.leave_server(address, false)
+        .Menu { address, at } => a.server_menu(address, at.0, at.1)
+        .Go => {
+            if a.net.going != "" { return }
+            if a.net.naming != "" {
+                let (who, name) = (a.net.naming.clone(), a.line.value.trim().clone())
+                a.close_over(mut cmds)
+                for i in 0..a.set.servers.len() { if a.set.servers[i].uri == who { a.set.servers[i].name = if name == "" { .None } else { .Some(name.clone()) } } }
+                return a.write_servers()
+            }
+            let read = try reach.Address.read(a.line.value, SPOKEN[a.net.speech])
+            match move read {
+                .Err(e) => a.wrong = e.why.clone()
+                .Ok(x) => a.connect(x.text())
+            }
+        }
+    }
+}
+
+priv fn App.write_servers(mut a: App) {
+    a.hands.push(.KeepServers { all: a.set.servers.clone() })
+    a.views.push(.Servers)
+}
+
+fn App.leave_server(mut a: App, address: str, busy: bool) {
+    let Some(i) = a.server(address) else { return }
+    a.said += 1
+    a.bad = false
+    a.undoable = false
+    a.note = "Disconnecting ${a.net.all[i].name}…"
+    a.views.push(.Leave { address: address.clone(), at: a.net.all[i].root.clone(), busy })
+}
+
+/// Keys in the sheet for the address.
+fn App.net_key(mut a: App, key: ui.KeyIn, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc } {
+    match key {
+        .Enter => a.net_do(.Go, mut cmds)
+        .Escape => a.close_over(mut cmds)
+        .Tab | .Down => a.net_do(.Speech { n: (a.net.speech + 1) % SPEAKS.len() }, mut cmds)
+        .Up => a.net_do(.Speech { n: (a.net.speech + SPEAKS.len() - 1) % SPEAKS.len() }, mut cmds)
+        _ => {}
+    }
+}
+
+/// The question at the door goes unanswered.
+fn App.shut_door(mut a: App) {
+    if a.net.door is .Some(d) {
+        a.net.door = .None
+        a.net.going = ""
+        a.note = ""
+        a.views.push(.Reply { v: d.v, address: "", word: .None, keep: false, tried: true })
+    }
+}
+
+/// The answer to it.
+fn App.at_door(mut a: App, word: str) {
+    if a.net.door is .Some(d) {
+        a.net.door = .None
+        a.note = "Connecting…"
+        a.views.push(.Reply { v: d.v, address: a.net.going.clone(), word: .Some(word.clone()), keep: a.net.remember, tried: d.tried })
+    }
+}
+
+/// What came from the thread that connects.
+fn App.called(mut a: App, move c: Called, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc } {
+    match move c {
+        .Word { of, again, door } => {
+            if a.net.going == "" {
+                a.net.door = .Some(door)
+                return a.shut_door()
+            }
+            let going = a.net.going.clone()
+            if a.over == .Connect { a.close_over(mut cmds) }
+            a.net.going = move going
+            a.net.door = .Some(door)
+            a.locked = .Server { of }
+            a.secret = ""
+            a.bare = false
+            a.wrong = if again { "That wasn't it" } else { "" }
+            a.note = ""
+            a.over = .Secret
+        }
+        .Stranger { host, print, door } => {
+            if a.net.going == "" {
+                a.net.door = .Some(door)
+                return a.shut_door()
+            }
+            let going = a.net.going.clone()
+            if a.over == .Connect { a.close_over(mut cmds) }
+            a.net.going = move going
+            a.net.door = .Some(door)
+            a.note = ""
+            a.doubt = .Some(Doubt { title: "$host is new here", text: "Its key is $print. If it's your own server and you're on your own network, go on. Otherwise compare the key with what its owner says. From now on you're warned when it changes.", yes: "Connect", name: "", work: .Trust })
+            a.over = .Doubt
+        }
+        .There { address, start } => {
+            let mine = a.net.going == address
+            a.note = ""
+            if mine {
+                a.net.going = ""
+                let known = false
+                for s in a.set.servers { if s.uri == address { known = true } }
+                if a.net.typed && a.net.keep && !known {
+                    a.set.servers.push(settings.Server { uri: address.clone(), name: .None })
+                    a.write_servers()
+                }
+                if a.over == .Connect { a.close_over(mut cmds) }
+                a.open(start, true, "")
+            }
+        }
+        .Not { address, why } => {
+            if a.net.going != address { return }
+            a.net.going = ""
+            if a.over == .Connect { a.wrong = why.clone() } else { a.said_so(why, true, mut cmds) }
+        }
+        .Left { address, went } => {
+            let name = if a.server(address) is .Some(i) { a.net.all[i].name.clone() } else { address.clone() }
+            if went { a.said_so("$name is disconnected", false, mut cmds) } else {
+                a.note = ""
+                a.doubt = .Some(Doubt { title: "$name is in use", text: "A program has something on it open. What isn't written yet would be lost.", yes: "Disconnect anyway", name: "", work: .Cut { address } })
+                a.over = .Doubt
+            }
+        }
+        .All { there } => a.servers(there)
+    }
+}
+
+/// What the thread that connects has to say.
+enum Called {
+    Word { of: str, again: bool, door: Door }
+    Stranger { host: str, print: str, door: Door }
+    There { address: str, start: Vec<u8> }
+    Not { address: str, why: str }
+    Left { address: str, went: bool }
+    All { there: Vec<mounts.Mount> }
+}
+
+/// Connects to a server.
+fn Desk.call(d: Desk, address: str) needs { std.sys.Process, std.os.Libc, kernel.Calls, ipc.Messages } {
+    let Some(x) = address_of(address) else { return }
+    if mounts.there(x) is .Some(at) { return d.tell(.Called { called: .There { address: address.clone(), start: move at } }) }
+    let Some(v) = mounts.visit(own_place(), x) else { return d.tell(.Called { called: .Not { address: address.clone(), why: "setsid is missing, so nothing can be started in the background" } }) }
+    d.attend(v, address, false, "")
+}
+
+/// Hears what it has to say, up to its next question for the user. `tried`: the keyring was asked;
+/// `keep`: the password to write down once it was right.
+priv fn Desk.attend(d: Desk, v: mounts.Visit, address: str, tried: bool, keep: str) needs { std.os.Libc, kernel.Calls, ipc.Messages } {
+    let tried = tried
+    let Some(x) = address_of(address) else { return v.close() }
+    loop {
+        match v.next() {
+            .Password { of, again } => {
+                if !tried && !again {
+                    tried = true
+                    if mounts.Purse.join(d.session) is .Some(p) {
+                        let p = move p
+                        let had = p.find(x, x.user)
+                        p.close()
+                        if had is .Some(w) {
+                            v.answer(.Some(w))
+                            continue
+                        }
+                    }
+                }
+                return d.tell(.Called { called: .Word { of, again, door: Door { v, tried } } })
+            }
+            .Stranger { host, print } => return d.tell(.Called { called: .Stranger { host, print, door: Door { v, tried } } })
+            .Ready { at } => {
+                v.close()
+                if keep != "" && mounts.Purse.join(d.session) is .Some(p) {
+                    let p = move p
+                    let _ = p.keep(x, x.user, keep)
+                    p.close()
+                }
+                d.tell(.Called { called: .All { there: mounts.mounted() } })
+                return d.tell(.Called { called: .There { address: address.clone(), start: move at } })
+            }
+            .No { why } => {
+                v.close()
+                return d.tell(.Called { called: .Not { address: address.clone(), why } })
+            }
+        }
+    }
+}
+
+fn Desk.reply(d: Desk, v: mounts.Visit, address: str, word: Option<str>, keep: bool, tried: bool) needs { std.os.Libc, kernel.Calls, ipc.Messages } {
+    let w = word ?? ""
+    v.answer(word)
+    if word is .None { return v.close() }
+    d.attend(v, address, tried, if keep { w } else { "" })
+}
+
+fn Desk.leave(d: Desk, address: str, at: [u8], busy: bool) needs { std.sys.Process, std.os.Libc, kernel.Calls } {
+    let went = mounts.leave(at, busy)
+    d.tell(.Called { called: .Left { address: address.clone(), went } })
+    if went { d.tell(.Called { called: .All { there: mounts.mounted() } }) }
+}
+
+fn Desk.keep_servers(d: Desk, all: Vec<settings.Server>) needs { std.os.Libc, std.sys.Random } {
+    settings.keep_servers(d.places, all) catch { settings.Unreadable { why } => d.tell(.Worked { note: first_up(why), bad: true, seek: [], edit: false, undoable: false }) }
+}
+
+/// A right click on a server.
+priv fn App.server_menu(mut a: App, address: str, x: f32, y: f32) {
+    let Some(i) = a.server(address) else { return }
+    a.net.on = address.clone()
+    let s: view Server = a.net.all[i]
+    let out: Vec<Option<Act>> = [.Some(if s.root.len() > 0 { .Disconnect } else { .Reconnect }), .Some(.ServerAddress), .None, .Some(.KeepServer)]
+    if s.kept { out.push(.Some(.NameServer)) }
+    a.menu = move out
+    a.menu_x = x
+    a.menu_y = y
+    a.over = .Menu
+    a.over_at = std.u64.MAX
+}
+
+/// Something with the server that's meant: the one the menu was opened on, or where one is.
+fn App.server_act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc } {
+    if act == .Connect { return a.ask_server("", mut cmds) }
+    let who = std.mem.replace(mut a.net.on, "")
+    if who == "" && a.server_of(a.pane().path) is .Some(i) { who = a.net.all[i].address.clone() }
+    let Some(i) = a.server(who) else { return a.said_so("This folder isn't on a server", true, mut cmds) }
+    let kept = a.net.all[i].kept
+    match act {
+        .Disconnect => a.leave_server(who, false)
+        .Reconnect => a.connect(who)
+        .ServerAddress => {
+            a.clip = Clip { paths: [], cut: false, plain: true, text: std.bytes.of_str(who) }
+            a.share = true
+            a.said_so("$who is on the clipboard", false, mut cmds)
+        }
+        .KeepServer => {
+            if kept { a.set.servers.retain(|s: settings.Server| s.uri != who) } else { a.set.servers.push(settings.Server { uri: who.clone(), name: .None }) }
+            a.write_servers()
+        }
+        .NameServer => {
+            if !kept { a.set.servers.push(settings.Server { uri: who.clone(), name: .None }) }
+            let name = a.net.all[i].name.clone()
+            a.ask_server(name, mut cmds)
+            a.net.naming = who
+        }
+        _ => {}
+    }
+}
+
+/// A server in the sidebar. What isn't connected stands back.
+fn server_spot(a: App, i: u64, here: [u8], into: [u8], k: Looks, mut v: ui.View<Msg>) {
+    let s: view Server = a.net.all[i]
+    let up = s.root.len() > 0
+    let on = up && s.start.view_of() == here
+    let within = up && (s.root.view_of() == here || disk.is_under(here, s.root))
+    let drop = into.len() > 0 && up && into == s.start.view_of()
+    v.row_at("server", i, ui.Box { h: .Fixed(32.0), align: .Center, gap: 10.0, style: if drop { k.spot_drop } else if on { k.spot_on } else if within { k.within } else { k.spot } }) { mut v =>
+        v.system_symbol("i", "network", 20.0, 17.0, 1, .Color(ink(if on || within { RED } else if up { SOFT } else { FAINT })))
+        v.text_box("n", s.name, .Fill, .Fixed(17.0), if on || within { k.spot_text_on } else { k.spot_text })
+        if up {
+            v.row("eject", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: k.button }) { mut v => v.system_symbol("i", "eject", 13.0, 13.0, 1, .Color(ink(DIM))) }
+            v.on_click(.Net { do: .Leave { address: s.address.clone() } })
+        } else if a.net.going == s.address { v.text("dots", "…", k.room) }
+    }
+    v.on_click(.Net { do: .Click { address: s.address.clone() } })
+    let address = s.address.clone()
+    v.on_input(|move e: ui.InputEvent| match e.kind { .Down { button, clicks: _ } => if button == .Right { .Send(.Net { do: .Menu { address: address.clone(), at: (e.rect.x + e.x, e.rect.y + e.y) } }) } else { .Pass }, .Wheel { dx: _, dy, precise: _ } => .Send(.SideWheel { dy }), _ => .Pass })
+}
+
+/// A line with a switch.
+fn switched(mut v: ui.View<Msg>, key: str, icon: str, says: str, on: bool, move msg: Msg, k: Looks) {
+    v.row(key, ui.Box { h: .Fixed(32.0), align: .Center, gap: 10.0, style: k.item }) { mut v =>
+        v.system_symbol("i", icon, 16.0, 16.0, 1, .Color(ink(if on { RED } else { DIM })))
+        v.text_box("t", says, .Fill, .Fixed(17.0), if on { k.name } else { k.word })
+        switch(mut v, on, k)
+    }
+    v.on_click(move msg)
+}
+
+fn connect_sheet(a: App, k: Looks, mut v: ui.View<Msg>) {
+    let n: view Net = a.net
+    let busy = n.going != ""
+    // What the address says itself goes before what's chosen.
+    let said = a.line.value.contains("://") || a.line.value.starts_with("\\\\")
+    v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("connect", ui.Box { w: .Fixed(std.num.min(460.0, a.w - 24.0)), h: .Hug, gap: 10.0, pad: ui.Insets.all(20.0), style: k.panel }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(24.0), align: .Center, gap: 10.0 }) { mut v =>
+                v.system_symbol("i", if n.naming != "" { "edit" } else { "network" }, 18.0, 18.0, 1, .Color(ink(RED)))
+                v.text_box("t", if n.naming != "" { "What to call it" } else { "Connect to a server" }, .Fill, .Fixed(22.0), k.heading)
+            }
+            v.spacer("g1", .Fill, .Fixed(2.0))
+            v.row("name", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v =>
+                line(a, if n.naming != "" { "Its name in the sidebar" } else { "me@server/folder" }, k, mut v)
+                for key in [ui.KeyIn.Up, ui.KeyIn.Down] { v.on_key(key, ui.Mods {}, .LineKey { key }) }
+            }
+            if n.naming == "" {
+                if !said {
+                    segments(mut v, "speech", SPEAKS, n.speech, 104.0, |n: u64| Msg.Net { do: .Speech { n } }, k)
+                    v.text("why", SPEAK_WHY[n.speech], k.about)
+                }
+                v.spacer("g2", .Fill, .Fixed(2.0))
+                switched(mut v, "keep", "pin", "Keep it in the sidebar", n.keep, .Net { do: .Keep }, k)
+            }
+            if a.wrong != "" { v.text("wrong", a.wrong, k.body) }
+            v.spacer("g3", .Fill, .Fixed(4.0))
+            v.row("b", ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                if busy { v.text("say", "Connecting…", k.about) }
+                press(mut v, 0, "Cancel", false, .Away, k)
+                press(mut v, 1, if n.naming != "" { "Rename" } else { "Connect" }, !busy, .Net { do: .Go }, k)
+            }
+        }
+    }
+}

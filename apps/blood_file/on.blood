@@ -54,6 +54,7 @@ enum Msg {
     Go { path: Vec<u8> }
     Phone { do: PhoneIt }
     Set { do: SetIt }
+    Net { do: NetIt }
     /// Yes to the question in `App.doubt`.
     Sure
     /// The password that was asked for is typed.
@@ -230,7 +231,7 @@ priv fn Pane.leave(mut p: Pane, path: [u8], keep: bool, seek: [u8], ticket: u64,
 }
 
 /// The order to read the pane's folder.
-priv fn Pane.ask(mut p: Pane, ticket: u64, hidden: bool) -> Job {
+fn Pane.ask(mut p: Pane, ticket: u64, hidden: bool) -> Job {
     p.stale = false
     p.ticket = ticket
     p.waiting = true
@@ -306,6 +307,7 @@ fn App.done(mut a: App, move d: Done, mut cmds: ui.Cmds<Msg>) needs { kernel.Cal
             a.drives = move spots
             a.vols = move vols
         }
+        .Called { called } => a.called(move called, mut cmds)
         .Driven { do, device, name, went } => a.driven(do, device, name, went)
         .Peeked { peek } => a.peek = move peek
         .Hefted { ticket, path, bytes } => a.hefted(ticket, path, bytes)
@@ -419,7 +421,10 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
         .News | .Nothing | .Pulse => {}
         .Away => a.close_over(mut cmds)
         .Settle { how } => a.settle(how, mut cmds)
-        .Tick => a.now = std.time.wall_ns() / 1_000_000_000
+        .Tick => {
+            a.now = std.time.wall_ns() / 1_000_000_000
+            a.views.push(.Servers)
+        }
         .Size { info } => {
             a.w = info.w
             a.h = info.h
@@ -462,6 +467,7 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
         .Paper { do } => a.paper_do(do, mut cmds)
         .Phone { do } => a.phone_do(do, mut cmds)
         .Set { do } => a.set_it(do, mut cmds)
+        .Net { do } => a.net_do(do, mut cmds)
         .Sure => a.do_it(mut cmds)
         .Unlock => a.secret_done(mut cmds)
         .Bare => a.bare = !a.bare
@@ -529,7 +535,7 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
             a.tabs[t].panes[side].scroll(dy, exact, w, h)
         }
         .Do { act } => a.act(act, mut cmds)
-        .Go { path } => if drive_of(path) is .Some(device) { a.mount_device(device) } else {
+        .Go { path } => if drive_of(path) is .Some(device) { a.mount_device(device) } else if path.view_of() == net_path().view_of() { a.ask_server("", mut cmds) } else {
             a.open(path, true, "")
             a.stop_typing(mut cmds)
         }
@@ -547,6 +553,7 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
         .LineKey { key } => {
             if a.typing == .Command { return a.press(key, ui.Mods {}, mut cmds) }
             if a.typing == .Pack { return a.pack_key(key, mut cmds) }
+            if a.typing == .Address { return a.net_key(key, mut cmds) }
             if a.typing == .Rule { return if key == .Enter { a.paper_do(.Go, mut cmds) } else { a.close_over(mut cmds) } }
             if a.typing == .Seek {
                 if key == .Escape { a.seek("") } else if key == .Enter && a.reader.hits.len() > 1 && a.reader.what.len() > 0 { a.next_hit(false) }
@@ -559,6 +566,12 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
             match key {
                 .Enter => {
                     if a.typing == .Path {
+                        let typed = a.line.value.trim().clone()
+                        if typed.contains("://") || typed.starts_with("\\\\") {
+                            a.stop_typing(mut cmds)
+                            let read = try reach.Address.read(typed, .Sftp)
+                            return match move read { .Ok(x) => a.connect(x.text()), .Err(e) => a.said_so(e.why, true, mut cmds) }
+                        }
                         let to = a.typed_path()
                         a.open(to, true, "")
                     }
@@ -679,6 +692,7 @@ fn App.start_typing(mut a: App, what: Typing, text: str, mut cmds: ui.Cmds<Msg>)
         }
         .Letter => a.page_id().child("talks").child("open").child("write").child("line")
         .Who => a.page_id().child("talks").child("open").child("find").child("who").child("line")
+        .Address => ui.key("root").child("over").child("mid").child("connect").child("name").child("line")
         .Pack => ui.key("root").child("over").child("mid").child("pack").child("name").child("line")
         _ => mast.child("line")
     })
@@ -835,6 +849,7 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
             a.said_so("Copied ${if paths.len() == 1 { "the Windows path" } else { "${paths.len()} Windows paths" }}", false, mut cmds)
         }
         .Mount | .Unmount | .Eject | .AllowWrite | .OnlyRead => a.drive_act(act)
+        .Connect | .Disconnect | .Reconnect | .ServerAddress | .KeepServer | .NameServer => a.server_act(act, mut cmds)
         .Open => {
             let p: view Pane = a.tabs[t].panes[s]
             if p.cursor >= p.len() { return }
@@ -1139,6 +1154,8 @@ fn App.open_menu(mut a: App, x: f32, y: f32, on_entry: bool) {
 }
 
 fn App.close_over(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    a.shut_door()
+    if a.over == .Connect { a.net.going = "" }
     a.paper.ticket = 0
     a.over = .Nothing
     a.clash = .None
@@ -1239,9 +1256,15 @@ priv fn App.off_phone(mut a: App) {
 
 fn App.do_it(mut a: App, mut cmds: ui.Cmds<Msg>) {
     let asked = std.mem.replace(mut a.doubt, .None)
+    let door = std.mem.replace(mut a.net.door, .None)
     a.close_over(mut cmds)
     let Some(d) = move asked else { return }
     let Doubt { name, work, .. } = move d
+    if work is .Trust {
+        a.net.door = door
+        return a.at_door("")
+    }
+    if work is .Cut { address } { return a.leave_server(address, true) }
     if work is .Drive { do, device } {
         for v in a.vols.clone() { if v.device == device { a.drive(do, v, "") } }
         return
