@@ -249,6 +249,8 @@ The apps are written against the official `ui` package. `kit` is only what goes 
 
 The UI is a new design, not a copy of EchoFiles. Parity means the same features, not the same look.
 
+It should look good enough to be a reason to use the app, and never cost a frame. The starting point is Blood's own style, as seen on blood-lang.org and in the `ui` package's themes: study both before drawing the first screen, then make it ours.
+
 ### Window
 
 1. Connect to the compositor's Unix socket and speak the Wayland wire protocol directly, with no `libwayland`.
@@ -466,7 +468,9 @@ Measure both projects on the same machine, with the same method, at the end of e
 | Home with ignore rules (`fd .`) | 10 | to measure | 21 | |
 | Index Projects (152,134 entries) | 48 | 78 | | Yes |
 | Index `/usr` (319,070 entries) | 61 | 113 | | Yes |
-| Best matches for a word in Projects (`find readme`) | needs the index | 6 | | Not yet |
+| Best matches for a word in Projects (`find readme`), nothing running | 7, exact | reads the disk or an old index | | Yes |
+| The same, with the app running | needs the watcher | 5, but 39 of 1,160 files missing | | Not yet |
+| One small folder (start-up) | 1.5 | 4.3 | 12 | Yes |
 
 The 638 ms and 221 MB figures come from the EchoFiles README. The Blood goals are starting targets, chosen before we have any large Blood build.
 
