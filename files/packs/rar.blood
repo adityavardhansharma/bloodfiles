@@ -1,0 +1,664 @@
+/// RAR, both its kinds: the list. Files follow each other in the archive, each with its header
+/// before it; one that's too long for a volume goes on in the next.
+namespace packs
+
+/// Packed bytes of a file: in which volume, and where.
+@derive(Copy)
+struct Part { map: u64, at: u64, size: u64 }
+
+/// How a file is locked. `count`: how often the password is hashed, as a power of two.
+struct Bolt { salt: Vec<u8>, iv: Vec<u8>, count: u64, check: Vec<u8>, mixed: bool }
+
+struct Packet {
+    name: Vec<u8>
+    kind: Sort = .File
+    size: u64 = 0
+    mode: u32 = 0
+    time: i64 = 0
+    link: Vec<u8> = []
+    crc: Option<u32> = .None
+    parts: Vec<Part> = []
+    bolt: Option<Bolt> = .None
+    /// 0: as it is. For the older kind, `version` says how it was pressed.
+    method: u64 = 0
+    version: u64 = 0
+    dict: u64 = 0
+    solid: bool = false
+    /// Goes on in the next volume.
+    more: bool = false
+}
+
+struct Rar { five: bool, maps: Vec<std.ReadMap>, files: Vec<Packet>, keys: Keys }
+
+/// Keys made so far: making one takes time.
+struct Keys { five: Vec<(Vec<u8>, u64, Vec<u8>, Vec<u8>, Vec<u8>)>, old: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> }
+
+const SIGN4: [u8; 7] = ['R', 'a', 'r', '!', 26, 7, 0]
+const SIGN5: [u8; 8] = ['R', 'a', 'r', '!', 26, 7, 1, 0]
+
+/// Key, what sums are mixed with, and what the password is checked by.
+fn Keys.get5(mut k: Keys, pass: [u8], salt: [u8], count: u64) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    for x in k.five { if x.0.view_of() == salt && x.1 == count { return (x.2.clone(), x.3.clone(), x.4.clone()) } }
+    let m = std.crypto.HmacSha256.new(pass)
+    let first = salt.to_vec()
+    first.push_bytes([0, 0, 0, 1])
+    let h = m.fork()
+    h.update(first)
+    let u = h.finish()
+    let sum = u
+    let out: Vec<Vec<u8>> = []
+    let turns = (1u64 << count) - 1
+    for _ in 0..3 {
+        for _ in 0..turns {
+            let h = m.fork()
+            h.update(u)
+            u = h.finish()
+            for i in 0..32u64 { sum[i] = sum[i] ^ u[i] }
+        }
+        out.push(sum[0..32].to_vec())
+        turns = 16
+    }
+    let check: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..32u64 { check[i % 8] = check[i % 8] ^ out[2][i] }
+    k.five.push((salt.to_vec(), count, out[0].clone(), out[1].clone(), check.clone()))
+    (out[0].clone(), out[1].clone(), move check)
+}
+
+/// The older kind: key and start.
+@overflow(wrap)
+fn Keys.get4(mut k: Keys, pass: [u8], salt: [u8]) -> (Vec<u8>, Vec<u8>) {
+    for x in k.old { if x.0.view_of() == salt { return (x.1.clone(), x.2.clone()) } }
+    let once: Vec<u8> = []
+    for c in std.text.from_utf8_lossy(pass).chars() { utf16(mut once, c) }
+    once.push_bytes(salt)
+    let len = once.len()
+    put(mut once, 0, 3)
+    // Sixty-four turns to a piece.
+    let many: Vec<u8> = []
+    for _ in 0..64 { many.push_bytes(once) }
+    let step = len + 3
+    let h = std.crypto.Sha1.new()
+    let iv: Vec<u8> = []
+    let n: u64 = 0
+    while n < 0x40000 {
+        for j in 0..64u64 {
+            let v = n + j
+            many[j * step + len] = (v & 255).to_u8()
+            many[j * step + len + 1] = (v >> 8 & 255).to_u8()
+            many[j * step + len + 2] = (v >> 16).to_u8()
+        }
+        if n % 0x4000 == 0 {
+            // A byte of the start after the first of every sixteenth.
+            h.update(many.view_range(0, step))
+            let now = h.clone()
+            let d = now.finish()
+            iv.push(d[19])
+            h.update(many.view_range(step, 64 * step))
+        } else { h.update(many) }
+        n += 64
+    }
+    let d = h.finish()
+    let key: Vec<u8> = []
+    for i in 0..16u64 { key.push(d[i / 4 * 4 + 3 - i % 4]) }
+    k.old.push((salt.to_vec(), key.clone(), iv.clone()))
+    (move key, move iv)
+}
+
+/// Seven bits to a byte, the lowest first.
+fn Cur.vint(mut c: Cur, b: [u8]) -> u64 {
+    let v: u64 = 0
+    for i in 0..10u64 {
+        let x = c.byte(b)
+        if i < 9 { v = v | (x & 127) << (7 * i) }
+        if x & 128 == 0 { return v }
+    }
+    c.bad = true
+    0
+}
+
+fn Cur.bytes(mut c: Cur, b: [u8], n: u64) -> Vec<u8> {
+    if n > b.len() - std.num.min(c.at, b.len()) {
+        c.bad = true
+        return []
+    }
+    c.at += n
+    b[(c.at - n)..c.at].to_vec()
+}
+
+/// The name of the volume after `path`: part01 → part02, or .rar → .r00 → .r01.
+fn volume_after(path: [u8]) -> Vec<u8> {
+    let out = path.to_vec()
+    let end = path.len()
+    if ends(path, ".rar") {
+        end -= 4
+        let i = end
+        while i > 0 && path[i - 1] >= '0' && path[i - 1] <= '9' { i -= 1 }
+        if i < end && i >= 5 && ends(path[0..i], ".part") {
+            let k = end
+            while k > i {
+                k -= 1
+                if out[k] < '9' {
+                    out[k] += 1
+                    return move out
+                }
+                out[k] = '0'
+            }
+            // 9 → 10.
+            let grown = path[0..i].to_vec()
+            grown.push('1')
+            grown.push_bytes(out.view_range(i, out.len()))
+            return move grown
+        }
+        out.truncate(end + 2)
+        out.push_bytes("00")
+        return move out
+    }
+    if end < 4 || out[end - 1] < '0' || out[end - 1] > '9' { return [] }
+    if out[end - 1] < '9' { out[end - 1] += 1 } else {
+        out[end - 1] = '0'
+        if out[end - 2] < '9' { out[end - 2] += 1 } else {
+            out[end - 2] = '0'
+            out[end - 3] += 1
+        }
+    }
+    move out
+}
+
+/// The volume it all begins with, when that's there.
+fn volume_first(path: [u8]) -> Vec<u8> needs { kernel.Calls, std.os.Libc } {
+    let i = path.len()
+    if ends(path, ".rar") {
+        i -= 4
+        let end = i
+        while i > 0 && path[i - 1] >= '0' && path[i - 1] <= '9' { i -= 1 }
+        if i == end || i < 5 || !ends(path[0..i], ".part") { return path.to_vec() }
+        let first = path.to_vec()
+        for k in i..end { first[k] = if k + 1 == end { '1' } else { '0' } }
+        return if disk.exists(first) { move first } else { path.to_vec() }
+    }
+    if i < 4 { return path.to_vec() }
+    let first = path[0..(i - 3)].to_vec()
+    first.push_bytes("rar")
+    if disk.exists(first) { move first } else { path.to_vec() }
+}
+
+/// `photos.part03` is `photos`.
+fn without_part(name: [u8]) -> u64 {
+    let i = name.len()
+    while i > 0 && name[i - 1] >= '0' && name[i - 1] <= '9' { i -= 1 }
+    if i < name.len() && i > 5 && ends(name[0..i], ".part") { i - 5 } else { name.len() }
+}
+
+/// `.r00` and those after it.
+fn is_volume(name: [u8]) -> bool {
+    let n = name.len()
+    n > 4 && name[n - 4] == '.' && (name[n - 3] == 'r' || name[n - 3] == 'R') && name[n - 2] >= '0' && name[n - 2] <= '9' && name[n - 1] >= '0' && name[n - 1] <= '9'
+}
+
+priv fn mapped(path: [u8]) -> std.Result<std.ReadMap, i32> needs { std.os.Libc } {
+    let m = try std.os.mmap_ro_bytes(path)
+    match move m { .Ok(m) => .Ok(move m), .Err(e) => .Err(e.code) }
+}
+
+/// Opens an archive with all the volumes it goes on in, and reads what's in them.
+fn rar_open(path: [u8], pass: [u8]) -> std.Result<Rar, i32> needs { kernel.Calls, std.os.Libc } {
+    let r = Rar { five: false, maps: [], files: [], keys: Keys { five: [], old: [] } }
+    let at = volume_first(path)
+    let code: i32 = 0
+    while code == 0 && r.maps.len() < 10000 {
+        let m = match mapped(at) {
+            .Ok(m) => move m
+            .Err(e) => {
+                // A volume that's missing.
+                code = e
+                break
+            }
+        }
+        let n = r.maps.len()
+        let d = m.view_of()
+        let more = false
+        if d.len() >= 8 && d[0..8] == SIGN5 {
+            r.five = true
+            code = r.list5(d, n, pass, mut more)
+        } else if d.len() >= 7 && d[0..7] == SIGN4 { code = r.list4(d, n, pass, mut more) } else { code = BROKEN }
+        r.maps.push(move m)
+        if !more { break }
+        at = volume_after(at)
+        if at.len() == 0 { code = 2 }
+    }
+    if code == 0 { return .Ok(move r) }
+    r.close()
+    .Err(code)
+}
+
+fn Rar.close(move r: Rar) needs { std.os.Libc } {
+    let Rar { maps, .. } = move r
+    for m in move maps { let _ = try m.close() }
+}
+
+/// Joins what begins a volume with the file that the last one broke off.
+priv fn Rar.add(mut r: Rar, move f: Packet, goes_on: bool) {
+    let last = r.files.len()
+    if goes_on && last > 0 && r.files[last - 1].more {
+        r.files[last - 1].parts.append_move(f.parts.clone())
+        r.files[last - 1].more = f.more
+        // The sum of the whole comes with its last part.
+        r.files[last - 1].crc = f.crc
+        return
+    }
+    // The end of something whose beginning is in a volume nobody has.
+    if goes_on { return }
+    r.files.push(move f)
+}
+
+priv fn Rar.list5(mut r: Rar, d: [u8], map: u64, pass: [u8], mut more: bool) -> i32 {
+    let at: u64 = 8
+    let key: Option<aes.Key> = .None
+    while at + 7 <= d.len() {
+        // The header, unlocked if the list is locked too.
+        let head: Vec<u8> = []
+        let next = at
+        if key is .Some(k) {
+            if at + 32 > d.len() { return BROKEN }
+            let chain = aes.Block.of(d, at)
+            let first = d[(at + 16)..(at + 32)].to_vec()
+            k.open_chain(mut chain, mut first)
+            let c = Cur { at: 4, bad: false }
+            let size = c.vint(first) + c.at
+            let whole = (size + 15) / 16 * 16
+            if c.bad || size > 1 << 21 || at + 16 + whole > d.len() { return if at == 8 { BROKEN } else { WRONG } }
+            let rest = d[(at + 32)..(at + 16 + whole)].to_vec()
+            k.open_chain(mut chain, mut rest)
+            head = move first
+            head.push_bytes(rest)
+            head.truncate(size)
+            next = at + 16 + whole
+        } else {
+            let c = Cur { at: at + 4, bad: false }
+            let size = c.vint(d)
+            if c.bad || size > 1 << 21 || size > d.len() - c.at { return BROKEN }
+            next = c.at + size
+            head = d[at..next].to_vec()
+        }
+        if std.hash.crc32(head.view_range(4, head.len())) != std.bytes.load_u32_le(head, 0) { return if key is .Some(_) { WRONG } else { BROKEN } }
+        let c = Cur { at: 4, bad: false }
+        let _ = c.vint(head)
+        let (kind, flags) = (c.vint(head), c.vint(head))
+        let extra = if flags & 1 != 0 { c.vint(head) } else { 0 }
+        let data = if flags & 2 != 0 { c.vint(head) } else { 0 }
+        if c.bad || extra > head.len() || data > d.len() - next { return BROKEN }
+        let part = Part { map, at: next, size: data }
+        at = next + data
+        match kind {
+            4 => {
+                if c.vint(head) != 0 { return UNKNOWN }
+                let checked = c.vint(head) & 1 != 0
+                let count = c.byte(head)
+                let salt = c.bytes(head, 16)
+                let check = if checked { c.bytes(head, 8) } else { [] }
+                if c.bad || count > 24 { return BROKEN }
+                if pass.len() == 0 { return LOCKED }
+                let (k, _, mine) = r.keys.get5(pass, salt, count)
+                if checked && check.view_of() != mine.view_of() { return WRONG }
+                key = .Some(aes.Key.new(k))
+            }
+            2 => {
+                let Some(f) = packet5(head, mut c, extra, part) else { return BROKEN }
+                f.more = flags & 16 != 0
+                r.add(move f, flags & 8 != 0)
+            }
+            5 => {
+                more = c.vint(head) & 1 != 0
+                return 0
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
+priv fn packet5(b: Vec<u8>, mut c: Cur, extra: u64, part: Part) -> Option<Packet> {
+    let f = Packet { name: [], parts: [part] }
+    let flags = c.vint(b)
+    f.size = c.vint(b)
+    let marks = c.vint(b)
+    if flags & 2 != 0 { f.time = c.fixed(b, 4).to_i64() }
+    if flags & 4 != 0 { f.crc = .Some(c.fixed(b, 4).to_u32()) }
+    let how = c.vint(b)
+    f.version = how & 63
+    f.solid = how & 64 != 0
+    f.method = how >> 7 & 7
+    f.dict = 0x20000u64 << (how >> 10 & 15)
+    let system = c.vint(b)
+    let n = c.vint(b)
+    f.name = c.bytes(b, n)
+    if flags & 1 != 0 { f.kind = .Dir }
+    f.mode = if system == 1 { (marks & 0xffff).to_u32() } else if marks & 1 != 0 { 0o444 } else { 0 }
+    if c.bad || flags & 8 != 0 && f.method != 0 { return .None }
+    // What else there is to say about it.
+    let at = b.len() - extra
+    while at < b.len() {
+        let x = Cur { at, bad: false }
+        let len = x.vint(b)
+        let end = x.at + std.num.min(len, b.len())
+        let what = x.vint(b)
+        if x.bad || end > b.len() { break }
+        match what {
+            1 => {
+                if x.vint(b) != 0 { return .None }
+                let said = x.vint(b)
+                let count = x.byte(b)
+                let bolt = Bolt { salt: x.bytes(b, 16), iv: x.bytes(b, 16), count, check: [], mixed: said & 2 != 0 }
+                if said & 1 != 0 { bolt.check = x.bytes(b, 8) }
+                if x.bad || count > 24 { return .None }
+                f.bolt = .Some(move bolt)
+            }
+            3 => {
+                let said = x.vint(b)
+                if said & 2 != 0 {
+                    let t = if said & 1 != 0 { x.fixed(b, 4).to_i64() } else { (x.fixed(b, 8) / 10_000_000).to_i64() - 11_644_473_600 }
+                    if !x.bad { f.time = t }
+                }
+            }
+            4 => {
+                // An older version of a file that's here too.
+                let _ = x.vint(b)
+                f.name.push(';')
+                f.name.push_bytes(std.bytes.of_str("${x.vint(b)}"))
+            }
+            5 => {
+                let kind = x.vint(b)
+                let _ = x.vint(b)
+                let len = x.vint(b)
+                let to = x.bytes(b, len)
+                if x.bad { return .None }
+                f.kind = if kind == 4 || kind == 5 { .Same } else { .Link }
+                f.link = move to
+            }
+            _ => {}
+        }
+        at = end
+    }
+    .Some(move f)
+}
+
+priv fn Rar.list4(mut r: Rar, d: [u8], map: u64, pass: [u8], mut more: bool) -> i32 {
+    let at: u64 = 7
+    let locked = false
+    while at + 7 <= d.len() {
+        let head: Vec<u8> = []
+        let next = at
+        if locked {
+            if at + 24 > d.len() { return BROKEN }
+            if pass.len() == 0 { return LOCKED }
+            let (key, iv) = r.keys.get4(pass, d[at..(at + 8)])
+            let k = aes.Key.new(key)
+            let chain = aes.Block.of(iv, 0)
+            let first = d[(at + 8)..(at + 24)].to_vec()
+            k.open_chain(mut chain, mut first)
+            let size = first[5].to_u64() | first[6].to_u64() << 8
+            let whole = (size + 15) / 16 * 16
+            if size < 7 || at + 8 + whole > d.len() { return WRONG }
+            let rest = d[(at + 24)..(at + 8 + whole)].to_vec()
+            k.open_chain(mut chain, mut rest)
+            head = move first
+            head.push_bytes(rest)
+            head.truncate(size)
+            next = at + 8 + whole
+        } else {
+            let size = d[at + 5].to_u64() | d[at + 6].to_u64() << 8
+            if size < 7 || at + size > d.len() { return BROKEN }
+            next = at + size
+            head = d[at..next].to_vec()
+        }
+        let c = Cur { at: 0, bad: false }
+        let sum = c.fixed(head, 2)
+        let kind = c.byte(head)
+        let flags = c.fixed(head, 2)
+        c.at = 7
+        // The sum doesn't cover everything in every kind of block, so only files are held to it.
+        if (kind == 0x74 || locked) && std.hash.crc32(head.view_range(2, head.len())).to_u64() & 0xffff != sum { return if locked { WRONG } else { BROKEN } }
+        let data = if flags & 0x8000 != 0 && kind != 0x74 { c.fixed(head, 4) } else { 0 }
+        match kind {
+            0x73 => locked = flags & 0x80 != 0
+            0x74 | 0x7a => {
+                if kind == 0x7a { c.at = 7 }
+                let packed = c.fixed(head, 4)
+                let size = c.fixed(head, 4)
+                let system = c.byte(head)
+                let crc = c.fixed(head, 4).to_u32()
+                let when = c.fixed(head, 4)
+                let version = c.byte(head)
+                let method = c.byte(head)
+                let n = c.fixed(head, 2)
+                let marks = c.fixed(head, 4)
+                if flags & 0x100 != 0 {
+                    packed = packed | c.fixed(head, 4) << 32
+                    size = size | c.fixed(head, 4) << 32
+                }
+                let name = c.bytes(head, n)
+                if c.bad || packed > d.len() - next { return BROKEN }
+                data = packed
+                if kind == 0x74 {
+                    let f = Packet { name: name4(name, flags & 0x200 != 0), size, time: dos_time(when >> 16, when & 0xffff), crc: .Some(crc), parts: [Part { map, at: next, size: packed }], method: if method >= 0x30 { method - 0x30 } else { 0 }, version, solid: flags & 16 != 0, dict: 0x10000u64 << std.num.min(flags >> 5 & 7, 6), more: flags & 2 != 0 }
+                    // Its strokes lean the other way.
+                    for x in mut f.name { if x == '\\' { x = '/' } }
+                    f.mode = if system == 3 { (marks & 0xffff).to_u32() } else if marks & 1 != 0 { 0o444 } else { 0 }
+                    if flags >> 5 & 7 == 7 { f.kind = .Dir } else if system == 3 && marks & 0o170000 == 0o120000 { f.kind = .Link }
+                    if flags & 4 != 0 { f.bolt = .Some(Bolt { salt: if flags & 0x400 != 0 { c.bytes(head, 8) } else { [] }, iv: [], count: 0, check: [], mixed: false }) }
+                    if c.bad { return BROKEN }
+                    r.add(move f, flags & 1 != 0)
+                }
+            }
+            0x7b => {
+                more = flags & 1 != 0
+                return 0
+            }
+            0x72 | 0x75 | 0x76 | 0x77 | 0x78 | 0x79 => {}
+            _ => { return BROKEN }
+        }
+        if data > d.len() - next { return BROKEN }
+        at = next + data
+    }
+    // Without an end mark, a file that's cut tells that there's more.
+    more = r.files.len() > 0 && r.files[r.files.len() - 1].more
+    0
+}
+
+/// Names of the older kind: plain, and behind a zero what to change to get the real one.
+priv fn name4(b: Vec<u8>, wide: bool) -> Vec<u8> {
+    let zero = b.view_of().find_byte(0, b.len(), 0)
+    if !wide || zero >= b.len() { return std.bytes.of_str(std.text.from_utf8_lossy(b.view_range(0, std.num.min(zero, b.len())))) }
+    let plain = b.view_range(0, zero)
+    let c = Cur { at: zero + 1, bad: false }
+    let high = c.byte(b).to_u32() << 8
+    let units: Vec<u32> = []
+    let (flags, left) = (0u64, 0u64)
+    while c.at < b.len() && units.len() < 4096 {
+        if left == 0 {
+            flags = c.byte(b)
+            left = 4
+        }
+        match flags >> 6 & 3 {
+            0 => units.push(c.byte(b).to_u32())
+            1 => units.push(c.byte(b).to_u32() | high)
+            2 => units.push(c.fixed(b, 2).to_u32())
+            _ => {
+                let n = c.byte(b)
+                let more = if n & 128 != 0 { c.byte(b).to_u32() } else { 0 }
+                for _ in 0..(n & 127) + 2 {
+                    let x: u32 = if units.len() < plain.len() { plain[units.len()].to_u32() } else { 0 }
+                    units.push(if n & 128 != 0 { x + more & 255 | high } else { x })
+                }
+            }
+        }
+        flags = flags << 2
+        left -= 1
+    }
+    let out: Vec<u8> = []
+    let first: u32 = 0
+    for v in units {
+        if v == 0 { break }
+        if v >= 0xd800 && v < 0xdc00 {
+            first = v
+            continue
+        }
+        utf8(mut out, if v >= 0xdc00 && v < 0xe000 && first != 0 { 0x10000 + ((first & 0x3ff) << 10) + (v & 0x3ff) } else { v })
+        first = 0
+    }
+    move out
+}
+
+fn rar_items(path: [u8], pass: [u8]) -> std.Result<Vec<Item>, i32> needs { kernel.Calls, std.os.Libc } {
+    let r = match rar_open(path, pass) { .Ok(r) => move r, .Err(c) => { return .Err(c) } }
+    let out: Vec<Item> = []
+    for f in r.files {
+        let packed: u64 = 0
+        for p in f.parts { packed += p.size }
+        out.push(Item { name: f.name.clone(), size: f.size, packed, dir: f.kind == .Dir, link: f.link.clone(), mode: f.mode, time: f.time, locked: f.bolt is .Some(_) })
+    }
+    r.close()
+    .Ok(move out)
+}
+
+/// A file's packed bytes, from all volumes and unlocked. Empty with 0 when the map has them as
+/// they are.
+priv fn Rar.packed(mut r: Rar, k: u64, pass: [u8], width: u64) -> std.Result<Vec<u8>, i32> needs { std.tasks.Tasks } {
+    let f: view Packet = r.files[k]
+    if f.parts.len() == 1 && f.bolt is .None { return .Ok([]) }
+    let all: Vec<u8> = []
+    for p in f.parts { all.push_bytes(r.maps[p.map].view_of()[p.at..(p.at + p.size)]) }
+    if f.bolt is .Some(b) {
+        if pass.len() == 0 { return .Err(LOCKED) }
+        let (key, iv) = if r.five {
+            let (key, _, check) = r.keys.get5(pass, b.salt, b.count)
+            if b.check.len() > 0 && check.view_of() != b.check.view_of() { return .Err(WRONG) }
+            (move key, b.iv.clone())
+        } else {
+            if f.version < 29 { return .Err(UNKNOWN) }
+            r.keys.get4(pass, b.salt)
+        }
+        all = open_chained(aes.Key.new(key), iv, all, width)
+    }
+    .Ok(move all)
+}
+
+/// Sums of locked files are mixed with the key, as they'd tell about the contents.
+priv fn Rar.sum_is(mut r: Rar, k: u64, pass: [u8], sum: u32) -> bool {
+    let Some(want) = r.files[k].crc else { return true }
+    if r.files[k].bolt is .Some(b) {
+        if b.mixed {
+            let (_, mix, _) = r.keys.get5(pass, b.salt, b.count)
+            let m = std.crypto.HmacSha256.new(mix)
+            m.update([(sum & 255).to_u8(), (sum >> 8 & 255).to_u8(), (sum >> 16 & 255).to_u8(), (sum >> 24).to_u8()])
+            let d = m.finish()
+            let all: u32 = 0
+            for i in 0..8u64 { all = all ^ std.bytes.load_u32_le(d, 4 * i) }
+            return all == want
+        }
+    }
+    sum == want
+}
+
+fn feed_rar(path: [u8], pass: [u8], mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let r = match rar_open(path, pass) { .Ok(r) => move r, .Err(c) => { return c } }
+    let code = r.feed(pass, mut to, lines, meter, width)
+    r.close()
+    code
+}
+
+priv fn Rar.feed(mut r: Rar, pass: [u8], mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let _ = meter.all_things.fetch_add(r.files.len(), .Relaxed)
+    // The last one anyone asked for, and how much there is until then.
+    let end: u64 = 0
+    for k in 0..r.files.len() { if to.wants(r.files[k].name) { end = k + 1 } }
+    for k in 0..end { let _ = meter.all.fetch_add(r.files[k].size, .Relaxed) }
+    let u = Unrar.new()
+    let k: u64 = 0
+    while k < end && meter.goes() {
+        lines.wait()
+        // Those that stand on their own can be unpacked side by side.
+        let n: u64 = 0
+        let sum: u64 = 0
+        while k + n < end && n < std.num.min(2 * width, 64) && r.files[k + n].alone(k + n + 1 >= r.files.len() || !r.files[k + n + 1].solid) && sum + r.files[k + n].size <= SIDE {
+            sum += r.files[k + n].size
+            n += 1
+        }
+        if n > 1 {
+            let (files, maps, five) = (r.files.view_of(), r.maps.view_of(), r.five)
+            let ask: Vec<bool> = []
+            for i in k..(k + n) { ask.push(to.wants(files[i].name)) }
+            let made = std.tasks.run_workers<(i32, Vec<u8>)>(n, |i: u64| -> (i32, Vec<u8>) {
+                let f: view Packet = files[k + i]
+                let out: Vec<u8> = []
+                if !ask[i] || f.size == 0 { return (0, move out) }
+                let p = f.parts[0]
+                let src = maps[p.map].view_of()[p.at..(p.at + p.size)]
+                let u = Unrar.new()
+                let code = u.begin(f, five, src)
+                while code == 0 && !u.over { code = u.next(src, mut out) }
+                (code, move out)
+            })
+            for i in 0..n {
+                let f: view Packet = r.files[k + i]
+                if made[i].0 == UNKNOWN { return UNKNOWN }
+                if made[i].0 != 0 { lines.blame(f.name, made[i].0) } else if ask[i] {
+                    let code = to.all(f.thing(f.crc), made[i].1, lines, meter)
+                    if code != 0 { return code }
+                }
+            }
+            k += n
+            continue
+        }
+        let code = r.one(k, pass, mut u, mut to, lines, meter, width)
+        if code != 0 { return code }
+        k += 1
+    }
+    0
+}
+
+priv fn Packet.thing(f: Packet, crc: Option<u32>) -> Thing { Thing { name: f.name.clone(), kind: f.kind, size: f.size, mode: f.mode, time: f.time, link: f.link.clone(), crc } }
+
+/// Whether it needs nothing from the one before, and has nothing for the one after.
+priv fn Packet.alone(f: Packet, last: bool) -> bool { f.kind == .File && !f.solid && last && f.parts.len() == 1 && f.bolt is .None }
+
+/// One file after the other. Files nobody asked for are gone through too when later ones build on
+/// them.
+priv fn Rar.one(mut r: Rar, k: u64, pass: [u8], mut u: Unrar, mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let kind = r.files[k].kind
+    if kind == .Dir || kind == .Same || r.files[k].link.len() > 0 {
+        to.begin(r.files[k].thing(.None), lines)
+        to.end(lines, meter)
+        return 0
+    }
+    if r.files[k].bolt is .Some(_) { to.locked = true }
+    let own = match r.packed(k, pass, width) { .Ok(b) => move b, .Err(c) => { return c } }
+    let mapped = r.files[k].parts.len() == 1 && r.files[k].bolt is .None
+    let p = r.files[k].parts[0]
+    let five = r.five
+    let asked = to.wants(r.files[k].name)
+    let sum: u32 = 0
+    let failed: i32 = 0
+    {
+        let src: [u8] = if mapped { r.maps[p.map].view_of()[p.at..(p.at + p.size)] } else { own.view_of() }
+        let code = u.begin(r.files[k], five, src)
+        if code != 0 { return code }
+        if asked { to.begin(r.files[k].thing(.None), lines) }
+        let out: Vec<u8> = []
+        while !u.over && meter.goes() && failed == 0 {
+            out.clear()
+            failed = u.next(src, mut out)
+            sum = std.hash.crc32_from(sum, out)
+            if asked {
+                let code = to.data(out)
+                if code != 0 { return code }
+            }
+            let _ = meter.bytes.fetch_add(out.len(), .Relaxed)
+            lines.wait()
+        }
+    }
+    if asked { to.end(lines, meter) }
+    if failed == UNKNOWN { return UNKNOWN }
+    if meter.goes() && asked && (failed != 0 || !r.sum_is(k, pass, sum)) { lines.blame(r.files[k].name, BROKEN) }
+    0
+}

@@ -1,0 +1,795 @@
+/// What RAR does to a file's bytes: matches in what came before, codes for them that change from
+/// block to block, and changes to parts that press better afterwards.
+namespace packs
+
+/// Bits, the highest first. Behind the end there are zeros.
+priv struct Tap { bit: u64 }
+
+@inline
+@overflow(wrap)
+priv fn Tap.peek(t: Tap, b: [u8], n: u64) -> u64 {
+    let at = t.bit >> 3
+    let v: u64 = 0
+    if at + 8 <= b.len() { v = std.bytes.load_u32_be(b, at).to_u64() << 32 | std.bytes.load_u32_be(b, at + 4).to_u64() } else {
+        for i in 0..8u64 { v = v << 8 | (if at + i < b.len() { b[at + i].to_u64() } else { 0 }) }
+    }
+    v << (t.bit & 7) >> (64 - n)
+}
+
+/// Up to 56 bits; none is 0.
+@inline
+priv fn Tap.take(mut t: Tap, b: [u8], n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let v = t.peek(b, n)
+    t.bit += n
+    v
+}
+
+/// A code of up to 15 bits: what the next ten mean at once, and the longer ones.
+priv struct Codes { quick: [u16; 1024], most: [u32; 17], less: [u32; 17], order: [u16; 306], good: bool }
+
+priv const NO_CODES: Codes = Codes { quick: [0; 1024], most: [0; 17], less: [0; 17], order: [0; 306], good: false }
+
+@overflow(wrap)
+priv fn Codes.make(mut c: Codes, lens: [u8]) {
+    let count: [u32; 16] = [0; 16]
+    for l in lens { count[(l & 15).to_u64()] += 1 }
+    count[0] = 0
+    let first: [u32; 16] = [0; 16]
+    let (code, ix) = (0u32, 0u32)
+    for l in 1..16u64 {
+        code = code << 1
+        first[l] = ix
+        c.less[l] = code - ix
+        ix += count[l]
+        code += count[l]
+        c.most[l] = std.num.min<u32>(code << (16 - l).to_u32(), 65536)
+    }
+    c.most[16] = 0xffff_ffff
+    c.good = ix > 0
+    for i in 0..1024u64 { c.quick[i] = 0 }
+    for i in 0..lens.len() {
+        let l = (lens[i] & 15).to_u64()
+        if l == 0 { continue }
+        let place = first[l]
+        first[l] += 1
+        c.order[place.to_u64()] = i.to_u16()
+        if l <= 10 {
+            let low = (place + c.less[l]).to_u64() << (10 - l)
+            for k in low..std.num.min(low + (1u64 << (10 - l)), 1024) { c.quick[k] = (l << 9 | i).to_u16() }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn Codes.next(c: Codes, mut t: Tap, b: [u8]) -> u64 {
+    let v = t.peek(b, 16)
+    let q = c.quick[v >> 6].to_u64()
+    if q != 0 {
+        t.bit += q >> 9
+        return q & 511
+    }
+    let l: u64 = 1
+    while v.to_u32() >= c.most[l] { l += 1 }
+    if l > 15 {
+        t.bit += 15
+        return 0
+    }
+    t.bit += l
+    let ix = (v >> (16 - l)).to_u32() - c.less[l]
+    if ix >= 306 { 0 } else { c.order[ix.to_u64()].to_u64() }
+}
+
+@derive(Copy, Eq)
+priv enum Change { Delta, E8, E9, Arm, Rgb, Audio, Strange }
+
+/// A change to undo in `len` bytes from the place `at` on.
+@derive(Copy)
+priv struct Undo { how: Change, at: u64, len: u64, a: u64, b: u64 }
+
+struct Unrar {
+    /// What has come out so far, before changes were undone; `base` bytes before it are gone.
+    buf: Vec<u8>
+    base: u64
+    /// Up to where it was given away, and where the file began.
+    given: u64
+    began: u64
+    left: u64
+    dict: u64
+    five: bool
+    plain: bool
+    over: bool
+    tap: Tap
+    main: Codes
+    dist: Codes
+    low: Codes
+    rep: Codes
+    has_codes: bool
+    block_end: u64
+    last_block: bool
+    dists: [u64; 4]
+    last_len: u64
+    undo: Vec<Undo>
+    // Only the older kind has these.
+    lens: [u8; 404]
+    low_last: u64
+    low_reps: u64
+    model: Option<ppmd.Model>
+    guessing: bool
+    escape: u8
+    known: Vec<(Change, u64)>
+    last_known: u64
+}
+
+fn Unrar.new() -> Unrar {
+    Unrar {
+        buf: [], base: 0, given: 0, began: 0, left: 0, dict: 0, five: false, plain: false, over: true, tap: Tap { bit: 0 }, main: NO_CODES, dist: NO_CODES, low: NO_CODES, rep: NO_CODES
+        has_codes: false, block_end: 0, last_block: false, dists: [0; 4], last_len: 0, undo: [], lens: [0; 404], low_last: 0, low_reps: 0, model: .None, guessing: false, escape: 2, known: [], last_known: 0
+    }
+}
+
+/// Gets ready for a file whose packed bytes are `src`.
+fn Unrar.begin(mut u: Unrar, f: Packet, five: bool, src: [u8]) -> i32 {
+    u.over = f.size == 0
+    u.plain = f.method == 0
+    u.left = f.size
+    u.five = five
+    u.tap = Tap { bit: 0 }
+    u.block_end = 0
+    u.last_block = false
+    if u.plain {
+        if f.size > src.len() { return BROKEN }
+        return 0
+    }
+    if five && f.version > 0 || !five && f.version != 29 && f.version != 36 { return UNKNOWN }
+    if !f.solid {
+        u.buf.clear()
+        u.base = 0
+        u.given = 0
+        u.dists = [0; 4]
+        u.last_len = 0
+        u.has_codes = false
+        u.lens = [0; 404]
+        u.model = .None
+        u.guessing = false
+        u.escape = 2
+        u.known = []
+        u.last_known = 0
+    }
+    u.undo = []
+    u.dict = std.num.max(f.dict, if f.solid { u.dict } else { 0x40000 })
+    u.began = u.base + u.buf.len()
+    u.given = u.began
+    if u.over { return 0 }
+    if !five && !u.has_codes && !u.codes4(src) { return BROKEN }
+    0
+}
+
+/// Unpacks the next stretch, added to `out`.
+fn Unrar.next(mut u: Unrar, src: [u8], mut out: Vec<u8>) -> i32 {
+    if u.plain {
+        let at = u.tap.bit
+        let n = std.num.min(u.left, 1 << 20)
+        out.push_bytes(src[at..(at + n)])
+        u.tap.bit += n
+        u.left -= n
+        u.over = u.left == 0
+        return 0
+    }
+    u.trim()
+
+    let from = u.buf.len()
+    let stop = from + std.num.min(u.left, 1 << 20)
+    let last = from + u.left
+    let good = if u.five { u.run5(src, stop, last) } else { u.run4(src, stop, last) }
+    u.left -= u.buf.len() - from
+    if !good {
+        u.over = true
+        return BROKEN
+    }
+
+    if u.left == 0 { u.over = true } else if u.buf.len() == from { return BROKEN }
+    u.give(mut out)
+}
+
+/// Forgets what no match can reach any more and what's been given away.
+priv fn Unrar.trim(mut u: Unrar) {
+    let len = u.buf.len()
+    if len < 2 * u.dict + (4 << 20) { return }
+    let cut = std.num.min(len - u.dict, u.given - u.base)
+    if cut < 1 << 20 { return }
+    std.slice.copy_within(mut u.buf.items.slice_u8_mut(0, len), 0, cut, len - cut)
+    u.buf.truncate(len - cut)
+    u.base += cut
+}
+
+/// Repeats `len` bytes from `dist` back. Before the beginning there are zeros.
+@inline
+priv fn Unrar.again(mut u: Unrar, dist: u64, len: u64, last: u64) -> bool {
+    let at = u.buf.len()
+    if dist == 0 { return false }
+    let len = std.num.min(len, last - at)
+    if dist > at {
+        u.buf.resize_u8(at + len, 0)
+        return true
+    }
+    let from = at - dist
+    if dist >= len { push_within(mut u.buf, from, from + len) } else { for i in 0..len {
+        let x = u.buf[from + i]
+        u.buf.push(x)
+    } }
+    true
+}
+
+/// Adds a slice of itself to a vector.
+priv fn push_within(mut v: Vec<u8>, from: u64, to: u64) {
+    let at = v.len()
+    let n = to - from
+    v.resize_u8(at + n, 0)
+    std.slice.copy_within(mut v.items.slice_u8_mut(0, at + n), at, from, n)
+}
+
+/// Gives away what's certain: up to the first change that isn't complete.
+priv fn Unrar.give(mut u: Unrar, mut out: Vec<u8>) -> i32 {
+    let end = u.base + u.buf.len()
+    while u.undo.len() > 0 {
+        let f = u.undo[0]
+        if f.at < u.given || f.len == 0 {
+            let _ = (try u.undo.remove(0)).ok()
+            continue
+        }
+        if f.at >= end { break }
+        out.push_bytes(u.buf.view_range(u.given - u.base, f.at - u.base))
+        u.given = f.at
+        if f.at + f.len > end {
+            if !u.over { return 0 }
+            return BROKEN
+        }
+        let b = u.buf.view_range(f.at - u.base, f.at + f.len - u.base).to_vec()
+        // More than one may change the same bytes.
+        while u.undo.len() > 0 && u.undo[0].at == f.at && u.undo[0].len == f.len {
+            let g = u.undo[0]
+            if g.how == .Strange { return UNKNOWN }
+            undone(g, mut b, f.at - u.began)
+            let _ = (try u.undo.remove(0)).ok()
+        }
+        out.push_bytes(b)
+        u.given = f.at + f.len
+    }
+    out.push_bytes(u.buf.view_range(u.given - u.base, end - u.base))
+    u.given = end
+    0
+}
+
+@overflow(wrap)
+priv fn undone(f: Undo, mut b: Vec<u8>, place: u64) {
+    let n = b.len()
+    match f.how {
+        .E8 | .E9 => {
+            let i: u64 = 0
+            while i + 4 < n {
+                let x = b[i]
+                i += 1
+                if x != 0xe8 && !(x == 0xe9 && f.how == .E9) { continue }
+                let here = (place + i & 0xff_ffff).to_u32()
+                let v = std.bytes.load_u32_le(b, i)
+                if v & 0x8000_0000 != 0 { if v + here & 0x8000_0000 == 0 { std.bytes.store_u32_le_slice(mut b, i, v + 0x100_0000) } } else if v < 0x100_0000 { std.bytes.store_u32_le_slice(mut b, i, v - here) }
+                i += 4
+            }
+        }
+        .Arm => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                if b[i + 3] == 0xeb {
+                    let v = std.bytes.load_u32_le(b, i)
+                    std.bytes.store_u32_le_slice(mut b, i, 0xeb00_0000 | v - ((place + i) / 4 & 0xff_ffff).to_u32() & 0xff_ffff)
+                }
+                i += 4
+            }
+        }
+        .Delta => {
+            let src = b.clone()
+            let k: u64 = 0
+            for c in 0..f.a {
+                let last: u32 = 0
+                let i = c
+                while i < n {
+                    last = last - src[k].to_u32() & 255
+                    b[i] = last.to_u8()
+                    k += 1
+                    i += f.a
+                }
+            }
+        }
+        .Rgb => {
+            let src = b.clone()
+            let k: u64 = 0
+            for c in 0..3u64 {
+                let last: i32 = 0
+                let i = c
+                while i < n {
+                    if i >= f.a {
+                        let (up, corner) = (b[i - f.a + 3].to_i32(), b[i - f.a].to_i32())
+                        let (x, y, z) = ((up - corner).abs(), (last - corner).abs(), (last + up - 2 * corner).abs())
+                        if x > y || x > z { last = if y <= z { up } else { corner } }
+                    }
+                    last = last - src[k].to_i32() & 255
+                    b[i] = last.to_u8()
+                    k += 1
+                    i += 3
+                }
+            }
+            let i = f.b
+            while i + 2 < n {
+                let g = b[i + 1].to_u32()
+                b[i] = (b[i].to_u32() + g & 255).to_u8()
+                b[i + 2] = (b[i + 2].to_u32() + g & 255).to_u8()
+                i += 3
+            }
+        }
+        .Audio => sound(f.a, mut b)
+        .Strange => {}
+    }
+}
+
+@inline
+priv fn signed(x: i32) -> i32 { if x & 128 != 0 { (x & 255) - 256 } else { x & 255 } }
+
+@overflow(wrap)
+priv fn sound(chans: u64, mut b: Vec<u8>) {
+    let src = b.clone()
+    let k: u64 = 0
+    for c in 0..chans {
+        let (last, delta) = (0i32, 0i32)
+        let d: [i32; 3] = [0; 3]
+        let w: [i32; 3] = [0; 3]
+        let off: [i32; 7] = [0; 7]
+        let count: u64 = 0
+        let i = c
+        while i < b.len() {
+            d[2] = d[1]
+            d[1] = delta - d[0]
+            d[0] = delta
+            let x = src[k].to_i32()
+            k += 1
+            let y = ((8 * last + w[0] * d[0] + w[1] * d[1] + w[2] * d[2]) >> 3 & 255) - x & 255
+            b[i] = y.to_u8()
+            delta = signed(y - last)
+            last = y
+            let e = signed(x) * 8
+            off[0] += e.abs()
+            for j in 0..3u64 {
+                off[2 * j + 1] += (e - d[j]).abs()
+                off[2 * j + 2] += (e + d[j]).abs()
+            }
+            if count & 31 == 0 {
+                let best: u64 = 0
+                for j in 1..7u64 { if off[j] < off[best] { best = j } }
+                off = [0; 7]
+                if best > 0 {
+                    let j = (best - 1) / 2
+                    if best % 2 == 1 { if w[j] >= -16 { w[j] -= 1 } } else if w[j] < 16 { w[j] += 1 }
+                }
+            }
+            count += 1
+            i += chans
+        }
+    }
+}
+
+/// The lengths of a table, themselves in a code whose lengths come first. `add`: they're changes
+/// to the ones before.
+priv fn Unrar.read_lens(mut u: Unrar, src: [u8], mut to: [u8], add: bool) -> bool {
+    let small: [u8; 20] = [0; 20]
+    let i: u64 = 0
+    while i < 20 {
+        let l = u.tap.take(src, 4)
+        if l == 15 {
+            let n = u.tap.take(src, 4)
+            if n > 0 {
+                i += n + 2
+                continue
+            }
+        }
+        small[i] = l.to_u8()
+        i += 1
+    }
+    let c = NO_CODES
+    c.make(small)
+    i = 0
+    while i < to.len() {
+        if u.tap.bit > src.len() * 8 + 64 { return false }
+        let x = c.next(mut u.tap, src)
+        if x < 16 {
+            to[i] = if add { (to[i].to_u64() + x & 15).to_u8() } else { x.to_u8() }
+            i += 1
+            continue
+        }
+        let n = if x & 1 == 0 { u.tap.take(src, 3) + 3 } else { u.tap.take(src, 7) + 11 }
+        if x < 18 && i == 0 { return false }
+        for _ in 0..n {
+            if i >= to.len() { break }
+            to[i] = if x < 18 { to[i - 1] } else { 0 }
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn length_of(slot: u64, mut t: Tap, src: [u8]) -> u64 {
+    if slot < 8 { return 2 + slot }
+    let bits = slot / 4 - 1
+    2 + ((4 | slot & 3) << bits) + t.take(src, bits)
+}
+
+/// The head of a block of the newer kind.
+priv fn Unrar.block5(mut u: Unrar, src: [u8]) -> bool {
+    let at = (u.tap.bit + 7) / 8
+    if at + 3 > src.len() { return false }
+    let flags = src[at].to_u64()
+    let n = (flags >> 3 & 3) + 1
+    if n == 4 || at + 2 + n > src.len() { return false }
+    let size: u64 = 0
+    let sum = 0x5a ^ src[at]
+    for i in 0..n {
+        size = size | src[at + 2 + i].to_u64() << (8 * i)
+        sum = sum ^ src[at + 2 + i]
+    }
+    if sum != src[at + 1] || size == 0 { return false }
+    let from = at + 2 + n
+    if size > src.len() - from { return false }
+    u.tap.bit = 8 * from
+    u.block_end = 8 * (from + size - 1) + (flags & 7) + 1
+    u.last_block = flags & 64 != 0
+    if flags & 128 != 0 {
+        let lens: [u8; 430] = [0; 430]
+        if !u.read_lens(src, mut lens, false) { return false }
+        u.main.make(lens[0..306])
+        u.dist.make(lens[306..370])
+        u.low.make(lens[370..386])
+        u.rep.make(lens[386..430])
+        u.has_codes = true
+    }
+    u.has_codes
+}
+
+@overflow(wrap)
+priv fn Unrar.run5(mut u: Unrar, src: [u8], stop: u64, last: u64) -> bool {
+    while u.buf.len() < stop {
+        if u.tap.bit >= u.block_end {
+            if u.last_block { return false }
+            if !u.block5(src) { return false }
+            continue
+        }
+        let x = u.main.next(mut u.tap, src)
+        if x < 256 {
+            u.buf.push(x.to_u8())
+            continue
+        }
+        if x == 256 {
+            let from = number5(mut u.tap, src)
+            let len = number5(mut u.tap, src)
+            let kind = u.tap.take(src, 3)
+            let how: Change = match kind { 0 => .Delta, 1 => .E8, 2 => .E9, 3 => .Arm, _ => .Strange }
+            let chans = if kind == 0 { u.tap.take(src, 5) + 1 } else { 0 }
+            if len > 0x400000 || u.undo.len() > 8192 { return false }
+            let at = u.base + u.buf.len() + from
+            u.undo.push(Undo { how, at, len, a: chans, b: 0 })
+            continue
+        }
+        if x == 257 {
+            if u.last_len != 0 { if !u.again(u.dists[0], u.last_len, last) { return false } }
+            continue
+        }
+        if x < 262 {
+            let k = x - 258
+            let d = u.dists[k]
+            while k > 0 {
+                u.dists[k] = u.dists[k - 1]
+                k -= 1
+            }
+            u.dists[0] = d
+            let slot = u.rep.next(mut u.tap, src)
+            u.last_len = length_of(slot, mut u.tap, src)
+            if !u.again(d, u.last_len, last) { return false }
+            continue
+        }
+        let len = length_of(x - 262, mut u.tap, src)
+        let slot = u.dist.next(mut u.tap, src)
+        let d = 1 + slot
+        if slot >= 4 {
+            let bits = slot / 2 - 1
+            d = 1 + ((2 | slot & 1) << bits)
+            if bits >= 4 {
+                d += u.tap.take(src, bits - 4) << 4
+                d += u.low.next(mut u.tap, src)
+            } else { d += u.tap.take(src, bits) }
+        }
+        if d > 0x100 { len += 1 }
+        if d > 0x2000 { len += 1 }
+        if d > 0x40000 { len += 1 }
+        u.keep(d)
+        u.last_len = len
+        if !u.again(d, len, last) { return false }
+    }
+    true
+}
+
+priv fn Unrar.keep(mut u: Unrar, d: u64) {
+    u.dists[3] = u.dists[2]
+    u.dists[2] = u.dists[1]
+    u.dists[1] = u.dists[0]
+    u.dists[0] = d
+}
+
+priv fn number5(mut t: Tap, src: [u8]) -> u64 {
+    let n = t.take(src, 2) + 1
+    let v: u64 = 0
+    for i in 0..n { v += t.take(src, 8) << (8 * i) }
+    v
+}
+
+const LEN_FROM: [u8; 28] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224]
+const LEN_BITS: [u8; 28] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5]
+const NEAR_FROM: [u8; 8] = [0, 4, 8, 16, 32, 64, 128, 192]
+const NEAR_BITS: [u8; 8] = [2, 2, 3, 4, 5, 6, 6, 6]
+
+/// Distances of the older kind: where a slot begins and how many bits it has.
+priv fn far(slot: u64) -> (u64, u64) {
+    if slot < 4 { return (slot, 0) }
+    if slot < 34 {
+        let bits = slot / 2 - 1
+        return ((2 | slot & 1) << bits, bits)
+    }
+    // Fourteen slots of sixteen bits, and then of eighteen.
+    if slot < 48 { (0x20000 + ((slot - 34) << 16), 16) } else { (0x100000 + ((slot - 48) << 18), 18) }
+}
+
+/// What a block of the older kind begins with: codes, or a model that guesses.
+priv fn Unrar.codes4(mut u: Unrar, src: [u8]) -> bool {
+    u.tap.bit = (u.tap.bit + 7) / 8 * 8
+    if u.tap.bit / 8 >= src.len() { return false }
+    if u.tap.peek(src, 1) == 1 { return u.guess4(src) }
+    u.guessing = false
+    u.low_last = 0
+    u.low_reps = 0
+    if u.tap.peek(src, 2) & 1 == 0 { u.lens = [0; 404] }
+    u.tap.bit += 2
+    let lens = u.lens
+    if !u.read_lens(src, mut lens, true) { return false }
+    u.lens = lens
+    u.main.make(lens[0..299])
+    u.dist.make(lens[299..359])
+    u.low.make(lens[359..376])
+    u.rep.make(lens[376..404])
+    u.has_codes = true
+    true
+}
+
+priv fn Unrar.guess4(mut u: Unrar, src: [u8]) -> bool {
+    let at = u.tap.bit / 8
+    let c = Cur { at, bad: false }
+    let how = c.byte(src)
+    let fresh = how & 32 != 0
+    let megabytes = if fresh { c.byte(src) } else { 0 }
+    if how & 64 != 0 { u.escape = c.byte(src).to_u8() }
+    if c.bad { return false }
+    if fresh {
+        let order = (how & 31) + 1
+        if order > 16 { order = 16 + (order - 16) * 3 }
+        let Some(m) = ppmd.Model.new(order, (megabytes + 1) << 20, .Rar) else { return false }
+        u.model = .Some(move m)
+    }
+    let held = std.mem.replace(mut u.model, .None)
+    let Some(m) = move held else { return false }
+    let good = m.start(src, c.at)
+    u.model = .Some(move m)
+    u.guessing = true
+    u.has_codes = false
+    good
+}
+
+priv fn Unrar.run4(mut u: Unrar, src: [u8], stop: u64, last: u64) -> bool {
+    while u.buf.len() < stop {
+        if u.guessing {
+            let held = std.mem.replace(mut u.model, .None)
+            let Some(m) = move held else { return false }
+            let more = u.guessed(src, stop, last, mut m)
+            let at = m.where_at()
+            u.model = .Some(move m)
+            if more == 1 { return true }
+            if more == 0 { return false }
+            // Something else follows.
+            u.tap.bit = 8 * at
+            if !u.codes4(src) { return false }
+            continue
+        }
+        if u.tap.bit > 8 * src.len() { return false }
+        let x = u.main.next(mut u.tap, src)
+        if x < 256 {
+            u.buf.push(x.to_u8())
+            continue
+        }
+        if x >= 271 {
+            let k = x - 271
+            let len = LEN_FROM[k].to_u64() + 3 + u.tap.take(src, LEN_BITS[k].to_u64())
+            let slot = u.dist.next(mut u.tap, src)
+            let (d, bits) = far(slot)
+            d += 1
+            if slot > 9 {
+                d += u.tap.take(src, bits - 4) << 4
+                if u.low_reps > 0 {
+                    u.low_reps -= 1
+                    d += u.low_last
+                } else {
+                    let l = u.low.next(mut u.tap, src)
+                    if l == 16 {
+                        u.low_reps = 15
+                        d += u.low_last
+                    } else {
+                        d += l
+                        u.low_last = l
+                    }
+                }
+            } else { d += u.tap.take(src, bits) }
+            if d >= 0x2000 { len += 1 }
+            if d >= 0x40000 { len += 1 }
+            u.keep(d)
+            u.last_len = len
+            if !u.again(d, len, last) { return false }
+            continue
+        }
+        if x == 256 {
+            // The end of a block, or of the file too.
+            if u.tap.take(src, 1) == 1 {
+                if !u.codes4(src) { return false }
+                continue
+            }
+            if u.tap.take(src, 1) == 1 { u.has_codes = false }
+            return u.buf.len() == last
+        }
+        if x == 257 {
+            let first = u.tap.take(src, 8)
+            let len = (first & 7) + 1
+            if len == 7 { len = u.tap.take(src, 8) + 7 } else if len == 8 { len = u.tap.take(src, 16) }
+            let code: Vec<u8> = []
+            for _ in 0..len { code.push(u.tap.take(src, 8).to_u8()) }
+            if !u.program(first, code) { return false }
+            continue
+        }
+        if x == 258 {
+            if u.last_len != 0 { if !u.again(u.dists[0], u.last_len, last) { return false } }
+            continue
+        }
+        if x < 263 {
+            let k = x - 259
+            let d = u.dists[k]
+            while k > 0 {
+                u.dists[k] = u.dists[k - 1]
+                k -= 1
+            }
+            u.dists[0] = d
+            let s = u.rep.next(mut u.tap, src)
+            if s >= 28 { return false }
+            u.last_len = LEN_FROM[s].to_u64() + 2 + u.tap.take(src, LEN_BITS[s].to_u64())
+            if !u.again(d, u.last_len, last) { return false }
+            continue
+        }
+        let k = x - 263
+        let d = NEAR_FROM[k].to_u64() + 1 + u.tap.take(src, NEAR_BITS[k].to_u64())
+        u.keep(d)
+        u.last_len = 2
+        if !u.again(d, 2, last) { return false }
+    }
+    true
+}
+
+/// Bytes from the model. 1: enough for now; 2: a new block follows; 0: it's damaged.
+priv fn Unrar.guessed(mut u: Unrar, src: [u8], stop: u64, last: u64, mut m: ppmd.Model) -> u64 {
+    while u.buf.len() < stop {
+        let Some(x) = m.byte(src) else { return 0 }
+        if x != u.escape {
+            u.buf.push(x)
+            continue
+        }
+        let Some(y) = m.byte(src) else { return 0 }
+        match y {
+            0 => { return 2 }
+            2 => { return if u.buf.len() == last { 1 } else { 0 } }
+            3 => {
+                let Some(first) = m.byte(src) else { return 0 }
+                let len = (first & 7).to_u64() + 1
+                if len == 7 {
+                    let Some(a) = m.byte(src) else { return 0 }
+                    len = a.to_u64() + 7
+                } else if len == 8 {
+                    let Some(a) = m.byte(src) else { return 0 }
+                    let Some(b) = m.byte(src) else { return 0 }
+                    len = a.to_u64() << 8 | b.to_u64()
+                }
+                let code: Vec<u8> = []
+                for _ in 0..len {
+                    let Some(a) = m.byte(src) else { return 0 }
+                    code.push(a)
+                }
+                if !u.program(first.to_u64(), code) { return 0 }
+            }
+            4 => {
+                let v: u64 = 0
+                for _ in 0..4 {
+                    let Some(a) = m.byte(src) else { return 0 }
+                    v = v << 8 | a.to_u64()
+                }
+                if !u.again((v >> 8) + 2, (v & 255) + 32, last) { return 0 }
+            }
+            5 => {
+                let Some(a) = m.byte(src) else { return 0 }
+                if !u.again(1, a.to_u64() + 4, last) { return 0 }
+            }
+            _ => u.buf.push(x)
+        }
+    }
+    1
+}
+
+priv fn number4(mut t: Tap, b: [u8]) -> u64 {
+    match t.take(b, 2) {
+        0 => t.take(b, 4)
+        1 => {
+            let v = t.take(b, 8)
+            if v >= 16 { return v }
+            0xffff_ff00 | v << 4 | t.take(b, 4)
+        }
+        2 => t.take(b, 16)
+        _ => t.take(b, 32)
+    }
+}
+
+/// The older kind sends programs for a small machine along. Only a few were ever in use, and
+/// those are known by their sum.
+@overflow(wrap)
+priv fn Unrar.program(mut u: Unrar, first: u64, code: Vec<u8>) -> bool {
+    let t = Tap { bit: 0 }
+    let k = u.last_known
+    if first & 128 != 0 {
+        k = number4(mut t, code)
+        if k == 0 {
+            u.known = []
+            u.undo = []
+        } else { k -= 1 }
+    }
+    if k > u.known.len() || k > 1024 { return false }
+    u.last_known = k
+    let fresh = k == u.known.len()
+    if fresh { u.known.push((.Strange, 0)) }
+    let from = number4(mut t, code)
+    if first & 64 != 0 { from += 258 }
+    let len = if first & 32 != 0 { number4(mut t, code) } else { u.known[k].1 }
+    u.known[k].1 = len
+    let r: [u64; 7] = [0; 7]
+    if first & 16 != 0 {
+        let which = t.take(code, 7)
+        for i in 0..7u64 { if which >> i & 1 == 1 { r[i] = number4(mut t, code) } }
+    }
+    if fresh {
+        let n = number4(mut t, code)
+        if n == 0 || n >= 0x10000 || n > code.len() { return false }
+        let prog: Vec<u8> = []
+        for _ in 0..n { prog.push(t.take(code, 8).to_u8()) }
+        u.known[k].0 = match (n, std.hash.crc32(prog)) {
+            (53, 0xad576887) => .E8
+            (57, 0x3cd7e57e) => .E9
+            (29, 0x0e06077d) => .Delta
+            (149, 0x1c2c5dc8) => .Rgb
+            (216, 0xbc85e701) => .Audio
+            _ => .Strange
+        }
+    }
+    let how = u.known[k].0
+    if len > 0x40000 || u.undo.len() > 8192 { return false }
+    if (how == .Delta || how == .Audio) && (r[0] == 0 || r[0] > 1024) || how == .Rgb && (r[0] < 3 || r[0] > len || r[1] > 2) { return false }
+    let at = u.base + u.buf.len() + from
+    u.undo.push(Undo { how, at, len, a: r[0], b: r[1] })
+    true
+}
