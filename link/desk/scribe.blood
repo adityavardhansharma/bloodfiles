@@ -1,0 +1,121 @@
+/// Dictation: what the phone's microphone hears goes to EchoScribe, which types it here. It listens
+/// on a socket, a line of JSON for each thing said, and says back how far it is.
+namespace desk
+
+struct Scribe { fd: i32, have: Vec<u8> }
+
+fn Scribe.none() -> Scribe { Scribe { fd: -1, have: [] } }
+
+priv fn js(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+
+/// Says hello to EchoScribe, if it runs. Whether it's there.
+priv fn Desk.scribe_there(mut d: Desk) -> bool needs { std.os.Libc, kernel.Calls } {
+    if d.scribe.fd >= 0 { return true }
+    let at = std.text.from_utf8_lossy(disk.join(d.places.runtime, "echoscribe/sock"))
+    let got = try std.os.unix_connect(at)
+    let Ok(c) = move got else { return false }
+    // Only one of ours is trusted with what's said.
+    let ours = (try std.os.unix_peer(c)).ok() is .Some(who) && who.uid() == (std.os.current_euid() ?? 0)
+    let fd = std.os.into_raw(move c)
+    if !ours {
+        std.os.close_quiet(std.os.from_raw(fd))
+        return false
+    }
+    let _ = try kernel.Calls.fcntl(fd, 4, 0o4000)
+    d.scribe = Scribe { fd, have: [] }
+    d.scribe_line("bridge")
+    let list = ""
+    for i in 0..d.s.me.peers.len() { list = "$list${if i > 0 { "," } else { "" }}{\"id\":\"$i\",\"name\":${js(d.s.me.peers[i].name)},\"online\":${d.s.is_up(i)},\"lan\":${d.s.is_up(i)},\"bluetooth\":false}" }
+    d.scribe_line("{\"t\":\"phones\",\"list\":[$list]}")
+    d.scribe.fd >= 0
+}
+
+/// One line. If EchoScribe can't keep up or is gone, that was it.
+priv fn Desk.scribe_line(mut d: Desk, text: str) needs { std.os.Libc } {
+    if d.scribe.fd < 0 { return }
+    let b = std.bytes.of_str(text)
+    b.push(10)
+    let at: u64 = 0
+    while at < b.len() {
+        let n = (try std.os.Libc.write(d.scribe.fd, b.view_range(at, b.len()))).ok() ?? 0
+        if n <= 0 { return d.scribe_gone() }
+        at += n.to_u64()
+    }
+}
+
+priv fn Desk.scribe_gone(mut d: Desk) needs { std.os.Libc } {
+    if d.scribe.fd >= 0 { std.os.close_quiet(std.os.from_raw(d.scribe.fd)) }
+    d.scribe = Scribe.none()
+}
+
+priv fn Desk.voice_to(mut d: Desk, peer: u64, v: talk.Voice) needs { line.Net } { let _ = d.s.say(peer, line.DICTATE, v.body()) }
+
+/// Something about dictation from the phone.
+fn Desk.dictated(mut d: Desk, peer: u64, v: talk.Voice) needs { line.Net, std.os.Libc, kernel.Calls } {
+    if v.what == talk.BYE { return d.scribe_gone() }
+    if !d.scribe_there() {
+        // Once is enough for those that come five times a second.
+        if v.what != talk.SOUND { d.voice_to(peer, talk.Voice { what: talk.STATE, phase: "gone", text: "EchoScribe isn't running on the laptop" }) }
+        return
+    }
+    let body = match v.what {
+        talk.HELLO => "\"op\":\"hello\""
+        talk.START => "\"op\":\"start\",\"session\":${v.session},\"mode\":\"dictate\""
+        talk.SOUND => "\"op\":\"audio\",\"session\":${v.session},\"seq\":${v.seq},\"pcm\":\"${std.enc.base64_str(v.sound, .Standard)}\""
+        talk.STOP => "\"op\":\"stop\",\"session\":${v.session}"
+        talk.CANCEL => "\"op\":\"cancel\",\"session\":${v.session}"
+        _ => { return }
+    }
+    d.scribe_line("{\"t\":\"packet\",\"id\":\"$peer\",\"body\":{$body}}")
+}
+
+/// What EchoScribe says, for the phones.
+fn Desk.hear_scribe(mut d: Desk) needs { line.Net, std.os.Libc, kernel.Calls } {
+    if d.scribe.fd < 0 { return }
+    let b = std.Vec.zeroed_u8(16384)
+    let over = false
+    loop {
+        let r = try kernel.Calls.read(d.scribe.fd, mut b)
+        match r {
+            .Ok(n) => {
+                if n <= 0 {
+                    over = true
+                    break
+                }
+                d.scribe.have.push_bytes(b.view_range(0, n.to_u64()))
+            }
+            .Err(e) => {
+                over = e.code != std.os.EAGAIN && e.code != std.os.EINTR
+                break
+            }
+        }
+    }
+    let from: u64 = 0
+    for i in 0..d.scribe.have.len() { if d.scribe.have[i] == 10 {
+        let got = try std.json.Value.parse_bytes(d.scribe.have.view_range(from, i))
+        from = i + 1
+        let Ok(v) = move got else { continue }
+        if word(v, "t") != "send" { continue }
+        let peer = (try std.num.parse_u64(word(v, "id"))).ok() ?? 0
+        let Some(x) = v.get_view("body") else { continue }
+        let session = match x.get_view("session") { .Some(s) => s.as_u64() ?? 0, .None => 0 }
+        match word(x, "op") {
+            "state" => {
+                let phase = word(x, "phase")
+                let text = if phase == "done" { word(x, "text") } else if word(x, "error") != "" { word(x, "error") } else { word(x, "detail") }
+                d.voice_to(peer, talk.Voice { what: talk.STATE, phase, text })
+            }
+            "live" => d.voice_to(peer, talk.Voice { what: talk.LIVE, text: word(x, "text") })
+            "capture" => d.voice_to(peer, talk.Voice { what: talk.CAPTURE, session })
+            "release" => d.voice_to(peer, talk.Voice { what: talk.RELEASE, session })
+            _ => {}
+        }
+    } }
+    if from > 0 { d.scribe.have = d.scribe.have.view_range(from, d.scribe.have.len()).to_vec() }
+    if over || d.scribe.have.len() > 1 << 20 {
+        d.scribe_gone()
+        for i in 0..d.s.me.peers.len() { d.voice_to(i, talk.Voice { what: talk.STATE, phase: "gone", text: "EchoScribe has ended" }) }
+    }
+}
+
+priv fn word(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
