@@ -40,22 +40,26 @@ pub fn main() -> u8 needs { std.sys.Host } {
     code
 }
 
-priv fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, home: str, start: [u8]) -> u8 needs { host.Raw, ipc.Messages, kernel.Calls, std.os.Libc, std.tasks.Tasks, std.sys.Clock } {
+priv fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, home: str, start: [u8]) -> u8 needs { host.Raw, ipc.Messages, kernel.Calls, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
     let bell = kernel.Bell.new() ?? kernel.Bell { hears: -1, rings: -1 }
     let eye = kernel.Eye.new() ?? kernel.Eye { fd: -1 }
     let now = std.time.wall_ns()
     let offset = try std.sys.Clock.zone_offset(std.time.Timestamp { ns: now })
     let home = std.bytes.of_str(home)
     let a = App {
-        tabs: [Tab { panes: [Pane.new()], at: 0 }], at: 0, spots: spots(home), drives: drives(home), hidden: false, side: true, w: 1100.0, h: 700.0
-        typing: .Nothing, line: ui.TextField {}, jump: [], jump_till: 0, tickets: 0, jobs: [], eye, bell, now: now / 1_000_000_000
+        tabs: [Tab { panes: [Pane.new()], at: 0 }], at: 0, spots: spots(home), drives: drives(home), hidden: false, side: true, info: true, peek: Peek.new(), w: 1100.0, h: 700.0
+        typing: .Nothing, line: ui.TextField {}, jump: [], jump_till: 0, tickets: 0, jobs: [], peeks: [], hands: [], works: 0, doing: "", busy: Busy.none(), brake: .Free, note: "", bad: false, clip: Clip { paths: [], cut: false, plain: false }, share: false, paste: .No
+        over: .Nothing, over_at: 0, menu: [], menu_x: 0.0, menu_y: 0.0, clash: .None, edit: false, eye, bell, now: now / 1_000_000_000
         zone: offset.ok() ?? 0, home: move home
     }
     a.open(start, true, "")
-    let d = Desk { jobs: std.sync.Channel.unbounded<Job>(), done: std.sync.Channel.unbounded<Done>(), bell, width: std.os.cpu_count() }
+    let d = Desk { jobs: std.sync.Channel.unbounded<Job>(), peeks: std.sync.Channel.unbounded<Job>(), done: std.sync.Channel.unbounded<Done>(), bell, width: std.os.cpu_count(), hands: std.sync.Channel.unbounded<Job>(), meter: ops.Meter.new(), home: a.home.clone()
+        state: disk.join(state_home(a.home), "blood_file") }
     let code: u8 = 0
     scope {
-        let worker = fork { d.work() }
+        let worker = fork { d.work(d.jobs) }
+        let hand = fork { d.work(d.hands) }
+        let looker = fork { d.work(d.peeks) }
         // Before the window is up, so that its first picture has the folder in it.
         a.send(d)
         provide { host.Desk(state) } {
@@ -68,6 +72,7 @@ priv fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, home: str, start:
                     sh.on_change { w => .Size { info: w } }
                     sh.fd(a.bell.hears, .News)
                     sh.fd(a.eye.fd, .Seen)
+                    if a.works > 0 { sh.every("pulse", std.time.millis(50), .Pulse) }
                     sh.every("minute", std.time.seconds(30), .Tick)
                 },
                 |_w: ui.app.Main, a: App, mut v: ui.View<Msg>| draw(a, mut v),
@@ -76,15 +81,25 @@ priv fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, home: str, start:
                         begun = true
                         cmds.focus(ui.key("root"))
                     }
-                    if m is .News { a.hear(d) } else { a.on(move m, mut cmds) }
+                    if m is .News { a.hear(d, mut cmds) } else { a.on(move m, mut cmds) }
+                    a.look_inside()
+                    a.swap(state)
+                    a.feel(d)
                     a.send(d)
                 }) {}
         }
         std.sync.Channel.close(d.jobs)
+        std.sync.Channel.close(d.peeks)
+        std.sync.Channel.close(d.hands)
+        d.meter.stop()
         std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move looker)
+        std.tasks.Task.join_ok(move hand)
     }
-    let Desk { jobs, done, .. } = move d
+    let Desk { jobs, peeks, hands, done, .. } = move d
     std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move peeks)
+    std.sync.Channel.release(move hands)
     std.sync.Channel.release(move done)
     code
 }
@@ -93,15 +108,19 @@ priv fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, home: str, start:
 priv fn App.send(mut a: App, d: Desk) {
     let jobs = std.mem.take(mut a.jobs)
     for j in move jobs { let _ = d.jobs.try_send(move j) }
+    let hands = std.mem.take(mut a.hands)
+    for j in move hands { let _ = d.hands.try_send(move j) }
+    let peeks = std.mem.take(mut a.peeks)
+    for j in move peeks { let _ = d.peeks.try_send(move j) }
 }
 
 /// Takes in everything the workers are done with.
-priv fn App.hear(mut a: App, d: Desk) needs { kernel.Calls } {
+priv fn App.hear(mut a: App, d: Desk, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls } {
     a.bell.hush()
     loop {
         let got = d.done.try_recv()
         let Ok(x) = move got else { break }
-        a.done(move x)
+        a.done(move x, mut cmds)
     }
 }
 
@@ -111,3 +130,32 @@ priv fn own_place() -> Vec<u8> needs { kernel.Calls } {
     let got = try kernel.Calls.readlink(kernel.z("/proc/self/exe"), mut buf)
     match got { .Ok(n) => buf[0..n.to_u64()].to_vec(), .Err(_) => [] }
 }
+
+/// How far the work is, and the brake.
+priv fn App.feel(mut a: App, d: Desk) {
+    match a.brake { .Free => {}, .Hold => d.meter.pause(true), .On => d.meter.pause(false), .Stop => d.meter.stop() }
+    a.brake = .Free
+    if a.works == 0 {
+        if a.busy.name.len() > 0 { a.busy = Busy.none() }
+        return
+    }
+    a.busy = Busy {
+        name: a.doing.clone(), bytes: d.meter.bytes.load(.Relaxed), all: d.meter.all.load(.Relaxed)
+        things: d.meter.things.load(.Relaxed), all_things: d.meter.all_things.load(.Relaxed), paused: d.meter.paused()
+    }
+}
+
+/// Gives to the system's clipboard and takes from it.
+priv fn App.swap(mut a: App, state: std.sync.Shared<std.sync.Mutex<host.Host>>) needs { host.Raw, ipc.Messages, std.os.Libc } {
+    if a.share {
+        a.share = false
+        host.share(state, a.clip.forms())
+    }
+    let how = std.mem.replace(mut a.paste, .No)
+    if how == .No { return }
+    let text = host.pasted(state, ["x-special/gnome-copied-files", "text/uri-list", "text/plain;charset=utf-8", "text/plain"])
+    let image = if text.len() == 0 { host.pasted(state, ["image/png"]) } else { [] }
+    a.pasted(how, text, move image)
+}
+
+priv fn state_home(home: [u8]) -> Vec<u8> { disk.join(home, ".local/state") }

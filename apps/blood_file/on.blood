@@ -8,11 +8,18 @@ enum Msg {
     Seen
     Refresh
     Tick
+    /// Time to look how far the work is.
+    Pulse
+    /// A click beside what lies over the window.
+    Away
+    /// What to do with names that are taken, by its place in `CLASHES`.
+    Settle { how: u64 }
     Size { info: ui.WindowInfo }
     Press { key: ui.KeyIn, mods: ui.Mods }
     Letters { text: str }
     /// In a list, `y` from its top.
-    Down { side: u64, x: f32, y: f32, w: f32, button: ui.Button, clicks: u32, mods: ui.Mods }
+    /// `at`: the same point in the window.
+    Down { at: (f32, f32), side: u64, x: f32, y: f32, w: f32, button: ui.Button, clicks: u32, mods: ui.Mods }
     Drag { side: u64, x: f32, y: f32 }
     Wheel { side: u64, dy: f32, exact: bool }
     Do { act: Act }
@@ -25,30 +32,39 @@ enum Msg {
 }
 
 /// How high a line of a list is, and how wide and high a cell of a grid.
-const ROW: f32 = 32.0
-const CELL_W: f32 = 124.0
-const CELL_H: f32 = 124.0
-/// The sidebar, the bar at the top, the tabs; in a pane its title and the names of its columns.
-const SIDE: f32 = 212.0
-const TOP: f32 = 52.0
-const TABS: f32 = 38.0
-const CROWN: f32 = 84.0
-const HEAD: f32 = 28.0
-const PAD: f32 = 10.0
+const ROW: f32 = 28.0
+const CELL_W: f32 = 116.0
+const CELL_H: f32 = 108.0
+/// The sidebar, the details, the bar at the top with its filter, the tabs, the line at the
+/// bottom; in a pane its title, when there are two, and the names of its columns.
+const SIDE: f32 = 208.0
+const INFO: f32 = 280.0
+const TOP: f32 = 48.0
+const FIND_W: f32 = 190.0
+const TABS: f32 = 32.0
+const FOOT: f32 = 27.0
+const CROWN: f32 = 34.0
+const HEAD: f32 = 30.0
+const PAD: f32 = 8.0
+/// Between the sidebar, the main window and the edge.
 const GAP: f32 = 8.0
+
+/// The details show when there's room for them.
+fn App.info_on(a: App) -> bool { a.info && a.tabs[a.at].panes.len() == 1 && a.w - 2.0 * GAP - (if a.side { SIDE + GAP } else { 0.0 }) > INFO + 420.0 }
 
 /// How much of a pane its list gets.
 fn App.list_h(a: App) -> f32 {
     let p: view Pane = a.pane()
-    let rest = a.h - TOP - GAP - CROWN
+    let rest = a.h - TOP - FOOT - GAP
     if a.tabs.len() > 1 { rest -= TABS }
+    if a.tabs[a.at].panes.len() > 1 { rest -= CROWN }
     if p.look == .List { rest -= HEAD }
     std.num.max(rest, ROW)
 }
 
 fn App.list_w(a: App) -> f32 {
     let n = a.tabs[a.at].panes.len().to_f32()
-    (a.w - (if a.side { SIDE } else { GAP }) - GAP * n) / n
+    (a.w - 2.0 * GAP - (if a.side { SIDE + GAP } else { 0.0 }) - (if a.info_on() { INFO } else { 0.0 }) - (n - 1.0)) / n
 }
 
 /// How many entries a line holds, and how high it is.
@@ -63,7 +79,7 @@ fn Pane.grid_of(p: Pane, w: f32) -> (u64, f32) {
 fn Pane.bottom(p: Pane, w: f32, h: f32) -> f64 {
     let (across, tall) = p.grid_of(w)
     let lines = (p.len() + across - 1) / across
-    std.num.max(lines.to_f64() * tall.to_f64() + (if p.picks > 1 { 76.0 } else { 12.0 }) - h.to_f64(), 0.0)
+    std.num.max(lines.to_f64() * tall.to_f64() + 8.0 - h.to_f64(), 0.0)
 }
 
 /// Scrolls as little as needed to see the cursor.
@@ -144,9 +160,44 @@ priv fn App.asked(a: App, ticket: u64) -> Option<(u64, u64)> {
     .None
 }
 
+/// Asks what's in the entry with the cursor, when the details show another one. One question at a
+/// time: while the cursor runs down a list, only where it is after each answer matters.
+fn App.look_inside(mut a: App) {
+    if !a.info_on() || a.peek.waiting { return }
+    let p: view Pane = a.pane()
+    if p.cursor >= p.len() { return }
+    let i = p.entry(p.cursor)
+    if p.folder.flags[i] & folder.KNOWN == 0 { return }
+    let path = p.folder.path_of(i)
+    let changed = p.folder.times[i]
+    if path.view_of() == a.peek.path.view_of() && changed == a.peek.changed { return }
+    let kind = kinds.of(p.folder.name(i), p.folder.is_dir(i), p.folder.modes[i] & 0o111 != 0)
+    a.peek.waiting = true
+    a.peeks.push(.Peek { path: move path, changed, kind })
+}
+
 /// Takes what the workers brought.
-fn App.done(mut a: App, move d: Done) {
+fn App.done(mut a: App, move d: Done, mut cmds: ui.Cmds<Msg>) {
     match move d {
+        .Peeked { peek } => a.peek = move peek
+        .Worked { note, bad, seek, edit } => {
+            if a.works > 0 { a.works -= 1 }
+            a.note = move note
+            a.bad = bad
+            if seek.len() > 0 {
+                let t = a.at
+                a.tabs[t].panes[a.tabs[t].at].want(seek)
+                a.edit = edit
+                // It's in the list already, unless the folder is read after this.
+                a.found(mut cmds)
+            }
+        }
+        .Clashed { taken } => {
+            if a.works > 0 { a.works -= 1 }
+            a.clash = .Some(move taken)
+            a.over = .Clash
+            a.over_at = 0
+        }
         .Refused { ticket, why } => {
             let Some((t, s)) = a.asked(ticket) else { return }
             a.tabs[t].panes[s].refuse(why)
@@ -162,13 +213,34 @@ fn App.done(mut a: App, move d: Done) {
                 a.tabs[t].panes[s].seek = []
             } else { a.tabs[t].panes[s].seek = move seek }
             if sought && t == a.at && s == a.tabs[t].at { a.reveal() }
+            if whole { a.found(mut cmds) }
         }
     }
 }
 
+/// Puts the cursor on `name` now, or when the folder has been read again.
+priv fn Pane.want(mut p: Pane, name: [u8]) {
+    let i = p.folder.find(name)
+    if i is .Some(i) {
+        p.put_cursor_on(i)
+        let k = p.cursor
+        p.go(k, false)
+    } else { p.seek = name.to_vec() }
+}
+
+/// Starts renaming what was just made, once the cursor is on it.
+priv fn App.found(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    let p: view Pane = a.pane()
+    if !a.edit || p.seek.len() > 0 { return }
+    a.edit = false
+    a.start_rename(mut cmds)
+}
+
 fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
     match move msg {
-        .News | .Nothing => {}
+        .News | .Nothing | .Pulse => {}
+        .Away => a.close_over(mut cmds)
+        .Settle { how } => a.settle(how, mut cmds)
         .Tick => a.now = std.time.wall_ns() / 1_000_000_000
         .Size { info } => {
             a.w = info.w
@@ -198,7 +270,7 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
         }
         .Press { key, mods } => a.press(key, mods, mut cmds)
         .Letters { text } => a.letters(text)
-        .Down { side, x, y, w, button, clicks, mods } => a.down(side, x, y, w, button, clicks, mods, mut cmds)
+        .Down { at, side, x, y, w, button, clicks, mods } => a.down(at, side, x, y, w, button, clicks, mods, mut cmds)
         .Drag { side, x, y } => {}
         .Wheel { side, dy, exact } => {
             let (w, h, t) = (a.list_w(), a.list_h(), a.at)
@@ -214,14 +286,17 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
         .Line { change } => {
             let _ = a.line.apply_change(change)
             if a.typing == .Filter { a.filter_as_typed() }
+            if a.typing == .Command { a.over_at = 0 }
         }
         .LineKey { key } => {
+            if a.typing == .Command { return a.press(key, ui.Mods {}, mut cmds) }
             match key {
                 .Enter => {
                     if a.typing == .Path {
                         let to = a.typed_path()
                         a.open(to, true, "")
                     }
+                    if a.typing == .Name { a.name_it() }
                     a.stop_typing(mut cmds)
                 }
                 .Escape => {
@@ -277,11 +352,17 @@ priv fn App.start_typing(mut a: App, what: Typing, text: str, mut cmds: ui.Cmds<
     a.typing = what
     a.line = ui.TextField { value: text.clone() }
     a.line.select(0, text.len())
-    let top = ui.key("root").child("main").child("top")
-    cmds.focus(top.child("line"))
+    let top = ui.key("root").child("all").child("top")
+    cmds.focus(match what {
+        .Filter => top.child("find").child("line")
+        .Command => ui.key("root").child("over").child("down").child("palette").child("ask").child("line")
+        _ => top.child("line")
+    })
 }
 
 priv fn App.press(mut a: App, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if a.over != .Nothing { return a.press_over(key, mut cmds) }
+    a.note = ""
     if act_of(key, mods) is .Some(act) { return a.act(act, mut cmds) }
     let (w, h, t) = (a.list_w(), a.list_h(), a.at)
     a.tabs[t].panes[a.tabs[t].at].step(key, mods.shift, w, h)
@@ -340,13 +421,16 @@ fn Pane.under(p: Pane, x: f32, y: f32, w: f32) -> Option<u64> {
     if k < p.len() { .Some(k) } else { .None }
 }
 
-priv fn App.down(mut a: App, side: u64, x: f32, y: f32, w: f32, button: ui.Button, clicks: u32, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+priv fn App.down(mut a: App, at: (f32, f32), side: u64, x: f32, y: f32, w: f32, button: ui.Button, clicks: u32, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if a.typing == .Name { a.name_it() }
     if a.typing != .Nothing { a.stop_typing(mut cmds) }
+    a.note = ""
     let t = a.at
     a.tabs[t].at = side
     let hit = a.tabs[t].panes[side].under(x, y, w)
     let Some(k) = hit else {
-        if button == .Left { a.tabs[t].panes[side].pick_none() }
+        if button == .Left || button == .Right { a.tabs[t].panes[side].pick_none() }
+        if button == .Right { a.open_menu(at.0, at.1, false) }
         return
     }
     if button == .Left {
@@ -354,6 +438,7 @@ priv fn App.down(mut a: App, side: u64, x: f32, y: f32, w: f32, button: ui.Butto
         if mods.cmd || mods.ctrl { a.tabs[t].panes[side].toggle(k) } else { a.tabs[t].panes[side].go(k, mods.shift) }
     } else if button == .Right {
         if !a.tabs[t].panes[side].is_picked(k) { a.tabs[t].panes[side].go(k, false) }
+        a.open_menu(at.0, at.1, true)
     }
 }
 
@@ -375,6 +460,8 @@ fn App.shut(mut a: App, at: u64, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls } 
 }
 
 fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    // Something chosen in a menu or the palette.
+    if a.over != .Nothing { a.close_over(mut cmds) }
     let t = a.at
     let s = a.tabs[t].at
     let hidden = a.hidden
@@ -384,7 +471,7 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
             if p.cursor >= p.len() { return }
             let i = p.entry(p.cursor)
             let path = p.folder.path_of(i)
-            if p.folder.is_dir(i) { a.open(path, true, "") }
+            if p.folder.is_dir(i) { a.open(path, true, "") } else { a.hands.push(.Work { work: .Launch { paths: p.chosen() } }) }
         }
         .Back | .Ahead => {
             let from = a.tabs[t].panes[s].turn(act == .Back)
@@ -440,6 +527,7 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
             a.reveal()
         }
         .Sidebar => a.side = !a.side
+        .Info => a.info = !a.info
         .TypePath => {
             let text = std.text.from_utf8_lossy(a.tabs[t].panes[s].path)
             a.start_typing(.Path, text, mut cmds)
@@ -467,7 +555,73 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
         .BySize => a.sort_by(.Size)
         .ByTime => a.sort_by(.Time)
         .ByKind => a.sort_by(.Kind)
-        .CopyPath | .Copy | .Cut | .Paste | .PasteLinks | .Trash | .Delete | .Undo | .Redo => {}
+        .Copy | .Cut | .CopyPath => {
+            let p: view Pane = a.tabs[t].panes[s]
+            let paths: Vec<Vec<u8>> = if act == .CopyPath && p.picks == 0 { [p.path.clone()] } else { p.chosen() }
+            if paths.len() == 0 { return }
+            a.bad = false
+            a.note = if act == .CopyPath { if paths.len() == 1 { "Copied the path" } else { "Copied ${paths.len()} paths" } } else { "${things(paths.len())} on the clipboard" }
+            a.clip = Clip { paths: move paths, cut: act == .Cut, plain: act == .CopyPath }
+            a.share = true
+        }
+        .Paste => a.paste = .Files
+        .PasteLinks => a.paste = .Links
+        .Trash | .Delete => {
+            let paths = a.tabs[t].panes[s].chosen()
+            if paths.len() == 0 { return }
+            if act == .Trash { a.work("Moving to the Trash", .Trash { paths: move paths }) } else { a.work("Deleting", .Delete { paths: move paths }) }
+        }
+        .Undo => a.work("Undoing", .Undo)
+        .Redo => a.work("Doing again", .Redo)
+        .Rename => a.start_rename(mut cmds)
+        .NewFolder | .NewFile => {
+            let folder = act == .NewFolder
+            let path = disk.join(a.tabs[t].panes[s].path, if folder { "New folder" } else { "New file" })
+            a.work("Making", .Make { path: move path, folder })
+        }
+        .OpenTab | .OpenOther => {
+            let p: view Pane = a.tabs[t].panes[s]
+            if p.cursor >= p.len() { return }
+            let i = p.entry(p.cursor)
+            let dir = p.folder.is_dir(i)
+            let path = if dir { p.folder.path_of(i) } else { p.path.clone() }
+            let seek = if dir { [] } else { p.folder.name(i).to_vec() }
+            if act == .OpenTab { a.act(.NewTab, mut cmds) } else if a.tabs[t].panes.len() == 1 { a.act(.Twin, mut cmds) } else { a.act(.OtherSide, mut cmds) }
+            a.open(path, act == .OpenOther, seek)
+        }
+        .CopyOver | .MoveOver => {
+            if a.tabs[t].panes.len() == 1 {
+                if act == .CopyOver { a.act(.Reload, mut cmds) }
+                return
+            }
+            let paths = a.tabs[t].panes[s].chosen()
+            let into = a.tabs[t].panes[1 - s].path.clone()
+            if paths.len() == 0 { return }
+            let moving = act == .MoveOver
+            a.work(if moving { "Moving" } else { "Copying" }, .Put { put: Put { paths: move paths, into: move into, moving, clash: .None } })
+        }
+        .Terminal => {
+            let path = a.tabs[t].panes[s].path.clone()
+            a.hands.push(.Work { work: .Terminal { path: move path } })
+        }
+        .Palette => {
+            a.over = .Palette
+            a.over_at = 0
+            a.start_typing(.Command, "", mut cmds)
+        }
+        .Keys => a.over = .Keys
+        .Menu => {
+            // Where the cursor is, for those who use the keys.
+            let (w, h) = (a.list_w(), a.list_h())
+            let p: view Pane = a.tabs[t].panes[s]
+            let (across, tall) = p.grid_of(w)
+            let y = (p.cursor / across).to_f32() * tall - p.top.to_f32() + a.h - FOOT - h + tall
+            let x = (if a.side { SIDE + GAP } else { 0.0 }) + s.to_f32() * w + 60.0
+            let some = p.len() > 0
+            a.open_menu(x, y, some)
+        }
+        .Hold => a.brake = if a.busy.paused { .On } else { .Hold }
+        .Stop => a.brake = .Stop
         .Quit => cmds.quit()
     }
 }
@@ -492,4 +646,101 @@ priv fn Pane.sort_by(mut p: Pane, by: folder.By, hidden: bool) {
     let down = if p.sort.by == by { !p.sort.down } else { by == .Size || by == .Time }
     p.sort = folder.Sort { by, down, folders_first: p.sort.folders_first }
     p.arrange(hidden)
+}
+
+fn App.open_menu(mut a: App, x: f32, y: f32, on_entry: bool) {
+    a.menu = a.menu_items(on_entry)
+    a.menu_x = x
+    a.menu_y = y
+    a.over = .Menu
+    a.over_at = std.u64.MAX
+}
+
+fn App.close_over(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    a.over = .Nothing
+    a.clash = .None
+    a.stop_typing(mut cmds)
+}
+
+/// Keys while something lies over the window.
+priv fn App.press_over(mut a: App, key: ui.KeyIn, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if key == .Escape || key is .F { n } && n == 1 { return a.close_over(mut cmds) }
+    let n = match a.over {
+        .Menu => a.menu.len()
+        .Palette => answers(a.line.value).len()
+        .Clash => CLASHES.len()
+        _ => 0
+    }
+    if n == 0 { return }
+    let at = a.over_at
+    match key {
+        .Down | .Right | .Tab => at = if at >= n { 0 } else { (at + 1) % n }
+        .Up | .Left => at = if at >= n || at == 0 { n - 1 } else { at - 1 }
+        .Enter => {
+            if at >= n { return }
+            match a.over {
+                .Menu => if a.menu[at] is .Some(act) { a.act(act, mut cmds) }
+                .Palette => {
+                    let act = answers(a.line.value)[at]
+                    a.act(act, mut cmds)
+                }
+                .Clash => a.settle(at, mut cmds)
+                _ => {}
+            }
+            return
+        }
+        _ => { return }
+    }
+    // Past the lines between groups.
+    if a.over == .Menu && a.menu[at] is .None { at = if key == .Up { at - 1 } else { at + 1 } }
+    a.over_at = at
+}
+
+priv fn App.settle(mut a: App, how: u64, mut cmds: ui.Cmds<Msg>) {
+    let asked = std.mem.replace(mut a.clash, .None)
+    a.close_over(mut cmds)
+    let Some(c) = move asked else { return }
+    if how >= 3 { return }
+    let Taken { put, .. } = move c
+    let clash: ops.Clash = match how { 0 => .Both, 1 => .Replace, _ => .Skip }
+    let moving = put.moving
+    a.work(if moving { "Moving" } else { "Copying" }, .Put { put: Put { clash: .Some(clash), ..move put } })
+}
+
+/// Turns the name under the cursor into a field, with all but the ending selected.
+priv fn App.start_rename(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    let t = a.at
+    let s = a.tabs[t].at
+    let p: view Pane = a.tabs[t].panes[s]
+    if p.cursor >= p.len() { return }
+    let (i, at, look) = (p.entry(p.cursor), p.cursor, p.look)
+    let name = std.text.from_utf8_lossy(p.folder.name(i))
+    let end = name.len()
+    if !p.folder.is_dir(i) {
+        let e = kinds.ending(p.folder.name(i)).len()
+        if e > 0 && e + 1 < end { end -= e + 1 }
+    }
+    let (across, _) = p.grid_of(a.list_w())
+    a.reveal()
+    a.typing = .Name
+    a.line = ui.TextField { value: move name }
+    a.line.select(0, end)
+    let body = ui.key("root").child("all").child("below").child("main").child("panes").child("pane").index(s).child("body")
+    cmds.focus(if look == .List { body.child("lines").index(at).child("w").child("line") } else { body.child("cells").index(at / across).index(at % across).child("line") })
+}
+
+/// Gives what the cursor is on the name that was typed.
+priv fn App.name_it(mut a: App) {
+    let p: view Pane = a.pane()
+    if p.cursor >= p.len() { return }
+    let from = p.folder.path_of(p.entry(p.cursor))
+    let typed = std.bytes.of_str(a.line.value)
+    if typed.len() == 0 || typed.view_of() == disk.name_of(from) { return }
+    if typed.view_of().find_byte(0, typed.len(), '/') < typed.len() {
+        a.note = "A name can't have a / in it"
+        a.bad = true
+        return
+    }
+    let to = disk.join(disk.parent(from), typed)
+    a.work("Renaming", .Rename { from: move from, to: move to })
 }

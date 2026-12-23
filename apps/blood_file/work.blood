@@ -4,19 +4,34 @@ namespace blood_file
 enum Job {
     /// Reads a folder. The names come first, and what the disk says about each once it's known.
     Open { ticket: u64, path: Vec<u8>, sort: folder.Sort, hidden: bool, wanted: Vec<u8> }
+    /// Looks into one entry.
+    Peek { path: Vec<u8>, changed: i64, kind: kinds.Is }
+    Work { work: Work }
 }
 
 enum Done {
     Opened { ticket: u64, folder: folder.Folder, keys: folder.Keys, shown: Vec<u32>, whole: bool }
     Refused { ticket: u64, why: str }
+    Peeked { peek: Peek }
+    /// Work is done. `seek`: the name to put the cursor on; `edit`: and to rename.
+    Worked { note: str, bad: bool, seek: Vec<u8>, edit: bool }
+    Clashed { taken: Taken }
 }
 
 /// What the window and the workers share.
 struct Desk {
     jobs: std.sync.Channel<Job>
+    /// For a thread of its own, so that a slow file holds up nothing else.
+    peeks: std.sync.Channel<Job>
+    /// Work on files, one after another.
+    hands: std.sync.Channel<Job>
     done: std.sync.Channel<Done>
     bell: kernel.Bell
     width: u64
+    meter: ops.Meter
+    home: Vec<u8>
+    /// Where what was done is written down.
+    state: Vec<u8>
 }
 
 fn Desk.tell(d: Desk, move x: Done) needs { std.os.Libc } {
@@ -27,14 +42,46 @@ fn Desk.tell(d: Desk, move x: Done) needs { std.os.Libc } {
 /// Folders up to this size are shown once, complete: that takes under a millisecond.
 const SMALL: u64 = 1000
 
-fn Desk.work(d: Desk) needs { std.os.Libc, std.tasks.Tasks } {
+fn Desk.work(d: Desk, jobs: std.sync.Channel<Job>) needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     loop {
-        let next = try d.jobs.recv()
+        let next = try jobs.recv()
         let Ok(job) = move next else { break }
         match move job {
             .Open { ticket, path, sort, hidden, wanted } => d.open(ticket, path, sort, hidden, wanted)
+            .Work { work } => d.labour(move work)
+            .Peek { path, changed, kind } => d.tell(.Peeked { peek: peek(path, changed, kind) })
         }
     }
+}
+
+/// Reads this much of a file to show how it starts, and shows this many lines of it.
+const START: u64 = 16384
+const LINES: u64 = 80
+
+fn peek(path: [u8], changed: i64, kind: kinds.Is) -> Peek needs { std.os.Libc } {
+    let out = Peek.new()
+    out.path = path.to_vec()
+    out.changed = changed
+    if kind == .Folder {
+        let read = try disk.list_path(path, false)
+        if read is .Ok(l) { out.inside = l.entries.len().to_i64() }
+        return move out
+    }
+    match kind { .Image | .Video | .Audio | .Archive | .Disc | .Book | .Font | .App => { return move out }, _ => {} }
+    let start = disk.read_upto(path, START) ?? []
+    // Text has no zeros in it.
+    if start.view_of().find_byte(0, start.len(), 0) < start.len() { return move out }
+    let at: u64 = 0
+    while at < start.len() && out.lines.len() < LINES {
+        let end = start.view_of().find_byte(at, start.len(), 10)
+        let line: Vec<u8> = []
+        for c in start.view_range(at, std.num.min(end, at + 120)) {
+            if c == 9 { line.push_bytes(b"    ") } else if c >= 32 { line.push(c) }
+        }
+        out.lines.push(std.text.from_utf8_lossy(line))
+        at = end + 1
+    }
+    move out
 }
 
 priv fn Desk.open(d: Desk, ticket: u64, path: [u8], sort: folder.Sort, hidden: bool, wanted: [u8]) needs { std.os.Libc, std.tasks.Tasks } {

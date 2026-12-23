@@ -1,0 +1,234 @@
+/// Work on files, asked for in the window and done by a thread of its own with the same code the
+/// command line has.
+namespace blood_file
+
+/// Something to put into a folder. `clash` is empty until the person has said what to do with
+/// names that are taken.
+struct Put { paths: Vec<Vec<u8>>, into: Vec<u8>, moving: bool, clash: Option<ops.Clash> }
+
+/// Names that are taken where something is going.
+struct Taken { put: Put, into: Vec<u8>, first: Vec<u8>, many: u64 }
+
+enum Work {
+    Put { put: Put }
+    Link { paths: Vec<Vec<u8>>, into: Vec<u8> }
+    Trash { paths: Vec<Vec<u8>> }
+    Delete { paths: Vec<Vec<u8>> }
+    Make { path: Vec<u8>, folder: bool }
+    Rename { from: Vec<u8>, to: Vec<u8> }
+    /// A picture from the clipboard.
+    Save { path: Vec<u8>, bytes: Vec<u8> }
+    Undo, Redo
+    /// Opens files with the programs they belong to.
+    Launch { paths: Vec<Vec<u8>> }
+    Terminal { path: Vec<u8> }
+}
+
+/// Work that's going on, as shown.
+struct Busy { name: str, bytes: u64, all: u64, things: u64, all_things: u64, paused: bool }
+
+fn Busy.none() -> Busy { Busy { name: "", bytes: 0, all: 0, things: 0, all_things: 0, paused: false } }
+
+@derive(Copy, Eq)
+enum Brake { Free, Hold, On, Stop }
+
+/// How what's on the clipboard comes in.
+@derive(Copy, Eq)
+enum Paste { No, Files, Links }
+
+/// What was copied here, to offer to everyone.
+struct Clip { paths: Vec<Vec<u8>>, cut: bool, plain: bool }
+
+pub fn things(n: u64) -> str { if n == 1 { "1 thing" } else { "${kinds.count(n)} things" } }
+
+priv fn Desk.keep(d: Desk, move r: ops.Report, name: str, move seek: Vec<u8>, edit: bool) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if r.deeds.len() > 0 {
+        ops.forget_redo(d.state)
+        ops.remember(d.state, false, name, r.deeds)
+    }
+    d.told(r, name, move seek, edit)
+}
+
+priv fn Desk.told(d: Desk, r: ops.Report, name: str, move seek: Vec<u8>, edit: bool) needs { std.os.Libc } {
+    let bad = r.troubles.len() > 0
+    let text = if bad {
+        let t: view ops.Trouble = r.troubles[0]
+        let more = r.troubles.len() - 1
+        "${std.text.from_utf8_lossy(disk.name_of(t.path))}: ${ops.reason(t.code)}${if more > 0 { ", and $more more" } else { "" }}"
+    } else if r.stopped { "Stopped" } else { name.clone() }
+    d.tell(.Worked { note: move text, bad, seek: move seek, edit })
+}
+
+/// Does one piece of work.
+fn Desk.labour(d: Desk, move x: Work) needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    d.meter.zero()
+    match move x {
+        .Put { put } => d.put(move put)
+        .Link { paths, into } => d.keep(ops.link(paths, into), "Linked ${things(paths.len())}", [], false)
+        .Trash { paths } => d.keep(ops.trash(paths, d.meter, d.home), "Moved ${if paths.len() == 1 { std.text.from_utf8_lossy(disk.name_of(paths[0])) } else { things(paths.len()) }} to the Trash", [], false)
+        .Delete { paths } => d.told(ops.delete(paths, d.meter, d.width), "Deleted ${things(paths.len())}", [], false)
+        .Make { path, folder } => {
+            let r = ops.make(path, folder)
+            let made: Vec<u8> = if r.deeds.len() > 0 && r.deeds[0] is .Made { path: p } { disk.name_of(p).to_vec() } else { [] }
+            d.keep(move r, "Made ${std.text.from_utf8_lossy(made)}", made.clone(), true)
+        }
+        .Rename { from, to } => {
+            let r = ops.Report.new()
+            let code = ops.rename(from, to)
+            if code == 0 { r.deeds.push(.Moved { from: from.clone(), to: to.clone() }) } else { r.troubles.push(ops.Trouble { path: to.clone(), code }) }
+            let seek = disk.name_of(if code == 0 { to } else { from }).to_vec()
+            d.keep(move r, "Renamed ${std.text.from_utf8_lossy(disk.name_of(from))}", move seek, false)
+        }
+        .Save { path, bytes } => {
+            let to = ops.free_name(path)
+            let r = ops.Report.new()
+            let wrote = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(to), bytes)
+            if wrote is .Ok(_) { r.deeds.push(.Made { path: to.clone() }) } else { r.troubles.push(ops.Trouble { path: to.clone(), code: 5 }) }
+            d.keep(move r, "Pasted a picture", disk.name_of(to).to_vec(), false)
+        }
+        .Undo => d.back(false)
+        .Redo => d.back(true)
+        .Launch { paths } => { for p in paths { d.start("xdg-open", p, disk.parent(p)) } }
+        .Terminal { path } => d.start("xdg-terminal-exec", "", path)
+    }
+}
+
+priv fn Desk.back(d: Desk, redo: bool) needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    match ops.go_back(d.state, redo, d.meter, d.width, d.home) {
+        .None => d.tell(.Worked { note: if redo { "Nothing to do again" } else { "Nothing to undo" }, bad: false, seek: [], edit: false })
+        .Some(x) => {
+            let (name, r) = x
+            d.told(r, "${if redo { "Done again" } else { "Undone" }}: $name", [], false)
+        }
+    }
+}
+
+priv fn owned(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    move b
+}
+
+/// Starts a program that goes on without this one.
+priv fn Desk.start(d: Desk, program: str, file: [u8], dir: [u8]) needs { std.os.Libc, std.sys.Process } {
+    let words: Vec<std.bytes.Bytes> = []
+    for x in ["setsid", "-f", program.clone()] { words.push(owned(std.bytes.of_str(x))) }
+    if file.len() > 0 { words.push(owned(file)) }
+    let c = std.sys.RawCommand.new(move words)
+    std.sys.RawCommand.in_dir(mut c, std.text.from_utf8_lossy(dir))
+    let ran = try std.sys.run_raw_inherit(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })
+    if ran is .Err(_) { d.tell(.Worked { note: "$program couldn't be started", bad: true, seek: [], edit: false }) }
+}
+
+priv fn Desk.put(d: Desk, move p: Put) needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let many: u64 = 0
+    let first: Vec<u8> = []
+    if p.clash is .None { for f in p.paths {
+        let to = disk.join(p.into, disk.name_of(f))
+        // A copy next to its original needs no question: it gets another name.
+        if to.view_of() != f.view_of() && disk.exists(to) {
+            many += 1
+            if first.len() == 0 { first = move to }
+        }
+    } }
+    if many > 0 {
+        d.tell(.Clashed { taken: Taken { into: p.into.clone(), put: move p, first: move first, many } })
+        return
+    }
+    let clash: ops.Clash = p.clash ?? .Both
+    let tasks: Vec<ops.Task> = []
+    for f in p.paths { tasks.push(ops.Task { from: f.clone(), to: disk.join(p.into, disk.name_of(f)), clash }) }
+    let seek = if p.paths.len() > 0 { disk.name_of(p.paths[0]).to_vec() } else { [] }
+    let n = things(p.paths.len())
+    if p.moving { d.keep(ops.move_all(tasks, d.meter, d.width, d.home), "Moved $n", move seek, false) }
+    else { d.keep(ops.copy(tasks, d.meter, d.width, d.home), "Copied $n", move seek, false) }
+}
+
+/// What's selected, or what the cursor is on.
+fn Pane.chosen(p: Pane) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if p.picks == 0 {
+        if p.cursor < p.len() { out.push(p.folder.path_of(p.entry(p.cursor))) }
+        return move out
+    }
+    for k in 0..p.len() { if p.is_picked(k) { out.push(p.folder.path_of(p.entry(k))) } }
+    move out
+}
+
+/// Whether an entry was cut and waits to be pasted: it's drawn paler.
+fn App.is_cut(a: App, p: Pane, i: u64) -> bool {
+    if !a.clip.cut || a.clip.paths.len() == 0 { return false }
+    let name = p.folder.name(i)
+    for c in a.clip.paths { if disk.name_of(c) == name && disk.parent(c) == p.folder.path.view_of() { return true } }
+    false
+}
+
+fn App.work(mut a: App, name: str, move w: Work) {
+    a.note = ""
+    a.works += 1
+    a.doing = name.clone()
+    a.hands.push(.Work { work: move w })
+}
+
+/// What's in the clipboard has been read. Files come as addresses, one to a line, after "copy"
+/// or "cut" from some programs.
+fn App.pasted(mut a: App, how: Paste, text: [u8], move image: Vec<u8>) {
+    let into = a.pane().path.clone()
+    let paths: Vec<Vec<u8>> = []
+    let moving = false
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_byte(at, text.len(), 10)
+        let l = text[at..end]
+        if l.len() > 0 && l[l.len() - 1] == 13 { l = l[0..l.len() - 1] }
+        at = end + 1
+        if l == b"cut" { moving = true }
+        if l.starts_with(b"file://") {
+            let rest = l[7..l.len()]
+            // file://machine/path
+            let slash = rest.find_byte(0, rest.len(), '/')
+            if slash < rest.len() { paths.push(ops.unescape(rest[slash..rest.len()])) }
+        } else if l.len() > 1 && l[0] == '/' { paths.push(l.to_vec()) }
+    }
+    if paths.len() == 0 {
+        if image.len() > 0 { return a.work("Saving", .Save { path: disk.join(into, "Pasted picture.png"), bytes: move image }) }
+        a.note = "There are no files on the clipboard"
+        return
+    }
+    if how == .Links { return a.work("Linking", .Link { paths: move paths, into: move into }) }
+    if moving { a.clip = Clip { paths: [], cut: false, plain: false } }
+    a.work(if moving { "Moving" } else { "Copying" }, .Put { put: Put { paths: move paths, into: move into, moving, clash: .None } })
+}
+
+/// The forms files are offered in: for file managers, for everything else, and as plain text.
+fn Clip.forms(c: Clip) -> host.Copied {
+    let list: Vec<u8> = []
+    let plain: Vec<u8> = []
+    for i in 0..c.paths.len() {
+        if i > 0 { plain.push(10) }
+        plain.push_bytes(c.paths[i])
+        list.push_bytes(b"file://")
+        list.push_bytes(ops.escape(c.paths[i]))
+        list.push_bytes(b"\r\n")
+    }
+    let kinds: Vec<Vec<u8>> = []
+    let bytes: Vec<Vec<u8>> = []
+    if !c.plain {
+        let gnome = std.bytes.of_str(if c.cut { "cut" } else { "copy" })
+        for p in c.paths {
+            gnome.push_bytes(b"\nfile://")
+            gnome.push_bytes(ops.escape(p))
+        }
+        kinds.push(std.bytes.of_str("x-special/gnome-copied-files"))
+        bytes.push(move gnome)
+        kinds.push(std.bytes.of_str("text/uri-list"))
+        bytes.push(move list)
+        kinds.push(std.bytes.of_str("application/x-kde-cutselection"))
+        bytes.push(std.bytes.of_str(if c.cut { "1" } else { "0" }))
+    }
+    for t in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"] {
+        kinds.push(std.bytes.of_str(t))
+        bytes.push(plain.clone())
+    }
+    host.Copied { kinds: move kinds, bytes: move bytes }
+}
