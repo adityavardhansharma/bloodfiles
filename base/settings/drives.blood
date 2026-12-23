@@ -1,0 +1,98 @@
+/// The folders searches cover: those in the settings, and the drives of this computer.
+namespace settings
+
+/// `\040` and the like in mount lists: spaces, tabs, line ends and backslashes.
+priv fn unescape(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 3 < b.len() {
+            out.push(((b[i + 1] - '0') << 6) | ((b[i + 2] - '0') << 3) | (b[i + 3] - '0'))
+            i += 4
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn has(list: [str], x: str) -> bool {
+    for y in list { if x == y { return true } }
+    false
+}
+
+/// Where the system lives, and things that aren't drives.
+priv fn system_place(at: [u8]) -> bool {
+    if at.len() == 1 { return true }
+    for p in ["/boot", "/efi", "/usr", "/var", "/opt", "/srv", "/tmp", "/proc", "/sys", "/dev", "/snap", "/etc", "/root"] { if disk.is_under(at, p) { return true } }
+    disk.is_under(at, "/run") && !disk.is_under(at, "/run/media")
+}
+
+struct Mounted { dev: str, at: Vec<u8> }
+
+/// Drives in the text of `/proc/self/mountinfo`: disks other than the system's, one place each,
+/// leaving out those in the home folder, which is searched anyway.
+pub fn drives_in(mountinfo: str, home: [u8]) -> Vec<Vec<u8>> {
+    let found: Vec<Mounted> = []
+    let system = ""
+    for pass in 0..2 {
+        for line in mountinfo.lines() {
+            // The dash ends the optional fields; the file system and its device follow.
+            let halves: Vec<str> = []
+            for h in line.split(" - ") { halves.push(h.clone()) }
+            if halves.len() < 2 { continue }
+            let left: Vec<str> = []
+            for w in halves[0].split(" ") { left.push(w.clone()) }
+            let right: Vec<str> = []
+            for w in halves[1].split(" ") { right.push(w.clone()) }
+            if left.len() < 5 || right.len() < 2 { continue }
+            let at = unescape(left[4])
+            if pass == 0 {
+                if at.len() == 1 { system = left[2].clone() }
+                continue
+            }
+            let fs = right[0].clone()
+            let virtual = has(["squashfs", "iso9660", "udf", "overlay", "tmpfs", "devtmpfs", "ramfs"], fs) || (fs.starts_with("fuse") && fs != "fuseblk")
+            if !right[1].starts_with("/dev/") || virtual || system_place(at) || left[2] == system || disk.is_under(at, home) { continue }
+            // The same drive in two places: the shorter path.
+            let known = false
+            for i in 0..found.len() {
+                if found[i].dev == left[2] {
+                    known = true
+                    if at.len() < found[i].at.len() { found[i].at = at.clone() }
+                }
+            }
+            if !known { found.push(Mounted { dev: left[2].clone(), at: move at }) }
+        }
+    }
+    let out: Vec<Vec<u8>> = []
+    for m in move found { out.push(move m.at) }
+    out.sort_by(|a: Vec<u8>, b: Vec<u8>| -> std.Ordering { std.bytes.cmp(a, b) })
+    out
+}
+
+/// Every folder searches cover.
+pub fn Settings.roots(s: Settings, p: Places) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let out: Vec<Vec<u8>> = []
+    for r in s.search.roots { out.push(p.expand(r)) }
+    if s.search.index_drives {
+        for d in drives_in(std.text.from_utf8_lossy(disk.read("/proc/self/mountinfo") ?? []), p.home) {
+            let covered = false
+            for r in out { if disk.is_under(d, r) { covered = true } }
+            if !covered && disk.readable_dir(d) { out.push(d.clone()) }
+        }
+    }
+    out
+}
+
+/// Paths left out of the index of `root`: those in it.
+pub fn Settings.left_out_in(s: Settings, p: Places, root: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for x in s.search.exclude_paths {
+        let path = p.expand(x)
+        if disk.is_under(path, root) || disk.is_under(root, path) { out.push(move path) }
+    }
+    out
+}
