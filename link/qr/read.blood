@@ -1,0 +1,514 @@
+/// Reading a code in a camera's picture: light and dark by what's around, the three big squares,
+/// the small one that shows the tilt, and then module by module. What's dirty or lit badly is
+/// mended by the correction the code carries.
+namespace qr
+
+/// Per level (low, medium, quartile, high) and version: correction bytes in a block, and blocks.
+const MENDS: [[u64; 20]; 4] = [
+    [7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28], [10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26]
+    [13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30], [17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28],
+]
+const BLOCKS: [[u64; 20]; 4] = [
+    [1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8], [1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16]
+    [1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20], [1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25],
+]
+
+/// Mends a block in place. Whether that was possible.
+fn Field.mend(f: Field, mut b: Vec<u8>, ec: u64) -> bool {
+    let n = b.len()
+    let bad = false
+    let syn = std.Vec.zeroed_u8(ec)
+    for i in 0..ec {
+        let s: u8 = 0
+        for x in b { s = f.mul(s, f.exp[i]) ^ x }
+        syn[i] = s
+        if s != 0 { bad = true }
+    }
+    if !bad { return true }
+    // Which polynomial has the places that are wrong as its roots.
+    let c: Vec<u8> = [1]
+    let old: Vec<u8> = [1]
+    let (many, since): (u64, u64) = (0, 1)
+    let last: u8 = 1
+    for i in 0..ec {
+        let d = syn[i]
+        for k in 1..std.num.min(many + 1, c.len()) { d = d ^ f.mul(c[k], syn[i - k]) }
+        if d == 0 {
+            since += 1
+            continue
+        }
+        let by = f.over(d, last)
+        let was = c.clone()
+        while c.len() < old.len() + since { c.push(0) }
+        for k in 0..old.len() { c[k + since] = c[k + since] ^ f.mul(by, old[k]) }
+        if 2 * many <= i {
+            many = i + 1 - many
+            old = move was
+            last = d
+            since = 1
+        } else { since += 1 }
+    }
+    if many * 2 > ec { return false }
+    // How much each of them is off.
+    let omega = std.Vec.zeroed_u8(ec)
+    for i in 0..ec { for k in 0..std.num.min(i + 1, c.len()) { omega[i] = omega[i] ^ f.mul(c[k], syn[i - k]) } }
+    let found: u64 = 0
+    for at in 0..n {
+        // x is one over the place's power.
+        let power = n - 1 - at
+        let x = f.exp[(255 - power % 255) % 255]
+        let (sum, slope): (u8, u8) = (0, 0)
+        let p: u8 = 1
+        for k in 0..c.len() {
+            sum = sum ^ f.mul(c[k], p)
+            if k % 2 == 1 { slope = slope ^ f.mul(c[k], f.over(p, x)) }
+            p = f.mul(p, x)
+        }
+        if sum != 0 { continue }
+        if slope == 0 { return false }
+        found += 1
+        let (o, q): (u8, u8) = (0, 1)
+        for k in 0..ec {
+            o = o ^ f.mul(omega[k], q)
+            q = f.mul(q, x)
+        }
+        b[at] = b[at] ^ f.mul(f.over(o, slope), f.exp[power % 255])
+    }
+    found == many
+}
+
+@inline
+fn Field.over(f: Field, a: u8, b: u8) -> u8 { if a == 0 { 0 } else { f.exp[(f.log[a.to_u64()].to_u64() + 255 - f.log[b.to_u64()].to_u64()) % 255] } }
+
+/// What modules say, `size` by `size`, dark ones 1.
+pub fn decode(dark: [u8], size: u64) -> Option<Vec<u8>> {
+    if size < 21 || size > 97 || size % 4 != 1 { return .None }
+    let version = (size - 17) / 4
+    // Level and mask are there twice; whichever is nearest to something that can be.
+    let (one, two): (u64, u64) = (0, 0)
+    for i in 0..15u64 {
+        let (x, y): (u64, u64) = if i < 6 { (8, i) } else if i == 6 { (8, 7) } else if i == 7 { (8, 8) } else if i == 8 { (7, 8) } else { (14 - i, 8) }
+        one |= dark[y * size + x].to_u64() << i
+        let (x2, y2): (u64, u64) = if i < 8 { (size - 1 - i, 8) } else { (8, size - 15 + i) }
+        two |= dark[y2 * size + x2].to_u64() << i
+    }
+    let (best, which): (u64, u64) = (4, 0)
+    for m in 0..32u64 {
+        let r = m
+        for _ in 0..10u64 { r = r << 1 ^ (r >> 9) * 0x537 }
+        let bits = (m << 10 | r) ^ 0x5412
+        for have in [one, two] {
+            let d = (have ^ bits).popcount()
+            if d < best {
+                best = d
+                which = m
+            }
+        }
+    }
+    if best > 3 { return .None }
+    let level: u64 = match which >> 3 { 1 => 0, 0 => 1, 3 => 2, _ => 3 }
+    let g = Grid.new(version)
+    let path = g.path()
+    let raw = std.Vec.zeroed_u8(path.len() / 8)
+    for i in 0..raw.len() * 8 {
+        let p = path[i].to_u64()
+        let on = (dark[p] == 1) != masked(which & 7, p % size, p / size)
+        if on { raw[i / 8] = raw[i / 8] | 128 >> (i % 8).to_u8() }
+    }
+    let (ec, many) = (MENDS[level][version - 1], BLOCKS[level][version - 1])
+    let (short, long) = (raw.len() / many, raw.len() % many)
+    let blocks: Vec<Vec<u8>> = []
+    for _ in 0..many { blocks.push([]) }
+    let k: u64 = 0
+    for i in 0..(short + 1 - ec) { for b in 0..many { if i < short - ec || b >= many - long {
+        blocks[b].push(raw[k])
+        k += 1
+    } } }
+    for _ in 0..ec { for b in 0..many {
+        blocks[b].push(raw[k])
+        k += 1
+    } }
+    let f = Field.new()
+    let data: Vec<u8> = []
+    for b in 0..many {
+        if !f.mend(mut blocks[b], ec) { return .None }
+        data.push_bytes(blocks[b].view_range(0, blocks[b].len() - ec))
+    }
+    said(data, version)
+}
+
+struct Bits { b: Vec<u8>, at: u64 }
+
+priv fn Bits.take(mut r: Bits, n: u64) -> u64 {
+    let x: u64 = 0
+    for _ in 0..n {
+        x = x << 1 | (if r.at / 8 < r.b.len() { r.b[r.at / 8].to_u64() >> (7 - r.at % 8) & 1 } else { 0 })
+        r.at += 1
+    }
+    x
+}
+
+/// The text in the data: numbers, capitals, or bytes, in any mixture.
+priv fn said(data: Vec<u8>, version: u64) -> Option<Vec<u8>> {
+    let r = Bits { b: data.clone(), at: 0 }
+    let out: Vec<u8> = []
+    let few = std.bytes.of_str("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $$%*+-./:")
+    while r.at + 4 <= data.len() * 8 {
+        let kind = r.take(4)
+        let small = version < 10
+        match kind {
+            0 => break
+            1 => {
+                let n = r.take(if small { 10 } else { 12 })
+                while n > 0 {
+                    let k = std.num.min(n, 3)
+                    let x = r.take(match k { 3 => 10, 2 => 7, _ => 4 })
+                    if k == 3 { out.push('0' + (x / 100 % 10).to_u8()) }
+                    if k >= 2 { out.push('0' + (x / 10 % 10).to_u8()) }
+                    out.push('0' + (x % 10).to_u8())
+                    n -= k
+                }
+            }
+            2 => {
+                let n = r.take(if small { 9 } else { 11 })
+                while n > 0 {
+                    let x = r.take(if n > 1 { 11 } else { 6 })
+                    if x >= 2025 { return .None }
+                    if n > 1 { out.push(few[x / 45]) }
+                    out.push(few[x % 45])
+                    n -= std.num.min(n, 2)
+                }
+            }
+            4 => {
+                let n = r.take(if small { 8 } else { 16 })
+                if r.at + n * 8 > data.len() * 8 { return .None }
+                for _ in 0..n { out.push(r.take(8).to_u8()) }
+            }
+            // Which alphabet: all of them are read as UTF-8.
+            7 => { if r.take(1) == 1 { if r.take(1) == 1 { let _ = r.take(19) } else { let _ = r.take(14) } } else { let _ = r.take(7) } }
+            _ => { return .None }
+        }
+    }
+    if out.len() == 0 { .None } else { .Some(move out) }
+}
+
+/// A picture in black and white: 1 is dark.
+struct Sight { w: u64, h: u64, dark: Vec<u8> }
+
+/// Dark is what's darker than what's around it.
+priv fn Sight.of(grey: [u8], w: u64, h: u64) -> Sight {
+    // Sums of whole rectangles from the corner.
+    let sums: Vec<u32> = std.Vec.filled<u32>((w + 1) * (h + 1), 0)
+    for y in 0..h {
+        let row: u32 = 0
+        for x in 0..w {
+            row += grey[y * w + x].to_u32()
+            sums[(y + 1) * (w + 1) + x + 1] = sums[y * (w + 1) + x + 1] + row
+        }
+    }
+    let r = std.num.max(std.num.min(w, h) / 14, 6)
+    let dark = std.Vec.zeroed_u8(w * h)
+    for y in 0..h {
+        let (y0, y1) = (if y > r { y - r } else { 0 }, std.num.min(y + r + 1, h))
+        for x in 0..w {
+            let (x0, x1) = (if x > r { x - r } else { 0 }, std.num.min(x + r + 1, w))
+            let sum = (sums[y1 * (w + 1) + x1] + sums[y0 * (w + 1) + x0] - sums[y0 * (w + 1) + x1] - sums[y1 * (w + 1) + x0]).to_u64()
+            // A little darker than the mean, so that flat paper stays light.
+            if grey[y * w + x].to_u64() * ((y1 - y0) * (x1 - x0)) * 100 + 300 * ((y1 - y0) * (x1 - x0)) < sum * 97 { dark[y * w + x] = 1 }
+        }
+    }
+    Sight { w, h, dark: move dark }
+}
+
+@inline
+priv fn Sight.at(s: Sight, x: f32, y: f32) -> u8 { if x < 0.0 || y < 0.0 || x >= s.w.to_f32() || y >= s.h.to_f32() { 0 } else { s.dark[y.to_u64() * s.w + x.to_u64()] } }
+
+/// The middle of what may be one of the big squares, and how large its modules are.
+@derive(Copy)
+struct Eye { x: f32, y: f32, size: f32, seen: u32 }
+
+/// Whether five runs are as 1 1 3 1 1.
+priv fn like(r: [u32; 5]) -> bool {
+    let all = r[0] + r[1] + r[2] + r[3] + r[4]
+    if all < 7 { return false }
+    let m = all.to_f32() / 7.0
+    let off = m * 0.62
+    for i in 0..5u64 {
+        if r[i] == 0 { return false }
+        let want = if i == 2 { 3.0 * m } else { m }
+        if (r[i].to_f32() - want).abs() > (if i == 2 { off * 2.2 } else { off }) { return false }
+    }
+    true
+}
+
+/// Goes from (x, y) both ways along (dx, dy). The middle, as steps from there, and the length of all.
+priv fn Sight.cross(s: Sight, x: f32, y: f32, dx: f32, dy: f32, most: u32) -> Option<(f32, f32)> {
+    let runs: [u32; 5] = [0; 5]
+    let ends: [f32; 2] = [0.0, 0.0]
+    for way in 0..2u64 {
+        let sign: f32 = if way == 0 { -1.0 } else { 1.0 }
+        let (k, slot): (u32, u64) = (if way == 0 { 0 } else { 1 }, 2)
+        let on: u8 = 1
+        loop {
+            let (px, py) = (x + dx * sign * k.to_f32(), y + dy * sign * k.to_f32())
+            if px < 0.0 || py < 0.0 || px >= s.w.to_f32() || py >= s.h.to_f32() { break }
+            if s.at(px, py) != on {
+                if slot == 0 || slot == 4 { break }
+                slot = if way == 0 { slot - 1 } else { slot + 1 }
+                on = 1 - on
+            }
+            runs[slot] += 1
+            if runs[slot] > most { return .None }
+            k += 1
+        }
+        if slot != (if way == 0 { 0 } else { 4 }) { return .None }
+        ends[way] = k.to_f32() * sign
+    }
+    if !like(runs) { return .None }
+    let all = (runs[0] + runs[1] + runs[2] + runs[3] + runs[4]).to_f32()
+    // The middle of the inner square is surer than that of the whole.
+    let from = ends[0] + 1.0 + runs[0].to_f32() + runs[1].to_f32()
+    .Some((from + (runs[2].to_f32() - 1.0) / 2.0, all))
+}
+
+/// Looks for the big squares.
+priv fn Sight.eyes(s: Sight) -> Vec<Eye> {
+    let out: Vec<Eye> = []
+    let step = std.num.max(s.h / 360, 1)
+    let y: u64 = step
+    while y < s.h {
+        let runs: [u32; 5] = [0; 5]
+        let on: u8 = 0
+        for x in 0..(s.w + 1) {
+            let d = if x < s.w { s.dark[y * s.w + x] } else { 1 - on }
+            if d == on {
+                runs[4] += 1
+                continue
+            }
+            // A dark run ended: it may be the last of five.
+            if on == 1 && like(runs) {
+                let all = runs[0] + runs[1] + runs[2] + runs[3] + runs[4]
+                let mid = x.to_f32() - runs[4].to_f32() - runs[3].to_f32() - runs[2].to_f32() / 2.0
+                s.look(mut out, mid, y.to_f32(), all)
+            }
+            for i in 0..4u64 { runs[i] = runs[i + 1] }
+            runs[4] = 1
+            on = d
+        }
+        y += step
+    }
+    move out
+}
+
+priv fn Sight.look(s: Sight, mut out: Vec<Eye>, x: f32, y: f32, all: u32) {
+    let Some((up, tall)) = s.cross(x, y, 0.0, 1.0, all) else { return }
+    let y = y + up
+    let Some((side, wide)) = s.cross(x, y, 1.0, 0.0, all) else { return }
+    // Once more, from nearer to the middle.
+    let x = x + side
+    let y = if s.cross(x, y, 0.0, 1.0, all) is .Some(again) { y + again.0 } else { y }
+    let x = if s.cross(x, y, 1.0, 0.0, all) is .Some(again) { x + again.0 } else { x }
+    if tall > wide * 1.7 || wide > tall * 1.7 { return }
+    let size = (tall + wide) / 14.0
+    for i in 0..out.len() {
+        if (out[i].x - x).abs() < size * 2.0 && (out[i].y - y).abs() < size * 2.0 {
+            let n = out[i].seen.to_f32()
+            out[i] = Eye { x: (out[i].x * n + x) / (n + 1.0), y: (out[i].y * n + y) / (n + 1.0), size: (out[i].size * n + size) / (n + 1.0), seen: out[i].seen + 1 }
+            return
+        }
+    }
+    out.push(Eye { x, y, size, seen: 1 })
+}
+
+/// From places in the code to places in the picture.
+struct Warp { m: [f64; 8] }
+
+/// The one that takes these four to those four.
+priv fn Warp.of(from: [(f64, f64); 4], to: [(f64, f64); 4]) -> Option<Warp> {
+    // Eight equations with eight unknowns.
+    let a: [[f64; 9]; 8] = [[0.0; 9]; 8]
+    for i in 0..4u64 {
+        let ((x, y), (u, v)) = (from[i], to[i])
+        a[i * 2] = [x, y, 1.0, 0.0, 0.0, 0.0, -x * u, -y * u, u]
+        a[i * 2 + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -x * v, -y * v, v]
+    }
+    for c in 0..8u64 {
+        let top = c
+        for r in c..8 { if a[r][c].abs() > a[top][c].abs() { top = r } }
+        if a[top][c].abs() < 1.0e-9 { return .None }
+        let keep = a[c]
+        a[c] = a[top]
+        a[top] = keep
+        for r in 0..8u64 {
+            if r == c { continue }
+            let k = a[r][c] / a[c][c]
+            for i in c..9 { a[r][i] -= k * a[c][i] }
+        }
+    }
+    let m: [f64; 8] = [0.0; 8]
+    for i in 0..8u64 { m[i] = a[i][8] / a[i][i] }
+    .Some(Warp { m })
+}
+
+@inline
+priv fn Warp.at(w: Warp, x: f64, y: f64) -> (f32, f32) {
+    let d = w.m[6] * x + w.m[7] * y + 1.0
+    (((w.m[0] * x + w.m[1] * y + w.m[2]) / d).to_f32(), ((w.m[3] * x + w.m[4] * y + w.m[5]) / d).to_f32())
+}
+
+/// How much what's around (cx, cy), in modules, looks like one of the small squares.
+priv fn Sight.small(s: Sight, w: Warp, cx: f64, cy: f64) -> u32 {
+    let n: u32 = 0
+    for dy in 0..5u64 { for dx in 0..5u64 {
+        let far = std.num.max(if dx > 2 { dx - 2 } else { 2 - dx }, if dy > 2 { dy - 2 } else { 2 - dy })
+        let p = w.at(cx + dx.to_f64() - 2.0, cy + dy.to_f64() - 2.0)
+        if (s.at(p.0, p.1) == 1) == (far != 1) { n += 1 }
+    } }
+    n
+}
+
+/// How many of the modules that are the same in every code are where `w` says.
+priv fn Sight.falls(s: Sight, w: Warp, size: u64) -> u32 {
+    let n: u32 = 0
+    for y in 0..8u64 { for x in 0..8u64 {
+        let far = std.num.max(if x > 3 { x - 3 } else { 3 - x }, if y > 3 { y - 3 } else { 3 - y })
+        let dark = far != 2 && far != 4
+        for (px, py) in [(x, y), (size - 1 - x, y), (x, size - 1 - y)] {
+            for (ox, oy) in [(0.25f64, 0.25f64), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                let p = w.at(px.to_f64() + ox, py.to_f64() + oy)
+                if (s.at(p.0, p.1) == 1) == dark { n += 1 }
+            }
+        }
+    } }
+    for i in 8..(size - 8) {
+        let (p, q) = (w.at(i.to_f64() + 0.5, 6.5), w.at(6.5, i.to_f64() + 0.5))
+        if (s.at(p.0, p.1) == 1) == (i % 2 == 0) { n += 3 }
+        if (s.at(q.0, q.1) == 1) == (i % 2 == 0) { n += 3 }
+    }
+    n
+}
+
+priv fn Sight.try_as(s: Sight, a: Eye, b: Eye, c: Eye, size: u64) -> Option<Vec<u8>> {
+    let n = size.to_f64()
+    // The fourth corner, if it lay flat.
+    let (dx, dy) = (b.x + c.x - a.x, b.y + c.y - a.y)
+    let spots = [(3.5f64, 3.5f64), (n - 3.5, 3.5), (3.5, n - 3.5), (n - 3.5, n - 3.5)]
+    let seen = [(a.x.to_f64(), a.y.to_f64()), (b.x.to_f64(), b.y.to_f64()), (c.x.to_f64(), c.y.to_f64()), (dx.to_f64(), dy.to_f64())]
+    let w = Warp.of(spots, seen)?
+    // It doesn't: first the corner that makes the big squares fall into place best.
+    let one = (a.size + b.size + c.size).to_f64() / 3.0
+    let best = s.falls(w, size)
+    for step in [n / 28.0, 0.35] {
+        let from = seen[3]
+        // Halfway between those that are as good.
+        let (sx, sy, many) = (from.0, from.1, 1.0f64)
+        for ring in 1..7i64 { for iy in -ring..(ring + 1) { for ix in -ring..(ring + 1) {
+            if ix.abs() != ring && iy.abs() != ring { continue }
+            let there = seen
+            there[3] = (from.0 + ix.to_f64() * one * step, from.1 + iy.to_f64() * one * step)
+            let Some(x) = Warp.of(spots, there) else { continue }
+            let k = s.falls(x, size)
+            if k < best { continue }
+            if k > best {
+                best = k
+                sx = 0.0
+                sy = 0.0
+                many = 0.0
+            }
+            sx += there[3].0
+            sy += there[3].1
+            many += 1.0
+        } } }
+        seen[3] = (sx / many, sy / many)
+        if Warp.of(spots, seen) is .Some(x) { w = x }
+        best = s.falls(w, size)
+    }
+    if size > 21 {
+        // Then the small square near that corner shows where it really is.
+        let (best, bx, by): (u32, f64, f64) = (0, 0.0, 0.0)
+        for ring in 0..13i64 { for iy in -ring..(ring + 1) { for ix in -ring..(ring + 1) {
+            if ix.abs() != ring && iy.abs() != ring { continue }
+            let (x, y) = (n - 6.5 + ix.to_f64() * 0.5, n - 6.5 + iy.to_f64() * 0.5)
+            let k = s.small(w, x, y)
+            if k > best {
+                best = k
+                bx = x
+                by = y
+            }
+        } } }
+        if best >= 21 {
+            // Its middle: halfway between the farthest places that look as good.
+            let (sx, sy, many): (f64, f64, f64) = (0.0, 0.0, 0.0)
+            for iy in -4..5i64 { for ix in -4..5i64 {
+                let (x, y) = (bx + ix.to_f64() * 0.2, by + iy.to_f64() * 0.2)
+                if s.small(w, x, y) >= best {
+                    sx += x
+                    sy += y
+                    many += 1.0
+                }
+            } }
+            let p = w.at(sx / many, sy / many)
+            spots[3] = (n - 6.5, n - 6.5)
+            seen[3] = (p.0.to_f64(), p.1.to_f64())
+            if Warp.of(spots, seen) is .Some(x) {
+                w = x
+            }
+        }
+    }
+    let dark = std.Vec.zeroed_u8(size * size)
+    for y in 0..size { for x in 0..size {
+        let sum: u8 = 0
+        for o in [(0.5f64, 0.5f64), (0.3, 0.5), (0.7, 0.5), (0.5, 0.3), (0.5, 0.7)] {
+            let p = w.at(x.to_f64() + o.0, y.to_f64() + o.1)
+            sum += s.at(p.0, p.1)
+        }
+        if sum >= 3 { dark[y * size + x] = 1 }
+    } }
+    decode(dark, size)
+}
+
+/// What the code in a picture says: one byte per pixel, 0 black. None if there's no code, or it
+/// can't be read.
+pub fn read(grey: [u8], w: u64, h: u64) -> Option<Vec<u8>> {
+    if w < 21 || h < 21 || grey.len() < w * h { return .None }
+    let s = Sight.of(grey, w, h)
+    let all = s.eyes()
+    all.sort_by(|a: Eye, b: Eye| -> std.Ordering { if a.seen > b.seen { .Less } else if a.seen < b.seen { .Greater } else { .Equal } })
+    if all.len() > 9 { all.truncate(9) }
+    // Three of them that make half a square, the best first.
+    let sets: Vec<(f32, u64, u64, u64)> = []
+    for i in 0..all.len() { for j in 0..all.len() { for k in (j + 1)..all.len() {
+        if i == j || i == k { continue }
+        let (a, b, c) = (all[i], all[j], all[k])
+        let (px, py, qx, qy) = (b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y)
+        let (p, q) = ((px * px + py * py).sqrt(), (qx * qx + qy * qy).sqrt())
+        let least = std.num.min(std.num.min(a.size, b.size), c.size)
+        let most = std.num.max(std.num.max(a.size, b.size), c.size)
+        if p < least * 8.0 || q < least * 8.0 || most > least * 2.0 { continue }
+        let slant = (px * qx + py * qy).abs() / (p * q)
+        let uneven = (p - q).abs() / std.num.max(p, q)
+        if slant > 0.45 || uneven > 0.45 { continue }
+        // The other two so that the code isn't seen from behind.
+        let turn = px * qy - py * qx
+        sets.push((slant + uneven + most / least - 1.0, i, if turn > 0.0 { j } else { k }, if turn > 0.0 { k } else { j }))
+    } } }
+    sets.sort_by(|a: (f32, u64, u64, u64), b: (f32, u64, u64, u64)| -> std.Ordering { if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    for n in 0..std.num.min(sets.len(), 6) {
+        let (_, i, j, k) = sets[n]
+        let (a, b, c) = (all[i], all[j], all[k])
+        // Runs along the rows are longer when the code is turned.
+        let (px, py) = (b.x - a.x, b.y - a.y)
+        let p = (px * px + py * py).sqrt()
+        let q = ((c.x - a.x) * (c.x - a.x) + (c.y - a.y) * (c.y - a.y)).sqrt()
+        let straight = std.num.max(px.abs(), py.abs()) / p
+        let one = (a.size + b.size + c.size) / 3.0 * straight
+        let about = ((p + q) / 2.0 / one + 7.0 - 17.0) / 4.0
+        let v = std.num.max(about.round(), 1.0).to_i64()
+        for off in [0i64, 1, -1, 2, -2, 3, -3] {
+            let version = v + off
+            if version < 1 || version > 20 { continue }
+            if s.try_as(a, b, c, 17 + 4 * version.to_u64()) is .Some(t) { return .Some(t.clone()) }
+        }
+    }
+    .None
+}
