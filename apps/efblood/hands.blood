@@ -1,0 +1,87 @@
+/// The commands that change files: the same code the window runs. All but `delete` can be undone,
+/// from here and from there.
+namespace efblood
+
+priv fn state_dir(at: Place) -> Vec<u8> { disk.join(at.places.state, "blood_file") }
+
+/// Says what went wrong, and remembers how to undo the rest.
+priv fn finish(r: ops.Report, name: str, at: Place) -> u8 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    for t in r.troubles { say("${shown(t.path)}: ${ops.reason(t.code)}") }
+    if r.deeds.len() > 0 {
+        ops.forget_redo(state_dir(at))
+        ops.remember(state_dir(at), false, name, r.deeds)
+    }
+    if r.troubles.len() > 0 { 1 } else { 0 }
+}
+
+priv fn things(n: u64) -> str { if n == 1 { "1 thing" } else { "$n things" } }
+
+/// Whether `argv` is one of these commands with enough to work on. `efblood copy` alone looks
+/// for "copy".
+pub fn is_hands(first: str, rest: [Vec<u8>]) -> bool {
+    let n = plain(rest, []).len()
+    match first {
+        "copy" | "cp" | "move" | "mv" | "link" => n >= 2
+        "rename" => n == 2
+        "trash" | "delete" | "restore" | "mkdir" | "touch" => n >= 1
+        "undo" | "redo" => n == 0
+        _ => false
+    }
+}
+
+/// copy, move, link, rename, trash, restore, delete, mkdir, touch, undo, redo.
+pub fn hands_main(first: str, argv: [Vec<u8>], at: Place) -> u8 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let paths: Vec<Vec<u8>> = []
+    for p in plain(argv, []) { paths.push(at.path(p)) }
+    let width = std.tasks.Tasks.width()
+    let meter = ops.Meter.new()
+    let home = at.places.home.clone()
+    let clash: ops.Clash = if flag(argv, "--replace") { .Replace } else if flag(argv, "--skip") { .Skip } else { .Both }
+    let n = paths.len()
+    match first {
+        "copy" | "cp" | "move" | "mv" | "link" => {
+            let into = (try paths.pop()).ok() ?? []
+            let from = move paths
+            if first == "link" { return finish(ops.link(from, into), "Linked ${things(n - 1)}", at) }
+            let folder = disk.is_dir(into)
+            if from.len() > 1 && !folder { return failed("${shown(into)} isn't a folder") }
+            let tasks: Vec<ops.Task> = []
+            for f in from { tasks.push(ops.Task { from: f.clone(), to: if folder { disk.join(into, disk.name_of(f)) } else { into.clone() }, clash }) }
+            if first == "copy" || first == "cp" { finish(ops.copy(tasks, meter, width, home), "Copied ${things(n - 1)}", at) }
+            else { finish(ops.move_all(tasks, meter, width, home), "Moved ${things(n - 1)}", at) }
+        }
+        "rename" => {
+            // The second is only a name.
+            let to = disk.join(disk.parent(paths[0]), disk.name_of(paths[1]))
+            finish(ops.move_all([ops.Task { from: paths[0].clone(), to: move to, clash }], meter, width, home), "Renamed ${shown(disk.name_of(paths[0]))}", at)
+        }
+        "trash" => finish(ops.trash(paths, meter, home), "Moved ${things(n)} to the Trash", at)
+        "delete" => finish(ops.delete(paths, meter, width), "", at)
+        "mkdir" | "touch" => {
+            let all = ops.Report.new()
+            for p in paths { all.add(ops.make(p, first == "mkdir")) }
+            finish(all, "Made ${things(n)}", at)
+        }
+        "restore" => {
+            let all = ops.Report.new()
+            for p in paths {
+                match ops.origin(p) {
+                    .None => all.troubles.push(ops.Trouble { path: p.clone(), code: 2 })
+                    .Some(o) => match ops.restore_one(o.kept, o.from) { .Ok(d) => all.deeds.push(move d), .Err(c) => all.troubles.push(ops.Trouble { path: p.clone(), code: c }) }
+                }
+            }
+            finish(all, "Restored ${things(n)}", at)
+        }
+        _ => {
+            match ops.go_back(state_dir(at), first == "redo", meter, width, home) {
+                .None => failed("nothing to $first")
+                .Some(x) => {
+                    let (name, r) = x
+                    for t in r.troubles { say("${shown(t.path)}: ${ops.reason(t.code)}") }
+                    say("${if first == "redo" { "done again" } else { "undone" }}: $name")
+                    if r.troubles.len() > 0 { 1 } else { 0 }
+                }
+            }
+        }
+    }
+}
