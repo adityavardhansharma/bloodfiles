@@ -1,0 +1,47 @@
+/// The ones who do the work while the link's loop goes on.
+namespace share
+
+/// A question on its way to someone who can answer it, and the answer on its way back.
+pub struct Job { pub peer: u64, pub id: u64, pub op: u64, pub body: Vec<u8> }
+pub struct Result { pub peer: u64, pub id: u64, pub op: u64, pub reply: Reply }
+
+pub struct Crew { jobs: std.sync.Channel<Job>, pub done: std.sync.Channel<Result>, pub bell: kernel.Bell, pub shelf: Shelf }
+
+pub fn Crew.new(move shelf: Shelf) -> Option<Crew> needs { kernel.Calls } {
+    let bell = kernel.Bell.new()?
+    .Some(Crew { jobs: std.sync.Channel.unbounded<Job>(), done: std.sync.Channel.unbounded<Result>(), bell, shelf: move shelf })
+}
+
+/// One worker's life, in a fork of its own. Ends with [`Crew.close`].
+pub fn Crew.work(c: Crew) needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock, kernel.Calls } {
+    loop {
+        let got = try c.jobs.recv()
+        let Ok(j) = move got else { return }
+        let r = c.shelf.answer(j.op, j.body)
+        let _ = std.sync.Channel.send(c.done, Result { peer: j.peer, id: j.id, op: j.op, reply: move r })
+        c.bell.ring()
+    }
+}
+
+/// Takes a question if it's about files. Whether it is.
+pub fn Crew.take(c: Crew, peer: u64, m: line.Said) -> bool {
+    if !is_ours(m.op) || !(m.kind is .Ask) { return false }
+    let _ = std.sync.Channel.send(c.jobs, Job { peer, id: m.id, op: m.op, body: m.body.clone() })
+    true
+}
+
+/// Sends the answers that are ready.
+pub fn Crew.deliver(c: Crew, mut s: line.Station) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    c.bell.hush()
+    loop {
+        let got = c.done.try_recv()
+        let Ok(r) = move got else { return }
+        match r.reply {
+            .Body { b } => s.answer(r.peer, r.id, r.op, b)
+            .No { why } => s.sorry(r.peer, r.id, r.op, why)
+            .Files { paths } => { let _ = s.send(r.peer, paths, r.id) }
+        }
+    }
+}
+
+pub fn Crew.close(c: Crew) { std.sync.Channel.close(c.jobs) }

@@ -1,0 +1,245 @@
+/// What messages carry, and how it's laid out: every value starts at a multiple of its size,
+/// counted from the start of the message.
+namespace bus
+
+pub enum Value {
+    Byte(u8), Bool(bool), I16(i16), U16(u16), I32(i32), U32(u32), I64(i64), U64(u64), F64(f64)
+    Str(str), Path(str), Sig(str)
+    /// `of`: the signature of one item, which an empty list needs.
+    List { of: str, items: Vec<Value> }
+    /// Also an entry of a dictionary, when `pair` is set.
+    Group { pair: bool, items: Vec<Value> }
+    /// A value that says itself what it is. Always holds one.
+    Any(Vec<Value>)
+}
+
+pub fn text(s: str) -> Value { .Str(s.clone()) }
+pub fn any(move v: Value) -> Value { .Any([move v]) }
+pub fn texts(all: Vec<str>) -> Value {
+    let items: Vec<Value> = []
+    for s in all { items.push(.Str(s.clone())) }
+    .List { of: "s", items: move items }
+}
+/// An entry of a dictionary from names to anything.
+pub fn entry(name: str, move v: Value) -> Value { .Group { pair: true, items: [.Str(name.clone()), any(move v)] } }
+pub fn dict(move items: Vec<Value>) -> Value { .List { of: "{sv}", items: move items } }
+
+pub fn Value.sig(v: Value) -> str {
+    match v {
+        .Byte(_) => "y", .Bool(_) => "b", .I16(_) => "n", .U16(_) => "q", .I32(_) => "i", .U32(_) => "u", .I64(_) => "x", .U64(_) => "t", .F64(_) => "d", .Str(_) => "s", .Path(_) => "o", .Sig(_) => "g", .Any(_) => "v"
+        .List { of, .. } => "a$of"
+        .Group { pair, items } => {
+            let s = ""
+            for i in items { s = "$s${i.sig()}" }
+            if pair { "{$s}" } else { "($s)" }
+        }
+    }
+}
+
+// What's inside, whatever kind it is. Nothing when it's something else.
+
+pub fn Value.str(v: Value) -> str { match v { .Str(s) | .Path(s) | .Sig(s) => s.clone(), .Any(x) => if x.len() > 0 { x[0].str() } else { "" }, _ => "" } }
+
+pub fn Value.int(v: Value) -> i64 {
+    match v {
+        .Byte(x) => x.to_i64(), .Bool(x) => if x { 1 } else { 0 }, .I16(x) => x.to_i64(), .U16(x) => x.to_i64(), .I32(x) => x.to_i64(), .U32(x) => x.to_i64(), .I64(x) => x
+        .U64(x) => if x > std.i64.MAX.to_u64() { std.i64.MAX } else { x.to_i64() }
+        .F64(x) => if x.abs() < 9.0e18 { x.to_i64() } else { 0 }
+        .Any(x) => if x.len() > 0 { x[0].int() } else { 0 }
+        _ => 0
+    }
+}
+
+pub fn Value.float(v: Value) -> f64 { match v { .F64(x) => x, .Any(x) => if x.len() > 0 { x[0].float() } else { 0.0 }, _ => v.int().to_f64() } }
+
+pub fn Value.items(v: Value) -> Vec<Value> { match v { .List { items, .. } => items.clone(), .Group { items, .. } => items.clone(), .Any(x) => if x.len() > 0 { x[0].items() } else { [] }, _ => [] } }
+
+/// What a dictionary has under `name`.
+pub fn Value.at(v: Value, name: str) -> Option<Value> {
+    match v {
+        .List { items, .. } => {
+            for i in items { if i is .Group { items: kv, .. } && kv.len() == 2 && kv[0].str() == name { return .Some(kv[1].clone()) } }
+            .None
+        }
+        .Any(x) => if x.len() > 0 { x[0].at(name) } else { .None }
+        _ => .None
+    }
+}
+
+fn pad(mut b: Vec<u8>, to: u64) { while b.len() % to != 0 { b.push(0) } }
+
+fn put(mut b: Vec<u8>, v: u64, size: u64) {
+    pad(mut b, size)
+    for i in 0..size { b.push((v >> (8 * i) & 255).to_u8()) }
+}
+
+fn put_text(mut b: Vec<u8>, s: str) {
+    put(mut b, s.len(), 4)
+    b.push_bytes(std.bytes.of_str(s))
+    b.push(0)
+}
+
+fn put_sig(mut b: Vec<u8>, s: str) {
+    b.push(std.num.min(s.len(), 255).to_u8())
+    b.push_bytes(std.bytes.of_str(s))
+    b.push(0)
+}
+
+/// Where values of this kind start.
+priv fn step(c: u8) -> u64 { match c { 'y' | 'g' | 'v' => 1, 'n' | 'q' => 2, 'x' | 't' | 'd' | '(' | '{' => 8, _ => 4 } }
+
+fn Value.write(v: Value, mut b: Vec<u8>) {
+    match v {
+        .Byte(x) => b.push(x)
+        .Bool(x) => put(mut b, if x { 1 } else { 0 }, 4)
+        .I16(x) => put(mut b, (x.to_i64() & 0xffff).to_u64(), 2)
+        .U16(x) => put(mut b, x.to_u64(), 2)
+        .I32(x) => put(mut b, (x.to_i64() & 0xffff_ffff).to_u64(), 4)
+        .U32(x) => put(mut b, x.to_u64(), 4)
+        .I64(x) => put(mut b, if x < 0 { std.u64.MAX - (0 - (x + 1)).to_u64() } else { x.to_u64() }, 8)
+        .U64(x) => put(mut b, x, 8)
+        .F64(x) => put(mut b, x.to_bits(), 8)
+        .Str(s) | .Path(s) => put_text(mut b, s)
+        .Sig(s) => put_sig(mut b, s)
+        .List { of, items } => {
+            put(mut b, 0, 4)
+            let at = b.len() - 4
+            if of.len() > 0 { pad(mut b, step(of.byte(0))) }
+            let from = b.len()
+            for i in items { i.write(mut b) }
+            let n = (b.len() - from).to_u32()
+            std.bytes.store_u32_le_slice(mut b, at, n)
+        }
+        .Group { items, .. } => {
+            pad(mut b, 8)
+            for i in items { i.write(mut b) }
+        }
+        .Any(x) => if x.len() > 0 {
+            put_sig(mut b, x[0].sig())
+            x[0].write(mut b)
+        }
+    }
+}
+
+/// Reads values off a message. `bad` once it isn't what it should be.
+struct Reader { b: Vec<u8>, at: u64, end: u64, bad: bool, deep: u64 }
+
+fn Reader.take(mut r: Reader, size: u64) -> u64 {
+    let at = (r.at + size - 1) / size * size
+    if at + size > r.end {
+        r.bad = true
+        return 0
+    }
+    r.at = at + size
+    let v: u64 = 0
+    for i in 0..size { v = v | r.b[at + i].to_u64() << (8 * i) }
+    v
+}
+
+fn Reader.text(mut r: Reader, n: u64) -> str {
+    if r.bad || n >= r.end - r.at {
+        r.bad = true
+        return ""
+    }
+    let s = std.text.from_utf8_lossy(r.b.view_range(r.at, r.at + n))
+    r.at += n + 1
+    s
+}
+
+/// How long the first whole type in a signature is.
+fn one(sig: str) -> u64 {
+    if sig.len() == 0 { return 0 }
+    let c = sig.byte(0)
+    if c == 'a' { return 1 + one("${sig[1..sig.len()]}") }
+    if c != '(' && c != '{' { return 1 }
+    let deep: u64 = 0
+    for i in 0..sig.len() {
+        let x = sig.byte(i)
+        if x == '(' || x == '{' { deep += 1 }
+        if x == ')' || x == '}' {
+            deep -= 1
+            if deep == 0 { return i + 1 }
+        }
+    }
+    sig.len()
+}
+
+priv fn sign(v: u64, bits: u64) -> i64 { if v >> (bits - 1) & 1 == 1 { v.to_i64() - (1u64 << bits).to_i64() } else { v.to_i64() } }
+
+priv fn signed(v: u64) -> i64 { if v >> 63 == 1 { 0 - (std.u64.MAX - v).to_i64() - 1 } else { v.to_i64() } }
+
+/// Reads one value of the type `sig`, which must be a single whole one.
+fn Reader.value(mut r: Reader, sig: str) -> Value {
+    if r.bad || sig.len() == 0 || r.deep > 60 {
+        r.bad = true
+        return .Byte(0)
+    }
+    match sig.byte(0) {
+        'y' => .Byte(r.take(1).to_u8())
+        'b' => .Bool(r.take(4) != 0)
+        'n' => .I16(sign(r.take(2), 16).to_i16())
+        'q' => .U16(r.take(2).to_u16())
+        'i' => .I32(sign(r.take(4), 32).to_i32())
+        'u' | 'h' => .U32(r.take(4).to_u32())
+        'x' => .I64(signed(r.take(8)))
+        't' => .U64(r.take(8))
+        'd' => .F64(std.f64.from_bits(r.take(8)))
+        's' => {
+            let n = r.take(4)
+            .Str(r.text(n))
+        }
+        'o' => {
+            let n = r.take(4)
+            .Path(r.text(n))
+        }
+        'g' => {
+            let n = r.take(1)
+            .Sig(r.text(n))
+        }
+        'v' => {
+            let n = r.take(1)
+            let s = r.text(n)
+            if one(s) != s.len() { r.bad = true }
+            r.deep += 1
+            let v = r.value(s)
+            r.deep -= 1
+            .Any([move v])
+        }
+        'a' => {
+            let of = "${sig[1..sig.len()]}"
+            let n = r.take(4)
+            if of.len() == 0 { r.bad = true } else {
+                let s = step(of.byte(0))
+                r.at = (r.at + s - 1) / s * s
+            }
+            let items: Vec<Value> = []
+            if r.at > r.end || n > r.end - r.at { r.bad = true }
+            let end = r.at + n
+            r.deep += 1
+            while !r.bad && r.at < end {
+                let was = r.at
+                items.push(r.value(of))
+                if r.at == was { r.bad = true }
+            }
+            r.deep -= 1
+            .List { of, items: move items }
+        }
+        '(' | '{' => {
+            r.at = (r.at + 7) / 8 * 8
+            let items: Vec<Value> = []
+            let inside = "${sig[1..(sig.len() - 1)]}"
+            r.deep += 1
+            while inside.len() > 0 && !r.bad {
+                let n = one(inside)
+                items.push(r.value("${inside[0..n]}"))
+                inside = "${inside[n..inside.len()]}"
+            }
+            r.deep -= 1
+            .Group { pair: sig.byte(0) == '{', items: move items }
+        }
+        _ => {
+            r.bad = true
+            .Byte(0)
+        }
+    }
+}

@@ -1,0 +1,192 @@
+/// A connection to the bus, and messages.
+namespace bus
+
+/// `kind`: 1 a call, 2 an answer, 3 a refusal, 4 a signal.
+pub struct Message { pub kind: u8 = 1, pub serial: u32 = 0, pub answers: u32 = 0, pub path: str = "", pub face: str = "", pub name: str = "", pub to: str = "", pub from_who: str = "", pub trouble: str = "", pub body: Vec<Value> = [] }
+
+pub struct Bus {
+    /// To wait on; -1 once the bus is gone.
+    pub fd: i32
+    serial: u32
+    have: Vec<u8>
+    /// Messages that came while we waited for another.
+    kept: Vec<Message>
+    /// What others call us.
+    pub me: str
+}
+
+/// A field of a message's head: its number, and what it says.
+priv fn field(n: u8, s: str) -> Value { .Group { pair: false, items: [.Byte(n), any(if n == 1 { .Path(s.clone()) } else if n == 8 { .Sig(s.clone()) } else { .Str(s.clone()) })] } }
+
+fn Message.bytes(m: Message, serial: u32) -> Vec<u8> {
+    let body: Vec<u8> = []
+    let sig = ""
+    for v in m.body {
+        v.write(mut body)
+        sig = "$sig${v.sig()}"
+    }
+    let b: Vec<u8> = ['l', m.kind, 0, 1]
+    put(mut b, body.len(), 4)
+    put(mut b, serial.to_u64(), 4)
+    let fields: Vec<Value> = []
+    if m.path != "" { fields.push(field(1, m.path)) }
+    if m.face != "" { fields.push(field(2, m.face)) }
+    if m.name != "" { fields.push(field(3, m.name)) }
+    if m.trouble != "" { fields.push(field(4, m.trouble)) }
+    if m.answers != 0 { fields.push(.Group { pair: false, items: [.Byte(5), any(.U32(m.answers))] }) }
+    if m.to != "" { fields.push(field(6, m.to)) }
+    if sig != "" { fields.push(field(8, sig)) }
+    let head = Value.List { of: "(yv)", items: move fields }
+    head.write(mut b)
+    pad(mut b, 8)
+    b.push_bytes(body)
+    move b
+}
+
+/// The message at the start of `b` and how long it is, if all of it is there. A length of 0 with
+/// no message: not yet. No message but a length: it was nonsense.
+fn read_message(b: [u8]) -> (Option<Message>, u64) {
+    if b.len() < 16 { return (.None, 0) }
+    if b[0] != 'l' { return (.None, b.len()) }
+    let body = std.bytes.load_u32_le(b, 4).to_u64()
+    let head = std.bytes.load_u32_le(b, 12).to_u64()
+    if body > 1 << 27 || head > 1 << 26 { return (.None, b.len()) }
+    let from = (16 + head + 7) / 8 * 8
+    if b.len() < from + body { return (.None, 0) }
+    let r = Reader { b: b[0..from].to_vec(), at: 12, end: from, bad: false, deep: 0 }
+    let fields = r.value("a(yv)")
+    let m = Message { kind: b[1], serial: std.bytes.load_u32_le(b, 8) }
+    let sig = ""
+    for f in fields.items() {
+        let kv = f.items()
+        if kv.len() != 2 { continue }
+        match kv[0].int() { 1 => m.path = kv[1].str(), 2 => m.face = kv[1].str(), 3 => m.name = kv[1].str(), 4 => m.trouble = kv[1].str(), 5 => m.answers = kv[1].int().to_u32(), 6 => m.to = kv[1].str(), 7 => m.from_who = kv[1].str(), 8 => sig = kv[1].str(), _ => {} }
+    }
+    // Places count from the start of the message, and the body starts at a multiple of eight.
+    let r = Reader { b: b[from..(from + body)].to_vec(), at: 0, end: body, bad: false, deep: 0 }
+    while sig.len() > 0 && !r.bad {
+        let n = one(sig)
+        m.body.push(r.value("${sig[0..n]}"))
+        sig = "${sig[n..sig.len()]}"
+    }
+    (.Some(move m), from + body)
+}
+
+/// The value number `i` of the body.
+pub fn Message.arg(m: Message, i: u64) -> Value { if i < m.body.len() { m.body[i].clone() } else { .Byte(0) } }
+
+/// Waits up to `ms` for something to read.
+priv fn wait(fd: i32, ms: i32) -> bool needs { std.os.Libc } {
+    let p = std.os.poll_batch(fd, std.os.POLLIN)
+    let _ = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), ms)
+    p.items[0].revents != 0
+}
+
+/// Joins the user's bus, or the computer's.
+pub fn Bus.open(whole_computer: bool) -> Option<Bus> needs { std.os.Libc, std.sys.Env } {
+    let at = "/run/dbus/system_bus_socket"
+    if !whole_computer {
+        let v = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
+        at = "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/nowhere"}/bus"
+        for part in v.split(";") { if part.starts_with("unix:path=") {
+            let end = part.find(",") ?? part.len()
+            at = "${part[10..end]}"
+            break
+        } }
+    }
+    let fd = std.os.into_raw((try std.os.unix_connect(at)).ok()?)
+    // Who we are, as digits written in hexadecimal; the kernel tells the bus the same.
+    let who = ""
+    let digits = "${std.os.current_euid() ?? 0}"
+    for i in 0..digits.len() { who = "${who}3${digits[i..(i + 1)]}" }
+    let b = Bus { fd, serial: 0, have: [], kept: [], me: "" }
+    let hello = "\x00AUTH EXTERNAL $who\r\n"
+    if (try std.os.write_raw_all(fd, std.bytes.of_str(hello))) is .Err(_) { return .None }
+    let buf: [u8; 512] = [0; 512]
+    if !wait(fd, 2000) { return .None }
+    let n = (try std.sys.read_raw(fd, mut buf)).ok() ?? 0
+    if n < 3 || buf[0..2] != b"OK" {
+        std.os.close_quiet(std.os.from_raw(fd))
+        return .None
+    }
+    let _ = try std.os.write_raw_all(fd, b"BEGIN\r\n")
+    let got = b.ask("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", [], 2000)?
+    b.me = got.arg(0).str()
+    .Some(move b)
+}
+
+pub fn Bus.send(mut b: Bus, m: Message) -> u32 needs { std.os.Libc } {
+    if b.fd < 0 { return 0 }
+    b.serial += 1
+    let s = b.serial
+    if (try std.os.write_raw_all(b.fd, m.bytes(s))) is .Err(_) { b.shut() }
+    s
+}
+
+priv fn Bus.shut(mut b: Bus) needs { std.os.Libc } {
+    if b.fd >= 0 { std.os.close_quiet(std.os.from_raw(b.fd)) }
+    b.fd = -1
+}
+
+/// Calls something; the answer comes later, with this number in `answers`.
+pub fn Bus.call(mut b: Bus, to: str, path: str, face: str, name: str, move body: Vec<Value>) -> u32 needs { std.os.Libc } {
+    b.send(Message { path: path.clone(), face: face.clone(), name: name.clone(), to: to.clone(), body: move body })
+}
+
+/// Calls something and waits for its answer, `ms` at most. A refusal is no answer.
+pub fn Bus.ask(mut b: Bus, to: str, path: str, face: str, name: str, move body: Vec<Value>, ms: u64) -> Option<Message> needs { std.os.Libc } {
+    let s = b.call(to, path, face, name, move body)
+    let end = std.perf.now_ns() + ms * 1_000_000
+    while b.fd >= 0 {
+        b.gather()
+        for i in 0..b.kept.len() {
+            if b.kept[i].answers == s && b.kept[i].kind != 1 && b.kept[i].kind != 4 {
+                let m = (try b.kept.remove(i)).ok()?
+                return if m.kind == 2 { .Some(move m) } else { .None }
+            }
+        }
+        let now = std.perf.now_ns()
+        if now >= end || !wait(b.fd, ((end - now) / 1_000_000 + 1).to_i32()) { return .None }
+        b.fill()
+    }
+    .None
+}
+
+/// Answers a call.
+pub fn Bus.answer(mut b: Bus, m: Message, move body: Vec<Value>) needs { std.os.Libc } { let _ = b.send(Message { kind: 2, answers: m.serial, to: m.from_who.clone(), body: move body }) }
+pub fn Bus.refuse(mut b: Bus, m: Message, trouble: str) needs { std.os.Libc } { let _ = b.send(Message { kind: 3, answers: m.serial, to: m.from_who.clone(), trouble: trouble.clone() }) }
+
+/// Hears signals that match `rule`, such as `interface='org.freedesktop.Notifications'`.
+pub fn Bus.listen(mut b: Bus, rule: str) needs { std.os.Libc } { let _ = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", [text("type='signal',$rule")]) }
+
+/// Takes a name others can call us by. Whether we have it now.
+pub fn Bus.own(mut b: Bus, name: str) -> bool needs { std.os.Libc } {
+    let r = b.ask("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", [text(name), .U32(4)], 2000)
+    r is .Some(m) && (m.arg(0).int() == 1 || m.arg(0).int() == 4)
+}
+
+/// Reads what's there, which must be something.
+priv fn Bus.fill(mut b: Bus) needs { std.os.Libc } {
+    let buf: [u8; 65536] = [0; 65536]
+    let n = (try std.sys.read_raw(b.fd, mut buf)).ok() ?? 0
+    if n == 0 { b.shut() } else { b.have.push_bytes(buf[0..n]) }
+}
+
+/// Makes messages of what has come.
+priv fn Bus.gather(mut b: Bus) needs { std.os.Libc } {
+    let at: u64 = 0
+    loop {
+        let (m, n) = read_message(b.have.view_range(at, b.have.len()))
+        if n == 0 { break }
+        at += n
+        if move m is .Some(m) { b.kept.push(move m) }
+    }
+    if at > 0 { b.have = b.have.view_range(at, b.have.len()).to_vec() }
+}
+
+/// Everything that came since the last time, without waiting.
+pub fn Bus.news(mut b: Bus) -> Vec<Message> needs { std.os.Libc } {
+    while b.fd >= 0 && wait(b.fd, 0) { b.fill() }
+    b.gather()
+    std.mem.take(mut b.kept)
+}

@@ -1,0 +1,180 @@
+namespace share
+
+/// A folder the other device may look into, and what it's called there.
+pub struct Root { pub name: str, pub path: Vec<u8> }
+
+pub struct Shelf {
+    pub roots: Vec<Root>
+    /// Where the index for searches and small pictures are kept.
+    pub cache: Vec<u8>
+    pub home: Vec<u8>
+    /// Whether what's removed goes to the Trash; else it's gone.
+    pub bin: bool
+}
+
+pub enum Reply { Body { b: Vec<u8> }, No { why: str }, Files { paths: Vec<Vec<u8>> } }
+
+/// Whether [`Shelf.answer`] knows about this.
+pub fn is_ours(op: u64) -> bool {
+    match op { line.LIST | line.STAT | line.MAKE | line.REMOVE | line.RENAME | line.THUMB | line.FIND | line.READ | line.ROOTS | line.PULL => true, _ => false }
+}
+
+/// A path that's asked for, if it's in one of our folders.
+pub fn Shelf.path(s: Shelf, t: str) -> Option<Vec<u8>> {
+    if !t.starts_with("/") { return .None }
+    for p in t.split("/") { if p == ".." { return .None } }
+    let b = std.bytes.of_str(t)
+    while b.len() > 1 && b[b.len() - 1] == '/' { b.truncate(b.len() - 1) }
+    for r in s.roots { if disk.is_under(b, r.path) { return .Some(move b) } }
+    .None
+}
+
+priv fn no(why: str) -> Reply { .No { why: why.clone() } }
+
+priv fn yes(b: Vec<u8>) -> Reply { .Body { b: b.clone() } }
+
+fn entry(path: [u8], name: str) -> Option<talk.Entry> needs { std.os.Libc } {
+    let m = disk.stat(path)?
+    .Some(talk.Entry { name: name.clone(), size: if m.kind == .Dir { 0 } else { m.size }, when: m.mtime * 1000 + m.mtime_ns / 1_000_000, dir: m.kind == .Dir })
+}
+
+/// Answers a question about files.
+pub fn Shelf.answer(s: Shelf, op: u64, body: [u8]) -> Reply needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock, kernel.Calls } {
+    match op {
+        line.ROOTS => {
+            let out: Vec<talk.Entry> = []
+            // `name` holds both: what it's called, and where it is.
+            for r in s.roots { out.push(talk.Entry { name: "${r.name}\n${std.text.from_utf8_lossy(r.path)}", dir: true }) }
+            yes(talk.put_entries(out))
+        }
+        line.LIST => {
+            let q = talk.Look.of(body)
+            let Some(p) = s.path(q.path) else { return no("that folder isn't shared") }
+            let l = try disk.list_path(p, false)
+            let Ok(all) = move l else { return no("that folder can't be read") }
+            let out: Vec<talk.Entry> = []
+            for e in all.entries {
+                let n = all.name(e)
+                if entry(disk.join(p, n), std.text.from_utf8_lossy(n)) is .Some(x) { out.push(x.clone()) }
+            }
+            yes(talk.put_entries(out))
+        }
+        line.STAT => {
+            let t = talk.words_of(body)
+            let Some(p) = s.path(t) else { return no("that isn't shared") }
+            match entry(p, t) { .Some(e) => yes(e.body()), .None => no("there's nothing there") }
+        }
+        line.READ => {
+            let r = vein.Slip.of(body)
+            let (t, from, most) = (r.text(), r.n(), r.n())
+            let Some(p) = s.path(t) else { return no("that isn't shared") }
+            let Ok(fd) = try kernel.Calls.openat(kernel.HERE, kernel.z(p), 0o2000000, 0) else { return no("that file can't be read") }
+            let b = std.Vec.zeroed_u8(std.num.min(most, 16 << 20))
+            let n = std.num.max((try kernel.Calls.pread(fd, mut b, std.num.min(from, 1 << 62).to_i64())).ok() ?? 0, 0).to_u64()
+            let _ = kernel.Calls.close(fd)
+            b.truncate(n)
+            yes(b)
+        }
+        line.MAKE => {
+            let Some(p) = s.path(talk.words_of(body)) else { return no("that isn't shared") }
+            ops.make_folders(p)
+            if disk.is_dir(p) { yes([]) } else { no("the folder can't be made there") }
+        }
+        line.REMOVE => {
+            let paths: Vec<Vec<u8>> = []
+            for t in talk.Pull.of(body).paths {
+                let Some(p) = s.path(t) else { return no("that isn't shared") }
+                for r in s.roots { if r.path == p { return no("that's a whole shared folder") } }
+                paths.push(move p)
+            }
+            let r = if s.bin { ops.trash(paths, ops.Meter.new(), s.home) } else { ops.delete(paths, ops.Meter.new(), 2) }
+            if r.troubles.len() == 0 { yes([]) } else { no("${r.troubles.len()} of them couldn't be removed") }
+        }
+        line.RENAME => {
+            let m = talk.Move.of(body)
+            let Some(a) = s.path(m.from) else { return no("that isn't shared") }
+            let Some(b) = s.path(m.to) else { return no("that isn't shared") }
+            if disk.exists(b) { return no("there's something with that name already") }
+            if (try std.os.rename_bytes(a, b)) is .Ok(_) { yes([]) } else { no("it can't be renamed") }
+        }
+        line.THUMB => {
+            let q = talk.Thumb.of(body)
+            let Some(p) = s.path(q.path) else { return no("that isn't shared") }
+            small(p, std.num.min(std.num.max(q.edge, 16), 2048).to_u32())
+        }
+        line.FIND => {
+            let q = talk.Look.of(body)
+            yes(talk.put_entries(s.find(q)))
+        }
+        line.PULL => {
+            let paths: Vec<Vec<u8>> = []
+            for t in talk.Pull.of(body).paths {
+                let Some(p) = s.path(t) else { return no("$t isn't shared") }
+                if !disk.exists(p) { return no("there's no $t") }
+                paths.push(move p)
+            }
+            .Files { paths: move paths }
+        }
+        _ => no("that isn't known here")
+    }
+}
+
+/// A small picture as a JPEG, or as a PNG if parts of it are clear.
+priv fn small(path: [u8], edge: u32) -> Reply needs { std.os.Libc } {
+    let Some(shot) = thumbs.of(path, edge) else { return no("it has no picture") }
+    let shot = move shot
+    let clear = false
+    let at: u64 = 3
+    while at < shot.px.len() {
+        if shot.px[at] < 255 {
+            clear = true
+            break
+        }
+        at += 4
+    }
+    let p = vein.Pen.new()
+    p.n(shot.full_w.to_u64())
+    p.n(shot.full_h.to_u64())
+    let i = image.Image { w: shot.w, h: shot.h, pixels: std.mem.take(mut shot.px) }
+    let b = if clear { try image.png_encode(i) } else { try image.jpeg_encode_420(i, 82) }
+    match move b {
+        .Ok(x) => {
+            p.b.push_bytes(x)
+            yes(p.b)
+        }
+        .Err(_) => no("it has no picture")
+    }
+}
+
+/// Files whose names have the words, best first; all shared folders unless one is given.
+fn Shelf.find(s: Shelf, q: talk.Look) -> Vec<talk.Entry> needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock } {
+    let out: Vec<talk.Entry> = []
+    let most = if q.most == 0 { 200 } else { std.num.min(q.most, 5000) }
+    let p = (try search.Pattern.new(q.words, .Words, .Insensitive, false)).ok()
+    let Some(p) = move p else { return move out }
+    let f = search.Filters { patterns: [move p] }
+    let what = search.Search { filters: move f, ignore: search.IgnoreOptions.none(), rank: true }
+    let found = std.sync.Atomic.new<u64>(0)
+    let got = search.Found {}
+    let homes = search.Homes { home: s.home.clone(), config: s.home.clone() }
+    let n: u16 = 0
+    provide { search.Taker.Keep } {
+        for r in s.roots {
+            if q.path != "" && !disk.is_under(std.bytes.of_str(q.path), r.path) { continue }
+            let Some(real) = disk.real_dir(r.path) else { continue }
+            // The first search reads the whole disk; the next ones only what changed since.
+            if search.index_saved(s.cache, real) is .None {
+                let image = search.build_index(real, search.LeaveOut {})
+                let _ = try search.save_index(search.index_file(s.cache, real), image)
+            }
+            let from = if q.path != "" { std.bytes.of_str(q.path) } else { r.path.clone() }
+            let _ = search.search_folder(what, [], s.cache, from, disk.real_dir(from) ?? real, n, homes, found, mut got)
+            n += 1
+        }
+    }
+    let _ = std.sync.Atomic.into_inner(move found)
+    let hits = got.joined()
+    hits.best(.Rank, most)
+    for h in hits.rows { if entry(hits.path(h), std.text.from_utf8_lossy(hits.path(h))) is .Some(e) { out.push(e.clone()) } }
+    move out
+}
