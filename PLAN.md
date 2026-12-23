@@ -461,16 +461,36 @@ Measure both projects on the same machine, with the same method, at the end of e
 
 **Scoreboard for `efblood`.** Mean wall time in milliseconds on this laptop, files already in memory, 23 December 2026. `ef` was answering through the running EchoFiles app.
 
-| Search | `efblood` | `ef` | `fd` | Won? |
+"Kept" is with `efblood serve` running, "alone" with nothing running.
+
+| Command, in Projects | Kept | Alone | `ef` | Won? |
 |---|---:|---:|---:|---|
-| Everything in Projects, no rules (`fd -u .`) | 82 | 105 | 119 | Yes |
-| Projects with ignore rules (`fd .`) | 20 | 27 | 35 | Yes |
-| Home with ignore rules (`fd .`) | 10 | to measure | 21 | |
-| Index Projects (152,134 entries) | 48 | 78 | | Yes |
-| Index `/usr` (319,070 entries) | 61 | 113 | | Yes |
-| Best matches for a word in Projects (`find readme`), nothing running | 7, exact | reads the disk or an old index | | Yes |
-| The same, with the app running | needs the watcher | 5, but 39 of 1,160 files missing | | Not yet |
-| One small folder (start-up) | 1.5 | 4.3 | 12 | Yes |
+| `find readme` | 2.7 | 7.6 | 7.5 | Yes |
+| `find zzqq --count` (no hits) | 2.2 | 7.0 | 3.5 | Yes |
+| `find UserServce` (mistyped, looks for near names) | 13.5 | 28.6 | 19.1 | Yes |
+| `find rs` | 15.1 | 13.8 | 35.3 | Yes |
+| `find rs --json` | 21.2 | 29.1 | 75.6 | Yes |
+| `find a --count` | 9.5 | 12.2 | 96.1 | Yes |
+| `find -e rs --details -n 200` | 10.9 | 20.5 | 28.6 | Yes |
+| `fd -e md` | 2.8 | 7.8 | 6.1 | Yes |
+| `fd .` | | 9.5 | 24.7 | Yes |
+| `fd -u .` | | 63.6 | 89.1 | Yes |
+| `fd -S +1M` | 2.6 | 30.8 | 34.4 | Yes |
+| `fd --changed-within 1d` | 2.7 | 20.2 | 27.1 | Yes |
+| `recent` | 3.5 | 20.1 | 26.3 | Yes |
+| `recent --within 3d` | 5.2 | 20.6 | 2.9, out of date | Not yet |
+| `map` | 22.1 | 38.5 | 64.7 | Yes |
+| `related FILE` | 1.4 | 3.1 | 3.1 | Yes |
+| `why FILE` | 2.1 | 2.4 | 2.9 | Yes |
+| `status` | 1.7 | 1.9 | 3.1 | Yes |
+| `dupes` (t3code) | | 21.3 | 38.8 | Yes |
+| `dupes` (EchoFiles_Linux) | | 10.1 | 9.0 | Not yet |
+| Index Projects (152,134 entries) | | 48 | 78 | Yes |
+| Index `/usr` (319,070 entries) | | 61 | 113 | Yes |
+
+Ceiling: starting a process and one round trip over the socket take about 1.2 ms, so no kept answer can be faster than that. The keeper uses about 225 MB for Projects; that can still come down.
+
+A keeper answers as the disk is, with one known gap: a file written through another of its names outside the folders it watches, or through memory mapped after the file was closed, can show an old time or size until something else in its folder changes.
 
 The 638 ms and 221 MB figures come from the EchoFiles README. The Blood goals are starting targets, chosen before we have any large Blood build.
 
