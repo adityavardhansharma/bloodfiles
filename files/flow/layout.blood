@@ -1,0 +1,474 @@
+/// Where every letter goes, for a column of a given width.
+namespace flow
+
+/// Colours, as red, green, blue.
+pub struct Inks { text: u32, soft: u32, faint: u32, link: u32, line: u32, panel: u32, panel_a: u8, tones: [u32; 20], paper: bool }
+
+/// On the dark sheet of the window. Panels are white, thinned.
+pub fn Inks.dark() -> Inks {
+    Inks {
+        text: 0xe2e2e2, soft: 0xa8a8a8, faint: 0x6e6e6e, link: 0xff9aa8, line: 0xffffff, panel: 0xffffff, panel_a: 14, paper: false
+        tones: [0xe2e2e2, 0xe2e2e2, 0xff8596, 0xe6c99a, 0x7d7d7d, 0xf0a878, 0xc9d3f0, 0xffffff, 0xd8d8d8, 0xe2e2e2, 0xe2e2e2, 0xf0a878, 0xa8a8a8, 0x9a9a9a, 0x9fd6a4, 0xff8596, 0xa8a8a8, 0xe2e2e2, 0xe2e2e2, 0xe2e2e2]
+    }
+}
+
+/// On white paper.
+pub fn Inks.paper() -> Inks {
+    Inks {
+        text: 0x1c1c1c, soft: 0x5a5a5a, faint: 0x8c8c8c, link: 0xb3132e, line: 0x000000, panel: 0x000000, panel_a: 12, paper: true
+        tones: [0x1c1c1c, 0x1c1c1c, 0xb3132e, 0x7a5a10, 0x858585, 0xa04a10, 0x2b4a8c, 0x101010, 0x303030, 0x1c1c1c, 0x1c1c1c, 0xa04a10, 0x5a5a5a, 0x6a6a6a, 0x1f7a34, 0xb3132e, 0x5a5a5a, 0x1c1c1c, 0x1c1c1c, 0x1c1c1c]
+    }
+}
+
+@derive(Copy, Eq)
+enum What { Glyph, Box, Pic, Space }
+
+/// Something to draw. Glyphs: `x`, `y` is the pen on the baseline, `w` how far it moves, `h` the size
+/// of the letters. Boxes and pictures: the corner and the size. `round`: a box's corners.
+@derive(Copy)
+struct Mark { what: What, face: u8, alpha: u8, id: u32, c: u32, ink: u32, x: f32, y: f32, w: f32, h: f32, round: f32 }
+
+/// Where a link was put: one rectangle for every line it's on.
+@derive(Copy)
+pub struct Hot { link: u32, x: f32, y: f32, w: f32, h: f32 }
+
+/// A title, and how far down it is: the document's own list of what's in it.
+pub struct Place { name: str, level: u32, y: f32 }
+
+pub struct Sheet { h: u32, marks: Vec<u32> }
+
+/// A document laid out. All in pixels.
+pub struct Laid {
+    w: f32
+    h: f32
+    marks: Vec<Mark>
+    /// The marks that show in each strip of `STRIP` pixels.
+    strips: Vec<Vec<u32>>
+    hots: Vec<Hot>
+    places: Vec<Place>
+    /// How far down each block is.
+    tops: Vec<f32>
+    /// It was too long to lay out whole.
+    cut: bool
+}
+
+pub const STRIP: u32 = 1200
+const MOST: u64 = 6_000_000
+
+/// A letter of a line that's being filled.
+@derive(Copy)
+struct Bit { face: u8, how: u32, glyph: u32, c: u32, ink: u32, link: u32, w: f32, size: f32 }
+
+struct Setter {
+    k: f32
+    inks: Inks
+    out: Laid
+    bits: Vec<Bit>
+    /// Sizes of pictures by number: 0 when they can't be read.
+    sizes: Vec<(f32, f32)>
+}
+
+/// Sizes in points: the text, and the distance of its lines.
+const TEXT: f32 = 15.0
+const PITCH: f32 = 25.0
+const CODE_TEXT: f32 = 13.0
+const CODE_PITCH: f32 = 21.0
+
+priv fn title_size(level: u32) -> f32 { match level { 0 | 1 => 31.0, 2 => 23.0, 3 => 18.5, 4 => 16.0, _ => 15.0 } }
+
+/// Lays `f` out in a column `w` pixels wide, with `k` pixels per point.
+/// `until`: no further down than this, if it isn't 0.
+pub fn lay(f: Flow, mut faces: Faces, w: f32, k: f32, move inks: Inks, until: f32) -> Laid needs { std.os.Libc } {
+    let s = Setter { k, inks: move inks, out: Laid { w, h: 0.0, marks: [], strips: [], hots: [], places: [], tops: [], cut: false }, bits: [], sizes: [] }
+    for p in f.pics { s.sizes.push(measure(f, p)) }
+    let y: f32 = 0.0
+    let quote: u32 = 0
+    let quote_top: f32 = 0.0
+    let quote_box: u64 = 0
+    for i in 0..f.blocks.len() {
+        if s.out.marks.len() > MOST || until > 0.0 && y > until {
+            s.out.cut = true
+            break
+        }
+        let b: view Block = f.blocks[i]
+        if quote > 0 && b.quote == 0 {
+            s.out.marks[quote_box].h = y + 14.0 * k - quote_top
+            y += 14.0 * k
+            quote = 0
+        }
+        if i > 0 { y += s.gap(f.blocks[i - 1], b) }
+        if quote == 0 && b.quote > 0 {
+            quote_top = y
+            quote_box = s.out.marks.len()
+            s.panel(0.0, y, w, 0.0, 10.0)
+            y += 14.0 * k
+            quote = b.quote
+        }
+        let left = (b.deep.to_f32() * 26.0 + b.quote.to_f32() * 18.0) * k
+        let wide = std.num.max(w - left - (if b.quote > 0 { 18.0 * k } else { 0.0 }), 60.0 * k)
+        s.out.tops.push(y)
+        y = s.block(f, mut faces, b, left, wide, y)
+    }
+    if quote > 0 {
+        s.out.marks[quote_box].h = y + 14.0 * k - quote_top
+        y += 14.0 * k
+    }
+    s.out.h = y
+    s.sort()
+    s.out
+}
+
+/// The room between two blocks.
+priv fn Setter.gap(s: Setter, a: Block, b: Block) -> f32 {
+    let g: f32 = match b.is {
+        .Title => match b.level { 0 | 1 => 40.0, 2 => 36.0, 3 => 28.0, _ => 22.0 }
+        .Page => 40.0
+        .Rule => 30.0
+        .Code | .Table | .Picture => 18.0
+        .Body => if b.tight && (a.is == .Body) { 5.0 } else { 15.0 }
+    }
+    if a.is == .Title { g = std.num.min(g, 14.0) }
+    if a.is == .Rule { g = std.num.max(g, 30.0) }
+    if a.is == .Code || a.is == .Table || a.is == .Picture { g = std.num.max(g, 18.0) }
+    g * s.k
+}
+
+priv fn Setter.panel(mut s: Setter, x: f32, y: f32, w: f32, h: f32, round: f32) {
+    s.out.marks.push(Mark { what: .Box, face: 0, alpha: s.inks.panel_a, id: 0, c: 0, ink: s.inks.panel, x, y, w, h, round: round * s.k })
+}
+
+priv fn Setter.line(mut s: Setter, x: f32, y: f32, w: f32, h: f32, ink: u32, alpha: u8) {
+    s.out.marks.push(Mark { what: .Box, face: 0, alpha, id: 0, c: 0, ink, x, y: y.floor(), w, h: std.num.max(h.floor(), 1.0), round: 0.0 })
+}
+
+priv fn Setter.block(mut s: Setter, f: Flow, mut faces: Faces, b: Block, left: f32, wide: f32, y: f32) -> f32 needs { std.os.Libc } {
+    let k = s.k
+    match b.is {
+        .Body | .Title => {
+            let title = b.is == .Title
+            let size = if title { title_size(b.level) } else { TEXT }
+            let pitch = if title { (size * 1.28).ceil() } else { PITCH }
+            if title && b.words.text.len() > 0 { s.out.places.push(Place { name: std.text.from_utf8_lossy(b.words.text), level: b.level, y }) }
+            if b.mark.len() > 0 {
+                s.bits.clear()
+                let words = Words.new()
+                words.add(std.bytes.of_str(b.mark), 0, 0, 0)
+                s.shape(mut faces, words, size, if b.mark == "•" { s.inks.faint } else { s.inks.soft }, 0)
+                let w: f32 = 0.0
+                for x in s.bits { w += x.w }
+                s.put(0, s.bits.len(), left - w - 9.0 * k, y + base_of(size, pitch) * k)
+            }
+            s.bits.clear()
+            s.shape(mut faces, b.words, size, if title { if s.inks.paper { 0x000000 } else { 0xffffff } } else if b.quote > 0 { s.inks.soft } else { s.inks.text }, if title { BOLD } else { 0 })
+            s.fill(left, wide, y, pitch, size, b.side, true)
+        }
+        .Code => {
+            let at = s.out.marks.len()
+            s.panel(left, y, wide, 0.0, 10.0)
+            s.bits.clear()
+            s.shape(mut faces, b.words, CODE_TEXT, s.inks.text, CODE)
+            let end = s.fill(left + 16.0 * k, wide - 32.0 * k, y + 13.0 * k, CODE_PITCH, CODE_TEXT, .Left, false) + 13.0 * k
+            s.out.marks[at].h = end - y
+            end
+        }
+        .Rule => {
+            s.line(left, y, wide, k, s.inks.line, 24)
+            y + k
+        }
+        .Page => {
+            // Where a new page or slide starts.
+            s.line(left, y, wide, k, s.inks.line, 24)
+            y + k
+        }
+        .Picture => {
+            let (w, h) = s.sizes[b.pic.to_u64()]
+            if !(w > 0.0 && h > 0.0) { return y }
+            let want = if b.wide > 0.0 { b.wide * k } else { w * k }
+            let shown = std.num.min(std.num.min(want, wide), w * std.num.max(k, 1.0) * 4.0)
+            let high = shown * h / w
+            let x = left + match b.side { .Left => 0.0, .Middle => (wide - shown) * 0.5, .Right => wide - shown }
+            s.out.marks.push(Mark { what: .Pic, face: 0, alpha: 255, id: b.pic, c: 0, ink: 0, x: x.floor(), y: y.floor(), w: shown.floor(), h: std.num.max(high.floor(), 1.0), round: 0.0 })
+            y + high
+        }
+        .Table => s.table(mut faces, b, left, wide, y)
+    }
+}
+
+/// How far below the top of its line text stands.
+priv fn base_of(size: f32, pitch: f32) -> f32 { pitch * 0.5 + size * 0.36 }
+
+/// Not a letter, only room.
+const ROOM: u32 = 1
+
+/// Letters, not yet in lines.
+priv fn Setter.shape(mut s: Setter, mut faces: Faces, w: Words, size: f32, ink: u32, also: u32) needs { std.os.Libc } {
+    let at: u64 = 0
+    let before: u32 = 0
+    let was: u8 = 255
+    for r in w.runs {
+        let how = r.how | also
+        let slot = slot_of(how)
+        let pt = if how & CODE != 0 && also & CODE == 0 { size * 0.88 } else { size }
+        if how & (BELOW | ABOVE) != 0 { pt = pt * 0.7 }
+        if how & SMALL != 0 { pt = pt * 0.85 }
+        if how & LARGE != 0 { pt = pt * 1.25 }
+        let px = pt * s.k
+        let colour = if r.ink >= INK { s.seen(r.ink & 0xffffff) } else if r.ink > 0 { s.inks.tones[std.num.min(r.ink, 19).to_u64()] } else if r.link > 0 { s.inks.link } else { ink }
+        let to = std.num.min(r.to.to_u64(), w.text.len())
+        // Code between words has a little room on both sides.
+        let code = how & CODE != 0 && also & CODE == 0
+        if code { s.bits.push(Bit { face: slot, how, glyph: 0, c: ROOM, ink: colour, link: r.link, w: 4.5 * s.k, size: px }) }
+        while at < to {
+            let (c, n) = decode(w.text, at)
+            at += n
+            if c == 13 { continue }
+            if c == 10 {
+                s.bits.push(Bit { face: slot, how, glyph: 0, c: 10, ink: colour, link: r.link, w: 0.0, size: px })
+                before = 0
+                continue
+            }
+            let c = if c == 9 || c == 0xA0 { 32 } else { c }
+            if c < 32 { continue }
+            let (face, glyph, step) = faces.letter(slot, c)
+            if was == slot && face == slot && slot < MONO && s.bits.len() > 0 {
+                let kern = faces.kern(slot, before, c)
+                if kern != 0.0 {
+                    let last = s.bits.len() - 1
+                    s.bits[last].w += kern * px
+                }
+            }
+            s.bits.push(Bit { face, how, glyph, c, ink: colour, link: r.link, w: step * px, size: px })
+            before = c
+            was = slot
+        }
+        if code { s.bits.push(Bit { face: slot, how, glyph: 0, c: ROOM, ink: colour, link: r.link, w: 4.5 * s.k, size: px }) }
+    }
+}
+
+/// A document's own colour, so that it can be read on what's behind.
+priv fn Setter.seen(s: Setter, c: u32) -> u32 {
+    let (r, g, b) = (c >> 16, c >> 8 & 255, c & 255)
+    let light = (r * 3 + g * 6 + b) / 10
+    if s.inks.paper { return if light > 200 { s.inks.text } else { c } }
+    if light < 40 { return s.inks.text }
+    if light >= 130 { return c }
+    // As far towards white as it takes.
+    let t = (130 - light) * 256 / (255 - light)
+    (r + (255 - r) * t / 256) << 16 | (g + (255 - g) * t / 256) << 8 | b + (255 - b) * t / 256
+}
+
+/// Chinese, Japanese and Korean: a line may end after any of them.
+priv fn wide_letter(c: u32) -> bool { c >= 0x2E80 && c < 0xD7B0 || c >= 0xF900 && c < 0xFB00 || c >= 0xFF00 && c < 0xFFEF }
+
+/// Breaks the letters into lines and places them; the bottom of the last one.
+priv fn Setter.fill(mut s: Setter, left: f32, wide: f32, y: f32, pitch: f32, size: f32, side: Side, words: bool) -> f32 {
+    let n = s.bits.len()
+    let start: u64 = 0
+    let y = y
+    let step = pitch * s.k
+    let base = base_of(size, pitch) * s.k
+    while start < n {
+        let w: f32 = 0.0
+        let i = start
+        let brk: u64 = 0
+        let next: u64 = 0
+        while i < n {
+            let b = s.bits[i]
+            if b.c == 10 { break }
+            if w + b.w > wide + 0.01 && i > start && b.c != 32 {
+                if brk > start {
+                    i = brk
+                } else { next = i }
+                break
+            }
+            w += b.w
+            i += 1
+            if b.c == 32 || b.c == '-' || b.c == '/' || b.c == 0x200B || b.c == 0x2014 || wide_letter(b.c) || (!words && (b.c == ',' || b.c == '(' || b.c == '.')) { brk = i }
+        }
+        let end = i
+        next = if i < n && s.bits[i].c == 10 { i + 1 } else { i }
+        let last = end
+        if words { while last > start && s.bits[last - 1].c == 32 { last -= 1 } }
+        w = 0.0
+        for j in start..last { w += s.bits[j].w }
+        let x = left + match side { .Left => 0.0, .Middle => (wide - w) * 0.5, .Right => wide - w }
+        s.put(start, last, x, y + base)
+        // What ends the line stays in the text that's copied.
+        s.out.marks.push(Mark { what: .Space, face: 0, alpha: 0, id: 0, c: if next > end || next >= n { 10 } else { 32 }, ink: 0, x: x + w, y: y + base, w: 0.0, h: size * s.k, round: 0.0 })
+        y += step
+        if next <= start { break }
+        start = next
+    }
+    y
+}
+
+/// Letters `from..to` on a baseline, with what belongs to them: panels, lines, links.
+priv fn Setter.put(mut s: Setter, from: u64, to: u64, x: f32, base: f32) {
+    let k = s.k
+    // What lies behind and under runs of letters of the same kind.
+    let pen = x
+    let i = from
+    while i < to {
+        let b = s.bits[i]
+        let j = i
+        let w: f32 = 0.0
+        while j < to && s.bits[j].how == b.how && s.bits[j].link == b.link {
+            w += s.bits[j].w
+            j += 1
+        }
+        let inline = b.how & CODE != 0 && b.size != CODE_TEXT * k
+        if inline { s.out.marks.push(Mark { what: .Box, face: 0, alpha: s.inks.panel_a + 6, id: 0, c: 0, ink: s.inks.panel, x: pen, y: (base - b.size * 1.02).floor(), w, h: (b.size * 1.42).ceil(), round: 4.5 * k }) }
+        if b.how & STRIKE != 0 { s.line(pen, base - b.size * 0.3, w, k, b.ink, 200) }
+        if b.how & UNDER != 0 && b.link == 0 { s.line(pen, base + b.size * 0.14, w, k, b.ink, 160) }
+        if b.link > 0 {
+            s.line(pen, base + b.size * 0.17, w, k, b.ink, 90)
+            s.out.hots.push(Hot { link: b.link, x: pen, y: base - b.size, w, h: b.size * 1.35 })
+        }
+        pen += w
+        i = j
+    }
+    pen = x
+    for i in from..to {
+        let b = s.bits[i]
+        if b.c == ROOM {
+            pen += b.w
+            continue
+        }
+        let y = base + (if b.how & ABOVE != 0 { -b.size * 0.55 } else if b.how & BELOW != 0 { b.size * 0.2 } else { 0.0 })
+        s.out.marks.push(Mark { what: if b.c == 32 || b.glyph == 0 { .Space } else { .Glyph }, face: b.face, alpha: 255, id: b.glyph, c: b.c, ink: b.ink, x: pen, y, w: b.w, h: b.size, round: 0.0 })
+        pen += b.w
+    }
+}
+
+/// How wide a cell's text would be on one line, and its longest word.
+priv fn Setter.needs(mut s: Setter, mut faces: Faces, c: Cell, size: f32, head: bool) -> (f32, f32) needs { std.os.Libc } {
+    s.bits.clear()
+    s.shape(mut faces, c.words, size, 0, if head { BOLD } else { 0 })
+    let (all, word, most, word_most) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    for b in s.bits {
+        if b.c == 10 { all = 0.0 } else { all += b.w }
+        if b.c == 10 || b.c == 32 { word = 0.0 } else { word += b.w }
+        most = std.num.max(most, all)
+        word_most = std.num.max(word_most, word)
+    }
+    (most + 1.0, word_most + 1.0)
+}
+
+priv fn Setter.table(mut s: Setter, mut faces: Faces, b: Block, left: f32, wide: f32, y: f32) -> f32 needs { std.os.Libc } {
+    let k = s.k
+    let cols: u64 = 0
+    for r in b.rows {
+        let n: u64 = 0
+        for c in r.cells { n += c.wide.to_u64() }
+        cols = std.num.max(cols, n)
+    }
+    if cols == 0 { return y }
+    let size = if cols > 8 { 12.5 } else { 14.0 }
+    let pitch = if cols > 8 { 18.0 } else { 21.0 }
+    let pad = (if cols > 8 { 8.0 } else { 12.0 }) * k
+    let want = std.Vec.filled<f32>(cols, 0.0)
+    let least = std.Vec.filled<f32>(cols, 0.0)
+    // The first rows say enough about a long table.
+    for ri in 0..std.num.min(b.rows.len(), 400) {
+        let at: u64 = 0
+        for c in b.rows[ri].cells {
+            let (all, word) = s.needs(mut faces, c, size, b.rows[ri].head)
+            if c.wide == 1 {
+                want[at] = std.num.max(want[at], all)
+                least[at] = std.num.max(least[at], std.num.min(word, 160.0 * k))
+            } else {
+                // One that reaches over several asks the last of them for what's missing.
+                let have = (c.wide - 1).to_f32() * pad * 2.0
+                let last = std.num.min(at + c.wide.to_u64(), cols)
+                for q in at..last { have += want[q] }
+                if all > have && last > 0 { want[last - 1] += std.num.min(all, wide * 0.6) - std.num.min(have, wide * 0.6) }
+            }
+            at += c.wide.to_u64()
+        }
+    }
+    let room = wide - pad * 2.0 * cols.to_f32()
+    let sum: f32 = 0.0
+    for x in want { sum += x }
+    let widths = want.clone()
+    if sum > room {
+        // Narrow columns get what they want, and the others share what's left.
+        let open = std.Vec.filled<bool>(cols, true)
+        let rest = room
+        let many = cols
+        loop {
+            let share = rest / std.num.max(many, 1).to_f32()
+            let changed = false
+            for i in 0..cols { if open[i] && want[i] <= share {
+                open[i] = false
+                rest -= want[i]
+                many -= 1
+                changed = true
+            } }
+            if !changed {
+                for i in 0..cols { if open[i] { widths[i] = std.num.max(share, std.num.min(least[i], room * 0.5)) } }
+                break
+            }
+            if many == 0 { break }
+        }
+        let all: f32 = 0.0
+        for x in widths { all += x }
+        if all > room { for i in 0..cols { widths[i] = widths[i] * room / all } }
+    }
+    let total: f32 = 0.0
+    for x in widths { total += x + pad * 2.0 }
+    let y = y
+    let n = b.rows.len()
+    for ri in 0..n {
+        if s.out.marks.len() > MOST {
+            s.out.cut = true
+            break
+        }
+        let r: view Row = b.rows[ri]
+        let top = y
+        let bottom = y + (pitch + 14.0) * k
+        let behind = s.out.marks.len()
+        if r.head { s.panel(left, top, total, 0.0, 8.0) } else if ri > 0 && !b.rows[ri - 1].head { s.line(left, top, total, k, s.inks.line, 16) }
+        let x = left
+        let at: u64 = 0
+        for c in r.cells {
+            let w: f32 = -pad * 2.0
+            for q in at..std.num.min(at + c.wide.to_u64(), cols) { w += widths[q] + pad * 2.0 }
+            s.bits.clear()
+            s.shape(mut faces, c.words, size, if r.head { s.inks.soft } else { s.inks.text }, if r.head { BOLD } else { 0 })
+            if s.bits.len() > 0 && w > 0.0 { bottom = std.num.max(bottom, s.fill(x + pad, w, top + 7.0 * k, pitch, size, c.side, true) + 7.0 * k) }
+            x += w + pad * 2.0
+            at += c.wide.to_u64()
+        }
+        y = bottom
+        if r.head { s.out.marks[behind].h = bottom - top }
+    }
+    y
+}
+
+/// Files every mark under the strips it shows in.
+priv fn Setter.sort(mut s: Setter) {
+    let high = STRIP.to_f32()
+    let n = std.num.max((s.out.h / high).ceil(), 1.0).to_u64()
+    for _ in 0..n { s.out.strips.push([]) }
+    for i in 0..s.out.marks.len() {
+        let m = s.out.marks[i]
+        let (a, b) = match m.what { .Glyph | .Space => (m.y - m.h * 1.1, m.y + m.h * 0.45), _ => (m.y, m.y + m.h) }
+        let first = std.num.max(a / high, 0.0).to_u64()
+        let last = std.num.max(b / high, 0.0).to_u64()
+        for t in first..std.num.min(last + 1, n) { s.out.strips[t].push(i.to_u32()) }
+    }
+}
+
+/// The character at `i` and its length; a byte that starts none is one of its own.
+fn decode(s: [u8], i: u64) -> (u32, u64) {
+    let a = s[i].to_u32()
+    let n: u64 = if a >= 0xF0 { 4 } else if a >= 0xE0 { 3 } else if a >= 0xC0 { 2 } else { 1 }
+    if n == 1 || i + n > s.len() { return (if a < 0x80 { a } else { 0xFFFD }, 1) }
+    let c = a & (0x7Fu32 >> n.to_u32())
+    for k in 1..n {
+        let b = s[i + k].to_u32()
+        if b & 0xC0 != 0x80 { return (0xFFFD, 1) }
+        c = c << 6 | (b & 0x3F)
+    }
+    (c, n)
+}

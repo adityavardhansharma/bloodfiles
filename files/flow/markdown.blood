@@ -1,0 +1,288 @@
+/// Markdown, by Blood's own reader of it.
+namespace flow
+
+struct Level { kind: md.ListKind, count: u64 }
+
+/// `dir`: the folder pictures are looked for in.
+pub fn markdown(text: str, dir: [u8]) -> Flow {
+    let m = Maker.new()
+    let lists: Vec<Level> = []
+    // Front matter isn't Markdown: a table of what it says is.
+    let body = text
+    let raw: [u8] = text
+    if raw.starts_with(b"---\n") {
+        let i: u64 = 4
+        while i < raw.len() {
+            let end = raw.find_byte(i, raw.len(), 10)
+            if raw[i..end] == b"---" || raw[i..end] == b"..." {
+                front(mut m, raw[4..i])
+                body = text[std.num.min(end + 1, raw.len())..raw.len()]
+                break
+            }
+            i = end + 1
+        }
+    }
+    let s = md.EventStream.new(.Gfm)
+    s.feed(std.bytes.of_str(body), { batch, mut inlines => take(mut m, mut lists, batch, mut inlines, dir) })
+    s.finish({ batch, mut inlines => take(mut m, mut lists, batch, mut inlines, dir) })
+    let f = m.done()
+    for b in f.blocks { if b.is == .Title {
+        f.title = std.text.from_utf8_lossy(b.words.text)
+        break
+    } }
+    move f
+}
+
+/// What a title is called in links: `#getting-started`.
+priv fn slug(t: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = ['#']
+    for c in t {
+        if c >= 'A' && c <= 'Z' { out.push(c + 32) } else if c == ' ' { out.push('-') } else if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c >= 128 { out.push(c) }
+    }
+    move out
+}
+
+priv fn front(mut m: Maker, t: [u8]) {
+    let b = Block.new(.Table)
+    let i: u64 = 0
+    while i < t.len() {
+        let end = t.find_byte(i, t.len(), 10)
+        let c = t.find_byte(i, end, ':')
+        if c < end && t[i] > 32 && t[i] != '-' && t[i] != '#' {
+            let (k, v) = (Words.new(), Words.new())
+            k.add(t[i..c], 0, 0, 12)
+            let from = c + 1
+            while from < end && t[from] == ' ' { from += 1 }
+            v.add(t[from..end], 0, 0, 0)
+            b.rows.push(Row { cells: [Cell { words: move k, side: .Left, wide: 1 }, Cell { words: move v, side: .Left, wide: 1 }], head: false })
+        }
+        i = end + 1
+    }
+    if b.rows.len() > 0 { m.flow.blocks.push(move b) }
+}
+
+priv fn take(mut m: Maker, mut lists: Vec<Level>, batch: md.Batch, mut inlines: md.Inlines, dir: [u8]) {
+    for i in 0..batch.events.len() {
+        match batch.events[i] {
+            .Quote { count } => {
+                m.shut()
+                m.quote += count.to_u32()
+            }
+            .EndQuote { count } => {
+                m.shut()
+                m.quote -= std.num.min(count.to_u32(), m.quote)
+            }
+            .Item { kind, position, task } => {
+                m.shut_item()
+                if position is .First { .. } {
+                    lists.push(Level { kind, count: 0 })
+                    m.tight = false
+                } else { m.tight = true }
+                m.deep = lists.len().to_u32()
+                if lists.len() > 0 {
+                    let n = lists.len() - 1
+                    m.mark = match lists[n].kind { .Ordered { start } => "${start + lists[n].count}.", .Bullet => "•" }
+                    match task { .Checked => { m.mark = "☑" }, .Unchecked => { m.mark = "☐" }, .None => {} }
+                    lists[n].count += 1
+                }
+            }
+            .EndItem => m.shut_item()
+            .EndList { count, .. } => {
+                m.shut_item()
+                lists.truncate(lists.len() - std.num.min(count, lists.len()))
+                m.deep = lists.len().to_u32()
+                m.tight = false
+            }
+            .Heading { level, text } => {
+                m.start(.Title, level.to_u32())
+                inline(mut m, mut inlines, batch.text[text.start..text.end], dir)
+                let name = slug(m.now.words.text)
+                m.shut()
+                if m.flow.blocks.len() > 0 { m.flow.anchors.push((move name, m.flow.blocks.len() - 1)) }
+            }
+            .Para { text, .. } => {
+                m.shut()
+                let close = md.is_tight_para(batch.events, i)
+                let was = m.tight
+                m.tight = m.tight && close || lists.len() > 1 && close
+                let from = text.start
+                if m.quote > 0 && batch.text[from..text.end].starts_with(b"[!") {
+                    // A box with a word that says what it is.
+                    let end = batch.text.find_byte(from, text.end, ']')
+                    if end < text.end {
+                        for q in (from + 2)..end { m.now.words.add([if q == from + 2 { batch.text[q] } else { batch.text[q] | 32 }], BOLD, 0, 2) }
+                        m.shut()
+                        m.tight = true
+                        from = end + 1
+                        while from < text.end && batch.text[from] <= 32 { from += 1 }
+                    }
+                }
+                inline(mut m, mut inlines, batch.text[from..text.end], dir)
+                m.shut()
+                m.tight = was
+            }
+            .Rule => {
+                m.start(.Rule, 0)
+                m.shut()
+            }
+            .Code { info, text } => {
+                m.shut()
+                let t = batch.text[text.start..text.end]
+                let name = batch.text[info.start..info.end]
+                let e: u64 = 0
+                while e < name.len() && name[e] > 32 && name[e] != ',' && name[e] != '{' { e += 1 }
+                m.now.is = .Code
+                m.now.words = coloured(t, name[0..e])
+                m.shut()
+            }
+            .Raw { text } => {
+                m.shut()
+                web(mut m, batch.text[text.start..text.end], dir)
+                m.shut()
+            }
+            .Table { text, layout } => {
+                m.shut()
+                table(mut m, batch, text, layout, mut inlines, dir)
+            }
+        }
+    }
+}
+
+priv fn table(mut m: Maker, batch: md.Batch, text: md.Span, layout: md.TableLayout, mut inlines: md.Inlines, dir: [u8]) {
+    let b = Block.new(.Table)
+    b.quote = m.quote
+    b.deep = m.deep
+    let t = batch.text[text.start..text.end]
+    let sides: Vec<Side> = []
+    let head = Row { cells: [], head: true }
+    for c in batch.columns[layout.start..layout.end] {
+        let side: Side = match c.align { .Right => .Right, .Center => .Middle, _ => .Left }
+        sides.push(side)
+        head.cells.push(cell(mut m, mut inlines, t[c.cell.start..c.cell.end], side, dir))
+    }
+    b.rows.push(move head)
+    let spans: Vec<md.Span> = []
+    let at = layout.body
+    while at < t.len() {
+        let end = t.find_byte(at, t.len(), 10)
+        let line = t[at..end]
+        at = end + 1
+        if line.len() == 0 { continue }
+        md.split_table_row(line, mut spans)
+        let r = Row { cells: [], head: false }
+        for i in 0..sides.len() {
+            let (from, to) = if i < spans.len() { (spans[i].start, spans[i].end) } else { (0u64, 0u64) }
+            r.cells.push(cell(mut m, mut inlines, line[from..to], sides[i], dir))
+        }
+        b.rows.push(move r)
+    }
+    m.flow.blocks.push(move b)
+}
+
+priv fn cell(mut m: Maker, mut inlines: md.Inlines, t: [u8], side: Side, dir: [u8]) -> Cell {
+    let held = std.mem.replace(mut m.now, Block.new(.Body))
+    let pictures: u32 = 0
+    inlines.parse_cell(t, { ev => piece(mut m, mut pictures, ev, dir, true) })
+    let b = std.mem.replace(mut m.now, move held)
+    m.how = 0
+    m.link = 0
+    Cell { words: move b.words, side, wide: 1 }
+}
+
+priv fn inline(mut m: Maker, mut inlines: md.Inlines, t: [u8], dir: [u8]) {
+    let pictures: u32 = 0
+    inlines.parse(t, { ev => piece(mut m, mut pictures, ev, dir, false) })
+    m.how = 0
+    m.link = 0
+}
+
+/// `pictures`: inside how many of them the text is; it only describes them.
+priv fn piece(mut m: Maker, mut pictures: u32, ev: md.Inline, dir: [u8], in_table: bool) {
+    match ev {
+        .Text { text } => { if pictures == 0 { m.say(text) } }
+        .Code { text } => m.now.words.add(text, m.how | CODE, m.link, m.ink)
+        .Html { text } => tag_inside(mut m, text, dir, in_table)
+        .Autolink { kind, text, .. } => {
+            let to: Vec<u8> = []
+            match kind { .Email => to.push_bytes(b"mailto:"), .Www => to.push_bytes(b"http://"), _ => {} }
+            to.push_bytes(text)
+            let link = m.flow.link(to)
+            m.now.words.add(text, m.how, link, m.ink)
+        }
+        .Open { tag } => { m.how = m.how | mark_of(tag) }
+        .Close { tag } => { m.how = m.how & (0xffff ^ mark_of(tag)) }
+        .Link { dest, .. } => { m.link = m.flow.link(dest) }
+        .EndLink => { m.link = 0 }
+        .Image { dest, title, .. } => {
+            pictures += 1
+            let _ = title
+            if !in_table { place_picture(mut m, dest, dir, 0.0) }
+        }
+        .EndImage => { if pictures > 0 { pictures -= 1 } }
+        .Break { kind } => { if kind == .Hard { m.say(b"\n") } else { m.say(b" ") } }
+    }
+}
+
+priv fn mark_of(t: md.Tag) -> u32 { match t { .Em => ITALIC, .Strong => BOLD, .Del => STRIKE } }
+
+/// A picture of a document that lies beside it. Those on the web stay there: opening a document asks
+/// nobody for anything.
+fn place_picture(mut m: Maker, dest: [u8], dir: [u8], wide: f32) {
+    if dest.len() == 0 || dir.len() == 0 && m.flow.bag is .None || dest.starts_with(b"http:") || dest.starts_with(b"https:") || dest.starts_with(b"data:") || dest.starts_with(b"//") { return }
+    let plain = unescaped(dest)
+    let e = plain.view_of().find_byte(0, plain.len(), '?')
+    e = std.num.min(e, plain.view_of().find_byte(0, plain.len(), '#'))
+    plain.truncate(e)
+    let path = if plain.len() > 0 && plain[0] == '/' && m.flow.bag is .None { move plain } else { joined(dir, plain) }
+    let inside: Option<u64> = .None
+    if m.flow.bag is .Some(b) {
+        inside = b.find(path)
+        if inside is .None { return }
+    }
+    // The words before it stay before it, with their mark.
+    let (deep, side, is, level) = (m.deep, m.side, m.now.is, m.now.level)
+    if m.now.words.text.len() == 0 { m.now = Block.new(.Body) }
+    m.picture(Pic { path: move path, inside }, wide)
+    m.deep = deep
+    m.side = side
+    m.now.is = is
+    m.now.level = level
+}
+
+/// `name` as seen from `dir`, without `.` and `..` in it.
+fn joined(dir: [u8], name: [u8]) -> Vec<u8> {
+    let out = dir.to_vec()
+    let i: u64 = 0
+    while i < name.len() {
+        let end = name.find_byte(i, name.len(), '/')
+        let part = name[i..end]
+        i = end + 1
+        if part.len() == 0 || part == b"." { continue }
+        if part == b".." {
+            while out.len() > 0 && out[out.len() - 1] != '/' { out.truncate(out.len() - 1) }
+            if out.len() > 0 { out.truncate(out.len() - 1) }
+            continue
+        }
+        if out.len() > 0 { out.push('/') }
+        out.push_bytes(part)
+    }
+    move out
+}
+
+/// `%20` and its like as the bytes they stand for.
+fn unescaped(t: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == '%' && i + 2 < t.len() && hex(t[i + 1]) < 16 && hex(t[i + 2]) < 16 {
+            out.push(hex(t[i + 1]) * 16 + hex(t[i + 2]))
+            i += 3
+            continue
+        }
+        out.push(t[i])
+        i += 1
+    }
+    move out
+}
+
+fn hex(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 16 } }

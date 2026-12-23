@@ -1,0 +1,161 @@
+/// The letters documents are written with.
+namespace flow
+
+/// The faces, by slot; those from OTHERS on stand in for letters the first ones lack.
+const PLAIN: u8 = 0
+const HEAVY: u8 = 1
+const SLANT: u8 = 2
+const BOTH: u8 = 3
+const MONO: u8 = 4
+const MONO_HEAVY: u8 = 5
+const OTHERS: u8 = 6
+
+const FILES: [[str; 5]; 6] = [
+    ["AdwaitaSans-Regular", "InterVariable", "Roboto-Regular", "NotoSans-Regular", "DejaVuSans."]
+    ["AdwaitaSans-Regular", "InterVariable", "Roboto-Bold", "NotoSans-Bold", "DejaVuSans-Bold."]
+    ["AdwaitaSans-Italic", "InterVariable-Italic", "Roboto-Italic", "NotoSans-Italic", "DejaVuSans-Oblique"]
+    ["AdwaitaSans-Italic", "InterVariable-Italic", "Roboto-BoldItalic", "NotoSans-BoldItalic", "DejaVuSans-BoldOblique"]
+    ["AdwaitaMono-Regular", "JetBrainsMono-Regular", "DroidSansMono", "NotoSansMono-Regular", "DejaVuSansMono."]
+    ["AdwaitaMono-Bold", "JetBrainsMono-Bold", "DroidSansMono", "NotoSansMono-Bold", "DejaVuSansMono-Bold."]
+]
+const SPARE: [str; 8] = ["DejaVuSans.", "NotoSans-Regular", "LiberationSans-Regular", "NotoSansDevanagari-Regular", "NotoSansArabic-Regular", "NotoSansHebrew-Regular", "NotoSansThai-Regular", "NotoSansSymbols2-Regular"]
+
+struct Face { font: type.Font, glyphs: Vec<u32>, wide: Vec<f32>, kerns: Vec<f32> }
+
+@derive(Copy)
+struct Sprite { left: i32, top: i32, w: u32, h: u32, at: u64 }
+
+pub struct Faces {
+    faces: Vec<Vec<Face>>
+    tried: Vec<bool>
+    files: Vec<Vec<u8>>
+    listed: bool
+    /// Letters the first faces don't have, and where they are.
+    found: Map<u64, (u8, u32)>
+    sprites: Vec<Sprite>
+    pool: Vec<u8>
+    known: Map<u64, u32>
+}
+
+pub fn Faces.new() -> Faces {
+    let faces: Vec<Vec<Face>> = []
+    let tried: Vec<bool> = []
+    for _ in 0..32 {
+        faces.push([])
+        tried.push(false)
+    }
+    Faces { faces: move faces, tried: move tried, files: [], listed: false, found: Map.new(), sprites: [], pool: [], known: Map.new() }
+}
+
+priv fn list_fonts(dir: [u8], depth: u32, mut out: Vec<Vec<u8>>) needs { std.os.Libc } {
+    let got = try disk.list_path(dir, true)
+    let Ok(l) = move got else { return }
+    for e in l.entries {
+        let path = disk.join(dir, l.name(e))
+        if e.kind == .Dir { if depth < 5 { list_fonts(path, depth + 1, mut out) } } else if path.view_of().ends_with(b".ttf") || path.view_of().ends_with(b".ttc") { out.push(move path) }
+    }
+}
+
+priv fn Faces.file(mut f: Faces, name: str) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if !f.listed {
+        f.listed = true
+        list_fonts("/usr/share/fonts", 0, mut f.files)
+        list_fonts("/system/fonts", 0, mut f.files)
+    }
+    for x in f.files { if disk.name_of(x).starts_with(std.bytes.of_str(name)) { return .Some(x.clone()) } }
+    .None
+}
+
+/// The face in `slot`, loaded the first time.
+priv fn Faces.ready(mut f: Faces, slot: u8) -> bool needs { std.os.Libc } {
+    let i = slot.to_u64()
+    if f.tried[i] { return f.faces[i].len() > 0 }
+    f.tried[i] = true
+    let names: Vec<str> = []
+    if slot < OTHERS { for n in FILES[i] { names.push(n.clone()) } } else if i - OTHERS.to_u64() < SPARE.len() { names.push(SPARE[i - OTHERS.to_u64()].clone()) }
+    for n in names {
+        let Some(path) = f.file(n) else { continue }
+        let data = disk.read(path) ?? []
+        let got = type.Font.open(move data, if slot == HEAVY || slot == BOTH { 680.0 } else { 400.0 })
+        let Some(font) = move got else { continue }
+        let glyphs: Vec<u32> = []
+        let wide: Vec<f32> = []
+        for c in 0..128u32 {
+            let g = font.glyph(c)
+            glyphs.push(g)
+            wide.push(font.advance(g))
+        }
+        f.faces[i] = [Face { font: move font, glyphs: move glyphs, wide: move wide, kerns: std.Vec.filled<f32>(128 * 128, std.f32.NAN) }]
+        return true
+    }
+    false
+}
+
+/// Which face to use for letters written `how`.
+fn slot_of(how: u32) -> u8 {
+    if how & CODE != 0 { return if how & BOLD != 0 { MONO_HEAVY } else { MONO } }
+    (how & 3).to_u8()
+}
+
+/// The face and glyph for a letter, and how far it moves the pen at one pixel per em.
+fn Faces.letter(mut f: Faces, slot: u8, c: u32) -> (u8, u32, f32) needs { std.os.Libc } {
+    if !f.ready(slot) { return (slot, 0, 0.5) }
+    let i = slot.to_u64()
+    if c < 128 {
+        let a: view Face = f.faces[i][0]
+        return (slot, a.glyphs[c.to_u64()], a.wide[c.to_u64()] / a.font.units)
+    }
+    let key = i << 32 | c.to_u64()
+    let (s, g) = (slot, 0u32)
+    if f.found.lookup(key) is .Some(x) {
+        s = x.0
+        g = x.1
+    } else {
+        g = f.faces[i][0].font.glyph(c)
+        if g == 0 { for n in 0..SPARE.len() {
+            let o = OTHERS + n.to_u8()
+            if !f.ready(o) { continue }
+            let other = f.faces[o.to_u64()][0].font.glyph(c)
+            if other != 0 {
+                s = o
+                g = other
+                break
+            }
+        } }
+        let _ = f.found.insert(key, (s, g))
+    }
+    // Marks that sit on the letter before don't move the pen, and those that only join don't show.
+    if c >= 0x300 && c < 0x370 { return (s, g, 0.0) }
+    if c == 0x200D || c >= 0xFE00 && c < 0xFE10 || c == 0xAD || c == 0x200B { return (s, 0, 0.0) }
+    if g == 0 { return (s, 0, 0.6) }
+    let a: view type.Font = f.faces[s.to_u64()][0].font
+    (s, g, a.advance(g) / a.units)
+}
+
+/// How much closer these two stand, at one pixel per em.
+fn Faces.kern(mut f: Faces, slot: u8, a: u32, b: u32) -> f32 {
+    if a <= 32 || b <= 32 || a >= 128 || b >= 128 { return 0.0 }
+    let i = slot.to_u64()
+    let k = a.to_u64() * 128 + b.to_u64()
+    let v = f.faces[i][0].kerns[k]
+    if v.is_nan() {
+        let x: view Face = f.faces[i][0]
+        v = x.font.kern(x.glyphs[a.to_u64()], x.glyphs[b.to_u64()]) / x.font.units
+        f.faces[i][0].kerns[k] = v
+    }
+    v
+}
+
+/// A glyph drawn at `px` pixels per em, a quarter `sub` of a pixel to the right.
+fn Faces.sprite(mut f: Faces, slot: u8, glyph: u32, px: f32, sub: u32) -> u32 {
+    let size = (px * 16.0 + 0.5).to_u64()
+    let key = slot.to_u64() << 56 | (glyph.to_u64() & 0xFF_FFFF) << 32 | (size & 0xFF_FFFF) << 2 | sub.to_u64()
+    if f.known.lookup(key) is .Some(i) { return i }
+    let a: view type.Font = f.faces[slot.to_u64()][0].font
+    let d = type.draw(a.outline(glyph), px / a.units, sub.to_f32() * 0.25)
+    let i = f.sprites.len().to_u32()
+    f.sprites.push(Sprite { left: d.left, top: d.top, w: d.w, h: d.h, at: f.pool.len() })
+    f.pool.push_bytes(d.cover)
+    f.known.insert(key, i)
+    i
+}

@@ -1,0 +1,525 @@
+/// Web pages and the chapters of e-books: any HTML, however it's written, as blocks.
+namespace flow
+
+/// What a stylesheet says about a class or a kind of tag. `side` is 255 where it says nothing.
+@derive(Copy)
+struct Dress { on: u32, off: u32, side: u8, gone: bool }
+
+pub struct Sheets { rules: Map<str, Dress> }
+pub fn Sheets.new() -> Sheets { Sheets { rules: Map.new() } }
+
+/// Only the simple rules: a tag, a class, or both. Those are the ones that matter for reading.
+pub fn Sheets.read(mut s: Sheets, css: [u8]) {
+    let i: u64 = 0
+    let n = css.len()
+    while i < n {
+        if css[i..n].starts_with(b"/*") {
+            i += 2
+            while i < n && !css[i..n].starts_with(b"*/") { i += 1 }
+            i = std.num.min(i + 2, n)
+            continue
+        }
+        let open = css.find_byte(i, n, '{')
+        if open >= n { return }
+        let shut = css.find_byte(open, n, '}')
+        let d = dress(css[(open + 1)..shut])
+        let from = i
+        for j in i..(open + 1) {
+            if css[j] != ',' && j < open { continue }
+            let (a, b) = (from, j)
+            while a < b && css[a] <= 32 { a += 1 }
+            while b > a && css[b - 1] <= 32 { b -= 1 }
+            let name = css[a..b]
+            let simple = name.len() > 0 && name.len() < 80
+            for c in name { if c <= 32 || c == '>' || c == ':' || c == '[' || c == '#' || c == '@' || c == '+' { simple = false } }
+            if simple && (d.on | d.off != 0 || d.side != 255 || d.gone) {
+                let key = std.text.from_utf8_lossy(name)
+                let was = s.rules.get(key) ?? Dress { on: 0, off: 0, side: 255, gone: false }
+                let _ = s.rules.insert(key, Dress { on: was.on & (0xffff ^ d.off) | d.on, off: was.off & (0xffff ^ d.on) | d.off, side: if d.side != 255 { d.side } else { was.side }, gone: was.gone || d.gone })
+            }
+            from = j + 1
+        }
+        i = shut + 1
+    }
+}
+
+/// `font-weight: bold; text-align: center` and so on.
+priv fn dress(t: [u8]) -> Dress {
+    let d = Dress { on: 0, off: 0, side: 255, gone: false }
+    let i: u64 = 0
+    while i < t.len() {
+        let end = t.find_byte(i, t.len(), ';')
+        let c = t.find_byte(i, end, ':')
+        if c < end {
+            let k = tidy(t[i..c])
+            let v = tidy(t[(c + 1)..end])
+            let (k, v) = (k.view_of(), v.view_of())
+            if k == b"font-weight" {
+                if v.starts_with(b"bold") || v == b"600" || v == b"700" || v == b"800" || v == b"900" { d.on = d.on | BOLD } else { d.off = d.off | BOLD }
+            } else if k == b"font-style" {
+                if v.starts_with(b"italic") || v.starts_with(b"oblique") { d.on = d.on | ITALIC } else { d.off = d.off | ITALIC }
+            } else if k == b"text-align" {
+                d.side = if v.starts_with(b"center") { 1 } else if v.starts_with(b"right") || v.starts_with(b"end") { 2 } else { 0 }
+            } else if k == b"text-decoration" {
+                if v.starts_with(b"line-through") { d.on = d.on | STRIKE } else if v.starts_with(b"underline") { d.on = d.on | UNDER }
+            } else if k == b"vertical-align" {
+                if v.starts_with(b"super") { d.on = d.on | ABOVE } else if v.starts_with(b"sub") { d.on = d.on | BELOW }
+            } else if k == b"display" { if v.starts_with(b"none") { d.gone = true } }
+        }
+        i = end + 1
+    }
+    d
+}
+
+/// In small letters, without spaces around it.
+priv fn tidy(t: [u8]) -> Vec<u8> {
+    let (a, b) = (0u64, t.len())
+    while a < b && t[a] <= 32 { a += 1 }
+    while b > a && t[b - 1] <= 32 { b -= 1 }
+    let out: Vec<u8> = []
+    for c in t[a..b] { out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    move out
+}
+
+/// An element that's open, and how things were before it.
+struct Held { name: Vec<u8>, how: u32, ink: u32, link: u32, side: Side }
+
+struct Web {
+    held: Vec<Held>
+    lists: Vec<Level>
+    table: Vec<Block>
+    row: Row
+    /// How many tables are inside each other: only the outermost is shown as one.
+    tables: u32
+    pre: bool
+    code: Vec<u8>
+}
+
+/// Reads HTML into `m`. `dir`: where its pictures are.
+pub fn web(mut m: Maker, t: [u8], dir: [u8]) { web_dressed(mut m, t, dir, Sheets.new()) }
+
+pub fn web_dressed(mut m: Maker, t: [u8], dir: [u8], s: Sheets) {
+    let w = Web { held: [], lists: [], table: [], row: Row { cells: [], head: false }, tables: 0, pre: false, code: [] }
+    let base = m.deep
+    let i: u64 = 0
+    let n = t.len()
+    while i < n {
+        if t[i] != '<' {
+            let end = t.find_byte(i, n, '<')
+            let x = entities(t[i..end])
+            if w.pre { w.code.push_bytes(x) } else { m.flowing(x) }
+            i = end
+            continue
+        }
+        if t[i..n].starts_with(b"<!--") {
+            i += 4
+            while i < n && !t[i..n].starts_with(b"-->") { i += 1 }
+            i = std.num.min(i + 3, n)
+            continue
+        }
+        let c = if i + 1 < n { t[i + 1] } else { 0 }
+        if c == '!' || c == '?' {
+            i = std.num.min(t.find_byte(i, n, '>') + 1, n)
+            continue
+        }
+        let closing = c == '/'
+        let a = i + (if closing { 2 } else { 1 })
+        let b = a
+        while b < n && t[b] > 32 && t[b] != '>' && t[b] != '/' { b += 1 }
+        if b == a || !letter(t[a]) {
+            if w.pre { w.code.push('<') } else { m.flowing(b"<") }
+            i += 1
+            continue
+        }
+        let name = tidy(t[a..b])
+        // The end of the tag: not a `>` between quotes.
+        let e = b
+        let quote: u8 = 0
+        while e < n {
+            if quote != 0 { if t[e] == quote { quote = 0 } } else if t[e] == '"' || t[e] == 39 { quote = t[e] } else if t[e] == '>' { break }
+            e += 1
+        }
+        if e >= n && quote != 0 { e = t.find_byte(b, n, '>') }
+        let attrs = t[b..std.num.min(e, n)]
+        i = std.num.min(e + 1, n)
+        let nm = name.view_of()
+        if !closing && (nm == b"script" || nm == b"style" || nm == b"head" || nm == b"template" || nm == b"noscript" || nm == b"iframe") {
+            // What's in these isn't text.
+            if attrs.len() > 0 && attrs[attrs.len() - 1] == '/' { continue }
+            while i < n {
+                let x = t.find_byte(i, n, '<')
+                if x + 2 + nm.len() <= n && x + 1 < n && t[x + 1] == '/' && tidy(t[(x + 2)..(x + 2 + nm.len())]) == name {
+                    i = std.num.min(t.find_byte(x, n, '>') + 1, n)
+                    break
+                }
+                i = std.num.min(x + 1, n)
+            }
+            continue
+        }
+        if closing { w.end(mut m, nm, base) } else {
+            let gone = w.begin(mut m, nm, attrs, dir, s, base)
+            if gone {
+                // Not shown: on to where it ends.
+                let depth: u32 = 1
+                while i < n && depth > 0 {
+                    let x = t.find_byte(i, n, '<')
+                    let y = if x + 1 < n && t[x + 1] == '/' { x + 2 } else { x + 1 }
+                    if y + nm.len() < n && tidy(t[y..(y + nm.len())]) == name { if y == x + 2 { depth -= 1 } else { depth += 1 } }
+                    i = std.num.min(t.find_byte(x, n, '>') + 1, n)
+                }
+                w.end(mut m, nm, base)
+            }
+        }
+    }
+    if w.tables > 0 {
+        w.tables = 1
+        w.end(mut m, b"table", base)
+    }
+    if w.held.len() > 0 {
+        m.how = w.held[0].how
+        m.ink = w.held[0].ink
+        m.link = w.held[0].link
+    }
+    m.deep = base
+}
+
+/// The value of an attribute, as it was meant.
+fn attr(t: [u8], name: [u8]) -> Option<Vec<u8>> {
+    let i: u64 = 0
+    let n = t.len()
+    while i < n {
+        while i < n && (t[i] <= 32 || t[i] == '/') { i += 1 }
+        let a = i
+        while i < n && t[i] > 32 && t[i] != '=' && t[i] != '/' { i += 1 }
+        let mine = tidy(t[a..i]).view_of() == name
+        while i < n && t[i] <= 32 { i += 1 }
+        if i >= n || t[i] != '=' {
+            if mine && i > a { return .Some([]) }
+            if i == a { i += 1 }
+            continue
+        }
+        i += 1
+        while i < n && t[i] <= 32 { i += 1 }
+        let (from, to) = (i, i)
+        if i < n && (t[i] == '"' || t[i] == 39) {
+            from = i + 1
+            to = t.find_byte(from, n, t[i])
+            i = to + 1
+        } else {
+            while i < n && t[i] > 32 { i += 1 }
+            to = i
+        }
+        if mine { return .Some(entities(t[from..to])) }
+    }
+    .None
+}
+
+priv fn number(t: [u8]) -> f32 {
+    let v: f32 = 0.0
+    for c in t {
+        if c < '0' || c > '9' { return if c == '%' { 0.0 } else { v } }
+        v = std.num.min(v * 10.0 + (c - '0').to_f32(), 9999.0)
+    }
+    v
+}
+
+priv fn Web.begin(mut w: Web, mut m: Maker, name: [u8], attrs: [u8], dir: [u8], s: Sheets, base: u32) -> bool {
+    // These have nothing inside.
+    if name == b"br" {
+        if w.pre { w.code.push(10) } else { m.say(b"\n") }
+        return false
+    }
+    if name == b"hr" {
+        if w.tables == 0 {
+            m.start(.Rule, 0)
+            m.shut()
+        }
+        return false
+    }
+    if name == b"img" || name == b"image" {
+        if w.tables > 0 { return false }
+        let src = attr(attrs, b"src") ?? attr(attrs, b"xlink:href") ?? attr(attrs, b"href") ?? []
+        place_picture(mut m, src, dir, number(attr(attrs, b"width") ?? []))
+        return false
+    }
+    if name == b"col" || name == b"meta" || name == b"link" || name == b"input" || name == b"wbr" || name == b"source" || name == b"base" { return false }
+    w.held.push(Held { name: name.to_vec(), how: m.how, ink: m.ink, link: m.link, side: m.side })
+    let block = blocky(name)
+    if block && w.tables == 0 {
+        if name == b"li" { m.shut_item() } else { m.shut() }
+    } else if block && name != b"td" && name != b"th" && name != b"tr" && m.now.words.text.len() > 0 && m.now.words.text[m.now.words.text.len() - 1] != 10 && w.tables > 0 { m.say(b"\n") }
+    match std.text.from_utf8_lossy(name) {
+        "h1" => { m.now.is = .Title; m.now.level = 1 }
+        "h2" => { m.now.is = .Title; m.now.level = 2 }
+        "h3" => { m.now.is = .Title; m.now.level = 3 }
+        "h4" => { m.now.is = .Title; m.now.level = 4 }
+        "h5" | "h6" => { m.now.is = .Title; m.now.level = 5 }
+        "b" | "strong" | "summary" | "dt" => { m.how = m.how | BOLD }
+        "i" | "em" | "cite" | "var" | "dfn" => { m.how = m.how | ITALIC }
+        "code" | "kbd" | "samp" | "tt" => { if !w.pre { m.how = m.how | CODE } }
+        "s" | "del" | "strike" => { m.how = m.how | STRIKE }
+        "u" | "ins" => { m.how = m.how | UNDER }
+        "sub" => { m.how = m.how | BELOW }
+        "sup" => { m.how = m.how | ABOVE }
+        "small" => { m.how = m.how | SMALL }
+        "big" => { m.how = m.how | LARGE }
+        "center" => { m.side = .Middle }
+        "a" => {
+            let to = attr(attrs, b"href") ?? []
+            if to.len() > 0 {
+                let far = m.file.len() == 0 || to.view_of().find_byte(0, to.len(), ':') < to.len()
+                if !far && to[0] != '#' { to = joined(dir, unescaped(to)) } else if !far {
+                    let full = m.file.clone()
+                    full.push_bytes(to)
+                    to = move full
+                }
+                m.link = m.flow.link(to)
+            }
+        }
+        "blockquote" => { m.quote += 1 }
+        "ul" | "ol" => {
+            let from = number(attr(attrs, b"start") ?? [])
+            let kind: md.ListKind = if name == b"ol" { .Ordered { start: if from > 0.0 { from.to_u64() } else { 1 } } } else { .Bullet }
+            w.lists.push(Level { kind, count: 0 })
+            m.deep = base + w.lists.len().to_u32()
+            m.tight = false
+        }
+        "li" => {
+            if w.lists.len() > 0 {
+                let n = w.lists.len() - 1
+                m.mark = match w.lists[n].kind { .Ordered { start } => "${start + w.lists[n].count}.", .Bullet => "•" }
+                m.tight = w.lists[n].count > 0 || n > 0
+                w.lists[n].count += 1
+            }
+        }
+        "dd" => { m.deep += 1 }
+        "pre" => { if w.tables == 0 { w.pre = true } }
+        "table" => {
+            w.tables += 1
+            if w.tables == 1 {
+                let b = Block.new(.Table)
+                b.quote = m.quote
+                b.deep = m.deep
+                w.table = [move b]
+                w.row = Row { cells: [], head: false }
+            }
+        }
+        "tr" => { if w.tables == 1 { w.row_done(mut m) } }
+        "td" | "th" => { if w.tables == 1 {
+            w.cell_done(mut m)
+            let wide = std.num.min(std.num.max(number(attr(attrs, b"colspan") ?? []), 1.0), 60.0).to_u32()
+            let side: Side = match std.text.from_utf8_lossy(attr(attrs, b"align") ?? []) { "right" => .Right, "center" => .Middle, _ => .Left }
+            w.row.cells.push(Cell { words: Words.new(), side, wide })
+            if name == b"th" && w.table[0].rows.len() == 0 { w.row.head = true }
+        } }
+        _ => {}
+    }
+    let id = attr(attrs, b"id") ?? attr(attrs, b"name") ?? []
+    if id.len() > 0 && w.tables == 0 { m.anchor(id) }
+    // What's written on it, and what the stylesheet says.
+    let d = Dress { on: 0, off: 0, side: 255, gone: false }
+    let key = std.text.from_utf8_lossy(name)
+    d = d.with(s.rules.lookup(key))
+    let classes = attr(attrs, b"class") ?? []
+    let at: u64 = 0
+    while at < classes.len() {
+        let end = classes.view_of().find_byte(at, classes.len(), ' ')
+        if end > at {
+            let c = std.text.from_utf8_lossy(classes.view_range(at, end))
+            d = d.with(s.rules.lookup(".$c"))
+            d = d.with(s.rules.lookup("$key.$c"))
+        }
+        at = end + 1
+    }
+    if attr(attrs, b"style") is .Some(x) { d = d.with(.Some(dress(x))) }
+    if d.on & BOLD != 0 && m.now.is == .Title { d.on -= BOLD }
+    m.how = m.how & (0xffff ^ d.off) | d.on
+    if attr(attrs, b"align") is .Some(x) { if name != b"table" && name != b"td" && name != b"th" && name != b"img" { d.side = if x.view_of() == b"center" { 1 } else if x.view_of() == b"right" { 2 } else { d.side } } }
+    if d.side != 255 && block { m.side = match d.side { 1 => .Middle, 2 => .Right, _ => .Left } }
+    d.gone || attr(attrs, b"hidden") is .Some(_)
+}
+
+priv fn Dress.with(d: Dress, x: Option<Dress>) -> Dress {
+    let Some(b) = x else { return d }
+    Dress { on: d.on & (0xffff ^ b.off) | b.on, off: d.off & (0xffff ^ b.on) | b.off, side: if b.side != 255 { b.side } else { d.side }, gone: d.gone || b.gone }
+}
+
+priv fn blocky(name: [u8]) -> bool {
+    match std.text.from_utf8_lossy(name) {
+        "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li" | "pre" | "table" | "tr" | "td" | "th" | "blockquote" | "section" | "article" | "header" | "footer" | "main" | "nav" | "aside" | "figure"
+        | "figcaption" | "center" | "dl" | "dt" | "dd" | "details" | "summary" | "address" | "form" | "body" | "hgroup" | "caption" | "svg" => true
+        _ => false
+    }
+}
+
+priv fn Web.cell_done(mut w: Web, mut m: Maker) {
+    let b = std.mem.replace(mut m.now, Block.new(.Body))
+    b.words.trim()
+    let n = w.row.cells.len()
+    if n > 0 && w.row.cells[n - 1].words.text.len() == 0 { w.row.cells[n - 1].words = move b.words }
+}
+
+priv fn Web.row_done(mut w: Web, mut m: Maker) {
+    w.cell_done(mut m)
+    let r = std.mem.replace(mut w.row, Row { cells: [], head: false })
+    if r.cells.len() > 0 && w.table.len() > 0 { w.table[0].rows.push(move r) }
+}
+
+priv fn Web.end(mut w: Web, mut m: Maker, name: [u8], base: u32) {
+    // Back to how it was before the last one of that name; what's left open inside ends too.
+    let k = w.held.len()
+    while k > 0 && w.held[k - 1].name.view_of() != name { k -= 1 }
+    if k == 0 {
+        // Its beginning may be in another piece of the same document.
+        if name == b"p" || name == b"div" || name == b"center" {
+            m.shut()
+            m.side = .Left
+        }
+        return
+    }
+    if name == b"pre" && w.pre {
+        w.pre = false
+        m.shut()
+        let c = std.mem.take(mut w.code)
+        let from: u64 = if c.len() > 0 && c[0] == 10 { 1 } else { 0 }
+        let to = c.len()
+        while to > from && c[to - 1] <= 32 { to -= 1 }
+        m.now.is = .Code
+        m.now.words = coloured(c.view_range(from, to), b"")
+        m.shut()
+    } else if name == b"table" {
+        if w.tables == 1 {
+            w.row_done(mut m)
+            if w.table.len() > 0 && w.table[0].rows.len() > 0 {
+                let b = (try w.table.remove(0)).ok() ?? Block.new(.Table)
+                // Those that only arrange the page are read as text.
+                let one = true
+                for r in b.rows { if r.cells.len() > 1 { one = false } }
+                if one { for r in b.rows { for c in r.cells {
+                    let p = Block.new(.Body)
+                    p.words = c.words.clone()
+                    if p.words.text.len() > 0 { m.flow.blocks.push(move p) }
+                } } } else { m.flow.blocks.push(move b) }
+            }
+            w.table = []
+        }
+        if w.tables > 0 { w.tables -= 1 }
+    } else if w.tables == 0 && blocky(name) {
+        if name == b"li" { m.shut_item() } else { m.shut() }
+    }
+    if name == b"blockquote" { m.quote -= std.num.min(m.quote, 1) }
+    if name == b"dd" { m.deep -= std.num.min(m.deep, 1) }
+    if name == b"ul" || name == b"ol" {
+        w.lists.truncate(w.lists.len() - std.num.min(w.lists.len(), 1))
+        m.deep = base + w.lists.len().to_u32()
+        m.tight = w.lists.len() > 0
+    }
+    let h: view Held = w.held[k - 1]
+    m.how = h.how
+    m.ink = h.ink
+    m.link = h.link
+    m.side = h.side
+    w.held.truncate(k - 1)
+}
+
+/// A tag between words of Markdown.
+fn tag_inside(mut m: Maker, t: [u8], dir: [u8], in_table: bool) {
+    if t.len() < 3 { return }
+    let closing = t[1] == '/'
+    let a: u64 = if closing { 2 } else { 1 }
+    let b = a
+    while b < t.len() && t[b] > 32 && t[b] != '>' && t[b] != '/' { b += 1 }
+    let name = tidy(t[a..b])
+    let bit: u32 = match std.text.from_utf8_lossy(name) {
+        "b" | "strong" => BOLD, "i" | "em" => ITALIC, "code" | "kbd" | "samp" | "tt" => CODE, "s" | "del" => STRIKE, "u" | "ins" => UNDER, "sub" => BELOW, "sup" => ABOVE, "small" => SMALL
+        "br" => {
+            m.say(b"\n")
+            0
+        }
+        "img" => {
+            let rest = t[b..(t.len() - 1)]
+            if !in_table { place_picture(mut m, attr(rest, b"src") ?? [], dir, number(attr(rest, b"width") ?? [])) }
+            0
+        }
+        "a" => {
+            let to = if closing { [] } else { attr(t[b..(t.len() - 1)], b"href") ?? [] }
+            m.link = if to.len() > 0 { m.flow.link(to) } else { 0 }
+            0
+        }
+        _ => 0
+    }
+    m.how = if closing { m.how & (0xffff ^ bit) } else { m.how | bit }
+}
+
+const SIGNS: [(str, u32); 78] = [
+    ("amp", 38), ("lt", 60), ("gt", 62), ("quot", 34), ("apos", 39), ("nbsp", 160), ("copy", 169), ("reg", 174), ("trade", 8482), ("hellip", 8230), ("mdash", 8212), ("ndash", 8211)
+    ("lsquo", 8216), ("rsquo", 8217), ("ldquo", 8220), ("rdquo", 8221), ("sbquo", 8218), ("bdquo", 8222), ("laquo", 171), ("raquo", 187), ("lsaquo", 8249), ("rsaquo", 8250), ("bull", 8226), ("middot", 183)
+    ("times", 215), ("divide", 247), ("plusmn", 177), ("deg", 176), ("micro", 181), ("para", 182), ("sect", 167), ("euro", 8364), ("pound", 163), ("yen", 165), ("cent", 162), ("frac12", 189), ("frac14", 188), ("frac34", 190)
+    ("larr", 8592), ("uarr", 8593), ("rarr", 8594), ("darr", 8595), ("harr", 8596), ("minus", 8722), ("ne", 8800), ("le", 8804), ("ge", 8805), ("infin", 8734), ("asymp", 8776), ("sum", 8721), ("radic", 8730), ("part", 8706)
+    ("ensp", 8194), ("emsp", 8195), ("thinsp", 8201), ("zwnj", 8204), ("zwj", 8205), ("shy", 173), ("dagger", 8224), ("Dagger", 8225), ("permil", 8240), ("prime", 8242), ("Prime", 8243), ("alpha", 945), ("beta", 946), ("gamma", 947)
+    ("delta", 948), ("pi", 960), ("sigma", 963), ("omega", 969), ("Omega", 937), ("Delta", 916), ("szlig", 223), ("oslash", 248), ("Oslash", 216), ("aelig", 230), ("AElig", 198), ("oelig", 339)
+]
+const ACCENTS: [(str, u32); 7] = [("grave", 0), ("acute", 1), ("circ", 2), ("tilde", 3), ("uml", 4), ("ring", 5), ("cedil", 6)]
+/// With a letter in front of an accent's name: grave, acute, circ, tilde, uml, ring, cedil.
+const LETTERS: [(u8, [u32; 7]); 12] = [
+    ('a', [224, 225, 226, 227, 228, 229, 0]), ('e', [232, 233, 234, 0, 235, 0, 0]), ('i', [236, 237, 238, 0, 239, 0, 0]), ('o', [242, 243, 244, 245, 246, 0, 0]), ('u', [249, 250, 251, 0, 252, 0, 0]), ('c', [0, 0, 0, 0, 0, 0, 231])
+    ('A', [192, 193, 194, 195, 196, 197, 0]), ('E', [200, 201, 202, 0, 203, 0, 0]), ('n', [0, 0, 0, 241, 0, 0, 0]), ('O', [210, 211, 212, 213, 214, 0, 0]), ('U', [217, 218, 219, 0, 220, 0, 0]), ('C', [0, 0, 0, 0, 0, 0, 199])
+]
+
+/// `&amp;`, `&#233;` and the like as the letters they stand for.
+pub fn entities(t: [u8]) -> Vec<u8> {
+    let n = t.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        let a = t.find_byte(i, n, '&')
+        out.push_bytes(t[i..a])
+        if a >= n { break }
+        let end = t.find_byte(a, std.num.min(a + 12, n), ';')
+        let c: u32 = 0
+        if end < std.num.min(a + 12, n) {
+            let name = t[(a + 1)..end]
+            if name.len() > 1 && name[0] == '#' {
+                let x = name[1] == 'x' || name[1] == 'X'
+                let digits: u64 = if x { 2 } else { 1 }
+                let base: u32 = if x { 16 } else { 10 }
+                for d in name[digits..name.len()] {
+                    let v = hex(d).to_u32()
+                    if v >= base {
+                        c = 0
+                        break
+                    }
+                    c = std.num.min(c, 0xFFFFFF) * base + v
+                }
+                if c >= 0x110000 || c >= 0xD800 && c < 0xE000 { c = 0xFFFD }
+            } else {
+                for s in SIGNS { if std.bytes.of_str(s.0) == name { c = s.1 } }
+                if c == 0 && name.len() > 1 { for l in LETTERS { if l.0 == name[0] { for z in ACCENTS { if std.bytes.of_str(z.0) == name[1..name.len()] { c = l.1[z.1.to_u64()] } } } } }
+            }
+        }
+        if c == 0 {
+            out.push('&')
+            i = a + 1
+        } else {
+            put_char(mut out, c)
+            i = end + 1
+        }
+    }
+    move out
+}
+
+fn put_char(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()) } else if c < 0x800 {
+        out.push((0xC0 | c >> 6).to_u8())
+        out.push((0x80 | c & 63).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xE0 | c >> 12).to_u8())
+        out.push((0x80 | c >> 6 & 63).to_u8())
+        out.push((0x80 | c & 63).to_u8())
+    } else {
+        out.push((0xF0 | c >> 18).to_u8())
+        out.push((0x80 | c >> 12 & 63).to_u8())
+        out.push((0x80 | c >> 6 & 63).to_u8())
+        out.push((0x80 | c & 63).to_u8())
+    }
+}

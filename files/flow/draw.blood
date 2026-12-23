@@ -1,0 +1,180 @@
+/// Turns strips of a laid out document into pictures.
+namespace flow
+
+/// A letter on a strip, in reading order: where it is, for selecting and finding text.
+@derive(Copy)
+pub struct Letter { c: u32, x: f32, y: f32, w: f32, h: f32 }
+
+/// `px` is red, green, blue, alpha.
+pub struct Drawn { w: u32, h: u32, px: Vec<u8>, letters: Vec<Letter> }
+
+struct Canvas { w: i64, h: i64, px: Vec<u8> }
+
+/// Puts a colour over what's there; `a` is 0 to 255.
+@inline
+priv fn Canvas.dot(mut c: Canvas, at: u64, r: u32, g: u32, b: u32, a: u32) {
+    if a == 0 { return }
+    let under = c.px[at + 3].to_u32()
+    if under == 0 || a == 255 {
+        c.px[at] = r.to_u8()
+        c.px[at + 1] = g.to_u8()
+        c.px[at + 2] = b.to_u8()
+        c.px[at + 3] = a.to_u8()
+        return
+    }
+    let all = a * 255 + under * (255 - a)
+    let mine = a * 255
+    let rest = all - mine
+    c.px[at] = ((r * mine + c.px[at].to_u32() * rest) / all).to_u8()
+    c.px[at + 1] = ((g * mine + c.px[at + 1].to_u32() * rest) / all).to_u8()
+    c.px[at + 2] = ((b * mine + c.px[at + 2].to_u32() * rest) / all).to_u8()
+    c.px[at + 3] = ((all + 127) / 255).to_u8()
+}
+
+/// A rectangle with round corners and soft edges.
+priv fn Canvas.fill(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, round: f32, ink: u32, alpha: u32) {
+    let (r, g, b) = (ink >> 16, ink >> 8 & 255, ink & 255)
+    let (x0, x1) = (std.num.max(x.floor(), 0.0).to_i64(), std.num.min((x + w).ceil(), c.w.to_f32()).to_i64())
+    let (y0, y1) = (std.num.max(y.floor(), 0.0).to_i64(), std.num.min((y + h).ceil(), c.h.to_f32()).to_i64())
+    let round = std.num.min(round, std.num.min(w, h) * 0.5)
+    for py in y0..y1 {
+        let cy = py.to_f32() + 0.5
+        let dy = std.num.max(std.num.max(y + round - cy, cy - (y + h - round)), 0.0)
+        let row = (py * c.w).to_u64()
+        for px in x0..x1 {
+            let cx = px.to_f32() + 0.5
+            let cover: f32 = 1.0
+            if round > 0.0 {
+                let dx = std.num.max(std.num.max(x + round - cx, cx - (x + w - round)), 0.0)
+                if dx > 0.0 || dy > 0.0 { cover = std.num.min(std.num.max(round + 0.5 - (dx * dx + dy * dy).sqrt(), 0.0), 1.0) }
+            } else {
+                cover = std.num.min(cx + 0.5, x + w) - std.num.max(cx - 0.5, x)
+                cover = std.num.min(std.num.max(cover, 0.0), 1.0)
+            }
+            c.dot((row + px.to_u64()) * 4, r, g, b, (alpha.to_f32() * cover + 0.5).to_u32())
+        }
+    }
+}
+
+/// Pictures of a document, already as large as they're shown.
+pub struct Prints { known: Map<u32, (u32, u32, Vec<u8>)> }
+pub fn Prints.new() -> Prints { Prints { known: Map.new() } }
+
+/// Draws strip `n`. `back`: a colour behind it, or none.
+pub fn Laid.strip(l: Laid, f: Flow, mut faces: Faces, mut prints: Prints, n: u64, back: Option<u32>) -> Drawn needs { std.os.Libc } {
+    let w = std.num.max(l.w.ceil(), 1.0).to_u64()
+    let top = (n * STRIP.to_u64()).to_f32()
+    let h = std.num.min(std.num.max((l.h - top).ceil(), 1.0), STRIP.to_f32()).to_u64()
+    l.piece(f, mut faces, mut prints, top, w, h, 0.0, back, if n < l.strips.len() { l.strips[n].view_of() } else { l.strips[0].view_of() })
+}
+
+/// Draws what lies between `top` and `top + h`, moved right by `dx`; `marks` are those that may show.
+fn Laid.piece(l: Laid, f: Flow, mut faces: Faces, mut prints: Prints, top: f32, w: u64, h: u64, dx: f32, back: Option<u32>, marks: [u32]) -> Drawn needs { std.os.Libc } {
+    let c = Canvas { w: w.to_i64(), h: h.to_i64(), px: std.Vec.zeroed_u8(w * h * 4) }
+    if back is .Some(b) { for i in 0..w * h {
+        c.px[i * 4] = (b >> 16).to_u8()
+        c.px[i * 4 + 1] = (b >> 8 & 255).to_u8()
+        c.px[i * 4 + 2] = (b & 255).to_u8()
+        c.px[i * 4 + 3] = 255
+    } }
+    let letters: Vec<Letter> = []
+    for i in marks {
+        let m = l.marks[i.to_u64()]
+        let x = m.x + dx
+        let y = m.y - top
+        match m.what {
+            .Box => c.fill(x, y, m.w, m.h, m.round, m.ink, m.alpha.to_u32())
+            .Pic => c.print(f, mut prints, m, x, y)
+            .Space => { if y > 0.0 && y <= h.to_f32() { letters.push(Letter { c: m.c, x, y: y - m.h * 0.95, w: m.w, h: m.h * 1.25 }) } }
+            .Glyph => {
+                // A letter belongs to the strip its baseline is on.
+                if y > 0.0 && y <= h.to_f32() { letters.push(Letter { c: m.c, x, y: y - m.h * 0.95, w: m.w, h: m.h * 1.25 }) }
+                let whole = x.floor()
+                let sub = std.num.min(((x - whole) * 4.0).to_u32(), 3)
+                let s = faces.sprites[faces.sprite(m.face, m.id, m.h, sub).to_u64()]
+                let gx = whole.to_i64() + s.left.to_i64()
+                let gy = (y + 0.5).floor().to_i64() + s.top.to_i64()
+                let (r, g, b) = (m.ink >> 16, m.ink >> 8 & 255, m.ink & 255)
+                for sy in std.num.max(-gy, 0)..std.num.min(s.h.to_i64(), c.h - gy) {
+                    let from = s.at + sy.to_u64() * s.w.to_u64()
+                    let to = (gy + sy) * c.w + gx
+                    for sx in std.num.max(-gx, 0)..std.num.min(s.w.to_i64(), c.w - gx) {
+                        c.dot((to + sx).to_u64() * 4, r, g, b, faces.pool[from + sx.to_u64()].to_u32())
+                    }
+                }
+            }
+        }
+    }
+    Drawn { w: w.to_u32(), h: h.to_u32(), px: std.mem.take(mut c.px), letters: move letters }
+}
+
+priv const CAPS: image.Caps = image.Caps { max_pixels: 60_000_000 }
+
+fn Flow.read(f: Flow, p: Pic) -> Vec<u8> needs { std.os.Libc } {
+    if p.inside is .Some(i) { return if f.bag is .Some(b) { b.take(i) ?? [] } else { [] } }
+    disk.read_upto(p.path, 64 << 20) ?? []
+}
+
+fn drawing(b: [u8]) -> bool {
+    let n = std.num.min(b.len(), 600)
+    for i in 0..n { if b[i] == '<' && i + 4 < n && b[(i + 1)..(i + 4)] == b"svg" { return true } }
+    false
+}
+
+/// How large a picture is; 0 when it can't be read.
+fn measure(f: Flow, p: Pic) -> (f32, f32) needs { std.os.Libc } {
+    let b = f.read(p)
+    if drawing(b) {
+        let got = try svg.render(b, 0, 0)
+        let Ok(s) = move got else { return (0.0, 0.0) }
+        return (s.width.to_f32(), s.height.to_f32())
+    }
+    let got = try image.inspect(b, CAPS)
+    let Ok(h) = move got else { return (0.0, 0.0) }
+    (h.w.to_f32(), h.h.to_f32())
+}
+
+/// A picture as large as it's shown: made once.
+priv fn Canvas.print(mut c: Canvas, f: Flow, mut prints: Prints, m: Mark, x: f32, y: f32) needs { std.os.Libc } {
+    let (w, h) = (m.w.to_u32(), m.h.to_u32())
+    if w == 0 || h == 0 { return }
+    if !prints.known.contains(m.id) {
+        let b = f.read(f.pics[m.id.to_u64()])
+        let made: (u32, u32, Vec<u8>) = if drawing(b) {
+            let got = try svg.render(b, w.to_u64(), h.to_u64())
+            match move got { .Ok(s) => { let s = move s; (s.width.to_u32(), s.height.to_u32(), std.mem.take(mut s.pixels)) }, .Err(_) => (0, 0, []) }
+        } else {
+            let got = try image.decode(b, CAPS)
+            match move got {
+                .Ok(i) => {
+                    let small = try image.resample(i, w, h, if w < i.w { .Box } else { .Bilinear })
+                    match move small { .Ok(s) => { let s = move s; (s.w, s.h, std.mem.take(mut s.pixels)) }, .Err(_) => (0, 0, []) }
+                }
+                .Err(_) => (0, 0, [])
+            }
+        }
+        let _ = prints.known.insert(m.id, move made)
+    }
+    let Some(p) = prints.known.lookup(m.id) else { return }
+    let (pw, ph) = (p.0.to_i64(), p.1.to_i64())
+    let (gx, gy) = (x.to_i64(), y.floor().to_i64())
+    for sy in std.num.max(-gy, 0)..std.num.min(ph, c.h - gy) {
+        for sx in std.num.max(-gx, 0)..std.num.min(pw, c.w - gx) {
+            let from = ((sy * pw + sx) * 4).to_u64()
+            c.dot((((gy + sy) * c.w + gx + sx) * 4).to_u64(), p.2[from].to_u32(), p.2[from + 1].to_u32(), p.2[from + 2].to_u32(), p.2[from + 3].to_u32())
+        }
+    }
+}
+
+/// The first page of a document as it would be on paper, `w` by `h` pixels, for a small picture.
+pub fn cover(f: Flow, w: u32, h: u32) -> Drawn needs { std.os.Libc } {
+    // As wide as a page of A4 with its margins, in points.
+    let k = w.to_f32() / 680.0
+    let edge = 56.0 * k
+    let faces = Faces.new()
+    let l = lay(f, mut faces, w.to_f32() - edge * 2.0, k, Inks.paper(), h.to_f32())
+    let prints = Prints.new()
+    let marks: Vec<u32> = []
+    for i in 0..l.marks.len() { if l.marks[i].y - l.marks[i].h < h.to_f32() - edge { marks.push(i.to_u32()) } }
+    l.piece(f, mut faces, mut prints, -edge, w.to_u64(), h.to_u64(), edge, .Some(0xffffff), marks)
+}

@@ -1,0 +1,1082 @@
+/// Word, OpenDocument, Excel, PowerPoint and e-books: zips with XML in them.
+namespace flow
+
+/// The tags and texts of an XML file, one after another. A broken file ends where it breaks.
+struct Xml { s: xml.Scanner, t: xml.Token, empty: bool }
+
+priv fn Xml.of(data: [u8]) -> Xml {
+    let s = xml.Scanner.with_options(xml.Options { max_token_bytes: 64 << 20, reject_duplicate_attrs: false })
+    s.push(data)
+    s.finish()
+    Xml { s: move s, t: xml.Token { kind: .Comment, start: 0, end: 0, name_start: 0, name_end: 0, prefix_end: 0, local_start: 0, body_start: 0, body_end: 0, attr_count: 0 }, empty: false }
+}
+
+/// On to the next one; false at the end. A tag that ends itself comes twice, as its start and its
+/// end.
+priv fn Xml.next(mut x: Xml) -> bool {
+    if x.empty {
+        x.empty = false
+        x.t.kind = .EndTag
+        return true
+    }
+    let got = try x.s.next()
+    let Ok(step) = got else { return false }
+    if step is .Token { token } {
+        x.t = token
+        if token.kind == .EmptyTag {
+            x.empty = true
+            x.t.kind = .StartTag
+        }
+        return true
+    }
+    false
+}
+
+@inline
+priv fn Xml.starts(x: Xml) -> bool { x.t.kind == .StartTag }
+@inline
+priv fn Xml.ends(x: Xml) -> bool { x.t.kind == .EndTag }
+@inline
+priv fn Xml.name(x: Xml) -> str { std.text.from_utf8_lossy(x.t.local(x.s.buffer())) }
+
+priv fn Xml.text(x: Xml) -> Vec<u8> {
+    let b = x.t.content(x.s.buffer())
+    if x.t.kind == .Text { entities(b) } else if x.t.kind == .Cdata { b.to_vec() } else { [] }
+}
+
+/// An attribute by its local name, "" when it isn't there.
+priv fn Xml.attr(x: Xml, name: str) -> str {
+    let b = x.s.buffer()
+    if x.t.attr(b, name) is .Some(a) { return a.value(b) }
+    ""
+}
+
+/// The same with its prefix: `r:id`.
+priv fn Xml.full(x: Xml, name: str) -> str {
+    let b = x.s.buffer()
+    if x.t.attr_qualified(b, name) is .Some(a) { return a.value(b) }
+    ""
+}
+
+priv fn whole(s: str) -> i64 {
+    let v: i64 = 0
+    let b: [u8] = s
+    let minus = b.len() > 0 && b[0] == '-'
+    for i in (if minus { 1u64 } else { 0u64 })..b.len() {
+        if b[i] < '0' || b[i] > '9' { break }
+        v = std.num.min(v * 10 + (b[i] - '0').to_i64(), 1_000_000_000_000)
+    }
+    if minus { -v } else { v }
+}
+
+/// `a/b/c.xml` is in `a/b`.
+priv fn folder_of(p: [u8]) -> [u8] {
+    let n = p.len()
+    while n > 0 && p[n - 1] != '/' { n -= 1 }
+    p[0..(if n > 0 { n - 1 } else { 0 })]
+}
+
+/// What the names in a file stand for: its `_rels`.
+priv fn relations(b: packs.Bag, file: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let f: [u8] = file
+    let dir = folder_of(f)
+    let name = std.text.from_utf8_lossy(f[(if dir.len() > 0 { dir.len() + 1 } else { 0 })..f.len()])
+    let where = std.text.from_utf8_lossy(dir)
+    let x = Xml.of(b.open(if dir.len() > 0 { "$where/_rels/$name.rels" } else { "_rels/$name.rels" }))
+    while x.next() { if x.starts() && x.name() == "Relationship" {
+        let to = x.attr("Target")
+        let t: [u8] = to
+        let full = if x.attr("TargetMode") == "External" { to } else if t.len() > 0 && t[0] == '/' { std.text.from_utf8_lossy(t[1..t.len()]) } else { std.text.from_utf8_lossy(joined(dir, t)) }
+        let _ = out.insert(x.attr("Id"), full)
+    } }
+    move out
+}
+
+/// How a style writes: `level` for titles, 0 for none.
+@derive(Copy)
+struct Style { on: u32, off: u32, ink: u32, side: u8, level: u32, list: i64 }
+priv fn no_style() -> Style { Style { on: 0, off: 0, ink: 0, side: 255, level: 0, list: 0 } }
+
+priv fn Style.over(a: Style, b: Style) -> Style {
+    Style { on: a.on & (0xffff ^ b.off) | b.on, off: a.off & (0xffff ^ b.on) | b.off, ink: if b.ink != 0 { b.ink } else { a.ink }, side: if b.side != 255 { b.side } else { a.side }, level: if b.level != 0 { b.level } else { a.level }, list: if b.list != 0 { b.list } else { a.list } }
+}
+
+priv fn Style.flag(mut s: Style, bit: u32, value: str) { if value == "0" || value == "false" || value == "none" { s.off = s.off | bit } else { s.on = s.on | bit } }
+
+priv fn rgb(s: str) -> u32 {
+    let b: [u8] = s
+    let from: u64 = if b.len() == 7 && b[0] == '#' { 1 } else { 0 }
+    if b.len() - from != 6 { return 0 }
+    let v: u32 = 0
+    for c in b[from..b.len()] {
+        if hex(c) > 15 { return 0 }
+        v = v * 16 + hex(c).to_u32()
+    }
+    // Black is what's usual, on any background.
+    if v == 0 { 0 } else { INK | v }
+}
+
+priv fn side_of(s: str) -> u8 { match s { "center" => 1, "right" | "end" => 2, "" => 255, _ => 0 } }
+priv fn as_side(s: u8) -> Side { match s { 1 => .Middle, 2 => .Right, _ => .Left } }
+
+/// A property inside `w:rPr` or `w:pPr`.
+priv fn word_style(x: Xml, name: str, mut s: Style) {
+    match name {
+        "b" => s.flag(BOLD, x.attr("val"))
+        "i" => s.flag(ITALIC, x.attr("val"))
+        "strike" | "dstrike" => s.flag(STRIKE, x.attr("val"))
+        "u" => s.flag(UNDER, x.attr("val"))
+        "color" => { s.ink = rgb(x.attr("val")) }
+        "vertAlign" => match x.attr("val") { "superscript" => s.flag(ABOVE, ""), "subscript" => s.flag(BELOW, ""), _ => {} }
+        "position" => { let p = whole(x.attr("val")); if p > 0 { s.flag(ABOVE, "") } else if p < 0 { s.flag(BELOW, "") } }
+        "jc" => { s.side = side_of(x.attr("val")) }
+        "outlineLvl" => { s.level = if whole(x.attr("val")) < 9 { whole(x.attr("val")).to_u32() + 1 } else { 0 } }
+        "numId" => { s.list = whole(x.attr("val")) }
+        _ => {}
+    }
+}
+
+struct Named { style: Style, base: str }
+
+priv fn word_styles(data: [u8]) -> Map<str, Style> {
+    let raw = Map.new<str, Named>()
+    let names: Vec<str> = []
+    let x = Xml.of(data)
+    let (id, now, base, open) = ("", no_style(), "", false)
+    while x.next() {
+        let n = x.name()
+        if x.starts() {
+            if n == "style" {
+                id = x.attr("styleId")
+                now = no_style()
+                base = ""
+                open = true
+            } else if open {
+                if n == "basedOn" { base = x.attr("val") } else if n == "name" {
+                    if x.attr("val") == "Title" { now.level = 1 }
+                } else { word_style(x, n, mut now) }
+            }
+        } else if x.ends() && n == "style" && open {
+            open = false
+            names.push(id.clone())
+            let _ = raw.insert(id.clone(), Named { style: now, base: base.clone() })
+        }
+    }
+    let out = Map.new<str, Style>()
+    for name in move names {
+        let chain: Vec<Style> = []
+        let at = name.clone()
+        for _ in 0..12 {
+            let Some(s) = raw.lookup(at) else { break }
+            chain.push(s.style)
+            at = s.base.clone()
+        }
+        let s = no_style()
+        for i in 0..chain.len() { s = s.over(chain[chain.len() - 1 - i]) }
+        let _ = out.insert(move name, s)
+    }
+    move out
+}
+
+/// The marks of a list: by its number and how deep, how it counts and where it starts.
+struct Count { format: str, text: str, start: i64 }
+
+priv fn word_lists(data: [u8]) -> Map<str, Count> {
+    let kinds = Map.new<str, Count>()
+    let out = Map.new<str, Count>()
+    let x = Xml.of(data)
+    let (kind, level, num) = ("", "", "")
+    let now = Count { format: "", text: "", start: 1 }
+    while x.next() {
+        let n = x.name()
+        if x.starts() {
+            match n {
+                "abstractNum" => { kind = x.attr("abstractNumId") }
+                "lvl" => {
+                    level = x.attr("ilvl")
+                    now = Count { format: "decimal", text: "%1.", start: 1 }
+                }
+                "numFmt" => { now.format = x.attr("val") }
+                "lvlText" => { now.text = x.attr("val") }
+                "start" => { now.start = whole(x.attr("val")) }
+                "num" => { num = x.attr("numId") }
+                "abstractNumId" => {
+                    let k = x.attr("val")
+                    for l in 0..9 { if kinds.lookup("$k/$l") is .Some(c) { let _ = out.insert("$num/$l", c.clone()) } }
+                }
+                _ => {}
+            }
+        } else if x.ends() && n == "lvl" { let _ = kinds.insert("$kind/$level", now.clone()) }
+    }
+    move out
+}
+
+/// A number as a list writes it.
+priv fn counted(n: i64, format: str) -> str {
+    let v = std.num.max(n, 1).to_u64()
+    match format {
+        "lowerLetter" | "a" => std.text.from_utf8_lossy([(97 + (v - 1) % 26).to_u8()])
+        "upperLetter" | "A" => std.text.from_utf8_lossy([(65 + (v - 1) % 26).to_u8()])
+        "lowerRoman" | "i" => roman(v, true)
+        "upperRoman" | "I" => roman(v, false)
+        _ => "$n"
+    }
+}
+
+priv fn roman(n: u64, small: bool) -> str {
+    let signs: [(u64, str); 13] = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")]
+    let v = std.num.min(n, 4000)
+    let out: Vec<u8> = []
+    for s in signs { while v >= s.0 {
+        for c in std.bytes.of_str(s.1) { out.push(if small { c } else { c - 32 }) }
+        v -= s.0
+    } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Text in tables goes into cells, one inside another into the outer one's.
+struct Grid { block: Block, row: Row, cell: Cell, held: Block, deep: u32 }
+
+priv fn Grid.new() -> Grid { Grid { block: Block.new(.Table), row: Row { cells: [], head: false }, cell: Cell { words: Words.new(), side: .Left, wide: 1 }, held: Block.new(.Body), deep: 0 } }
+
+priv fn Grid.open(mut g: Grid, mut m: Maker) {
+    if g.deep == 0 {
+        m.shut()
+        g.block = Block.new(.Table)
+        g.row = Row { cells: [], head: false }
+    }
+    g.deep += 1
+}
+
+priv fn Grid.close(mut g: Grid, mut m: Maker) {
+    if g.deep == 0 { return }
+    g.deep -= 1
+    if g.deep > 0 { return }
+    let b = std.mem.replace(mut g.block, Block.new(.Table))
+    m.now = Block.new(.Body)
+    // A table's first row usually says what's in the others.
+    if b.rows.len() > 1 {
+        let all = b.rows[0].cells.len() > 1
+        for c in b.rows[0].cells { if c.words.text.len() == 0 || c.words.text.len() > 60 { all = false } }
+        b.rows[0].head = all
+    }
+    if b.rows.len() > 0 { m.flow.blocks.push(move b) }
+}
+
+priv fn Grid.begin_cell(mut g: Grid, mut m: Maker) {
+    if g.deep != 1 { return }
+    g.cell = Cell { words: Words.new(), side: .Left, wide: 1 }
+    m.now = Block.new(.Body)
+}
+
+/// A paragraph ends inside a cell.
+priv fn Grid.line(g: Grid, mut m: Maker) {
+    let n = m.now.words.text.len()
+    if n > 0 && m.now.words.text[n - 1] != 10 { m.now.words.add(b"\n", 0, 0, 0) }
+}
+
+priv fn Grid.end_cell(mut g: Grid, mut m: Maker) {
+    if g.deep != 1 { return }
+    let b = std.mem.replace(mut m.now, Block.new(.Body))
+    b.words.trim()
+    let c = std.mem.replace(mut g.cell, Cell { words: Words.new(), side: .Left, wide: 1 })
+    c.words = move b.words
+    g.row.cells.push(move c)
+}
+
+priv fn Grid.end_row(mut g: Grid) {
+    if g.deep != 1 { return }
+    let r = std.mem.replace(mut g.row, Row { cells: [], head: false })
+    if r.cells.len() > 0 { g.block.rows.push(move r) }
+}
+
+/// Word's documents.
+priv fn word(mut m: Maker, main: str) {
+    let Some(b) = std.mem.take(mut m.flow.bag) else { return }
+    let main_bytes: [u8] = main
+    let dir = std.text.from_utf8_lossy(folder_of(main_bytes))
+    let styles = word_styles(b.open("$dir/styles.xml"))
+    let lists = word_lists(b.open("$dir/numbering.xml"))
+    let rels = relations(b, main)
+    let x = Xml.of(b.open(main))
+    m.flow.bag = .Some(move b)
+    let counts = Map.new<str, i64>()
+    let g = Grid.new()
+    let (para, run) = (no_style(), no_style())
+    let (level, listed, skip) = (0i64, 0i64, 0u32)
+    let (in_text, in_ppr, in_rpr) = (false, false, false)
+    let wide: f32 = 0.0
+    while x.next() {
+        let n = x.name()
+        if skip > 0 {
+            if x.starts() { skip += 1 } else if x.ends() { skip -= 1 }
+            continue
+        }
+        if x.t.kind == .Text || x.t.kind == .Cdata {
+            if in_text { m.now.words.add(x.text(), run.on, m.link, run.ink) }
+            continue
+        }
+        if x.starts() {
+            match n {
+                "Fallback" | "del" | "instrText" | "moveFrom" | "sectPr" | "pPrChange" | "rPrChange" => { skip = 1 }
+                "p" => {
+                    if g.deep == 0 { m.shut() }
+                    para = no_style()
+                    level = 0
+                    in_ppr = false
+                }
+                "pPr" => { in_ppr = true }
+                "rPr" => { in_rpr = true }
+                "pStyle" => { para = para.over(styles.get(x.attr("val")) ?? no_style()) }
+                "rStyle" => { run = run.over(styles.get(x.attr("val")) ?? no_style()) }
+                "ilvl" => { level = whole(x.attr("val")) }
+                "r" => { run = Style { on: para.on, off: para.off, ink: para.ink, side: 255, level: 0, list: 0 } }
+                "t" | "delText" => { in_text = true }
+                "tab" => { if !in_ppr { m.now.words.add(b"    ", 0, m.link, 0) } }
+                "br" | "cr" => { if x.attr("type") != "page" { m.now.words.add(b"\n", 0, 0, 0) } }
+                "noBreakHyphen" => m.now.words.add(b"-", run.on, m.link, run.ink)
+                "hyperlink" => {
+                    let to = rels.get(x.full("r:id")) ?? ""
+                    let mark = x.attr("anchor")
+                    if to.len() > 0 { m.link = m.flow.link(to) } else if mark.len() > 0 { m.link = m.flow.link("#$mark") }
+                }
+                "bookmarkStart" => { if g.deep == 0 { m.anchor(x.attr("name")) } }
+                "extent" => { wide = whole(x.attr("cx")).to_f32() / 12700.0 }
+                "blip" | "imagedata" => {
+                    let id = x.full("r:embed")
+                    if id.len() == 0 { id = x.full("r:id") }
+                    let path = rels.get(id) ?? ""
+                    let inside: Option<u64> = if m.flow.bag is .Some(q) { q.find(path) } else { .None }
+                    if inside is .Some(_) { if g.deep == 0 {
+                        m.side = as_side(para.side)
+                        m.picture(Pic { path: [], inside }, wide)
+                        m.side = .Left
+                    } }
+                    wide = 0.0
+                }
+                "tbl" => g.open(mut m)
+                "tc" => g.begin_cell(mut m)
+                "gridSpan" => { if g.deep == 1 { g.cell.wide = std.num.min(std.num.max(whole(x.attr("val")), 1), 60).to_u32() } }
+                _ => { if in_rpr && !in_ppr { word_style(x, n, mut run) } else if in_ppr && !in_rpr { word_style(x, n, mut para) } }
+            }
+            continue
+        }
+        if !x.ends() { continue }
+        match n {
+            "t" | "delText" => { in_text = false }
+            "rPr" => { in_rpr = false }
+            "pPr" => {
+                in_ppr = false
+                listed = para.list
+            }
+            "hyperlink" => { m.link = 0 }
+            "p" => {
+                if g.deep > 0 {
+                    g.line(mut m)
+                    if g.deep == 1 { g.cell.side = as_side(para.side) }
+                    continue
+                }
+                if para.level > 0 && m.now.words.text.len() > 0 {
+                    m.now.is = .Title
+                    m.now.level = std.num.min(para.level, 6)
+                } else if listed > 0 {
+                    let key = "$listed/$level"
+                    let c = lists.get(key) ?? Count { format: "bullet", text: "", start: 1 }
+                    m.deep = level.to_u32() + 1
+                    m.tight = true
+                    if c.format == "bullet" || c.format == "none" { m.mark = "•" } else {
+                        let at = counts.get(key) ?? c.start
+                        let _ = counts.insert(key, at + 1)
+                        // Lists further in begin again.
+                        for l in (level + 1)..9 { let _ = counts.remove("$listed/$l") }
+                        m.mark = "${counted(at, c.format)}."
+                    }
+                }
+                m.now.side = as_side(para.side)
+                m.shut_item()
+                m.deep = 0
+                m.tight = false
+            }
+            "tc" => g.end_cell(mut m)
+            "tr" => g.end_row()
+            "tbl" => g.close(mut m)
+            _ => {}
+        }
+    }
+}
+
+/// OpenDocument: texts, tables and slides are all written the same way.
+priv fn open_document(mut m: Maker) {
+    let Some(b) = std.mem.take(mut m.flow.bag) else { return }
+    let styles = Map.new<str, Style>()
+    let bullets = Map.new<str, Count>()
+    for file in ["styles.xml", "content.xml"] {
+        let x = Xml.of(b.open(std.bytes.of_str(file)))
+        let (id, now, list) = ("", no_style(), "")
+        while x.next() {
+            let n = x.name()
+            if x.starts() {
+                match n {
+                    "style" => {
+                        id = x.attr("name")
+                        now = styles.get(x.attr("parent-style-name")) ?? no_style()
+                        now.level = 0
+                    }
+                    "list-style" => { list = x.attr("name") }
+                    "list-level-style-bullet" | "list-level-style-number" => {
+                        let l = x.attr("level")
+                        let _ = bullets.insert("$list/$l", Count { format: if n == "list-level-style-bullet" { "bullet" } else { x.attr("num-format") }, text: "", start: std.num.max(whole(x.attr("start-value")), 1) })
+                    }
+                    "text-properties" => {
+                        let w = x.attr("font-weight")
+                        if w.len() > 0 { now.flag(BOLD, if w == "normal" { "0" } else { "" }) }
+                        let i = x.attr("font-style")
+                        if i.len() > 0 { now.flag(ITALIC, if i == "normal" { "0" } else { "" }) }
+                        let u = x.attr("text-underline-style")
+                        if u.len() > 0 { now.flag(UNDER, u) }
+                        let s = x.attr("text-line-through-style")
+                        if s.len() > 0 { now.flag(STRIKE, s) }
+                        let c = x.attr("color")
+                        if c.len() > 0 { now.ink = rgb(c) }
+                        let p: [u8] = x.attr("text-position")
+                        if p.starts_with(b"super") || p.len() > 1 && p[0] >= '1' && p[0] <= '9' { now.flag(ABOVE, "") } else if p.starts_with(b"sub") || p.len() > 1 && p[0] == '-' { now.flag(BELOW, "") }
+                    }
+                    "paragraph-properties" => { if x.attr("text-align").len() > 0 { now.side = side_of(x.attr("text-align")) } }
+                    _ => {}
+                }
+            } else if x.ends() && n == "style" { let _ = styles.insert(id.clone(), now) } else if x.ends() && n == "automatic-styles" { break }
+        }
+    }
+    let x = Xml.of(b.open(b"content.xml"))
+    m.flow.bag = .Some(move b)
+    let g = Grid.new()
+    let on: Vec<Style> = [no_style()]
+    let lists: Vec<(str, i64)> = []
+    let (body, skip, depth) = (false, 0u32, 0u32)
+    let (repeat, repeat_row, page) = (1i64, 1i64, 0i64)
+    while x.next() {
+        let n = x.name()
+        if !body {
+            if x.starts() && n == "body" { body = true }
+            continue
+        }
+        if skip > 0 {
+            if x.starts() { skip += 1 } else if x.ends() { skip -= 1 }
+            continue
+        }
+        if x.t.kind == .Text {
+            if depth > 0 {
+                let s = on[on.len() - 1]
+                m.now.words.add(squeezed(x.text()), s.on, m.link, s.ink)
+            }
+            continue
+        }
+        if x.starts() {
+            match n {
+                "tracked-changes" | "annotation" | "notes" | "forms" | "table-of-content-source" | "sequence-decls" | "covered-table-cell" => { skip = 1 }
+                "p" | "h" => {
+                    if g.deep == 0 { m.shut() }
+                    let s = styles.get(x.attr("style-name")) ?? no_style()
+                    on = [s]
+                    depth = 1
+                    if g.deep == 0 {
+                        m.now.side = as_side(s.side)
+                        if n == "h" {
+                            m.now.is = .Title
+                            m.now.level = std.num.min(std.num.max(whole(x.attr("outline-level")), 1), 6).to_u32()
+                            on = [Style { on: s.on & (0xffff ^ BOLD), off: s.off, ink: s.ink, side: s.side, level: 0, list: 0 }]
+                        }
+                    } else { g.cell.side = as_side(s.side) }
+                }
+                "span" => {
+                    let top = on[on.len() - 1]
+                    on.push(top.over(styles.get(x.attr("style-name")) ?? no_style()))
+                }
+                "a" => { m.link = m.flow.link(x.attr("href")) }
+                "bookmark" | "bookmark-start" => { if g.deep == 0 { m.anchor(x.attr("name")) } }
+                "s" => { for _ in 0..std.num.min(std.num.max(whole(x.attr("c")), 1), 200) { m.now.words.add(b" ", 0, m.link, 0) } }
+                "tab" => m.now.words.add(b"    ", 0, m.link, 0)
+                "line-break" => m.now.words.add(b"\n", 0, 0, 0)
+                "list" => {
+                    let s = x.attr("style-name")
+                    if s.len() == 0 && lists.len() > 0 { s = lists[lists.len() - 1].0.clone() }
+                    lists.push((move s, 0))
+                    m.deep = lists.len().to_u32()
+                }
+                "list-item" => {
+                    let k = lists.len()
+                    if k > 0 && g.deep == 0 {
+                        let c = bullets.get("${lists[k - 1].0}/$k") ?? Count { format: "bullet", text: "", start: 1 }
+                        m.mark = if c.format == "bullet" || c.format == "" { "•" } else { "${counted(c.start + lists[k - 1].1, c.format)}." }
+                        lists[k - 1].1 += 1
+                        m.tight = true
+                    }
+                }
+                "table" => {
+                    let name = x.attr("name")
+                    if m.flow.broad && g.deep == 0 && name.len() > 0 {
+                        m.start(.Title, 3)
+                        m.now.words.add(name, 0, 0, 0)
+                        m.shut()
+                    }
+                    g.open(mut m)
+                }
+                "table-row" => { repeat_row = std.num.max(whole(x.attr("number-rows-repeated")), 1) }
+                "table-cell" => {
+                    g.begin_cell(mut m)
+                    repeat = std.num.max(whole(x.attr("number-columns-repeated")), 1)
+                    if g.deep == 1 {
+                        g.cell.wide = std.num.min(std.num.max(whole(x.attr("number-columns-spanned")), 1), 60).to_u32()
+                        let kind = x.attr("value-type")
+                        if kind == "float" || kind == "currency" || kind == "percentage" { g.cell.side = .Right }
+                    }
+                }
+                "page" => {
+                    page += 1
+                    if page > 1 {
+                        m.start(.Page, 0)
+                        m.shut()
+                    }
+                }
+                "image" => {
+                    let path = x.attr("href")
+                    let inside: Option<u64> = if m.flow.bag is .Some(q) { q.find(path) } else { .None }
+                    if inside is .Some(_) { if g.deep == 0 {
+                        // The words around it belong before it.
+                        m.picture(Pic { path: [], inside }, 0.0)
+                    } }
+                }
+                _ => {}
+            }
+            continue
+        }
+        if !x.ends() { continue }
+        match n {
+            "p" | "h" => {
+                depth = 0
+                if g.deep > 0 { g.line(mut m) } else { m.shut() }
+            }
+            "span" => { if on.len() > 1 { on.truncate(on.len() - 1) } }
+            "a" => { m.link = 0 }
+            "list-item" => { if g.deep == 0 { m.shut_item() } }
+            "list" => {
+                if lists.len() > 0 { lists.truncate(lists.len() - 1) }
+                m.deep = lists.len().to_u32()
+                if lists.len() == 0 { m.tight = false }
+            }
+            "table-cell" => {
+                g.end_cell(mut m)
+                let k = g.row.cells.len()
+                // Sheets say "a thousand empty cells" at the end of every row.
+                if g.deep == 1 && k > 0 && repeat > 1 && repeat < 64 { for _ in 1..repeat { g.row.cells.push(g.row.cells[k - 1].clone()) } }
+            }
+            "table-row" => {
+                if g.deep == 1 {
+                    while g.row.cells.len() > 0 && m.flow.broad && g.row.cells[g.row.cells.len() - 1].words.text.len() == 0 { g.row.cells.truncate(g.row.cells.len() - 1) }
+                    let empty = g.row.cells.len() == 0
+                    g.end_row()
+                    if !empty && repeat_row > 1 && repeat_row < 1000 { for _ in 1..repeat_row { g.block.rows.push(g.block.rows[g.block.rows.len() - 1].clone()) } }
+                }
+            }
+            "table" => g.close(mut m)
+            _ => {}
+        }
+    }
+}
+
+/// Any run of white space as one space.
+priv fn squeezed(t: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let was = false
+    for c in t {
+        let gap = c <= 32
+        if gap { if !was { out.push(' ') } } else { out.push(c) }
+        was = gap
+    }
+    move out
+}
+
+/// PowerPoint's slides, one below the other.
+priv fn slides(mut m: Maker, main: str) {
+    let Some(b) = std.mem.take(mut m.flow.bag) else { return }
+    let rels = relations(b, main)
+    let order: Vec<str> = []
+    let x = Xml.of(b.open(main))
+    while x.next() { if x.starts() && x.name() == "sldId" { if rels.lookup(x.full("r:id")) is .Some(p) { order.push(p.clone()) } } }
+    let files: Vec<(Vec<u8>, Map<str, str>)> = []
+    for p in order { files.push((b.open(p), relations(b, p))) }
+    m.flow.bag = .Some(move b)
+    for i in 0..files.len() {
+        if i > 0 {
+            m.start(.Page, 0)
+            m.shut()
+        }
+        let x = Xml.of(files[i].0)
+        let g = Grid.new()
+        let run = no_style()
+        let (level, title, text, listed, side, has) = (0i64, false, false, false, 0u8, false)
+        while x.next() {
+            let n = x.name()
+            if x.t.kind == .Text {
+                if text { m.now.words.add(x.text(), run.on, m.link, run.ink) }
+                continue
+            }
+            if x.starts() {
+                match n {
+                    "sp" => {
+                        title = false
+                        listed = false
+                    }
+                    "ph" => {
+                        let t = x.attr("type")
+                        title = t == "title" || t == "ctrTitle"
+                        listed = t == "" || t == "body" || t == "obj"
+                    }
+                    "p" => {
+                        level = 0
+                        side = 0
+                        has = listed
+                        if g.deep == 0 { m.shut() }
+                    }
+                    "pPr" => {
+                        level = std.num.min(whole(x.attr("lvl")), 8)
+                        side = match x.attr("algn") { "ctr" => 1, "r" => 2, _ => 0 }
+                    }
+                    "buNone" => { has = false }
+                    "buChar" | "buAutoNum" => { has = true }
+                    "r" | "fld" => { run = no_style() }
+                    "rPr" => {
+                        run = no_style()
+                        if x.attr("b") == "1" { run.on = run.on | BOLD }
+                        if x.attr("i") == "1" { run.on = run.on | ITALIC }
+                        let u = x.attr("u")
+                        if u.len() > 0 && u != "none" { run.on = run.on | UNDER }
+                    }
+                    "hlinkClick" => { run.ink = 0 }
+                    "t" => { text = true }
+                    "br" => m.now.words.add(b"\n", 0, 0, 0)
+                    "tbl" => g.open(mut m)
+                    "tc" => {
+                        g.begin_cell(mut m)
+                        if g.deep == 1 { g.cell.wide = std.num.min(std.num.max(whole(x.attr("gridSpan")), 1), 60).to_u32() }
+                    }
+                    "blip" => {
+                        let path = files[i].1.get(x.full("r:embed")) ?? ""
+                        let inside: Option<u64> = if m.flow.bag is .Some(q) { q.find(path) } else { .None }
+                        if inside is .Some(_) { m.picture(Pic { path: [], inside }, 0.0) }
+                    }
+                    _ => {}
+                }
+                continue
+            }
+            if !x.ends() { continue }
+            match n {
+                "t" => { text = false }
+                "p" => {
+                    if g.deep > 0 {
+                        g.line(mut m)
+                        continue
+                    }
+                    if m.now.words.text.len() > 0 {
+                        if title {
+                            m.now.is = .Title
+                            m.now.level = 2
+                        } else if has {
+                            m.deep = level.to_u32() + 1
+                            m.mark = "•"
+                            m.tight = true
+                        }
+                    }
+                    m.now.side = as_side(side)
+                    m.shut()
+                    m.deep = 0
+                    m.tight = false
+                }
+                "tc" => g.end_cell(mut m)
+                "tr" => g.end_row()
+                "tbl" => g.close(mut m)
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Which of a workbook's formats write dates: 1 for a day, 2 for a time, 3 for both.
+priv fn formats(data: [u8]) -> Vec<u8> {
+    let own = Map.new<str, u8>()
+    let out: Vec<u8> = []
+    let x = Xml.of(data)
+    let cells = false
+    while x.next() {
+        let n = x.name()
+        if n == "cellXfs" { cells = x.starts() }
+        if !x.starts() { continue }
+        if n == "numFmt" {
+            let c: [u8] = x.attr("formatCode")
+            let (day, time, quoted) = (false, false, false)
+            for ch in c {
+                if ch == '"' { quoted = !quoted }
+                if quoted { continue }
+                if ch == 'y' || ch == 'd' || ch == 'Y' || ch == 'D' { day = true }
+                if ch == 'h' || ch == 's' || ch == 'H' { time = true }
+                if ch == '#' || ch == '[' && false { day = false }
+            }
+            let _ = own.insert(x.attr("numFmtId"), (if day { 1u8 } else { 0u8 }) + (if time { 2u8 } else { 0u8 }))
+        } else if n == "xf" && cells {
+            let id = x.attr("numFmtId")
+            let k = whole(id)
+            out.push(own.get(id) ?? (if k >= 14 && k <= 17 { 1 } else if k >= 18 && k <= 21 || k >= 45 && k <= 47 { 2 } else if k == 22 { 3 } else if k == 9 || k == 10 { 4 } else { 0 }))
+        }
+    }
+    move out
+}
+
+/// Excel's workbooks: a table for every sheet.
+priv fn workbook(mut m: Maker, main: str) {
+    let Some(b) = std.mem.take(mut m.flow.bag) else { return }
+    let rels = relations(b, main)
+    let sheets: Vec<(str, str)> = []
+    let old = false
+    let x = Xml.of(b.open(main))
+    while x.next() {
+        if x.starts() && x.name() == "sheet" { if rels.lookup(x.full("r:id")) is .Some(p) { sheets.push((x.attr("name"), p.clone())) } }
+        if x.starts() && x.name() == "workbookPr" && (x.attr("date1904") == "1" || x.attr("date1904") == "true") { old = true }
+    }
+    let main_bytes: [u8] = main
+    let dir = std.text.from_utf8_lossy(folder_of(main_bytes))
+    let how = formats(b.open("$dir/styles.xml"))
+    let shared: Vec<Vec<u8>> = []
+    let s = Xml.of(b.open("$dir/sharedStrings.xml"))
+    let now: Vec<u8> = []
+    let (text, skip) = (false, false)
+    while s.next() {
+        let n = s.name()
+        if s.t.kind == .Text {
+            if text && !skip { now.push_bytes(s.text()) }
+            continue
+        }
+        if n == "t" { text = s.starts() }
+        if n == "rPh" { skip = s.starts() }
+        if n == "si" && s.ends() { shared.push(std.mem.take(mut now)) }
+    }
+    for (name, path) in sheets {
+        if sheets.len() > 1 || name != "Sheet1" {
+            m.start(.Title, 3)
+            m.now.words.add(name, 0, 0, 0)
+            m.shut()
+        }
+        let t = Block.new(.Table)
+        let x = Xml.of(b.open(path))
+        let row = Row { cells: [], head: false }
+        let (kind, style) = ("", 0i64)
+        let value: Vec<u8> = []
+        let (inside, col, numbers) = (false, 0u64, 0u64)
+        while x.next() {
+            let n = x.name()
+            if x.t.kind == .Text {
+                if inside { value.push_bytes(x.text()) }
+                continue
+            }
+            if x.starts() {
+                match n {
+                    "row" => { row = Row { cells: [], head: false } }
+                    "c" => {
+                        kind = x.attr("t")
+                        style = whole(x.attr("s"))
+                        value = []
+                        // Empty cells before it aren't written.
+                        let r: [u8] = x.attr("r")
+                        col = 0
+                        for c in r { if c >= 'A' && c <= 'Z' { col = std.num.min(col * 26 + (c - 'A').to_u64() + 1, 20000) } }
+                        if col > 256 { col = 0 }
+                        while row.cells.len() + 1 < col { row.cells.push(Cell { words: Words.new(), side: .Left, wide: 1 }) }
+                    }
+                    "v" | "t" => { inside = true }
+                    _ => {}
+                }
+                continue
+            }
+            if !x.ends() { continue }
+            match n {
+                "v" | "t" => { inside = false }
+                "c" => {
+                    if row.cells.len() >= 256 { continue }
+                    let w = Words.new()
+                    let side: Side = .Left
+                    if kind == "s" {
+                        let k = whole(std.text.from_utf8_lossy(value))
+                        if k >= 0 && k.to_u64() < shared.len() { w.add(shared[k.to_u64()], 0, 0, 0) }
+                    } else if kind == "b" { w.add(if value.len() > 0 && value[0] == '1' { b"TRUE".to_vec() } else { b"FALSE".to_vec() }, 0, 0, 0) } else if kind == "" || kind == "n" {
+                        let f = if style >= 0 && style.to_u64() < how.len() { how[style.to_u64()] } else { 0 }
+                        w.add(shown(value, f, old), 0, 0, 0)
+                        side = .Right
+                        numbers += 1
+                    } else { w.add(value, 0, 0, 0) }
+                    row.cells.push(Cell { words: move w, side, wide: 1 })
+                }
+                "row" => {
+                    let r = std.mem.replace(mut row, Row { cells: [], head: false })
+                    while r.cells.len() > 0 && r.cells[r.cells.len() - 1].words.text.len() == 0 { r.cells.truncate(r.cells.len() - 1) }
+                    if r.cells.len() > 0 { t.rows.push(move r) }
+                }
+                _ => {}
+            }
+        }
+        heads(mut t)
+        if t.rows.len() > 0 { m.flow.blocks.push(move t) }
+    }
+    m.flow.bag = .Some(move b)
+}
+
+/// The first row names the others when it has words where they have numbers, or only words.
+fn heads(mut t: Block) {
+    if t.rows.len() < 2 || t.rows[0].cells.len() < 2 { return }
+    for c in t.rows[0].cells { if c.side == .Right || c.words.text.len() == 0 { return } }
+    t.rows[0].head = true
+    for i in 0..t.rows[0].cells.len() { if i < t.rows[1].cells.len() && t.rows[1].cells[i].side == .Right { t.rows[0].cells[i].side = .Right } }
+}
+
+/// A number as the sheet shows it: a date, a share of a hundred, or without the noise computers add.
+priv fn shown(v: Vec<u8>, how: u8, old: bool) -> Vec<u8> {
+    let s = std.text.from_utf8_lossy(v)
+    let got = try std.num.parse_f64(s)
+    let Ok(x) = got else { return v.clone() }
+    if how == 4 { return std.bytes.of_str("${trimmed(x * 100.0)}%") }
+    if how == 0 || x < 0.0 || x > 3_000_000.0 { return std.bytes.of_str(trimmed(x)) }
+    let days = x.floor().to_i64() + (if old { 1462 } else { 0 })
+    let secs = ((x - x.floor()) * 86400.0 + 0.5).to_u64()
+    let clock = "${two(secs / 3600)}:${two(secs / 60 % 60)}"
+    if how == 2 { return std.bytes.of_str(clock) }
+    // Days since 30 December 1899.
+    let z = days - 25569 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if mo <= 2 { 1 } else { 0 })
+    let day = "$y-${two(mo.to_u64())}-${two(d.to_u64())}"
+    std.bytes.of_str(if how == 3 { "$day $clock" } else { day })
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Up to ten places after the point, without zeros at the end.
+priv fn trimmed(x: f64) -> str {
+    let a = x.abs()
+    if a >= 1.0e15 || a > 0.0 && a < 1.0e-7 { return "$x" }
+    let places: u64 = if a >= 1.0e6 { 4 } else { 9 }
+    let by: u64 = 1
+    for _ in 0..places { by *= 10 }
+    let v = (a * by.to_f64() + 0.5).floor()
+    if v >= 1.8e19 { return "$x" }
+    let n = v.to_u64()
+    let out: Vec<u8> = []
+    if x < 0.0 && n > 0 { out.push('-') }
+    out.push_bytes(std.bytes.of_str("${n / by}"))
+    let rest = n % by
+    if rest > 0 {
+        out.push('.')
+        let digits = std.bytes.of_str("${rest + by}")
+        let e = digits.len()
+        while digits[e - 1] == '0' { e -= 1 }
+        out.push_bytes(digits.view_range(1, e))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// E-books: chapters in the order they're read, dressed by their stylesheets.
+priv fn book(mut m: Maker, main: str) {
+    let Some(b) = std.mem.take(mut m.flow.bag) else { return }
+    let main_bytes: [u8] = main
+    let dir = folder_of(main_bytes)
+    let files = Map.new<str, str>()
+    let sheets = Sheets.new()
+    let order: Vec<str> = []
+    let x = Xml.of(b.open(main))
+    let title = false
+    while x.next() {
+        let n = x.name()
+        if n == "title" { title = x.starts() && m.flow.title.len() == 0 }
+        if x.t.kind == .Text && title { m.flow.title = std.text.from_utf8_lossy(x.text()) }
+        if !x.starts() { continue }
+        if n == "item" {
+            let to = std.text.from_utf8_lossy(joined(dir, unescaped(x.attr("href"))))
+            if x.attr("media-type") == "text/css" { sheets.read(b.open(to)) }
+            let _ = files.insert(x.attr("id"), to)
+        } else if n == "itemref" { if files.lookup(x.attr("idref")) is .Some(f) { order.push(f.clone()) } }
+    }
+    let texts: Vec<Vec<u8>> = []
+    for f in order { texts.push(b.open(f)) }
+    m.flow.bag = .Some(move b)
+    for i in 0..order.len() {
+        let f: [u8] = order[i]
+        m.file = f.to_vec()
+        m.anchor(b"")
+        let was = m.flow.blocks.len()
+        web_dressed(mut m, texts[i], folder_of(f), sheets)
+        m.shut()
+        if i + 1 < order.len() && m.flow.blocks.len() > was {
+            m.start(.Page, 0)
+            m.shut()
+        }
+    }
+    m.file = []
+}
+
+/// A document that's a zip, whatever it's called. None when it isn't one of these.
+pub fn office(move data: Vec<u8>) -> Option<Flow> {
+    let b = packs.bag(move data)?
+    let m = Maker.new()
+    if b.find(b"META-INF/container.xml") is .Some(_) && b.find(b"word/document.xml") is .None {
+        let x = Xml.of(b.open(b"META-INF/container.xml"))
+        let main = ""
+        while x.next() { if x.starts() && x.name() == "rootfile" && main.len() == 0 { main = x.attr("full-path") } }
+        if main.len() > 0 && b.find(main) is .Some(_) {
+            m.flow.bag = .Some(move b)
+            book(mut m, main)
+            return .Some(m.done())
+        }
+    }
+    if b.find(b"content.xml") is .Some(_) {
+        let kind = b.open(b"mimetype")
+        m.flow.broad = holds_part(kind, b"spreadsheet")
+        m.flow.bag = .Some(move b)
+        open_document(mut m)
+        return .Some(m.done())
+    }
+    // The first relation says where the document is.
+    let main = ""
+    let x = Xml.of(b.open(b"_rels/.rels"))
+    while x.next() { if x.starts() && x.name() == "Relationship" {
+        let kind: [u8] = x.attr("Type")
+        if kind.ends_with(b"/officeDocument") {
+            let t: [u8] = x.attr("Target")
+            main = std.text.from_utf8_lossy(if t.len() > 0 && t[0] == '/' { t[1..t.len()] } else { t })
+        }
+    } }
+    if main.len() == 0 || b.find(main) is .None { return .None }
+    m.flow.bag = .Some(move b)
+    let name: [u8] = main
+    if name.starts_with(b"ppt/") { slides(mut m, main) } else if name.starts_with(b"xl/") {
+        m.flow.broad = true
+        workbook(mut m, main)
+    } else { word(mut m, main) }
+    .Some(m.done())
+}
+
+priv fn holds_part(a: Vec<u8>, part: [u8]) -> bool {
+    let i: u64 = 0
+    while i + part.len() <= a.len() {
+        if a.view_range(i, i + part.len()) == part { return true }
+        i += 1
+    }
+    false
+}
+
+/// Tables of plain text: values between commas, semicolons, tabs or bars.
+pub fn values(data: [u8], tabs: bool) -> Flow {
+    let m = Maker.new()
+    m.flow.broad = true
+    let start: u64 = if data.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    // The sign that's most often in the first line is the one between them.
+    let first = data.find_byte(start, data.len(), 10)
+    let by: u8 = if tabs { 9 } else { ',' }
+    if !tabs {
+        let most: u64 = 0
+        let signs: [u8; 4] = [',', ';', 9, '|']
+        for c in signs {
+            let n: u64 = 0
+            let quoted = false
+            for d in data[start..first] { if d == '"' { quoted = !quoted } else if d == c && !quoted { n += 1 } }
+            if n > most {
+                most = n
+                by = c
+            }
+        }
+    }
+    let t = Block.new(.Table)
+    let i = start
+    let n = data.len()
+    let row = Row { cells: [], head: false }
+    while i < n {
+        let v: Vec<u8> = []
+        if data[i] == '"' {
+            i += 1
+            while i < n {
+                if data[i] == '"' {
+                    if i + 1 < n && data[i + 1] == '"' { i += 1 } else { break }
+                }
+                v.push(data[i])
+                i += 1
+            }
+            i += 1
+        }
+        while i < n && data[i] != by && data[i] != 10 {
+            if data[i] != 13 { v.push(data[i]) }
+            i += 1
+        }
+        let numeric = v.len() > 0
+        for c in v { if !(c >= '0' && c <= '9' || c == '.' || c == ',' || c == '-' || c == '+' || c == '%' || c == ' ') { numeric = false } }
+        let w = Words.new()
+        w.add(v, 0, 0, 0)
+        if row.cells.len() < 256 { row.cells.push(Cell { words: move w, side: if numeric { .Right } else { .Left }, wide: 1 }) }
+        if i >= n || data[i] == 10 {
+            let r = std.mem.replace(mut row, Row { cells: [], head: false })
+            if r.cells.len() > 1 || r.cells.len() == 1 && r.cells[0].words.text.len() > 0 { t.rows.push(move r) }
+        }
+        i += 1
+    }
+    heads(mut t)
+    m.flow.blocks.push(move t)
+    m.done()
+}
+
+/// Rich text of the nineties and older formats aren't read; a web page is.
+pub fn page(data: [u8], dir: [u8]) -> Flow {
+    let m = Maker.new()
+    let sheets = Sheets.new()
+    // Stylesheets in the page itself.
+    let i: u64 = 0
+    while i < data.len() {
+        i = data.find_byte(i, data.len(), '<')
+        if i + 7 < data.len() && tidy(data[(i + 1)..(i + 6)]).view_of() == b"style" {
+            let from = data.find_byte(i, data.len(), '>') + 1
+            let to = data.find_byte(std.num.min(from, data.len()), data.len(), '<')
+            if from < to { sheets.read(data[from..to]) }
+            i = to
+        } else { i += 1 }
+    }
+    web_dressed(mut m, data, dir, sheets)
+    m.done()
+}
+
+/// Reads a document of any kind `flow` knows, by its name. None when it's better shown as text.
+pub fn read(move data: Vec<u8>, name: [u8], dir: [u8]) -> Option<Flow> {
+    match kind_of(name) {
+        .Markdown => .Some(markdown(std.text.from_utf8_lossy(data), dir))
+        .Web => .Some(page(data, dir))
+        .Office => office(move data)
+        .Values => .Some(values(data, name.ends_with(b".tsv") || name.ends_with(b".tab")))
+        .Other => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Markdown, Web, Office, Values, Other }
+
+pub fn kind_of(name: [u8]) -> Kind {
+    let dot = name.len()
+    while dot > 0 && name[dot - 1] != '.' { dot -= 1 }
+    if dot == 0 { return .Other }
+    match std.text.from_utf8_lossy(tidy(name[dot..name.len()])) {
+        "md" | "markdown" | "mdx" | "mkd" => .Markdown
+        "html" | "htm" | "xhtml" => .Web
+        "docx" | "docm" | "dotx" | "odt" | "ott" | "ods" | "ots" | "odp" | "otp" | "epub" | "xlsx" | "xlsm" | "pptx" | "pptm" | "ppsx" => .Office
+        "csv" | "tsv" | "tab" => .Values
+        _ => .Other
+    }
+}
