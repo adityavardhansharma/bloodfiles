@@ -1,0 +1,395 @@
+/// Colours, in all the ways a page can say them, and the functions they're made with.
+namespace paper
+
+enum Fun {
+    Same
+    Table { size: Vec<u64>, bits: u64, d: Vec<u8>, domain: Vec<f64>, encode: Vec<f64>, decode: Vec<f64>, out: u64 }
+    Power { a: Vec<f64>, b: Vec<f64>, n: f64, domain: Vec<f64> }
+    Join { funs: Vec<Fun>, bounds: Vec<f64>, encode: Vec<f64>, domain: Vec<f64> }
+    Calc { steps: Vec<Step>, range: Vec<f64>, domain: Vec<f64> }
+    /// One function for every part of a colour.
+    Many { funs: Vec<Fun> }
+}
+
+enum Step { Push { x: f64 }, Op { w: u64 }, Choose { yes: Vec<Step>, no: Vec<Step> } }
+
+fn Doc.fun(mut doc: Doc, move o: Obj, deep: u32) -> Fun {
+    let o = doc.solve(move o)
+    if deep > 8 { return .Same }
+    if o is .List { v } {
+        let funs: Vec<Fun> = []
+        for x in v { funs.push(doc.fun(x.clone(), deep + 1)) }
+        return .Many { funs: move funs }
+    }
+    let domain = doc.nums(o, b"Domain")
+    let range = doc.nums(o, b"Range")
+    match doc.at(o, b"FunctionType").whole(99) {
+        0 => {
+            let size: Vec<u64> = []
+            for x in doc.nums(o, b"Size") { size.push(std.num.max(x, 1.0).to_u64()) }
+            let encode = doc.nums(o, b"Encode")
+            if encode.len() < 2 * size.len() {
+                encode = []
+                for s in size {
+                    encode.push(0.0)
+                    encode.push((s - 1).to_f64())
+                }
+            }
+            let decode = doc.nums(o, b"Decode")
+            if decode.len() < range.len() { decode = range.clone() }
+            let bits = doc.at(o, b"BitsPerSample").whole(8)
+            let (d, _) = doc.unpack(o)
+            let out = range.len() / 2
+            if size.len() == 0 || size.len() > 8 || domain.len() < 2 * size.len() || out == 0 || bits == 0 || bits > 32 { return .Same }
+            .Table { size: move size, bits, d: move d, domain: move domain, encode: move encode, decode: move decode, out }
+        }
+        2 => {
+            let a = doc.nums(o, b"C0")
+            let b = doc.nums(o, b"C1")
+            if a.len() == 0 { a = [0.0] }
+            if b.len() == 0 { b = [1.0] }
+            .Power { a: move a, b: move b, n: doc.at(o, b"N").num(1.0), domain: move domain }
+        }
+        3 => {
+            let funs: Vec<Fun> = []
+            for x in doc.at(o, b"Functions").list() { funs.push(doc.fun(x.clone(), deep + 1)) }
+            let bounds = doc.nums(o, b"Bounds")
+            let encode = doc.nums(o, b"Encode")
+            if funs.len() == 0 || bounds.len() + 1 < funs.len() || encode.len() < 2 * funs.len() || domain.len() < 2 { return .Same }
+            .Join { funs: move funs, bounds: move bounds, encode: move encode, domain: move domain }
+        }
+        4 => {
+            let (d, _) = doc.unpack(o)
+            let at = d.view_of().find_byte(0, d.len(), '{') + 1
+            .Calc { steps: steps_of(d, mut at, 0), range: move range, domain: move domain }
+        }
+        _ => .Same
+    }
+}
+
+priv fn steps_of(d: [u8], mut at: u64, deep: u32) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let blocks: Vec<Vec<Step>> = []
+    while at < d.len() && deep < 20 {
+        match read(d, mut at, false, 0) {
+            .End => { break }
+            .Num { x } => { out.push(.Push { x }) }
+            .Bool { on } => { out.push(.Push { x: if on { 1.0 } else { 0.0 } }) }
+            .Word { w } => {
+                if w == '{' { blocks.push(steps_of(d, mut at, deep + 1)) } else if w == '}' { break }
+                else if w == word(b"if") && blocks.len() > 0 {
+                    let yes = (try blocks.remove(blocks.len() - 1)).ok() ?? []
+                    out.push(.Choose { yes: move yes, no: [] })
+                } else if w == word(b"ifelse") && blocks.len() > 1 {
+                    let no = (try blocks.remove(blocks.len() - 1)).ok() ?? []
+                    let yes = (try blocks.remove(blocks.len() - 1)).ok() ?? []
+                    out.push(.Choose { yes: move yes, no: move no })
+                } else { out.push(.Op { w }) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn calc(steps: Vec<Step>, mut s: Vec<f64>) {
+    for t in steps { match t {
+        .Push { x } => { if s.len() < 100 { s.push(x) } }
+        .Choose { yes, no } => {
+            let n = s.len()
+            if n == 0 { return }
+            let on = s[n - 1] != 0.0
+            s.truncate(n - 1)
+            if on { calc(yes, mut s) } else { calc(no, mut s) }
+        }
+        .Op { w } => { operate(w, mut s) }
+    } }
+}
+
+priv fn yes(b: bool) -> f64 { if b { 1.0 } else { 0.0 } }
+
+priv fn operate(w: u64, mut s: Vec<f64>) {
+    let n = s.len()
+    if n == 0 { return }
+    let b = s[n - 1]
+    // Those that take one.
+    let one: Option<f64> = if w == word(b"abs") { .Some(b.abs()) } else if w == word(b"neg") { .Some(-b) } else if w == word(b"ceiling") { .Some(b.ceil()) } else if w == word(b"floor") { .Some(b.floor()) }
+        else if w == word(b"round") { .Some((b + 0.5).floor()) } else if w == word(b"truncate") || w == word(b"cvi") { .Some(if b < 0.0 { b.ceil() } else { b.floor() }) } else if w == word(b"sqrt") { .Some(std.num.max(b, 0.0).sqrt()) }
+        else if w == word(b"sin") { .Some(std.f64.sin(b * 0.017453292519943295)) } else if w == word(b"cos") { .Some(std.f64.cos(b * 0.017453292519943295)) }
+        else if w == word(b"ln") { .Some(if b > 0.0 { std.f64.ln(b) } else { 0.0 }) } else if w == word(b"log") { .Some(if b > 0.0 { std.f64.ln(b) / 2.302585092994046 } else { 0.0 }) }
+        else if w == word(b"cvr") { .Some(b) } else if w == word(b"not") { .Some(yes(b == 0.0)) } else { .None }
+    if one is .Some(x) {
+        s[n - 1] = x
+        return
+    }
+    if w == word(b"pop") {
+        s.truncate(n - 1)
+        return
+    }
+    if w == word(b"dup") {
+        s.push(b)
+        return
+    }
+    if w == word(b"copy") {
+        s.truncate(n - 1)
+        let k = if b >= 0.0 { b.to_u64() } else { 0 }
+        if k <= n - 1 && k < 50 { for i in 0..k {
+            let x = s[n - 1 - k + i]
+            s.push(x)
+        } }
+        return
+    }
+    if w == word(b"index") {
+        let k = if b >= 0.0 { b.to_u64() } else { 0 }
+        if k + 2 <= n { s[n - 1] = s[n - 2 - k] }
+        return
+    }
+    if n < 2 { return }
+    let a = s[n - 2]
+    if w == word(b"exch") {
+        s[n - 2] = b
+        s[n - 1] = a
+        return
+    }
+    if w == word(b"roll") {
+        s.truncate(n - 2)
+        let m = n - 2
+        let k = if a >= 0.0 { a.to_u64() } else { 0 }
+        if k == 0 || k > m { return }
+        let by = ((b.to_i64() % k.to_i64() + k.to_i64()) % k.to_i64()).to_u64()
+        let old = s[(m - k)..m].to_vec()
+        for i in 0..k { s[m - k + (i + by) % k] = old[i] }
+        return
+    }
+    let x: f64 = if w == word(b"add") { a + b } else if w == word(b"sub") { a - b } else if w == word(b"mul") { a * b } else if w == word(b"div") { if b != 0.0 { a / b } else { 0.0 } }
+        else if w == word(b"idiv") { if b != 0.0 { (a.to_i64() / b.to_i64()).to_f64() } else { 0.0 } } else if w == word(b"mod") { if b.to_i64() != 0 { (a.to_i64() % b.to_i64()).to_f64() } else { 0.0 } }
+        else if w == word(b"exp") { std.f64.pow(a, b) } else if w == word(b"atan") {
+            let t = std.f64.atan2(a, b) * 57.29577951308232
+            if t < 0.0 { t + 360.0 } else { t }
+        } else if w == word(b"eq") { yes(a == b) } else if w == word(b"ne") { yes(a != b) } else if w == word(b"gt") { yes(a > b) } else if w == word(b"ge") { yes(a >= b) } else if w == word(b"lt") { yes(a < b) } else if w == word(b"le") { yes(a <= b) }
+        else if w == word(b"and") { (a.to_i64() & b.to_i64()).to_f64() } else if w == word(b"or") { (a.to_i64() | b.to_i64()).to_f64() } else if w == word(b"xor") { (a.to_i64() ^ b.to_i64()).to_f64() } else { return }
+    s.truncate(n - 2)
+    s.push(x)
+}
+
+@inline
+fn clamp(x: f64, lo: f64, hi: f64) -> f64 { if x < lo { lo } else if x > hi { hi } else if x == x { x } else { lo } }
+
+priv fn within(x: f64, d: Vec<f64>, i: u64) -> f64 { if d.len() > 2 * i + 1 { clamp(x, d[2 * i], d[2 * i + 1]) } else { x } }
+
+/// What the function makes of `v`.
+fn Fun.of(f: Fun, v: [f64]) -> Vec<f64> {
+    match f {
+        .Same => v.to_vec()
+        .Many { funs } => {
+            let out: Vec<f64> = []
+            for g in funs {
+                let r = g.of(v)
+                out.push(if r.len() > 0 { r[0] } else { 0.0 })
+            }
+            out
+        }
+        .Power { a, b, n, domain } => {
+            let x = within(if v.len() > 0 { v[0] } else { 0.0 }, domain, 0)
+            let t = if n == 1.0 { x } else if x <= 0.0 { if n == 0.0 { 1.0 } else { 0.0 } } else { std.f64.pow(x, n) }
+            let out: Vec<f64> = []
+            for i in 0..std.num.min(a.len(), b.len()) { out.push(a[i] + t * (b[i] - a[i])) }
+            out
+        }
+        .Join { funs, bounds, encode, domain } => {
+            let x = within(if v.len() > 0 { v[0] } else { 0.0 }, domain, 0)
+            let k: u64 = 0
+            while k + 1 < funs.len() && x >= bounds[k] { k += 1 }
+            let lo = if k == 0 { domain[0] } else { bounds[k - 1] }
+            let hi = if k + 1 == funs.len() { domain[1] } else { bounds[k] }
+            let t = if hi > lo { (x - lo) / (hi - lo) } else { 0.0 }
+            let y: [f64; 1] = [encode[2 * k] + t * (encode[2 * k + 1] - encode[2 * k])]
+            funs[k].of(y)
+        }
+        .Calc { steps, range, domain } => {
+            let s: Vec<f64> = []
+            for i in 0..v.len() { s.push(within(v[i], domain, i)) }
+            calc(steps, mut s)
+            let n = range.len() / 2
+            if n > 0 && s.len() > n { s = s[(s.len() - n)..s.len()].to_vec() }
+            for i in 0..s.len() { s[i] = within(s[i], range, i) }
+            s
+        }
+        .Table { size, bits, d, domain, encode, decode, out } => {
+            // Between the nearest samples, along every input.
+            let m = size.len()
+            let base: [u64; 8] = [0; 8]
+            let part: [f64; 8] = [0.0; 8]
+            for i in 0..m {
+                let x = within(if i < v.len() { v[i] } else { 0.0 }, domain, i)
+                let wide = domain[2 * i + 1] - domain[2 * i]
+                let e = clamp(if wide != 0.0 { encode[2 * i] + (x - domain[2 * i]) * (encode[2 * i + 1] - encode[2 * i]) / wide } else { 0.0 }, 0.0, (size[i] - 1).to_f64())
+                base[i] = e.to_u64()
+                part[i] = e - base[i].to_f64()
+            }
+            let sum = std.Vec.filled<f64>(out, 0.0)
+            for corner in 0..(1u64 << m) {
+                let k: f64 = 1.0
+                let at: u64 = 0
+                let step: u64 = 1
+                for i in 0..m {
+                    let up = corner >> i & 1
+                    k *= if up == 1 { part[i] } else { 1.0 - part[i] }
+                    at += std.num.min(base[i] + up, size[i] - 1) * step
+                    step *= size[i]
+                }
+                if k == 0.0 { continue }
+                for j in 0..out { sum[j] += k * sample(d, (at * out + j) * bits, bits) }
+            }
+            let most = ((1u64 << bits) - 1).to_f64()
+            for j in 0..out { sum[j] = decode[2 * j] + sum[j] / most * (decode[2 * j + 1] - decode[2 * j]) }
+            sum
+        }
+    }
+}
+
+priv fn sample(d: [u8], bit: u64, n: u64) -> f64 {
+    if n == 8 { return if bit / 8 < d.len() { d[bit / 8].to_f64() } else { 0.0 } }
+    let v: u64 = 0
+    for i in bit..(bit + n) { v = v << 1 | (if i / 8 < d.len() { d[i / 8].to_u64() >> (7 - i % 8) & 1 } else { 0 }) }
+    v.to_f64()
+}
+
+enum Space {
+    Gray
+    Rgb
+    Cmyk
+    Lab { white: Vec<f64>, range: Vec<f64> }
+    /// Colours by number, already as red, green and blue.
+    Listed { table: Vec<u8> }
+    /// Inks of other names, and what they look like.
+    Tint { n: u64, under: Vec<Space>, fun: Fun, none: bool }
+    Pattern { under: Vec<Space> }
+}
+
+fn Space.parts(s: Space) -> u64 { match s { .Gray => 1, .Rgb => 3, .Cmyk => 4, .Lab { white: _, range: _ } => 3, .Listed { table: _ } => 1, .Tint { n, under: _, fun: _, none: _ } => n, .Pattern { under } => if under.len() > 0 { under[0].parts() } else { 0 } } }
+
+/// The colour a space starts with.
+fn Space.first(s: Space) -> Vec<f64> {
+    match s {
+        .Cmyk => [0.0, 0.0, 0.0, 1.0]
+        .Tint { n, under: _, fun: _, none: _ } => std.Vec.filled<f64>(n, 1.0)
+        _ => std.Vec.filled<f64>(s.parts(), 0.0)
+    }
+}
+
+@inline
+priv fn byte(x: f64) -> u8 { (clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+/// Ink on paper, as presses print it: a curve fitted to what Adobe's shows.
+fn cmyk(c: f64, m: f64, y: f64, k: f64) -> [u8; 3] {
+    if c == 0.0 && m == 0.0 && y == 0.0 {
+        let g = byte(1.0 - k)
+        return [g, g, g]
+    }
+    let r = 255.0 + c * (-4.387332384609988 * c + 54.48615194189176 * m + 18.82290502165302 * y + 212.25662451639585 * k - 285.2331026137004) + m * (1.7149763477362134 * m - 5.6096736904047315 * y - 17.873870861415444 * k - 5.497006427196366) + y * (-2.5217340131683033 * y - 21.248923337353073 * k + 17.5119270841813) + k * (-21.86122147463605 * k - 189.48180835922747)
+    let g = 255.0 + c * (8.841041422036149 * c + 60.118027045597366 * m + 6.871425592049007 * y + 31.159100130055922 * k - 79.2970844816548) + m * (-15.310361306967817 * m + 17.575251261109482 * y + 131.35250912493976 * k - 190.9453302588951) + y * (4.444339102852739 * y + 9.8632861493405 * k - 24.86741582555878) + k * (-20.737325471181034 * k - 187.80453709719578)
+    let b = 255.0 + c * (0.8842522430003296 * c + 8.078677503112928 * m + 30.89978309703729 * y - 0.23883238689178934 * k - 14.183576799673286) + m * (10.49593273432072 * m + 63.02378494754052 * y + 50.606957656360734 * k - 112.23884253719248) + y * (0.03296041114873217 * y + 115.60384449646641 * k - 193.58209356861505) + k * (-22.33816807309886 * k - 180.12613974708367)
+    [byte(r / 255.0), byte(g / 255.0), byte(b / 255.0)]
+}
+
+/// A colour of this space, as the screen shows it.
+fn Space.rgb(s: Space, v: [f64]) -> [u8; 3] {
+    let n = v.len()
+    match s {
+        .Gray => {
+            let g = byte(if n > 0 { v[0] } else { 0.0 })
+            [g, g, g]
+        }
+        .Rgb => if n < 3 { [0, 0, 0] } else { [byte(v[0]), byte(v[1]), byte(v[2])] }
+        .Cmyk => if n < 4 { [0, 0, 0] } else { cmyk(clamp(v[0], 0.0, 1.0), clamp(v[1], 0.0, 1.0), clamp(v[2], 0.0, 1.0), clamp(v[3], 0.0, 1.0)) }
+        .Lab { white, range } => {
+            if n < 3 { return [0, 0, 0] }
+            let m = (v[0] + 16.0) / 116.0
+            let x = white[0] * bent(m + within(v[1], range, 0) / 500.0)
+            let y = white[1] * bent(m)
+            let z = white[2] * bent(m - within(v[2], range, 1) / 200.0)
+            // From the light of a printing room to the light of a screen.
+            let (x, y, z) = (0.9555766 * x - 0.0230393 * y + 0.0631636 * z, -0.0282895 * x + 1.0099416 * y + 0.0210077 * z, 0.0122982 * x - 0.0204830 * y + 1.3299098 * z)
+            [byte(gamma(3.2404542 * x - 1.5371385 * y - 0.4985314 * z)), byte(gamma(-0.9692660 * x + 1.8760108 * y + 0.0415560 * z)), byte(gamma(0.0556434 * x - 0.2040259 * y + 1.0572252 * z))]
+        }
+        .Listed { table } => {
+            let i = if n > 0 && v[0] > 0.0 { std.num.min(v[0].to_u64(), 65535) * 3 } else { 0 }
+            if i + 3 <= table.len() { [table[i], table[i + 1], table[i + 2]] } else { [0, 0, 0] }
+        }
+        .Tint { n: _, under, fun, none: _ } => under[0].rgb(fun.of(v))
+        .Pattern { under } => if under.len() > 0 { under[0].rgb(v) } else { [0, 0, 0] }
+    }
+}
+
+priv fn bent(x: f64) -> f64 { if x >= 6.0 / 29.0 { x * x * x } else { 108.0 / 841.0 * (x - 4.0 / 29.0) } }
+
+priv fn gamma(x: f64) -> f64 { if x <= 0.0031308 { 12.92 * x } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 } }
+
+/// Reads a space, given by name or as a list. `res`: where names are looked up.
+fn Doc.space(mut doc: Doc, move o: Obj, res: Obj, deep: u32) -> Space {
+    let o = doc.solve(move o)
+    if deep > 6 { return .Gray }
+    if o is .Name { n } {
+        let n = n.view_of()
+        if n == b"DeviceGray" || n == b"G" || n == b"CalGray" { return .Gray }
+        if n == b"DeviceRGB" || n == b"RGB" || n == b"CalRGB" { return .Rgb }
+        if n == b"DeviceCMYK" || n == b"CMYK" { return .Cmyk }
+        if n == b"Pattern" { return .Pattern { under: [] } }
+        let spaces = doc.at(res, b"ColorSpace")
+        let there = spaces.raw(n)
+        return if there.is_nil() { .Gray } else { doc.space(move there, .Nil, deep + 1) }
+    }
+    let v = o.list()
+    if v.len() == 0 { return .Gray }
+    let kind = doc.solve(v[0].clone())
+    if v.len() == 1 { return doc.space(move kind, res, deep + 1) }
+    let name = kind.bytes()
+    let name = name.view_of()
+    if name == b"ICCBased" {
+        let s = doc.solve(v[1].clone())
+        return match doc.at(s, b"N").whole(0) { 1 => .Gray, 3 => .Rgb, 4 => .Cmyk, _ => doc.space(s.raw(b"Alternate"), res, deep + 1) }
+    }
+    if name == b"CalRGB" { return .Rgb }
+    if name == b"CalGray" { return .Gray }
+    if name == b"Lab" {
+        let d = doc.solve(v[1].clone())
+        let white = doc.nums(d, b"WhitePoint")
+        let range = doc.nums(d, b"Range")
+        if white.len() < 3 { white = [0.9642, 1.0, 0.8249] }
+        if range.len() < 4 { range = [-100.0, 100.0, -100.0, 100.0] }
+        return .Lab { white: move white, range: move range }
+    }
+    if (name == b"Indexed" || name == b"I") && v.len() >= 4 {
+        let base = doc.space(v[1].clone(), res, deep + 1)
+        let s = doc.solve(v[3].clone())
+        let d = if s is .Text { b } { b.clone() } else {
+            let (x, _) = doc.unpack(s)
+            move x
+        }
+        let n = std.num.max(base.parts(), 1)
+        let table: Vec<u8> = []
+        for i in 0..std.num.min(d.len() / n, 4096) {
+            let c: Vec<f64> = []
+            for k in 0..n { c.push(base.decoded(k, d[i * n + k].to_f64() / 255.0)) }
+            let x = base.rgb(c)
+            table.push_bytes(x)
+        }
+        return .Listed { table: move table }
+    }
+    if name == b"Pattern" { return .Pattern { under: [doc.space(v[1].clone(), res, deep + 1)] } }
+    if (name == b"Separation" || name == b"DeviceN") && v.len() >= 4 {
+        let names = doc.solve(v[1].clone())
+        let n = if name == b"Separation" { 1 } else { std.num.max(names.list().len(), 1) }
+        return .Tint { n, under: [doc.space(v[2].clone(), res, deep + 1)], fun: doc.fun(v[3].clone(), 0), none: names.is_name(b"None") }
+    }
+    doc.space(move kind, res, deep + 1)
+}
+
+/// What a sample between 0 and 1 means for part `k` when a picture doesn't say.
+fn Space.decoded(s: Space, k: u64, x: f64) -> f64 {
+    match s {
+        .Lab { white: _, range } => if k == 0 { x * 100.0 } else { range[2 * k - 2] + x * (range[2 * k - 1] - range[2 * k - 2]) }
+        _ => x
+    }
+}

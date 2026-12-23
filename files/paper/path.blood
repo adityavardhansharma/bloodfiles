@@ -1,0 +1,468 @@
+/// Shapes: moving them, the lines around them, and how much of every pixel they cover.
+namespace paper
+
+/// How a place on the page becomes a pixel: x·a + y·c + e, x·b + y·d + f.
+@derive(Copy)
+struct Turn { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }
+
+const SAME: Turn = Turn { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+
+@inline
+fn Turn.of(t: Turn, x: f64, y: f64) -> (f32, f32) { ((x * t.a + y * t.c + t.e).to_f32(), (x * t.b + y * t.d + t.f).to_f32()) }
+
+/// First `t`, then `u`.
+fn Turn.then(t: Turn, u: Turn) -> Turn {
+    Turn {
+        a: t.a * u.a + t.b * u.c, b: t.a * u.b + t.b * u.d
+        c: t.c * u.a + t.d * u.c, d: t.c * u.b + t.d * u.d
+        e: t.e * u.a + t.f * u.c + u.e, f: t.e * u.b + t.f * u.d + u.f
+    }
+}
+
+fn Turn.back(t: Turn) -> Option<Turn> {
+    let d = t.a * t.d - t.b * t.c
+    if d.abs() < 1.0e-12 || !(d.abs() < 1.0e15) { return .None }
+    .Some(Turn { a: t.d / d, b: -t.b / d, c: -t.c / d, d: t.a / d, e: (t.c * t.f - t.d * t.e) / d, f: (t.b * t.e - t.a * t.f) / d })
+}
+
+/// How much larger things get.
+fn Turn.scale(t: Turn) -> f64 { (t.a * t.d - t.b * t.c).abs().sqrt() }
+
+fn turn_from(n: Vec<f64>) -> Turn { if n.len() < 6 { SAME } else { Turn { a: n[0], b: n[1], c: n[2], d: n[3], e: n[4], f: n[5] } } }
+
+const TO: u8 = 0
+const LINE: u8 = 1
+const CURVE: u8 = 2
+const SHUT: u8 = 3
+
+/// A shape: steps, and the points they need: one, one, three, none.
+struct Path { steps: Vec<u8>, pts: Vec<(f64, f64)> }
+
+fn Path.new() -> Path { Path { steps: [], pts: [] } }
+
+fn Path.to(mut p: Path, x: f64, y: f64) {
+    p.steps.push(TO)
+    p.pts.push((x, y))
+}
+
+fn Path.line(mut p: Path, x: f64, y: f64) {
+    p.steps.push(if p.steps.len() == 0 { TO } else { LINE })
+    p.pts.push((x, y))
+}
+
+fn Path.curve(mut p: Path, a: (f64, f64), b: (f64, f64), c: (f64, f64)) {
+    if p.steps.len() == 0 { p.to(a.0, a.1) }
+    p.steps.push(CURVE)
+    p.pts.push(a)
+    p.pts.push(b)
+    p.pts.push(c)
+}
+
+fn Path.shut(mut p: Path) { if p.steps.len() > 0 { p.steps.push(SHUT) } }
+
+fn Path.pen(p: Path) -> (f64, f64) { if p.pts.len() > 0 { p.pts[p.pts.len() - 1] } else { (0.0, 0.0) } }
+
+fn Path.rect(mut p: Path, x: f64, y: f64, w: f64, h: f64) {
+    p.to(x, y)
+    p.line(x + w, y)
+    p.line(x + w, y + h)
+    p.line(x, y + h)
+    p.shut()
+}
+
+/// Straight lines in pixels. `ends`: where each piece ends; `shut`: whether it comes back to its start.
+struct Lines { pts: Vec<(f32, f32)>, ends: Vec<u64>, shut: Vec<bool> }
+
+fn Lines.new() -> Lines { Lines { pts: [], ends: [], shut: [] } }
+
+priv fn Lines.end(mut l: Lines, shut: bool) {
+    let from = if l.ends.len() > 0 { l.ends[l.ends.len() - 1] } else { 0 }
+    if l.pts.len() == from { return }
+    l.ends.push(l.pts.len())
+    l.shut.push(shut)
+}
+
+fn fits(x: f32) -> bool { x > -1.0e6 && x < 1.0e6 }
+
+/// A shape as straight lines, close enough that no eye sees it.
+fn Path.flat(p: Path, t: Turn, mut out: Lines) {
+    let k: u64 = 0
+    let start: (f32, f32) = (0.0, 0.0)
+    let pen = start
+    let open = false
+    for s in p.steps {
+        if s == SHUT {
+            if open { out.end(true) }
+            open = false
+            pen = start
+            continue
+        }
+        let (x, y) = p.pts[k]
+        let q = t.of(x, y)
+        if !fits(q.0) || !fits(q.1) { q = pen }
+        if s == TO {
+            if open { out.end(false) }
+            out.pts.push(q)
+            open = true
+            start = q
+            pen = q
+            k += 1
+            continue
+        }
+        if !open {
+            out.pts.push(pen)
+            open = true
+        }
+        if s == LINE {
+            out.pts.push(q)
+            pen = q
+            k += 1
+            continue
+        }
+        let (x1, y1) = p.pts[k + 1]
+        let (x2, y2) = p.pts[k + 2]
+        k += 3
+        let r = t.of(x1, y1)
+        let e = t.of(x2, y2)
+        if !fits(r.0) || !fits(r.1) || !fits(e.0) || !fits(e.1) { continue }
+        let bend = std.num.max((pen.0 - 2.0 * q.0 + r.0).abs() + (pen.1 - 2.0 * q.1 + r.1).abs(), (q.0 - 2.0 * r.0 + e.0).abs() + (q.1 - 2.0 * r.1 + e.1).abs())
+        let n = std.num.max(std.num.min((bend * 3.0).sqrt().ceil(), 64.0), 1.0).to_u64()
+        for i in 1..n {
+            let u = i.to_f32() / n.to_f32()
+            let v = 1.0 - u
+            let (a, b, c, d) = (v * v * v, 3.0 * v * v * u, 3.0 * v * u * u, u * u * u)
+            out.pts.push((a * pen.0 + b * q.0 + c * r.0 + d * e.0, a * pen.1 + b * q.1 + c * r.1 + d * e.1))
+        }
+        out.pts.push(e)
+        pen = e
+    }
+    if open { out.end(false) }
+}
+
+/// A box of pixels: from the first, up to but not with the last.
+@derive(Copy)
+struct Area { x0: i64, y0: i64, x1: i64, y1: i64 }
+
+fn Area.none(a: Area) -> bool { a.x0 >= a.x1 || a.y0 >= a.y1 }
+
+fn Area.with(a: Area, b: Area) -> Area { Area { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) } }
+
+fn Lines.area(l: Lines) -> Area {
+    if l.pts.len() == 0 { return Area { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    let (x0, y0): (f32, f32) = (1.0e9, 1.0e9)
+    let (x1, y1): (f32, f32) = (-1.0e9, -1.0e9)
+    for (x, y) in l.pts {
+        if x < x0 { x0 = x }
+        if x > x1 { x1 = x }
+        if y < y0 { y0 = y }
+        if y > y1 { y1 = y }
+    }
+    Area { x0: x0.floor().to_i64(), y0: y0.floor().to_i64(), x1: x1.ceil().to_i64(), y1: y1.ceil().to_i64() }
+}
+
+/// How much of every pixel in `at` is covered, 0 to 255, row by row.
+struct Cover { at: Area, a: Vec<u8> }
+
+/// The sheet edges are written on; kept from shape to shape, and all zero in between.
+struct Sheet { w: u64, h: u64, a: Vec<f32>, lo: Vec<u64>, hi: Vec<u64> }
+
+fn Sheet.new() -> Sheet { Sheet { w: 0, h: 0, a: [], lo: [], hi: [] } }
+
+/// Adds one edge, within the sheet from left to right and top to bottom.
+priv fn Sheet.edge(mut s: Sheet, x0: f32, y0: f32, x1: f32, y1: f32) {
+    if y0 == y1 { return }
+    let (dir, ax, ay, bx, by): (f32, f32, f32, f32, f32) = if y0 < y1 { (1.0, x0, y0, x1, y1) } else { (-1.0, x1, y1, x0, y0) }
+    let slope = (bx - ax) / (by - ay)
+    let limit = (s.w - 2).to_f32()
+    let x = ax
+    let row = ay.to_u64()
+    while row < s.h && row.to_f32() < by {
+        let top = std.num.max(ay, row.to_f32())
+        let end = std.num.min(by, row.to_f32() + 1.0)
+        let dy = end - top
+        let next = std.num.min(std.num.max(x + slope * dy, 0.0), limit)
+        let d = dir * dy
+        let (lo, hi) = if x < next { (x, next) } else { (next, x) }
+        let base = row * s.w
+        let first = lo.to_u64()
+        let past = hi.ceil().to_u64()
+        if first < s.lo[row] { s.lo[row] = first }
+        if past + 1 > s.hi[row] { s.hi[row] = std.num.max(past, first + 1) + 1 }
+        if past <= first + 1 {
+            let mid = (x + next) * 0.5 - first.to_f32()
+            s.a[base + first] += d * (1.0 - mid)
+            s.a[base + first + 1] += d * mid
+        } else {
+            let per = 1.0 / (hi - lo)
+            let into = lo - first.to_f32()
+            let a0 = 0.5 * per * (1.0 - into) * (1.0 - into)
+            let left = hi - past.to_f32() + 1.0
+            let am = 0.5 * per * left * left
+            s.a[base + first] += d * a0
+            if past == first + 2 { s.a[base + first + 1] += d * (1.0 - a0 - am) } else {
+                let a1 = per * (1.5 - into)
+                s.a[base + first + 1] += d * (a1 - a0)
+                for i in (first + 2)..(past - 1) { s.a[base + i] += d * per }
+                let a2 = a1 + (past - first - 3).to_f32() * per
+                s.a[base + past - 1] += d * (1.0 - a2 - am)
+            }
+            s.a[base + past] += d * am
+        }
+        x = next
+        row += 1
+    }
+}
+
+/// An edge from anywhere: what's above and below is left out, what's beside goes along the border.
+priv fn Sheet.line(mut s: Sheet, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let w = (s.w - 2).to_f32()
+    let h = s.h.to_f32()
+    if y0 == y1 || (y0 <= 0.0 && y1 <= 0.0) || (y0 >= h && y1 >= h) { return }
+    let (ax, ay, bx, by) = (x0, y0, x1, y1)
+    let slope = (x1 - x0) / (y1 - y0)
+    if ay < 0.0 {
+        ax = x0 - y0 * slope
+        ay = 0.0
+    } else if ay > h {
+        ax = x0 + (h - y0) * slope
+        ay = h
+    }
+    if by < 0.0 {
+        bx = x0 - y0 * slope
+        by = 0.0
+    } else if by > h {
+        bx = x0 + (h - y0) * slope
+        by = h
+    }
+    if ax >= 0.0 && ax <= w && bx >= 0.0 && bx <= w {
+        s.edge(ax, ay, bx, by)
+        return
+    }
+    // Cut where it crosses the sides; pieces beyond them are pushed onto the border.
+    let cuts: [f32; 4] = [0.0, 1.0, 1.0, 1.0]
+    let n: u64 = 1
+    let dx = bx - ax
+    if dx != 0.0 {
+        let a = -ax / dx
+        let b = (w - ax) / dx
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) }
+        if lo > 0.0 && lo < 1.0 {
+            cuts[n] = lo
+            n += 1
+        }
+        if hi > 0.0 && hi < 1.0 {
+            cuts[n] = hi
+            n += 1
+        }
+    }
+    cuts[n] = 1.0
+    for i in 0..n {
+        let (t, u) = (cuts[i], cuts[i + 1])
+        let xa = std.num.min(std.num.max(ax + t * dx, 0.0), w)
+        let xb = std.num.min(std.num.max(ax + u * dx, 0.0), w)
+        let ya = std.num.min(std.num.max(ay + t * (by - ay), 0.0), h)
+        let yb = std.num.min(std.num.max(ay + u * (by - ay), 0.0), h)
+        s.edge(xa, ya, xb, yb)
+    }
+}
+
+/// What the lines enclose, within `box`. `even`: where they overlap is a hole.
+fn Sheet.cover(mut s: Sheet, l: Lines, even: bool, box: Area) -> Cover {
+    let at = l.area().with(box)
+    if at.none() { return Cover { at: Area { x0: 0, y0: 0, x1: 0, y1: 0 }, a: [] } }
+    let w = (at.x1 - at.x0).to_u64()
+    let h = (at.y1 - at.y0).to_u64()
+    s.w = w + 2
+    s.h = h
+    let need = s.w * h
+    if s.a.len() < need { s.a = std.Vec.filled<f32>(need, 0.0) }
+    s.lo.clear()
+    s.hi.clear()
+    for _ in 0..h {
+        s.lo.push(s.w)
+        s.hi.push(0)
+    }
+    let (dx, dy) = (at.x0.to_f32(), at.y0.to_f32())
+    let from: u64 = 0
+    for end in l.ends {
+        if end - from > 1 {
+            let last = l.pts[end - 1]
+            for i in from..end {
+                let p = l.pts[i]
+                s.line(last.0 - dx, last.1 - dy, p.0 - dx, p.1 - dy)
+                last = p
+            }
+        }
+        from = end
+    }
+    let out = std.Vec.zeroed_u8(w * h)
+    for y in 0..h {
+        let sum: f32 = 0.0
+        let base = y * s.w
+        let stop = std.num.min(s.hi[y], s.w)
+        for x in s.lo[y]..stop {
+            sum += s.a[base + x]
+            s.a[base + x] = 0.0
+            if x >= w { continue }
+            let c = sum.abs()
+            if even {
+                c = c - 2.0 * (c * 0.5).floor()
+                if c > 1.0 { c = 2.0 - c }
+            }
+            out[y * w + x] = if c >= 0.998 { 255 } else { (c * 255.0 + 0.5).to_u8() }
+        }
+    }
+    Cover { at, a: move out }
+}
+
+/// How a line is drawn. `join` and `cap`: 0 pointed or cut off, 1 round, 2 cut or square.
+struct Pen { wide: f32, cap: u64, join: u64, miter: f32, dash: Vec<f32>, phase: f32 }
+
+priv fn Lines.poly(mut l: Lines, p: [(f32, f32)]) {
+    // All the same way round, so that they add up where they meet.
+    let area: f32 = 0.0
+    for i in 0..p.len() {
+        let q = p[(i + 1) % p.len()]
+        area += p[i].0 * q.1 - q.0 * p[i].1
+    }
+    if area >= 0.0 { for q in p { l.pts.push(q) } } else {
+        let i = p.len()
+        while i > 0 {
+            i -= 1
+            l.pts.push(p[i])
+        }
+    }
+    l.end(true)
+}
+
+priv fn Lines.disc(mut l: Lines, c: (f32, f32), r: f32) {
+    let n = std.num.min(std.num.max((r.sqrt() * 6.0).ceil(), 8.0), 64.0).to_u64()
+    for i in 0..n {
+        let (s, k) = std.f32.sin_cos(i.to_f32() * 6.2831853 / n.to_f32())
+        l.pts.push((c.0 + r * k, c.1 + r * s))
+    }
+    l.end(true)
+}
+
+/// The lines cut into dashes.
+priv fn Lines.dashed(l: Lines, pen: Pen) -> Lines {
+    let out = Lines.new()
+    let all: f32 = 0.0
+    for d in pen.dash { all += d }
+    let from: u64 = 0
+    for k in 0..l.ends.len() {
+        let end = l.ends[k]
+        let i: u64 = 0
+        let left = pen.phase % (all * 2.0)
+        while left >= pen.dash[i % pen.dash.len()] {
+            left -= pen.dash[i % pen.dash.len()]
+            i += 1
+            if i > 1000 { break }
+        }
+        left = pen.dash[i % pen.dash.len()] - left
+        let on = i % 2 == 0
+        let n = if l.shut[k] { end - from + 1 } else { end - from }
+        let pen_at = l.pts[from]
+        if on { out.pts.push(pen_at) }
+        for j in 1..std.num.max(n, 1) {
+            let to = l.pts[from + j % (end - from)]
+            let (dx, dy) = (to.0 - pen_at.0, to.1 - pen_at.1)
+            let long = (dx * dx + dy * dy).sqrt()
+            let gone: f32 = 0.0
+            while long - gone > left && out.pts.len() < 2_000_000 {
+                gone += left
+                let q = (pen_at.0 + dx * gone / long, pen_at.1 + dy * gone / long)
+                if on {
+                    out.pts.push(q)
+                    out.end(false)
+                } else { out.pts.push(q) }
+                on = !on
+                i += 1
+                left = std.num.max(pen.dash[i % pen.dash.len()], 0.001)
+            }
+            left -= long - gone
+            if on { out.pts.push(to) }
+            pen_at = to
+        }
+        if on { out.end(false) }
+        from = end
+    }
+    out
+}
+
+/// The shape a pen leaves along the lines.
+fn Lines.drawn(l: Lines, pen: Pen) -> Lines {
+    let whole: f32 = 0.0
+    for d in pen.dash { whole += d }
+    if whole > 0.05 {
+        let cut = l.dashed(pen)
+        return cut.drawn(Pen { wide: pen.wide, cap: pen.cap, join: pen.join, miter: pen.miter, dash: [], phase: 0.0 })
+    }
+    let out = Lines.new()
+    let r = pen.wide * 0.5
+    let from: u64 = 0
+    for k in 0..l.ends.len() {
+        let end = l.ends[k]
+        // Without points that don't move.
+        let p: Vec<(f32, f32)> = []
+        for i in from..end {
+            let q = l.pts[i]
+            if p.len() > 0 { if (p[p.len() - 1].0 - q.0).abs() + (p[p.len() - 1].1 - q.1).abs() < 0.01 { continue } }
+            p.push(q)
+        }
+        from = end
+        let shut = l.shut[k]
+        if shut && p.len() > 1 { if (p[p.len() - 1].0 - p[0].0).abs() + (p[p.len() - 1].1 - p[0].1).abs() < 0.01 { p.truncate(p.len() - 1) } }
+        if p.len() == 1 {
+            if pen.cap == 1 { out.disc(p[0], r) }
+            if pen.cap == 2 { out.poly([(p[0].0 - r, p[0].1 - r), (p[0].0 + r, p[0].1 - r), (p[0].0 + r, p[0].1 + r), (p[0].0 - r, p[0].1 + r)]) }
+            continue
+        }
+        if p.len() == 0 { continue }
+        let n = p.len()
+        let parts = if shut && n > 2 { n } else { n - 1 }
+        for i in 0..parts {
+            let a = p[i]
+            let b = p[(i + 1) % n]
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+            let long = (dx * dx + dy * dy).sqrt()
+            let (ux, uy) = (dx / long * r, dy / long * r)
+            if parts == n - 1 && pen.cap == 2 {
+                if i == 0 { a = (a.0 - ux, a.1 - uy) }
+                if i == parts - 1 { b = (b.0 + ux, b.1 + uy) }
+            }
+            out.poly([(a.0 - uy, a.1 + ux), (b.0 - uy, b.1 + ux), (b.0 + uy, b.1 - ux), (a.0 + uy, a.1 - ux)])
+            if parts == n - 1 && i == parts - 1 { continue }
+            // The corner to the next part.
+            let m = p[(i + 1) % n]
+            let c = p[(i + 2) % n]
+            let (ex, ey) = (c.0 - m.0, c.1 - m.1)
+            let far = (ex * ex + ey * ey).sqrt()
+            let (vx, vy) = (ex / far * r, ey / far * r)
+            let side = ux * vy - uy * vx
+            let along = (ux * vx + uy * vy) / (r * r)
+            if along > 0.9999 || r < 0.4 { continue }
+            if pen.join == 1 && along < 0.95 {
+                out.disc(m, r)
+                continue
+            }
+            // The gap is on the outside of the turn.
+            let s: f32 = if side > 0.0 { 1.0 } else { -1.0 }
+            let u = (m.0 + s * uy, m.1 - s * ux)
+            let v = (m.0 + s * vy, m.1 - s * vx)
+            // How far the point sticks out: 1 / sin(half the angle).
+            let half = ((1.0 + along) * 0.5).sqrt()
+            if pen.join == 0 && half > 0.001 && 1.0 / half <= pen.miter {
+                let (mx, my) = (u.0 + v.0 - 2.0 * m.0, u.1 + v.1 - 2.0 * m.1)
+                let long = (mx * mx + my * my).sqrt()
+                let tip = r / half / std.num.max(long, 0.0001)
+                out.poly([m, u, (m.0 + mx * tip, m.1 + my * tip), v])
+            } else { out.poly([m, u, v]) }
+        }
+        if parts == n - 1 && pen.cap == 1 {
+            out.disc(p[0], r)
+            out.disc(p[n - 1], r)
+        }
+    }
+    out
+}

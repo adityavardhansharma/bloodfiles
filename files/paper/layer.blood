@@ -1,0 +1,231 @@
+/// Sheets of pixels, and putting colour on them.
+namespace paper
+
+/// Red, green and blue as they count by their alpha, and the alpha. `at`: which part of the page it is.
+struct Layer { at: Area, w: u64, px: Vec<u8> }
+
+fn Layer.new(at: Area, fill: u8) -> Layer {
+    let w = std.num.max(at.x1 - at.x0, 0).to_u64()
+    let h = std.num.max(at.y1 - at.y0, 0).to_u64()
+    Layer { at, w, px: std.Vec.filled<u8>(w * h * 4, fill) }
+}
+
+/// Where colour comes from.
+enum Ink {
+    Flat { c: [u8; 3] }
+    /// A layer the size of the page's part it lies on.
+    Stamp { l: Layer }
+    /// A cell over and over: from pixels to places in the cell, whose steps are 1.
+    Tile { l: Layer, back: Turn }
+    /// A colour for every place along a line or between circles.
+    Shade { s: Shade, back: Turn }
+}
+
+/// `kind` 2: along a line, 3: from circle to circle, 1: by a function of the place.
+struct Shade { kind: u64, at: Vec<f64>, table: Vec<u8>, before: bool, after: bool, fun: Fun, space: Space, turn: Turn, domain: Vec<f64> }
+
+priv fn Shade.color(s: Shade, x: f64, y: f64) -> [u8; 4] {
+    if s.kind == 1 {
+        let u = x * s.turn.a + y * s.turn.c + s.turn.e
+        let v = x * s.turn.b + y * s.turn.d + s.turn.f
+        if u < s.domain[0] || u > s.domain[1] || v < s.domain[2] || v > s.domain[3] { return [0, 0, 0, 0] }
+        let p: [f64; 2] = [u, v]
+        let c = s.space.rgb(s.fun.of(p))
+        return [c[0], c[1], c[2], 255]
+    }
+    let t: f64 = 0.0
+    if s.kind == 2 {
+        let (dx, dy) = (s.at[2] - s.at[0], s.at[3] - s.at[1])
+        let long = dx * dx + dy * dy
+        if long == 0.0 { return [0, 0, 0, 0] }
+        t = ((x - s.at[0]) * dx + (y - s.at[1]) * dy) / long
+        if (t < 0.0 && !s.before) || (t > 1.0 && !s.after) { return [0, 0, 0, 0] }
+    } else {
+        // The largest t whose circle goes through here and has a radius.
+        let (cx, cy, r0) = (s.at[3] - s.at[0], s.at[4] - s.at[1], s.at[2])
+        let dr = s.at[5] - r0
+        let (px, py) = (x - s.at[0], y - s.at[1])
+        let a = cx * cx + cy * cy - dr * dr
+        let b = px * cx + py * cy + r0 * dr
+        let c = px * px + py * py - r0 * r0
+        let found = false
+        let two: [f64; 2] = [0.0, 0.0]
+        let n: u64 = 0
+        if a.abs() < 1.0e-9 {
+            if b.abs() > 1.0e-12 {
+                two[0] = c / (2.0 * b)
+                n = 1
+            }
+        } else {
+            let q = b * b - a * c
+            if q >= 0.0 {
+                let r = q.sqrt()
+                let (u, v) = ((b + r) / a, (b - r) / a)
+                two[0] = std.num.max(u, v)
+                two[1] = std.num.min(u, v)
+                n = 2
+            }
+        }
+        for i in 0..n { if !found {
+            let u = two[i]
+            if r0 + u * dr >= 0.0 && (u >= 0.0 || s.before) && (u <= 1.0 || s.after) {
+                t = u
+                found = true
+            }
+        } }
+        if !found { return [0, 0, 0, 0] }
+    }
+    let i = (clamp(t, 0.0, 1.0) * 255.0 + 0.5).to_u64() * 3
+    [s.table[i], s.table[i + 1], s.table[i + 2], 255]
+}
+
+/// The colour at a pixel, red, green and blue counted by the alpha.
+fn Ink.at(ink: Ink, x: i64, y: i64) -> [u8; 4] {
+    match ink {
+        .Flat { c } => [c[0], c[1], c[2], 255]
+        .Stamp { l } => l.pixel(x, y)
+        .Tile { l, back } => {
+            let (u, v) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let a = u * back.a + v * back.c + back.e
+            let b = u * back.b + v * back.d + back.f
+            let h = l.at.y1 - l.at.y0
+            let i = ((a - a.floor()) * l.w.to_f64()).to_i64()
+            let j = ((b - b.floor()) * h.to_f64()).to_i64()
+            l.pixel(l.at.x0 + i, l.at.y0 + j)
+        }
+        .Shade { s, back } => {
+            let (u, v) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+            s.color(u * back.a + v * back.c + back.e, u * back.b + v * back.d + back.f)
+        }
+    }
+}
+
+fn Layer.pixel(l: Layer, x: i64, y: i64) -> [u8; 4] {
+    if x < l.at.x0 || y < l.at.y0 || x >= l.at.x1 || y >= l.at.y1 { return [0, 0, 0, 0] }
+    let i = ((y - l.at.y0).to_u64() * l.w + (x - l.at.x0).to_u64()) * 4
+    [l.px[i], l.px[i + 1], l.px[i + 2], l.px[i + 3]]
+}
+
+/// How much of a pixel a mask lets through; outside it, nothing.
+@inline
+fn Cover.of(c: Cover, x: i64, y: i64) -> u32 {
+    if x < c.at.x0 || y < c.at.y0 || x >= c.at.x1 || y >= c.at.y1 { return 0 }
+    c.a[(y - c.at.y0).to_u64() * (c.at.x1 - c.at.x0).to_u64() + (x - c.at.x0).to_u64()].to_u32()
+}
+
+@inline
+priv fn part(a: u32, b: u32) -> u32 { (a * b + 127) / 255 }
+
+/// Which masks count, by their numbers; `NONE` for none.
+const NONE: u64 = 0xFFFF_FFFF
+
+/// Puts `ink` where `c` covers, as far as the masks let it.
+fn Layer.paint(mut l: Layer, c: Cover, masks: Vec<Cover>, one: u64, two: u64, ink: Ink, alpha: u32, blend: u64) {
+    let at = c.at.with(l.at)
+    if at.none() || alpha == 0 { return }
+    let wide = (c.at.x1 - c.at.x0).to_u64()
+    let flat: Option<[u8; 3]> = match ink { .Flat { c: f } => if blend == 0 && one == NONE && two == NONE { .Some(f) } else { .None }, _ => .None }
+    for y in at.y0..at.y1 {
+        let from = (y - c.at.y0).to_u64() * wide + (at.x0 - c.at.x0).to_u64()
+        let to = ((y - l.at.y0).to_u64() * l.w + (at.x0 - l.at.x0).to_u64()) * 4
+        let n = (at.x1 - at.x0).to_u64()
+        if flat is .Some(f) {
+            let (r, g, b) = (f[0].to_u32(), f[1].to_u32(), f[2].to_u32())
+            for i in 0..n {
+                let k = c.a[from + i].to_u32()
+                if k == 0 { continue }
+                let a = if alpha == 255 { k } else { part(k, alpha) }
+                let p = to + 4 * i
+                if a == 255 {
+                    l.px[p] = f[0]
+                    l.px[p + 1] = f[1]
+                    l.px[p + 2] = f[2]
+                    l.px[p + 3] = 255
+                } else {
+                    let m = 255 - a
+                    l.px[p] = ((r * a + l.px[p].to_u32() * m + 127) / 255).to_u8()
+                    l.px[p + 1] = ((g * a + l.px[p + 1].to_u32() * m + 127) / 255).to_u8()
+                    l.px[p + 2] = ((b * a + l.px[p + 2].to_u32() * m + 127) / 255).to_u8()
+                    l.px[p + 3] = ((255 * a + l.px[p + 3].to_u32() * m + 127) / 255).to_u8()
+                }
+            }
+            continue
+        }
+        for i in 0..n {
+            let k = c.a[from + i].to_u32()
+            if k == 0 { continue }
+            let x = at.x0 + i.to_i64()
+            if one != NONE { k = part(k, masks[one].of(x, y)) }
+            if two != NONE { k = part(k, masks[two].of(x, y)) }
+            k = part(k, alpha)
+            if k == 0 { continue }
+            let s = ink.at(x, y)
+            if s[3] != 0 { l.put(to + 4 * i, s, k, blend) }
+        }
+    }
+}
+
+/// Mixes one colour into the pixel at `p`. `s` counts by its alpha already; `k`: how much of it.
+priv fn Layer.put(mut l: Layer, p: u64, s: [u8; 4], k: u32, blend: u64) {
+    let sa = part(s[3].to_u32(), k)
+    let m = 255 - sa
+    if blend == 0 {
+        for j in 0..4u64 { l.px[p + j] = std.num.min((s[j].to_u32() * k + l.px[p + j].to_u32() * m + 127) / 255, 255).to_u8() }
+        return
+    }
+    let da = l.px[p + 3].to_u32()
+    for j in 0..3u64 {
+        // As they are without their alphas.
+        let cs = std.num.min(s[j].to_u32() * 255 / s[3].to_u32(), 255)
+        let cb = if da == 0 { 0 } else { std.num.min(l.px[p + j].to_u32() * 255 / da, 255) }
+        let mixed = (cs * (255 - da) + mix(blend, cb, cs) * da) / 255
+        l.px[p + j] = std.num.min((mixed * sa + l.px[p + j].to_u32() * m + 127) / 255, 255).to_u8()
+    }
+    l.px[p + 3] = std.num.min(sa + (da * m + 127) / 255, 255).to_u8()
+}
+
+/// The ways colours mix, by number: 0 is just over it.
+fn blend_of(n: [u8]) -> u64 {
+    let all: [[u8]; 12] = [b"Normal", b"Multiply", b"Screen", b"Overlay", b"Darken", b"Lighten", b"ColorDodge", b"ColorBurn", b"HardLight", b"SoftLight", b"Difference", b"Exclusion"]
+    for i in 0..12u64 { if n == all[i] { return i } }
+    0
+}
+
+/// What `s` over `b` becomes, each 0 to 255.
+priv fn mix(how: u64, b: u32, s: u32) -> u32 {
+    match how {
+        1 => part(b, s)
+        2 => b + s - part(b, s)
+        3 => mix(8, s, b)
+        4 => std.num.min(b, s)
+        5 => std.num.max(b, s)
+        6 => if b == 0 { 0 } else if s == 255 { 255 } else { std.num.min(b * 255 / (255 - s), 255) }
+        7 => if b == 255 { 255 } else if s == 0 { 0 } else { 255 - std.num.min((255 - b) * 255 / s, 255) }
+        8 => if s < 128 { part(b, 2 * s) } else { b + (2 * s - 255) - part(b, 2 * s - 255) }
+        9 => {
+            let (x, y) = (b.to_f32() / 255.0, s.to_f32() / 255.0)
+            let r = if y <= 0.5 { x - (1.0 - 2.0 * y) * x * (1.0 - x) } else {
+                let d = if x <= 0.25 { ((16.0 * x - 12.0) * x + 4.0) * x } else { x.sqrt() }
+                x + (2.0 * y - 1.0) * (d - x)
+            }
+            (std.num.max(std.num.min(r, 1.0), 0.0) * 255.0 + 0.5).to_u32()
+        }
+        10 => if b > s { b - s } else { s - b }
+        11 => b + s - 2 * part(b, s)
+        _ => s
+    }
+}
+
+/// Lays `top` on this layer.
+fn Layer.lay(mut l: Layer, top: Layer, masks: Vec<Cover>, one: u64, two: u64, alpha: u32, blend: u64) {
+    let at = top.at.with(l.at)
+    if at.none() { return }
+    for y in at.y0..at.y1 { for x in at.x0..at.x1 {
+        let s = top.pixel(x, y)
+        if s[3] == 0 { continue }
+        let k = alpha
+        if one != NONE { k = part(k, masks[one].of(x, y)) }
+        if two != NONE { k = part(k, masks[two].of(x, y)) }
+        if k != 0 { l.put(((y - l.at.y0).to_u64() * l.w + (x - l.at.x0).to_u64()) * 4, s, k, blend) }
+    } }
+}

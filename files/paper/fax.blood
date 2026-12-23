@@ -1,0 +1,192 @@
+/// Pages from a fax machine: runs of white and black, each a code, and rows told by the one above.
+namespace paper
+
+struct Fax { k: i64, w: u64, h: u64, black_one: bool, aligned: bool }
+
+/// Codes for runs shorter than 64, and for the 64s after them, as text: the bits, by length of run.
+const WHITE_RUNS: str = "00110101 000111 0111 1000 1011 1100 1110 1111 10011 10100 00111 01000 001000 000011 110100 110101 101010 101011 0100111 0001100 0001000 0010111 0000011 0000100 0101000 0101011 0010011 0100100 0011000 00000010 00000011 00011010 00011011 00010010 00010011 00010100 00010101 00010110 00010111 00101000 00101001 00101010 00101011 00101100 00101101 00000100 00000101 00001010 00001011 01010010 01010011 01010100 01010101 00100100 00100101 01011000 01011001 01011010 01011011 01001010 01001011 00110010 00110011 00110100 11011 10010 010111 0110111 00110110 00110111 01100100 01100101 01101000 01100111 011001100 011001101 011010010 011010011 011010100 011010101 011010110 011010111 011011000 011011001 011011010 011011011 010011000 010011001 010011010 011000 010011011"
+const BLACK_RUNS: str = "0000110111 010 11 10 011 0011 0010 00011 000101 000100 0000100 0000101 0000111 00000100 00000111 000011000 0000010111 0000011000 0000001000 00001100111 00001101000 00001101100 00000110111 00000101000 00000010111 00000011000 000011001010 000011001011 000011001100 000011001101 000001101000 000001101001 000001101010 000001101011 000011010010 000011010011 000011010100 000011010101 000011010110 000011010111 000001101100 000001101101 000011011010 000011011011 000001010100 000001010101 000001010110 000001010111 000001100100 000001100101 000001010010 000001010011 000000100100 000000110111 000000111000 000000100111 000000101000 000001011000 000001011001 000000101011 000000101100 000001011010 000001100110 000001100111 0000001111 000011001000 000011001001 000001011011 000000110011 000000110100 000000110101 0000001101100 0000001101101 0000001001010 0000001001011 0000001001100 0000001001101 0000001110010 0000001110011 0000001110100 0000001110101 0000001110110 0000001110111 0000001010010 0000001010011 0000001010100 0000001010101 0000001011010 0000001011011 0000001100100 0000001100101"
+/// And from 1792 on, for both.
+const LONG_RUNS: str = "00000001000 00000001100 00000001101 000000010010 000000010011 000000010100 000000010101 000000010110 000000010111 000000011100 000000011101 000000011110 000000011111"
+
+/// By the next 13 bits: how long the run is, and how many bits said so.
+struct Runs { run: Vec<u16>, bits: Vec<u8> }
+
+priv fn Runs.new(codes: str) -> Runs {
+    let r = Runs { run: std.Vec.filled<u16>(8192, 0), bits: std.Vec.zeroed_u8(8192) }
+    r.add(codes, 0)
+    r.add(LONG_RUNS, 91)
+    r
+}
+
+priv fn Runs.add(mut r: Runs, codes: str, first: u64) {
+    let b = std.bytes.of_str(codes)
+    let at: u64 = 0
+    let i = first
+    while at < b.len() {
+        let end = b.view_of().find_byte(at, b.len(), ' ')
+        let n = end - at
+        let v: u64 = 0
+        for c in b[at..end] { v = v << 1 | (c - '0').to_u64() }
+        // 0 to 63, then 64, 128 ... 1728, then 1792 ...
+        let run = if i < 64 { i } else { (i - 63) * 64 }
+        for k in 0..(1u64 << (13 - n)) {
+            r.run[(v << (13 - n)) + k] = run.to_u16()
+            r.bits[(v << (13 - n)) + k] = n.to_u8()
+        }
+        i += 1
+        at = end + 1
+    }
+}
+
+priv fn peek(d: [u8], bit: u64, n: u64) -> u64 {
+    let i = bit / 8
+    let v = big(d, i, 4)
+    // Beyond the end there are zeros.
+    if i + 4 > d.len() { v = v << (8 * std.num.min(i + 4 - std.num.min(d.len(), i + 4), 4)) }
+    v >> (32 - n - bit % 8) & ((1 << n) - 1)
+}
+
+/// Reads a run of one colour. None when it's no code.
+priv fn Runs.next(r: Runs, d: [u8], mut bit: u64) -> Option<u64> {
+    let all: u64 = 0
+    loop {
+        let v = peek(d, bit, 13)
+        let n = r.bits[v].to_u64()
+        if n == 0 || bit > d.len() * 8 { return .None }
+        bit += n
+        let run = r.run[v].to_u64()
+        all += run
+        if run < 64 { return .Some(all) }
+    }
+    .None
+}
+
+/// Rows of bits, as many as there are; white is 1 unless the page says otherwise.
+fn Fax.read(f: Fax, d: [u8]) -> Vec<u8> {
+    let row = (f.w + 7) / 8
+    if f.w == 0 || f.w > 1 << 16 || f.h > 1 << 17 { return [] }
+    let out: Vec<u8> = Vec.with_capacity(row * f.h)
+    let white = Runs.new(WHITE_RUNS)
+    let black = Runs.new(BLACK_RUNS)
+    // Where the colour changes, in the row above and in this one.
+    let above: Vec<u64> = [f.w, f.w, f.w]
+    let bit: u64 = 0
+    let end = d.len() * 8
+    let y: u64 = 0
+    while y < f.h && bit < end {
+        if f.aligned { bit = (bit + 7) / 8 * 8 }
+        let flat = f.k == 0
+        if f.k >= 0 {
+            // The mark between rows: eleven zeros or more and a one.
+            let p = bit
+            while p < end && peek(d, p, 11) == 0 && peek(d, p, 12) != 1 { p += 1 }
+            if peek(d, p, 12) == 1 {
+                bit = p + 12
+                if f.k > 0 {
+                    flat = peek(d, bit, 1) == 1
+                    bit += 1
+                }
+                // Six of them end the page.
+                if peek(d, bit, 12) == 1 { break }
+            } else if f.k > 0 { flat = true }
+        } else if peek(d, bit, 24) == 0x001001 { break }
+        let now: Vec<u64> = []
+        let a: u64 = 0
+        let dark = false
+        let broken = false
+        if flat {
+            while a < f.w {
+                match (if dark { black } else { white }).next(d, mut bit) {
+                    .Some(n) => { a = std.num.min(a + n, f.w) }
+                    .None => {
+                        broken = true
+                        break
+                    }
+                }
+                now.push(a)
+                dark = !dark
+            }
+        } else {
+            let start = true
+            let i: u64 = 0
+            while a < f.w {
+                // The next change above, to the other colour, right of where we are.
+                i = if i > 2 { i - 2 } else { 0 }
+                while i < above.len() && ((above[i] <= a && !(start && above[i] == 0 && a == 0)) || (i % 2 == 1) != dark) && above[i] < f.w { i += 1 }
+                let b1 = if i < above.len() { above[i] } else { f.w }
+                let b2 = if i + 1 < above.len() { above[i + 1] } else { f.w }
+                let v = peek(d, bit, 7)
+                let by: i64 = 0
+                if v >> 6 == 1 { bit += 1 } else if v >> 4 == 3 {
+                    bit += 3
+                    by = 1
+                } else if v >> 4 == 2 {
+                    bit += 3
+                    by = -1
+                } else if v >> 4 == 1 {
+                    // Two runs, told in full.
+                    bit += 3
+                    let one = (if dark { black } else { white }).next(d, mut bit)
+                    let two = (if dark { white } else { black }).next(d, mut bit)
+                    if one is .None || two is .None {
+                        broken = true
+                        break
+                    }
+                    let x = std.num.min(a + (one ?? 0), f.w)
+                    a = std.num.min(x + (two ?? 0), f.w)
+                    now.push(x)
+                    now.push(a)
+                    start = false
+                    continue
+                } else if v >> 3 == 1 {
+                    // Past the one above.
+                    bit += 4
+                    a = b2
+                    start = false
+                    continue
+                } else if v >> 1 == 3 {
+                    bit += 6
+                    by = 2
+                } else if v >> 1 == 2 {
+                    bit += 6
+                    by = -2
+                } else if v == 3 {
+                    bit += 7
+                    by = 3
+                } else if v == 2 {
+                    bit += 7
+                    by = -3
+                } else {
+                    broken = true
+                    break
+                }
+                let to = b1.to_i64() + by
+                a = std.num.min(std.num.max(to, 0).to_u64(), f.w)
+                now.push(a)
+                dark = !dark
+                start = false
+            }
+        }
+        if broken && f.k < 0 { break }
+        let at = out.len()
+        for _ in 0..row { out.push(if f.black_one { 0 } else { 255 }) }
+        let i: u64 = 0
+        while i < now.len() {
+            let to = if i + 1 < now.len() { now[i + 1] } else { f.w }
+            for x in now[i]..std.num.max(to, now[i]) { out[at + x / 8] = out[at + x / 8] ^ (128u8 >> (x % 8).to_u8()) }
+            i += 2
+        }
+        now.push(f.w)
+        now.push(f.w)
+        now.push(f.w)
+        above = move now
+        y += 1
+        if broken {
+            // On to the next mark.
+            while bit < end && peek(d, bit, 12) != 1 { bit += 1 }
+        }
+    }
+    while out.len() < row * f.h { out.push(if f.black_one { 0 } else { 255 }) }
+    out
+}

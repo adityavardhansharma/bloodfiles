@@ -1,0 +1,261 @@
+/// Pictures in a page. They're made as small as they're drawn while they're read, so that a scan of
+/// a whole sheet doesn't have to fit in memory.
+namespace paper
+
+/// `px`: red, green, blue as they count by the alpha, and the alpha.
+struct Pic { w: u64, h: u64, px: Vec<u8> }
+
+/// Reads the picture `o`. `most`: how many pixels wide and high it's drawn. `fill`: the colour of a
+/// stencil.
+fn Doc.picture(mut doc: Doc, o: Obj, res: Obj, most: (u64, u64), fill: [u8; 3], deep: u32) -> Option<Pic> {
+    let w = doc.either(o, b"Width", b"W").whole(0)
+    let h = doc.either(o, b"Height", b"H").whole(0)
+    if w == 0 || h == 0 || w > 1 << 20 || h > 1 << 20 || w * h > 1 << 32 { return .None }
+    let stencil = doc.either(o, b"ImageMask", b"IM") is .Bool { on } && on
+    let (d, left) = doc.unpack(o)
+    let decode = doc.either_nums(o, b"Decode", b"D")
+    // As many of its pixels as fit in one of the page.
+    let k = std.num.max(std.num.min(w / std.num.max(most.0, 1), h / std.num.max(most.1, 1)), 1)
+    let named = doc.either(o, b"ColorSpace", b"CS")
+    let pic = Pic { w: 0, h: 0, px: [] }
+    let bits = doc.either(o, b"BitsPerComponent", b"BPC").whole(if stencil { 1 } else { 8 })
+    match left {
+        .Some(p) => {
+            let how = p.how.view_of()
+            if how == b"DCTDecode" || how == b"DCT" {
+                let part: u32 = if k >= 8 { 1 } else if k >= 4 { 2 } else if k >= 2 { 4 } else { 8 }
+                let i = (try image.jpeg_decode(d, image.Caps { max_pixels: 400_000_000 }, part)).ok()?
+                pic = Pic { w: i.w.to_u64(), h: i.h.to_u64(), px: i.pixels.clone() }
+                // Colours of a space of its own: what was read as grey is a number in it.
+                if !named.is_nil() {
+                    let s = doc.space(named.clone(), res, 0)
+                    if s is .Tint { n, under: _, fun: _, none: _ } { if n == 1 { recolor(mut pic, s) } }
+                }
+                if decode.len() >= 2 { if decode[0] > decode[1] { for j in 0..pic.px.len() { if j % 4 != 3 { pic.px[j] = 255 - pic.px[j] } } } }
+            } else if how == b"CCITTFaxDecode" || how == b"CCF" {
+                let f = Fax {
+                    k: doc.at(p.with, b"K").num(0.0).to_i64(), w: doc.at(p.with, b"Columns").whole(1728), h: std.num.max(doc.at(p.with, b"Rows").whole(0), h)
+                    black_one: doc.at(p.with, b"BlackIs1") is .Bool { on: x } && x, aligned: doc.at(p.with, b"EncodedByteAlign") is .Bool { on: x } && x
+                }
+                let rows = f.read(d)
+                let s: Space = if stencil || named.is_nil() { .Gray } else { doc.space(named.clone(), res, 0) }
+                pic = shrink(rows, w, h, 1, s, decode, k, stencil, fill, [])
+            } else { return .None }
+        }
+        .None => {
+            let s: Space = if stencil || named.is_nil() { .Gray } else { doc.space(named.clone(), res, 0) }
+            let key: Vec<f64> = if o.raw(b"Mask") is .Nil { [] } else { doc.nums(o, b"Mask") }
+            pic = shrink(d, w, h, if stencil { 1 } else { bits }, s, decode, k, stencil, fill, key)
+        }
+    }
+    if stencil || deep > 0 { return .Some(move pic) }
+    // A picture of its own says how much of every pixel is there.
+    let soft = doc.at(o, b"SMask")
+    let hard = doc.at(o, b"Mask")
+    let by_soft = soft is .Stream { d: _, from: _, to: _, id: _ }
+    if by_soft || hard is .Stream { d: _, from: _, to: _, id: _ } {
+        if doc.picture(if by_soft { soft } else { hard }, res, most, [0, 0, 0], 1) is .Some(m) {
+            pic = pic.through(m, by_soft)
+        }
+    }
+    .Some(move pic)
+}
+
+fn Doc.either(mut doc: Doc, o: Obj, long: [u8], short: [u8]) -> Obj {
+    let x = doc.at(o, long)
+    if x.is_nil() { doc.at(o, short) } else { move x }
+}
+
+fn Doc.either_nums(mut doc: Doc, o: Obj, long: [u8], short: [u8]) -> Vec<f64> {
+    let x = doc.nums(o, long)
+    if x.len() == 0 { doc.nums(o, short) } else { x }
+}
+
+priv fn recolor(mut p: Pic, s: Space) {
+    let table: Vec<u8> = []
+    for i in 0..256u64 {
+        let v: [f64; 1] = [i.to_f64() / 255.0]
+        let c = s.rgb(v)
+        table.push_bytes(c)
+    }
+    for i in 0..p.px.len() / 4 {
+        let g = p.px[4 * i].to_u64() * 3
+        for j in 0..3u64 { p.px[4 * i + j] = table[g + j] }
+    }
+}
+
+/// The same picture, seen through `m`: by how light it is, or, for a stencil, where it has none.
+priv fn Pic.through(move p: Pic, m: Pic, soft: bool) -> Pic {
+    // Both as large as the larger one.
+    let (w, h) = if m.w * m.h > p.w * p.h { (m.w, m.h) } else { (p.w, p.h) }
+    let a = p.sized(w, h)
+    let b = m.sized(w, h)
+    for i in 0..std.num.min(a.px.len(), b.px.len()) / 4 {
+        // A stencil paints where nothing is let through.
+        let k = if soft { b.px[4 * i].to_u32() } else { b.px[4 * i + 3].to_u32() }
+        for j in 0..4u64 { a.px[4 * i + j] = ((a.px[4 * i + j].to_u32() * k + 127) / 255).to_u8() }
+    }
+    a
+}
+
+fn Pic.sized(p: Pic, w: u64, h: u64) -> Pic {
+    if w == p.w && h == p.h || w == 0 || h == 0 { return Pic { w: p.w, h: p.h, px: p.px.clone() } }
+    let i = image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: p.px.clone() }
+    match (try image.resample(i, w.to_u32(), h.to_u32(), if w < p.w || h < p.h { .Box } else { .Bilinear })).ok() {
+        .Some(o) => Pic { w, h, px: o.pixels.clone() }
+        .None => Pic { w: p.w, h: p.h, px: p.px.clone() }
+    }
+}
+
+/// Samples as colours, `k` by `k` of them in one pixel.
+priv fn shrink(d: [u8], w: u64, h: u64, bits: u64, s: Space, decode: Vec<f64>, k: u64, stencil: bool, fill: [u8; 3], key: Vec<f64>) -> Pic {
+    let n = std.num.max(s.parts(), 1)
+    let bits = if bits == 1 || bits == 2 || bits == 4 || bits == 16 { bits } else { 8 }
+    let row = (w * n * bits + 7) / 8
+    let (ow, oh) = ((w + k - 1) / k, (h + k - 1) / k)
+    let out = std.Vec.zeroed_u8(ow * oh * 4)
+    let sums = std.Vec.filled<u32>(ow * 4, 0)
+    let most = ((1u64 << bits) - 1).to_f64()
+    let listed = s is .Listed { table: _ }
+    // What each sample means.
+    let lo: Vec<f64> = []
+    let wide: Vec<f64> = []
+    for c in 0..n {
+        let (a, b): (f64, f64) = if decode.len() >= 2 * n { (decode[2 * c], decode[2 * c + 1]) } else if listed { (0.0, most) } else { (s.decoded(c, 0.0), s.decoded(c, 1.0)) }
+        lo.push(a)
+        wide.push((b - a) / most)
+    }
+    // One part, or three as they are: no need to work anything out for every pixel.
+    let table: Vec<u8> = []
+    if n == 1 && bits <= 8 { for i in 0..(1u64 << bits) {
+        let v: [f64; 1] = [lo[0] + i.to_f64() * wide[0]]
+        let c = s.rgb(v)
+        table.push_bytes(c)
+    } }
+    let plain = s is .Rgb && bits == 8 && decode.len() < 6 && key.len() == 0
+    let v = std.Vec.filled<f64>(n, 0.0)
+    let raw = std.Vec.filled<u64>(n, 0)
+    let last = std.Vec.filled<u64>(n, 1 << 40)
+    let color: [u8; 3] = [0, 0, 0]
+    let on_bit: u64 = if decode.len() >= 2 && decode[0] > decode[1] { 1 } else { 0 }
+    for y in 0..h {
+        let base = y * row
+        if base + row > d.len() + row { break }
+        for x in 0..w {
+            let q = x / k * 4
+            if stencil {
+                let at = base + x / 8
+                let bit = if at < d.len() { d[at].to_u64() >> (7 - x % 8) & 1 } else { 1 - on_bit }
+                if bit == on_bit { sums[q + 3] += 255 }
+                continue
+            }
+            if plain {
+                let at = base + 3 * x
+                if at + 3 > d.len() { break }
+                sums[q] += d[at].to_u32()
+                sums[q + 1] += d[at + 1].to_u32()
+                sums[q + 2] += d[at + 2].to_u32()
+                sums[q + 3] += 255
+                continue
+            }
+            let same = true
+            for c in 0..n {
+                let i = x * n + c
+                let one: u64 = if bits == 8 { if base + i < d.len() { d[base + i].to_u64() } else { 0 } } else if bits == 16 { big(d, base + 2 * i, 2) } else {
+                    let at = base + i * bits / 8
+                    if at < d.len() { d[at].to_u64() >> (8 - bits - i * bits % 8) & ((1 << bits) - 1) } else { 0 }
+                }
+                raw[c] = one
+                if one != last[c] { same = false }
+            }
+            if key.len() >= 2 * n {
+                let gone = true
+                for c in 0..n { if raw[c].to_f64() < key[2 * c] || raw[c].to_f64() > key[2 * c + 1] { gone = false } }
+                if gone { continue }
+            }
+            if !same {
+                if table.len() > 0 {
+                    let t = raw[0] * 3
+                    color = [table[t], table[t + 1], table[t + 2]]
+                } else {
+                    for c in 0..n { v[c] = lo[c] + raw[c].to_f64() * wide[c] }
+                    color = s.rgb(v)
+                }
+                for c in 0..n { last[c] = raw[c] }
+            }
+            sums[q] += color[0].to_u32()
+            sums[q + 1] += color[1].to_u32()
+            sums[q + 2] += color[2].to_u32()
+            sums[q + 3] += 255
+        }
+        if (y + 1) % k != 0 && y + 1 != h { continue }
+        let tall = y % k + 1
+        for i in 0..ow {
+            let count = (tall * (if i + 1 == ow { w - i * k } else { k })).to_u32()
+            let p = (y / k * ow + i) * 4
+            if stencil {
+                let a = sums[4 * i + 3] / count
+                for j in 0..3u64 { out[p + j] = ((fill[j].to_u32() * a + 127) / 255).to_u8() }
+                out[p + 3] = a.to_u8()
+            } else { for j in 0..4u64 { out[p + j] = ((sums[4 * i + j] + count / 2) / count).to_u8() } }
+            for j in 0..4u64 { sums[4 * i + j] = 0 }
+        }
+    }
+    Pic { w: ow, h: oh, px: move out }
+}
+
+/// How large the picture is on the page, in pixels.
+fn drawn_size(t: Turn) -> (u64, u64) {
+    let w = (t.a * t.a + t.b * t.b).sqrt()
+    let h = (t.c * t.c + t.d * t.d).sqrt()
+    (std.num.max(std.num.min(w, 30000.0).ceil(), 1.0).to_u64(), std.num.max(std.num.min(h, 30000.0).ceil(), 1.0).to_u64())
+}
+
+/// The picture as it lies on the page, within `box`; `t` moves the unit square there.
+fn Pic.placed(p: Pic, t: Turn, box: Area) -> Option<Layer> {
+    let (w, h) = drawn_size(t)
+    let small = p.w > w || p.h > h
+    let less = if small { p.sized(std.num.min(p.w, w), std.num.min(p.h, h)) } else { Pic { w: 0, h: 0, px: [] } }
+    let p: view Pic = if small { less } else { p }
+    let l = Lines.new()
+    let q = Path.new()
+    q.rect(0.0, 0.0, 1.0, 1.0)
+    q.flat(t, mut l)
+    let at = l.area().with(box)
+    if at.none() || p.w == 0 || p.h == 0 { return .None }
+    let out = Layer.new(at, 0)
+    let straight = t.b.abs() < 1.0e-6 && t.c.abs() < 1.0e-6
+    // One that lies straight fills whole pixels, so that two side by side leave no gap.
+    let u = if straight {
+        let a = l.area()
+        let (x0, y0, x1, y1) = (a.x0.to_f64(), a.y0.to_f64(), a.x1.to_f64(), a.y1.to_f64())
+        Turn { a: if t.a > 0.0 { x1 - x0 } else { x0 - x1 }, b: 0.0, c: 0.0, d: if t.d > 0.0 { y1 - y0 } else { y0 - y1 }, e: if t.a > 0.0 { x0 } else { x1 }, f: if t.d > 0.0 { y0 } else { y1 } }
+    } else { t }
+    let back = u.back()?
+    let (pw, ph) = (p.w.to_f64(), p.h.to_f64())
+    // Large pixels stay sharp.
+    let blocks = w.to_f64() > pw * 6.0
+    for y in at.y0..at.y1 { for x in at.x0..at.x1 {
+        let (a, b) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+        let i = (a * back.a + b * back.c + back.e) * pw
+        let j = (1.0 - (a * back.b + b * back.d + back.f)) * ph
+        if i < 0.0 || j < 0.0 || i >= pw || j >= ph { continue }
+        let o = ((y - at.y0).to_u64() * out.w + (x - at.x0).to_u64()) * 4
+        if blocks {
+            let s = (j.to_u64() * p.w + i.to_u64()) * 4
+            for c in 0..4u64 { out.px[o + c] = p.px[s + c] }
+            continue
+        }
+        let (fx, fy) = (std.num.max(i - 0.5, 0.0), std.num.max(j - 0.5, 0.0))
+        let (x0, y0) = (fx.to_u64(), fy.to_u64())
+        let (kx, ky) = (((fx - x0.to_f64()) * 256.0).to_u32(), ((fy - y0.to_f64()) * 256.0).to_u32())
+        let x1 = std.num.min(x0 + 1, p.w - 1)
+        let y1 = std.num.min(y0 + 1, p.h - 1)
+        for c in 0..4u64 {
+            let top = p.px[(y0 * p.w + x0) * 4 + c].to_u32() * (256 - kx) + p.px[(y0 * p.w + x1) * 4 + c].to_u32() * kx
+            let low = p.px[(y1 * p.w + x0) * 4 + c].to_u32() * (256 - kx) + p.px[(y1 * p.w + x1) * 4 + c].to_u32() * kx
+            out.px[o + c] = ((top * (256 - ky) + low * ky + 32768) >> 16).to_u8()
+        }
+    } }
+    .Some(move out)
+}

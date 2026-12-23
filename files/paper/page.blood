@@ -1,0 +1,797 @@
+/// A page, drawn: its program run from start to end.
+namespace paper
+
+/// A letter on a drawn page, in pixels: what was written, for searching and copying.
+pub struct Letter { c: u32, x: f32, y: f32, w: f32, h: f32 }
+
+/// A drawn page, or what a pattern or a group looks like.
+pub struct Drawn { w: u32, h: u32, px: Vec<u8>, letters: Vec<Letter> }
+
+/// Everything that `q` keeps and `Q` brings back.
+struct State {
+    turn: Turn
+    clip: Area
+    mask: u64
+    soft: u64
+    fill: [u8; 3]
+    line: [u8; 3]
+    /// Spaces and patterns by their place in the lists of the painter.
+    fill_in: u64
+    line_in: u64
+    fill_with: u64
+    line_with: u64
+    wide: f64
+    cap: u64
+    join: u64
+    miter: f64
+    dash: Vec<f64>
+    phase: f64
+    fill_alpha: f64
+    line_alpha: f64
+    blend: u64
+    font: u64
+    size: f64
+    apart: f64
+    words_apart: f64
+    stretch: f64
+    leading: f64
+    rise: f64
+    show: u64
+}
+
+/// What draws. It keeps the fonts from page to page.
+pub struct Painter {
+    names: Names
+    fonts: Vec<Font>
+    sheet: Sheet
+    layers: Vec<Layer>
+    masks: Vec<Cover>
+    spaces: Vec<Space>
+    /// Patterns in use, with the colour for those that have none.
+    inks: Vec<(Obj, [u8; 3])>
+    letters: Vec<Letter>
+    base: Turn
+    steps: u64
+}
+
+pub fn Painter.new() -> Painter {
+    Painter { names: Names.new(), fonts: [], sheet: Sheet.new(), layers: [], masks: [], spaces: [], inks: [], letters: [], base: SAME, steps: 0 }
+}
+
+/// Forms in forms stop here.
+const NEST: u32 = 24
+/// So many steps are made for one page at most.
+const LONG: u64 = 20_000_000
+
+/// Draws page `n`, `scale` pixels to a point.
+pub fn Painter.page(mut p: Painter, mut doc: Doc, n: u64, scale: f64) -> Drawn needs { std.os.Libc } {
+    if n >= doc.pages.len() { return Drawn { w: 0, h: 0, px: [], letters: [] } }
+    let (w, h) = doc.size(n)
+    let wide = std.num.max((w * scale).round(), 1.0).to_i64()
+    let high = std.num.max((h * scale).round(), 1.0).to_i64()
+    let (dict, res) = (doc.pages[n].dict.clone(), doc.pages[n].res.clone())
+    let (x, y, pw, ph, turn) = (doc.pages[n].x, doc.pages[n].y, doc.pages[n].w, doc.pages[n].h, doc.pages[n].turn)
+    let s = scale
+    let base = match turn {
+        0 => Turn { a: s, b: 0.0, c: 0.0, d: -s, e: -x * s, f: (y + ph) * s }
+        1 => Turn { a: 0.0, b: s, c: s, d: 0.0, e: -y * s, f: -x * s }
+        2 => Turn { a: -s, b: 0.0, c: 0.0, d: s, e: (x + pw) * s, f: -y * s }
+        _ => Turn { a: 0.0, b: -s, c: -s, d: 0.0, e: (y + ph) * s, f: (x + pw) * s }
+    }
+    let all = Area { x0: 0, y0: 0, x1: wide, y1: high }
+    p.layers = [Layer.new(all, 255)]
+    p.masks = []
+    p.inks = []
+    p.letters = []
+    p.spaces = [.Gray, .Rgb, .Cmyk]
+    p.base = base
+    p.steps = 0
+    // The page's program may come in pieces.
+    let program: Vec<u8> = []
+    let c = doc.at(dict, b"Contents")
+    if c is .List { v } { for o in v {
+        let one = doc.solve(o.clone())
+        let (d, _) = doc.unpack(one)
+        program.push_bytes(d)
+        program.push(10)
+    } } else {
+        let (d, _) = doc.unpack(c)
+        program = move d
+    }
+    let state = start(base, all)
+    p.run(mut doc, program, res, mut state, 0)
+    p.notes(mut doc, dict, all)
+    let px = if p.layers.len() > 0 { std.mem.take(mut p.layers[0].px) } else { [] }
+    p.layers = []
+    Drawn { w: wide.to_u32(), h: high.to_u32(), px: move px, letters: std.mem.take(mut p.letters) }
+}
+
+priv fn start(turn: Turn, clip: Area) -> State {
+    State {
+        turn, clip, mask: NONE, soft: NONE, fill: [0, 0, 0], line: [0, 0, 0], fill_in: 0, line_in: 0, fill_with: NONE, line_with: NONE, wide: 1.0, cap: 0, join: 0, miter: 10.0, dash: [], phase: 0.0
+        fill_alpha: 1.0, line_alpha: 1.0, blend: 0, font: NONE, size: 1.0, apart: 0.0, words_apart: 0.0, stretch: 1.0, leading: 0.0, rise: 0.0, show: 0
+    }
+}
+
+/// What people put on the page afterwards: fields, marks, stamps.
+priv fn Painter.notes(mut p: Painter, mut doc: Doc, dict: Obj, all: Area) needs { std.os.Libc } {
+    for o in doc.at(dict, b"Annots").list() {
+        let a = doc.solve(o.clone())
+        let flags = doc.at(a, b"F").whole(0)
+        if flags & 2 != 0 || flags & 32 != 0 || doc.at(a, b"Subtype").is_name(b"Popup") { continue }
+        let look = doc.at(a, b"AP")
+        let n = doc.at(look, b"N")
+        if n is .Dict { d: _ } {
+            let which = doc.at(a, b"AS").bytes()
+            n = doc.at(n, which)
+        }
+        if !(n is .Stream { d: _, from: _, to: _, id: _ }) { continue }
+        let (rx, ry, rw, rh) = doc.area(a.raw(b"Rect"))
+        let box = doc.nums(n, b"BBox")
+        if box.len() < 4 || rw <= 0.0 || rh <= 0.0 { continue }
+        let m = turn_from(doc.nums(n, b"Matrix"))
+        // The box, as the matrix moves it, is laid on the note's place.
+        let (x0, y0): (f64, f64) = (1.0e12, 1.0e12)
+        let (x1, y1): (f64, f64) = (-1.0e12, -1.0e12)
+        for i in 0..4u64 {
+            let (bx, by) = (box[(i & 1) * 2], box[(i & 2) + 1])
+            let (u, v) = (bx * m.a + by * m.c + m.e, bx * m.b + by * m.d + m.f)
+            x0 = std.num.min(x0, u)
+            x1 = std.num.max(x1, u)
+            y0 = std.num.min(y0, v)
+            y1 = std.num.max(y1, v)
+        }
+        if x1 - x0 <= 0.0 || y1 - y0 <= 0.0 { continue }
+        let (sx, sy) = (rw / (x1 - x0), rh / (y1 - y0))
+        let state = start(Turn { a: sx, b: 0.0, c: 0.0, d: sy, e: rx - x0 * sx, f: ry - y0 * sy }.then(p.base), all)
+        p.form(mut doc, n, .Nil, mut state, 1)
+    }
+}
+
+/// Draws a form: a page in the page.
+priv fn Painter.form(mut p: Painter, mut doc: Doc, o: Obj, outer: Obj, mut s: State, deep: u32) needs { std.os.Libc } {
+    if deep > NEST { return }
+    let (d, _) = doc.unpack(o)
+    let res = doc.at(o, b"Resources")
+    let m = doc.nums(o, b"Matrix")
+    let g = doc.at(o, b"Group")
+    let alone = g.raw(b"S").is_name(b"Transparency") && (s.fill_alpha < 1.0 || s.soft != NONE || s.blend != 0)
+    let i = s.clone()
+    if m.len() >= 6 { i.turn = turn_from(m).then(s.turn) }
+    let box = doc.nums(o, b"BBox")
+    if box.len() >= 4 {
+        let q = Path.new()
+        q.rect(box[0], box[1], box[2] - box[0], box[3] - box[1])
+        p.cut(q, false, mut i)
+    }
+    if i.clip.none() { return }
+    let res = if res.is_nil() { outer.clone() } else { move res }
+    if !alone {
+        p.run(mut doc, d, res, mut i, deep + 1)
+        return
+    }
+    // All of it first, and then as one on the page.
+    p.layers.push(Layer.new(i.clip, 0))
+    i.fill_alpha = 1.0
+    i.line_alpha = 1.0
+    i.soft = NONE
+    i.blend = 0
+    p.run(mut doc, d, res, mut i, deep + 1)
+    let top = p.lift()
+    let k = p.layers.len() - 1
+    p.layers[k].lay(top, p.masks, NONE, s.soft, (s.fill_alpha * 255.0 + 0.5).to_u32(), s.blend)
+}
+
+/// Takes the top layer off.
+priv fn Painter.lift(mut p: Painter) -> Layer {
+    let k = p.layers.len() - 1
+    let l = Layer { at: p.layers[k].at, w: p.layers[k].w, px: std.mem.take(mut p.layers[k].px) }
+    p.layers.truncate(k)
+    l
+}
+
+/// Keeps what's drawn from now on within a shape.
+priv fn Painter.cut(mut p: Painter, path: Path, even: bool, mut s: State) {
+    let l = Lines.new()
+    path.flat(s.turn, mut l)
+    p.cut_lines(l, even, mut s)
+}
+
+priv fn Painter.cut_lines(mut p: Painter, l: Lines, even: bool, mut s: State) {
+    // A plain box needs no mask.
+    if box_of(l) is .Some(a) {
+        s.clip = s.clip.with(a)
+        return
+    }
+    let c = p.sheet.cover(l, even, s.clip)
+    s.clip = s.clip.with(c.at)
+    if s.mask != NONE {
+        let wide = (c.at.x1 - c.at.x0).to_u64()
+        for i in 0..c.a.len() { if c.a[i] != 0 {
+            let k = p.masks[s.mask].of(c.at.x0 + (i % wide).to_i64(), c.at.y0 + (i / wide).to_i64())
+            c.a[i] = ((c.a[i].to_u32() * k + 127) / 255).to_u8()
+        } }
+    }
+    p.masks.push(move c)
+    s.mask = p.masks.len() - 1
+}
+
+/// The pixels of a shape that is a straight box.
+priv fn box_of(l: Lines) -> Option<Area> {
+    if l.ends.len() != 1 || l.pts.len() < 4 || l.pts.len() > 5 { return .None }
+    if l.pts.len() == 5 { if (l.pts[4].0 - l.pts[0].0).abs() > 0.01 || (l.pts[4].1 - l.pts[0].1).abs() > 0.01 { return .None } }
+    for i in 0..4u64 {
+        let a = l.pts[i]
+        let b = l.pts[(i + 1) % 4]
+        if (a.0 - b.0).abs() > 0.01 && (a.1 - b.1).abs() > 0.01 { return .None }
+    }
+    let (x0, x1) = (std.num.min(l.pts[0].0, l.pts[2].0), std.num.max(l.pts[0].0, l.pts[2].0))
+    let (y0, y1) = (std.num.min(l.pts[0].1, l.pts[2].1), std.num.max(l.pts[0].1, l.pts[2].1))
+    // Every pixel it touches with more than a sliver.
+    .Some(Area { x0: (x0 + 0.05).floor().to_i64(), y0: (y0 + 0.05).floor().to_i64(), x1: (x1 - 0.05).ceil().to_i64(), y1: (y1 - 0.05).ceil().to_i64() })
+}
+
+/// Colours a shape with what's set for filling or for lines.
+priv fn Painter.lay(mut p: Painter, mut doc: Doc, c: Cover, s: State, line: bool, deep: u32) needs { std.os.Libc } {
+    if c.at.none() { return }
+    let with = if line { s.line_with } else { s.fill_with }
+    let ink: Ink = if with == NONE { .Flat { c: if line { s.line } else { s.fill } } } else { match p.pattern(mut doc, with, c.at, deep) { .Some(i) => i, .None => { return } } }
+    let k = p.layers.len() - 1
+    p.layers[k].paint(c, p.masks, s.mask, s.soft, ink, ((if line { s.line_alpha } else { s.fill_alpha }) * 255.0 + 0.5).to_u32(), s.blend)
+}
+
+/// Makes a pattern ready for the part of the page it's needed on.
+priv fn Painter.pattern(mut p: Painter, mut doc: Doc, which: u64, on: Area, deep: u32) -> Option<Ink> needs { std.os.Libc } {
+    if deep > NEST || which >= p.inks.len() { return .None }
+    let (o, color) = (p.inks[which].0.clone(), p.inks[which].1)
+    let turn = turn_from(doc.nums(o, b"Matrix")).then(p.base)
+    if doc.at(o, b"PatternType").whole(1) == 2 {
+        let s = doc.at(o, b"Shading")
+        return p.shade(mut doc, s, .Nil, turn, on)
+    }
+    // A cell: drawn once, and then looked up.
+    let box = doc.nums(o, b"BBox")
+    if box.len() < 4 { return .None }
+    let (sx, sy) = (doc.at(o, b"XStep").num(box[2] - box[0]).abs(), doc.at(o, b"YStep").num(box[3] - box[1]).abs())
+    if sx == 0.0 || sy == 0.0 { return .None }
+    let w = clamp(((turn.a * turn.a + turn.b * turn.b).sqrt() * sx).round(), 1.0, 3000.0)
+    let h = clamp(((turn.c * turn.c + turn.d * turn.d).sqrt() * sy).round(), 1.0, 3000.0)
+    let area = Area { x0: 0, y0: 0, x1: w.to_i64(), y1: h.to_i64() }
+    let (d, _) = doc.unpack(o)
+    let res = doc.at(o, b"Resources")
+    p.layers.push(Layer.new(area, 0))
+    let base = p.base
+    let cell = Turn { a: w / sx, b: 0.0, c: 0.0, d: h / sy, e: -box[0] * w / sx, f: -box[1] * h / sy }
+    // What sticks out of a cell shows in the next ones.
+    let over = box[2] - box[0] > sx * 1.01 || box[3] - box[1] > sy * 1.01
+    for i in 0..(if over { 2u64 } else { 1 }) { for j in 0..(if over { 2u64 } else { 1 }) {
+        let t = Turn { e: cell.e - i.to_f64() * w, f: cell.f - j.to_f64() * h, ..cell }
+        p.base = t
+        let s = start(t, area)
+        s.fill = color
+        s.line = color
+        p.run(mut doc, d, res, mut s, deep + 1)
+    } }
+    p.base = base
+    let l = p.lift()
+    let back = Turn { a: sx, b: 0.0, c: 0.0, d: sy, e: box[0], f: box[1] }.then(turn).back()?
+    .Some(.Tile { l: move l, back })
+}
+
+/// Colours that run into each other.
+priv fn Painter.shade(mut p: Painter, mut doc: Doc, o: Obj, res: Obj, turn: Turn, on: Area) -> Option<Ink> {
+    let kind = doc.at(o, b"ShadingType").whole(0)
+    let space = doc.space(o.raw(b"ColorSpace"), res, 0)
+    let fun: Fun = if o.raw(b"Function").is_nil() { .Same } else { doc.fun(o.raw(b"Function"), 0) }
+    let back = turn.back()?
+    if kind >= 4 && kind <= 7 {
+        let l = Layer.new(on, 0)
+        doc.mesh(o, kind, space, fun, turn, mut l)
+        return .Some(.Stamp { l: move l })
+    }
+    let at = doc.nums(o, b"Coords")
+    let domain = doc.nums(o, b"Domain")
+    let ends = doc.at(o, b"Extend").list()
+    let (before, after) = if ends.len() == 2 { (ends[0] is .Bool { on: a } && a, ends[1] is .Bool { on: b } && b) } else { (false, false) }
+    if kind == 1 {
+        if domain.len() < 4 { domain = [0.0, 1.0, 0.0, 1.0] }
+        let m = turn_from(doc.nums(o, b"Matrix")).back()?
+        return .Some(.Shade { s: Shade { kind, at: move at, table: [], before, after, fun: move fun, space: move space, turn: m, domain: move domain }, back })
+    }
+    if domain.len() < 2 { domain = [0.0, 1.0] }
+    if (kind == 2 && at.len() < 4) || (kind == 3 && at.len() < 6) || kind < 2 || kind > 3 { return .None }
+    let table: Vec<u8> = []
+    for i in 0..256u64 {
+        let v: [f64; 1] = [domain[0] + i.to_f64() / 255.0 * (domain[1] - domain[0])]
+        let c = space.rgb(fun.of(v))
+        table.push_bytes(c)
+    }
+    .Some(.Shade { s: Shade { kind, at: move at, table: move table, before, after, fun: .Same, space: .Gray, turn: SAME, domain: move domain }, back })
+}
+
+/// Draws a picture where the unit square is.
+priv fn Painter.show(mut p: Painter, mut doc: Doc, o: Obj, res: Obj, s: State) {
+    let size = drawn_size(s.turn)
+    let got = doc.picture(o, res, size, s.fill, 0)
+    let .Some(i) = move got else { return }
+    {
+        if i.placed(s.turn, s.clip) is .Some(l) {
+            let k = p.layers.len() - 1
+            p.layers[k].lay(l, p.masks, s.mask, s.soft, (s.fill_alpha * 255.0 + 0.5).to_u32(), s.blend)
+        }
+    }
+}
+
+/// Fills and lines a shape. `how`: 1 fills, 2 fills with holes, 4 draws the line.
+priv fn Painter.draw(mut p: Painter, mut doc: Doc, path: Path, s: State, how: u64, deep: u32) needs { std.os.Libc } {
+    if path.steps.len() == 0 || s.clip.none() { return }
+    let l = Lines.new()
+    path.flat(s.turn, mut l)
+    if how & 3 != 0 {
+        // What's thinner than a pixel is still seen.
+        let c = if box_of(l) is .Some(_) { p.sheet.cover(thick(l), how & 2 != 0, s.clip) } else { p.sheet.cover(l, how & 2 != 0, s.clip) }
+        p.lay(mut doc, c, s, false, deep)
+    }
+    if how & 4 != 0 { p.stroke(mut doc, l, s, deep) }
+}
+
+/// A box, made at least most of a pixel wide and high.
+priv fn thick(l: Lines) -> Lines {
+    let (x0, x1) = (std.num.min(l.pts[0].0, l.pts[2].0), std.num.max(l.pts[0].0, l.pts[2].0))
+    let (y0, y1) = (std.num.min(l.pts[0].1, l.pts[2].1), std.num.max(l.pts[0].1, l.pts[2].1))
+    if x1 - x0 < 0.7 {
+        x0 = (x0 + x1) * 0.5 - 0.35
+        x1 = x0 + 0.7
+    }
+    if y1 - y0 < 0.7 {
+        y0 = (y0 + y1) * 0.5 - 0.35
+        y1 = y0 + 0.7
+    }
+    Lines { pts: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], ends: [4], shut: [true] }
+}
+
+priv fn Painter.stroke(mut p: Painter, mut doc: Doc, l: Lines, s: State, deep: u32) needs { std.os.Libc } {
+    let k = s.turn.scale()
+    let dash: Vec<f32> = []
+    for d in s.dash { dash.push((d.abs() * k).to_f32()) }
+    let pen = Pen { wide: std.num.max((s.wide * k).to_f32(), 0.8), cap: s.cap, join: s.join, miter: s.miter.to_f32(), dash: move dash, phase: (std.num.max(s.phase, 0.0) * k).to_f32() }
+    let c = p.sheet.cover(l.drawn(pen), false, s.clip)
+    p.lay(mut doc, c, s, true, deep)
+}
+
+
+priv fn at_num(args: Vec<Obj>, i: u64) -> f64 { if i < args.len() { args[i].num(0.0) } else { 0.0 } }
+
+/// The font in `res` by that name, read when it's new.
+priv fn Painter.find_font(mut p: Painter, mut doc: Doc, res: Obj, name: [u8]) -> u64 needs { std.os.Libc } {
+    let all = doc.at(res, b"Font")
+    let o = all.raw(name)
+    let id = match o { .Ref { id } => id, _ => 0 }
+    if id != 0 { for i in 0..p.fonts.len() { if p.fonts[i].id == id { return i } } }
+    let d = doc.solve(move o)
+    if d.is_nil() { return NONE }
+    p.fonts.push(doc.font(d, id, p.names))
+    p.fonts.len() - 1
+}
+
+/// Whether the layer `o` names is switched off.
+priv fn Doc.is_off(mut doc: Doc, o: Obj) -> bool {
+    if doc.off.len() == 0 { return false }
+    if o is .Ref { id } { for x in doc.off { if x == id { return true } } }
+    let d = doc.solve(o.clone())
+    if !d.raw(b"Type").is_name(b"OCMD") { return false }
+    // Several: shown while any of them is.
+    let g = d.raw(b"OCGs")
+    let v: Vec<Obj> = if g is .Ref { id: _ } {
+        let list = doc.solve(g.clone())
+        if list is .List { v: _ } { list.list() } else {
+            let one: Vec<Obj> = [g.clone()]
+            one
+        }
+    } else { g.list() }
+    if v.len() == 0 { return false }
+    for x in v {
+        let hidden = false
+        if x is .Ref { id } { for y in doc.off { if y == id { hidden = true } } }
+        if !hidden { return false }
+    }
+    true
+}
+
+/// Runs a page's program.
+fn Painter.run(mut p: Painter, mut doc: Doc, d: [u8], res: Obj, mut s: State, deep: u32) needs { std.os.Libc } {
+    if deep > NEST { return }
+    let saved: Vec<State> = []
+    let args: Vec<Obj> = []
+    let path = Path.new()
+    let cut_next: u64 = 0
+    // Where the text is, and where its line started.
+    let text = SAME
+    let row = SAME
+    let shapes = Lines.new()
+    // How deep in parts of the page, and from which on nothing shows.
+    let parts: u64 = 0
+    let hidden: u64 = 0
+    let at: u64 = 0
+    while p.steps < LONG {
+        let o = read(d, mut at, false, 0)
+        let w = match o { .Word { w } => w, .End => { break }, _ => {
+            if args.len() < 64 { args.push(move o) }
+            continue
+        } }
+        p.steps += 1
+        let n = args.len()
+        let see = hidden == 0
+        let paint: u64 = 0
+        let shut = false
+        match w {
+            0x71 => { if saved.len() < 512 { saved.push(s.clone()) } }
+            0x51 => { if saved.len() > 0 { if (try saved.remove(saved.len() - 1)).ok() is .Some(old) { s = old.clone() } } }
+            // cm
+            0x636D => { if n >= 6 { s.turn = Turn { a: at_num(args, 0), b: at_num(args, 1), c: at_num(args, 2), d: at_num(args, 3), e: at_num(args, 4), f: at_num(args, 5) }.then(s.turn) } }
+            'w' => { s.wide = at_num(args, 0).abs() }
+            'J' => { s.cap = if n > 0 { args[0].whole(0) } else { 0 } }
+            'j' => { s.join = if n > 0 { args[0].whole(0) } else { 0 } }
+            'M' => { s.miter = at_num(args, 0) }
+            'd' => { if n >= 1 {
+                s.dash = []
+                for x in args[0].list() { s.dash.push(x.num(0.0)) }
+                s.phase = at_num(args, 1)
+            } }
+            // gs
+            0x6773 => { if n >= 1 {
+                let all = doc.at(res, b"ExtGState")
+                let g = doc.at(all, args[0].bytes())
+                p.settings(mut doc, g, res, mut s, deep)
+            } }
+            'm' => { path.to(at_num(args, 0), at_num(args, 1)) }
+            'l' => { path.line(at_num(args, 0), at_num(args, 1)) }
+            'c' => { path.curve((at_num(args, 0), at_num(args, 1)), (at_num(args, 2), at_num(args, 3)), (at_num(args, 4), at_num(args, 5))) }
+            'v' => { path.curve(path.pen(), (at_num(args, 0), at_num(args, 1)), (at_num(args, 2), at_num(args, 3))) }
+            'y' => { path.curve((at_num(args, 0), at_num(args, 1)), (at_num(args, 2), at_num(args, 3)), (at_num(args, 2), at_num(args, 3))) }
+            'h' => { path.shut() }
+            // re
+            0x7265 => { path.rect(at_num(args, 0), at_num(args, 1), at_num(args, 2), at_num(args, 3)) }
+            'S' => { paint = 4 }
+            's' => {
+                shut = true
+                paint = 4
+            }
+            'f' | 'F' => { paint = 1 }
+            0x662A => { paint = 2 }
+            'B' => { paint = 5 }
+            0x422A => { paint = 6 }
+            'b' => {
+                shut = true
+                paint = 5
+            }
+            0x622A => {
+                shut = true
+                paint = 6
+            }
+            'n' => { paint = 8 }
+            'W' => { cut_next = 1 }
+            0x572A => { cut_next = 2 }
+            // Colours: G g RG rg K k
+            'G' => { p.color(mut s, true, 0, args) }
+            'g' => { p.color(mut s, false, 0, args) }
+            0x5247 => { p.color(mut s, true, 1, args) }
+            0x7267 => { p.color(mut s, false, 1, args) }
+            'K' => { p.color(mut s, true, 2, args) }
+            'k' => { p.color(mut s, false, 2, args) }
+            // CS cs
+            0x4353 | 0x6373 => { if n >= 1 {
+                let line = w == 0x4353
+                p.spaces.push(doc.space(args[0].clone(), res, 0))
+                let i = p.spaces.len() - 1
+                let c = p.spaces[i].rgb(p.spaces[i].first())
+                if line {
+                    s.line_in = i
+                    s.line = c
+                    s.line_with = NONE
+                } else {
+                    s.fill_in = i
+                    s.fill = c
+                    s.fill_with = NONE
+                }
+            } }
+            // SC sc SCN scn
+            0x5343 | 0x7363 | 0x53434E | 0x73636E => { if n >= 1 {
+                let line = w == 0x5343 || w == 0x53434E
+                if args[n - 1] is .Name { n: name } {
+                    let all = doc.at(res, b"Pattern")
+                    let o = doc.at(all, name)
+                    let v: Vec<f64> = []
+                    for i in 0..(n - 1) { v.push(args[i].num(0.0)) }
+                    let c = p.spaces[if line { s.line_in } else { s.fill_in }].rgb(v)
+                    p.inks.push((move o, c))
+                    if line { s.line_with = p.inks.len() - 1 } else { s.fill_with = p.inks.len() - 1 }
+                } else { p.color(mut s, line, if line { s.line_in } else { s.fill_in }, args) }
+            } }
+            // sh
+            0x7368 => { if n >= 1 && see && !s.clip.none() {
+                let all = doc.at(res, b"Shading")
+                let o = doc.at(all, args[0].bytes())
+                if p.shade(mut doc, o, res, s.turn, s.clip) is .Some(ink) {
+                    let c = Cover { at: s.clip, a: std.Vec.filled<u8>(((s.clip.x1 - s.clip.x0) * (s.clip.y1 - s.clip.y0)).to_u64(), 255) }
+                    let k = p.layers.len() - 1
+                    p.layers[k].paint(c, p.masks, s.mask, s.soft, ink, (s.fill_alpha * 255.0 + 0.5).to_u32(), s.blend)
+                }
+            } }
+            // Do
+            0x446F => { if n >= 1 && see && !s.clip.none() {
+                let all = doc.at(res, b"XObject")
+                let o = doc.at(all, args[0].bytes())
+                let kind = doc.at(o, b"Subtype")
+                if !doc.is_off(o.raw(b"OC")) {
+                    if kind.is_name(b"Form") { p.form(mut doc, o, res, mut s, deep + 1) } else if kind.is_name(b"Image") { p.show(mut doc, o, res, s) }
+                }
+            } }
+            // BI
+            0x4249 => {
+                let head = pairs(d, mut at, false, 0)
+                // One space, and then the bytes.
+                if at < d.len() && is_space(d[at]) { at += 1 }
+                let (from, to) = (at, inline_end(d, at, head))
+                at = std.num.min(to + 2, d.len())
+                while at < d.len() && d[at - 1] != 'I' && at < to + 8 { at += 1 }
+                if see && !s.clip.none() && to > from {
+                    let start = doc.data.len()
+                    doc.data.push_bytes(d[from..to])
+                    let o = Obj.Stream { d: move head, from: start, to: start + to - from, id: 0 }
+                    p.show(mut doc, o, res, s)
+                    doc.data.truncate(start)
+                }
+            }
+            // Text: BT ET
+            0x4254 => {
+                text = SAME
+                row = SAME
+            }
+            0x4554 => { if shapes.ends.len() > 0 {
+                p.cut_lines(shapes, false, mut s)
+                shapes = Lines.new()
+            } }
+            0x5463 => { s.apart = at_num(args, 0) }
+            0x5477 => { s.words_apart = at_num(args, 0) }
+            0x547A => { s.stretch = at_num(args, 0) / 100.0 }
+            0x544C => { s.leading = at_num(args, 0) }
+            0x5473 => { s.rise = at_num(args, 0) }
+            0x5472 => { s.show = if n > 0 { args[0].whole(0) } else { 0 } }
+            // Tf
+            0x5466 => { if n >= 2 {
+                s.font = p.find_font(mut doc, res, args[0].bytes())
+                s.size = at_num(args, 1)
+            } }
+            // Td TD Tm T*
+            0x5464 | 0x5444 => {
+                if w == 0x5444 { s.leading = -at_num(args, 1) }
+                row = Turn { e: at_num(args, 0), f: at_num(args, 1), ..SAME }.then(row)
+                text = row
+            }
+            0x546D => { if n >= 6 {
+                row = Turn { a: at_num(args, 0), b: at_num(args, 1), c: at_num(args, 2), d: at_num(args, 3), e: at_num(args, 4), f: at_num(args, 5) }
+                text = row
+            } }
+            0x542A => {
+                row = Turn { f: -s.leading, ..SAME }.then(row)
+                text = row
+            }
+            // Tj ' " TJ
+            0x546A => { if n >= 1 { p.write(mut doc, args[0].bytes(), s, mut text, mut shapes, see, deep) } }
+            0x27 | 0x22 => {
+                if w == 0x22 && n >= 3 {
+                    s.words_apart = at_num(args, 0)
+                    s.apart = at_num(args, 1)
+                }
+                row = Turn { f: -s.leading, ..SAME }.then(row)
+                text = row
+                if n >= 1 { p.write(mut doc, args[n - 1].bytes(), s, mut text, mut shapes, see, deep) }
+            }
+            0x544A => { if n >= 1 { if args[0] is .List { v } { for x in v { match x {
+                .Num { x: by } => {
+                    let k = -by / 1000.0 * s.size
+                    let down = s.font != NONE && p.fonts[s.font].down
+                    text = (if down { Turn { f: k, ..SAME } } else { Turn { e: k * s.stretch, ..SAME } }).then(text)
+                }
+                .Text { b } => { p.write(mut doc, b, s, mut text, mut shapes, see, deep) }
+                _ => {}
+            } } } } }
+            // BMC BDC EMC
+            0x424D43 | 0x424443 => {
+                parts += 1
+                if n >= 2 && hidden == 0 { if args[0].is_name(b"OC") {
+                    let all = doc.at(res, b"Properties")
+                    if doc.is_off(all.raw(args[1].bytes())) { hidden = parts }
+                } }
+            }
+            0x454D43 => {
+                if hidden == parts { hidden = 0 }
+                if parts > 0 { parts -= 1 }
+            }
+            _ => {}
+        }
+        if shut { path.shut() }
+        if paint != 0 {
+            if see && paint != 8 { p.draw(mut doc, path, s, paint, deep) }
+            if cut_next != 0 { p.cut(path, cut_next == 2, mut s) }
+            cut_next = 0
+            path = Path.new()
+        }
+        args.clear()
+    }
+}
+
+/// Where the bytes of a picture in the program end.
+priv fn inline_end(d: [u8], from: u64, head: Vec<Pair>) -> u64 {
+    let at = from
+    // Without a way of packing, how many there are is known.
+    let f = find_in(head, b"F")
+    if f.is_nil() { f = find_in(head, b"Filter") }
+    if f.is_nil() {
+        let w = find_in(head, b"W").whole(find_in(head, b"Width").whole(0))
+        let h = find_in(head, b"H").whole(find_in(head, b"Height").whole(0))
+        let bits = find_in(head, b"BPC").whole(find_in(head, b"BitsPerComponent").whole(1))
+        let s = find_in(head, b"CS")
+        if s.is_nil() { s = find_in(head, b"ColorSpace") }
+        let n: u64 = if s.is_name(b"RGB") || s.is_name(b"DeviceRGB") { 3 } else if s.is_name(b"CMYK") || s.is_name(b"DeviceCMYK") { 4 } else { 1 }
+        at = std.num.min(from + (w * n * bits + 7) / 8 * h, d.len())
+    }
+    while at + 2 <= d.len() {
+        if d[at] == 'E' && d[at + 1] == 'I' && (at + 2 == d.len() || is_space(d[at + 2])) && (at == from || is_space(d[at - 1]) || !f.is_nil()) {
+            // Letters follow, not more of the picture.
+            let fine = true
+            for i in (at + 2)..std.num.min(at + 12, d.len()) { if d[i] > 126 || (d[i] < 32 && !is_space(d[i])) { fine = false } }
+            if fine { return at }
+        }
+        at += 1
+    }
+    d.len()
+}
+
+priv fn Painter.color(mut p: Painter, mut s: State, line: bool, space: u64, args: Vec<Obj>) {
+    let v: Vec<f64> = []
+    for a in args { v.push(a.num(0.0)) }
+    let c = p.spaces[space].rgb(v)
+    if line {
+        s.line_in = space
+        s.line = c
+        s.line_with = NONE
+    } else {
+        s.fill_in = space
+        s.fill = c
+        s.fill_with = NONE
+    }
+}
+
+/// A set of settings at once.
+priv fn Painter.settings(mut p: Painter, mut doc: Doc, g: Obj, res: Obj, mut s: State, deep: u32) needs { std.os.Libc } {
+    s.wide = doc.at(g, b"LW").num(s.wide)
+    s.cap = doc.at(g, b"LC").whole(s.cap)
+    s.join = doc.at(g, b"LJ").whole(s.join)
+    s.miter = doc.at(g, b"ML").num(s.miter)
+    s.fill_alpha = clamp(doc.at(g, b"ca").num(s.fill_alpha), 0.0, 1.0)
+    s.line_alpha = clamp(doc.at(g, b"CA").num(s.line_alpha), 0.0, 1.0)
+    let d = doc.at(g, b"D").list()
+    if d.len() == 2 {
+        s.dash = []
+        for x in doc.solve(d[0].clone()).list() { s.dash.push(x.num(0.0)) }
+        s.phase = d[1].num(0.0)
+    }
+    match doc.at(g, b"BM") {
+        .Name { n } => { s.blend = blend_of(n) }
+        .List { v } => { if v.len() > 0 { s.blend = blend_of(v[0].bytes()) } }
+        _ => {}
+    }
+    let f = doc.at(g, b"Font").list()
+    if f.len() == 2 { if f[0] is .Ref { id } {
+        let known = NONE
+        for i in 0..p.fonts.len() { if p.fonts[i].id == id { known = i } }
+        if known == NONE {
+            let o = doc.fetch(id)
+            p.fonts.push(doc.font(o, id, p.names))
+            known = p.fonts.len() - 1
+        }
+        s.font = known
+        s.size = f[1].num(1.0)
+    } }
+    let m = doc.at(g, b"SMask")
+    if m is .Name { n: _ } { s.soft = NONE }
+    if m is .Dict { d: _ } {
+        let form = doc.at(m, b"G")
+        let light = doc.at(m, b"S").is_name(b"Luminosity")
+        let area = p.layers[p.layers.len() - 1].at
+        // By light it starts from what's behind, black unless it says so.
+        p.layers.push(Layer.new(area, 0))
+        let back: [u8; 3] = [0, 0, 0]
+        if light {
+            let bc = doc.nums(m, b"BC")
+            let group = doc.at(form, b"Group")
+            if bc.len() > 0 { back = doc.space(group.raw(b"CS"), res, 0).rgb(bc) }
+        }
+        let i = start(s.turn, area)
+        p.form(mut doc, form, res, mut i, deep + 1)
+        let l = p.lift()
+        let fun: Fun = if doc.at(m, b"TR").is_nil() || doc.at(m, b"TR") is .Name { n: _ } { .Same } else { doc.fun(m.raw(b"TR"), 0) }
+        let plain = fun is .Same
+        let a: Vec<u8> = Vec.with_capacity(l.px.len() / 4)
+        for i in 0..l.px.len() / 4 {
+            let k = l.px[4 * i + 3].to_u32()
+            let v = if light {
+                let c: [u32; 3] = [0, 0, 0]
+                for j in 0..3u64 { c[j] = l.px[4 * i + j].to_u32() + back[j].to_u32() * (255 - k) / 255 }
+                std.num.min((c[0] * 77 + c[1] * 151 + c[2] * 28 + 128) / 256, 255)
+            } else { k }
+            if !plain {
+                let one: [f64; 1] = [v.to_f64() / 255.0]
+                let r = fun.of(one)
+                if r.len() > 0 { v = (clamp(r[0], 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+            }
+            a.push(v.to_u8())
+        }
+        p.masks.push(Cover { at: area, a: move a })
+        s.soft = p.masks.len() - 1
+    }
+}
+
+/// Writes a string where the text is, and moves the text past it.
+priv fn Painter.write(mut p: Painter, mut doc: Doc, b: [u8], s: State, mut text: Turn, mut shapes: Lines, see: bool, deep: u32) needs { std.os.Libc } {
+    if s.font == NONE || s.font >= p.fonts.len() { return }
+    let signs = p.fonts[s.font].signs(b)
+    let (down, spare, slant) = (p.fonts[s.font].down, p.fonts[s.font].spare, p.fonts[s.font].slant)
+    let drawn = p.fonts[s.font].face is .Drawn { procs: _, res: _, turn: _ }
+    // From one em to the text's own measure.
+    let em = Turn { a: s.size * s.stretch, b: 0.0, c: if slant { 0.2 * s.size } else { 0.0 }, d: s.size, e: 0.0, f: s.rise }
+    let flat = Lines.new()
+    // One color for all of it can go down at once, as long as letters don't lie on each other.
+    for g in signs {
+        let here = em.then(text).then(s.turn)
+        let by = g.by.to_f64()
+        let along = by * s.size + s.apart + (if g.space { s.words_apart } else { 0.0 })
+        let u = p.fonts[s.font].letter(g.code)
+        if deep < 8 && u != 0 && p.letters.len() < 2_000_000 {
+            let (x, y) = here.of(0.0, 0.0)
+            let (x1, y1) = here.of(by, 0.0)
+            let high = (here.c * here.c + here.d * here.d).sqrt().to_f32()
+            p.letters.push(Letter { c: u, x: std.num.min(x, x1), y: std.num.min(y, y1) - 0.8 * high, w: std.num.max((x1 - x).abs(), 1.0), h: high })
+        }
+        if drawn && see && s.show != 3 {
+            let proc: Obj = .Nil
+            let (res, turn): (Obj, Turn) = (.Nil, SAME)
+            if p.fonts[s.font].face is .Drawn { procs, res: r, turn: t } {
+                proc = procs[g.code.to_u64() & 255].clone()
+                res = r.clone()
+                turn = t
+            }
+            let o = doc.solve(move proc)
+            if !o.is_nil() {
+                let (d, _) = doc.unpack(o)
+                let i = s.clone()
+                i.turn = turn.then(em).then(text).then(s.turn)
+                p.run(mut doc, d, res, mut i, deep + 1)
+            }
+        } else if see {
+            let at = if down { Turn { e: -by * 0.5, f: -0.88, ..SAME }.then(here) } else { here }
+            let i = p.fonts[s.font].shape(g.glyph, g.by, p.names)
+            p.fonts[s.font].shapes[i].path.flat(at, mut flat)
+            if flat.pts.len() > 0 {
+                let how = s.show & 3
+                if how == 0 || how == 2 {
+                    let c = p.sheet.cover(flat, false, s.clip)
+                    p.lay(mut doc, c, s, false, deep)
+                }
+                if how == 1 || how == 2 { p.stroke(mut doc, flat, s, deep) }
+                if s.show >= 4 {
+                    let base = shapes.pts.len()
+                    for q in flat.pts { shapes.pts.push(q) }
+                    for e in flat.ends { shapes.ends.push(base + e) }
+                    for x in flat.shut { shapes.shut.push(x) }
+                }
+                flat.pts.clear()
+                flat.ends.clear()
+                flat.shut.clear()
+            }
+        }
+        text = (if down { Turn { f: -s.size - s.apart - (if g.space { s.words_apart } else { 0.0 }), ..SAME } } else { Turn { e: along * s.stretch, ..SAME } }).then(text)
+    }
+}

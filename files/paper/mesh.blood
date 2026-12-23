@@ -1,0 +1,175 @@
+/// Colours over a net of triangles or bent patches.
+namespace paper
+
+/// A corner: where it is in pixels, and its colour, as parts of the space or as what the function takes.
+struct Corner { x: f64, y: f64, c: Vec<f64> }
+
+/// Reads numbers of any width, one after the other.
+struct Bits { d: Vec<u8>, at: u64 }
+
+priv fn Bits.next(mut b: Bits, n: u64) -> f64 {
+    let v: u64 = 0
+    let left = n
+    while left > 0 {
+        let i = b.at / 8
+        let have = 8 - b.at % 8
+        let take = std.num.min(have, left)
+        let x = if i < b.d.len() { b.d[i].to_u64() } else { 0 }
+        v = v << take | (x >> (have - take) & ((1 << take) - 1))
+        b.at += take
+        left -= take
+    }
+    v.to_f64()
+}
+
+struct Net { place: u64, part: u64, flag: u64, decode: Vec<f64>, parts: u64, turn: Turn }
+
+priv fn Net.spot(m: Net, mut b: Bits) -> (f64, f64) {
+    let most = ((1u64 << m.place) - 1).to_f64()
+    let x = m.decode[0] + b.next(m.place) / most * (m.decode[1] - m.decode[0])
+    let y = m.decode[2] + b.next(m.place) / most * (m.decode[3] - m.decode[2])
+    (x * m.turn.a + y * m.turn.c + m.turn.e, x * m.turn.b + y * m.turn.d + m.turn.f)
+}
+
+priv fn Net.color(m: Net, mut b: Bits) -> Vec<f64> {
+    let most = ((1u64 << m.part) - 1).to_f64()
+    let out: Vec<f64> = []
+    for i in 0..m.parts { out.push(m.decode[4 + 2 * i] + b.next(m.part) / most * (m.decode[5 + 2 * i] - m.decode[4 + 2 * i])) }
+    out
+}
+
+fn Doc.mesh(mut doc: Doc, o: Obj, kind: u64, space: Space, fun: Fun, turn: Turn, mut l: Layer) {
+    let (d, _) = doc.unpack(o)
+    let plain = fun is .Same
+    let m = Net { place: doc.at(o, b"BitsPerCoordinate").whole(0), part: doc.at(o, b"BitsPerComponent").whole(0), flag: doc.at(o, b"BitsPerFlag").whole(8), decode: doc.nums(o, b"Decode"), parts: if plain { space.parts() } else { 1 }, turn }
+    if m.place == 0 || m.place > 32 || m.part == 0 || m.part > 16 || m.flag > 8 || m.decode.len() < 4 + 2 * m.parts { return }
+    let end = d.len() * 8
+    let b = Bits { d: move d, at: 0 }
+    if kind == 4 {
+        let v: Vec<Corner> = []
+        while b.at + m.flag + 2 * m.place + m.parts * m.part <= end {
+            let f = b.next(m.flag).to_u64() & 3
+            let (x, y) = m.spot(mut b)
+            let c = m.color(mut b)
+            b.at = (b.at + 7) / 8 * 8
+            let n = v.len()
+            // On from the last triangle: with its second and third corner, or its first and third.
+            if n % 3 == 0 && n > 0 && f != 0 {
+                let i = if f == 1 { n - 2 } else { n - 3 }
+                let (p, q) = (Corner { x: v[i].x, y: v[i].y, c: v[i].c.clone() }, Corner { x: v[n - 1].x, y: v[n - 1].y, c: v[n - 1].c.clone() })
+                v.push(move p)
+                v.push(move q)
+            }
+            v.push(Corner { x, y, c: move c })
+        }
+        for i in 0..v.len() / 3 { l.triangle(v[3 * i], v[3 * i + 1], v[3 * i + 2], space, fun, plain) }
+        return
+    }
+    if kind == 5 {
+        let across = doc.at(o, b"VerticesPerRow").whole(0)
+        if across < 2 || across > 1 << 20 { return }
+        let v: Vec<Corner> = []
+        while b.at + 2 * m.place + m.parts * m.part <= end {
+            let (x, y) = m.spot(mut b)
+            v.push(Corner { x, y, c: m.color(mut b) })
+            b.at = (b.at + 7) / 8 * 8
+        }
+        for r in 1..std.num.max(v.len() / across, 1) { for i in 1..across {
+            let (p, q) = ((r - 1) * across + i, r * across + i)
+            l.triangle(v[p - 1], v[p], v[q - 1], space, fun, plain)
+            l.triangle(v[p], v[q - 1], v[q], space, fun, plain)
+        } }
+        return
+    }
+    // Patches: twelve places around, four more inside for kind 7, and four colours.
+    let p: Vec<(f64, f64)> = []
+    let c: Vec<Vec<f64>> = []
+    while b.at + m.flag <= end {
+        let f = b.next(m.flag).to_u64() & 3
+        let old = p.clone()
+        let was = c.clone()
+        p = []
+        c = []
+        if f != 0 && old.len() >= 12 {
+            for i in 0..4u64 { p.push(old[(3 * f + i) % 12]) }
+            c.push(was[f].clone())
+            c.push(was[(f + 1) % 4].clone())
+        } else { f = 0 }
+        let need = (if kind == 6 { 12u64 } else { 16 }) - p.len()
+        if b.at + need * 2 * m.place + (4 - c.len()) * m.parts * m.part > end { break }
+        for _ in 0..need { p.push(m.spot(mut b)) }
+        while c.len() < 4 { c.push(m.color(mut b)) }
+        b.at = (b.at + 7) / 8 * 8
+        // The sixteen points of a surface, from the corners inwards.
+        let g = std.Vec.filled<(f64, f64)>(16, (0.0, 0.0))
+        let ring: [u64; 12] = [0, 1, 2, 3, 7, 11, 15, 14, 13, 12, 8, 4]
+        for i in 0..12u64 { g[ring[i]] = p[i] }
+        if kind == 7 {
+            g[5] = p[12]
+            g[6] = p[13]
+            g[10] = p[14]
+            g[9] = p[15]
+        } else { for (i, a, h, n, v1, u1, v2, u2, far) in [(5u64, 0u64, 1u64, 4u64, 13u64, 7u64, 12u64, 3u64, 15u64), (6, 3, 2, 7, 14, 4, 15, 0, 12), (9, 12, 13, 8, 1, 11, 0, 15, 3), (10, 15, 14, 11, 2, 8, 3, 12, 0)] {
+            g[i] = ((-4.0 * g[a].0 + 6.0 * (g[h].0 + g[n].0) - 2.0 * (g[v2].0 + g[u2].0) + 3.0 * (g[v1].0 + g[u1].0) - g[far].0) / 9.0, (-4.0 * g[a].1 + 6.0 * (g[h].1 + g[n].1) - 2.0 * (g[v2].1 + g[u2].1) + 3.0 * (g[v1].1 + g[u1].1) - g[far].1) / 9.0)
+        } }
+        // Cut into small squares, fewer for a small patch.
+        let (x0, x1, y0, y1) = (p[0].0, p[0].0, p[0].1, p[0].1)
+        for q in p {
+            x0 = std.num.min(x0, q.0)
+            x1 = std.num.max(x1, q.0)
+            y0 = std.num.min(y0, q.1)
+            y1 = std.num.max(y1, q.1)
+        }
+        let n = clamp(std.num.max(x1 - x0, y1 - y0) / 12.0, 3.0, 20.0).to_u64()
+        let v: Vec<Corner> = []
+        for i in 0..(n + 1) { for j in 0..(n + 1) {
+            let (u, w) = (i.to_f64() / n.to_f64(), j.to_f64() / n.to_f64())
+            let (bu, bw) = (four(u), four(w))
+            let (x, y): (f64, f64) = (0.0, 0.0)
+            for a in 0..4u64 { for e in 0..4u64 {
+                x += bu[a] * bw[e] * g[4 * a + e].0
+                y += bu[a] * bw[e] * g[4 * a + e].1
+            } }
+            let k: Vec<f64> = []
+            for t in 0..m.parts { k.push((1.0 - u) * ((1.0 - w) * c[0][t] + w * c[1][t]) + u * ((1.0 - w) * c[3][t] + w * c[2][t])) }
+            v.push(Corner { x, y, c: move k })
+        } }
+        for i in 0..n { for j in 0..n {
+            let q = i * (n + 1) + j
+            l.triangle(v[q], v[q + 1], v[q + n + 1], space, fun, plain)
+            l.triangle(v[q + 1], v[q + n + 1], v[q + n + 2], space, fun, plain)
+        } }
+    }
+}
+
+priv fn four(t: f64) -> [f64; 4] {
+    let u = 1.0 - t
+    [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t]
+}
+
+priv fn Layer.triangle(mut l: Layer, a: Corner, b: Corner, c: Corner, space: Space, fun: Fun, plain: bool) {
+    let all = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+    if all.abs() < 1.0e-9 { return }
+    let lim = 1.0e7
+    if a.x.abs() > lim || a.y.abs() > lim || b.x.abs() > lim || b.y.abs() > lim || c.x.abs() > lim || c.y.abs() > lim { return }
+    let at = Area {
+        x0: std.num.min(a.x, std.num.min(b.x, c.x)).floor().to_i64(), y0: std.num.min(a.y, std.num.min(b.y, c.y)).floor().to_i64()
+        x1: std.num.max(a.x, std.num.max(b.x, c.x)).ceil().to_i64() + 1, y1: std.num.max(a.y, std.num.max(b.y, c.y)).ceil().to_i64() + 1
+    }.with(l.at)
+    if at.none() { return }
+    let v = std.Vec.filled<f64>(a.c.len(), 0.0)
+    for y in at.y0..at.y1 { for x in at.x0..at.x1 {
+        let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+        let kb = ((px - a.x) * (c.y - a.y) - (c.x - a.x) * (py - a.y)) / all
+        let kc = ((b.x - a.x) * (py - a.y) - (px - a.x) * (b.y - a.y)) / all
+        let ka = 1.0 - kb - kc
+        if ka < -0.001 || kb < -0.001 || kc < -0.001 { continue }
+        for i in 0..v.len() { v[i] = ka * a.c[i] + kb * b.c[i] + kc * c.c[i] }
+        let r = if plain { space.rgb(v) } else { space.rgb(fun.of(v)) }
+        let p = ((y - l.at.y0).to_u64() * l.w + (x - l.at.x0).to_u64()) * 4
+        l.px[p] = r[0]
+        l.px[p + 1] = r[1]
+        l.px[p + 2] = r[2]
+        l.px[p + 3] = 255
+    } }
+}
