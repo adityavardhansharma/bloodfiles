@@ -1,0 +1,244 @@
+/// Files on a phone: read, fetched and sent by the threads that do the same for the disk. Each
+/// opens its own line to the program that keeps the link, so none waits for another.
+namespace blood_file
+
+/// `phone:KEY` is a phone, `phone:KEY NUL /path` a folder on it.
+fn phone_path(key: str) -> Vec<u8> { std.bytes.of_str("phone:$key") }
+
+fn afar(key: str, inner: [u8]) -> Vec<u8> {
+    let out = phone_path(key)
+    out.push(0)
+    out.push_bytes(inner)
+    move out
+}
+
+/// A line of one's own, and which number the phone has there.
+priv fn Desk.dial(d: Desk, key: str) -> std.Result<(desk.Caller, u64), str> needs { std.os.Libc } {
+    let got = desk.Caller.open(d.places)
+    let Some(c) = move got else { return .Err("The phone's link isn't running") }
+    let c = move c
+    let r = c.get(desk.PEERS, "", 3000)
+    match move r {
+        .Err(e) => {
+            c.close()
+            .Err(first_up(e))
+        }
+        .Ok(b) => {
+            let all = desk.get_peers(b)
+            for i in 0..all.len() { if all[i].key == key {
+                if all[i].up { return .Ok((move c, i)) }
+                c.close()
+                return .Err("${all[i].name} isn't there")
+            } }
+            c.close()
+            .Err("That phone isn't paired any more")
+        }
+    }
+}
+
+/// Asks a phone one thing.
+fn Desk.ask_phone(d: Desk, key: str, op: u64, body: [u8], ms: i32) -> std.Result<Vec<u8>, str> needs { std.os.Libc } {
+    let got = d.dial(key)
+    match move got {
+        .Err(e) => .Err(move e)
+        .Ok(x) => {
+            let (c, i) = move x
+            let c = move c
+            let r = c.get(desk.TO, desk.to_phone(i, op, body), ms)
+            c.close()
+            match move r { .Ok(b) => .Ok(move b), .Err(e) => .Err(first_up(e)) }
+        }
+    }
+}
+
+priv fn know(mut f: folder.Folder, e: talk.Entry) {
+    let i = f.len() - 1
+    f.flags[i] = f.flags[i] | folder.KNOWN
+    f.sizes[i] = e.size
+    f.times[i] = e.when / 1000
+    f.modes[i] = if e.dir { 0o755 } else { 0o644 }
+}
+
+/// A folder of the phone's; from the list that's kept here while it's away.
+fn Desk.open_afar(d: Desk, mut f: folder.Folder, key: str, inner: [u8]) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+    let dir = std.text.from_utf8_lossy(inner)
+    if dir == "" {
+        // Where its storage is only it can say.
+        dir = "/storage/emulated/0"
+        if d.ask_phone(key, line.ROOTS, "", 5000) is .Ok(b) {
+            let all = talk.get_entries(b)
+            if all.len() > 0 {
+                let n = std.bytes.of_str(all[0].name)
+                let cut = n.view_of().find_byte(0, n.len(), 10)
+                if cut < n.len() { dir = std.text.from_utf8_lossy(n.view_range(cut + 1, n.len())) }
+            }
+        }
+    }
+    f.path = afar(key, std.bytes.of_str(dir))
+    let got = d.ask_phone(key, line.LIST, talk.Look { path: dir.clone() }.body(), 20_000)
+    let why = ""
+    let all: Vec<talk.Entry> = []
+    match move got {
+        .Ok(b) => all = talk.get_entries(b)
+        .Err(e) => {
+            why = move e
+            for l in desk.lists(d.places.cache, true) { if l.key == key { if efblood.saved_folder(l, dir) is .Some(x) {
+                all = x.clone()
+                why = ""
+            } } }
+        }
+    }
+    if why != "" { return .Some(why) }
+    for e in all {
+        f.push(std.bytes.of_str(e.name), e.dir)
+        know(mut f, e)
+    }
+    .None
+}
+
+/// Its pictures. `only`: 0 all, 1 camera, 2 screenshots, 3 from chats, 4 videos.
+fn Desk.open_photos(d: Desk, mut f: folder.Folder, key: str, only: u64) -> Option<str> needs { std.os.Libc } {
+    let q = talk.Shots { photos: only != 4, videos: only == 0 || only == 4, kinds: match only { 1 => 1, 2 => 2, 3 => 4, _ => 0 } }
+    let got = d.ask_phone(key, line.PHOTOS, q.body(), 60_000)
+    let all: Vec<talk.Photo> = []
+    match move got {
+        .Ok(b) => all = talk.get_photos(b)
+        .Err(e) => {
+            let some = false
+            for l in desk.lists(d.places.cache, true) { if l.key == key {
+                all = efblood.saved_photos(l, q)
+                some = true
+            } }
+            if !some { return .Some(move e) }
+        }
+    }
+    for p in all {
+        let path = std.bytes.of_str(p.path)
+        f.push_far(afar(key, path), disk.name_of(path), std.bytes.of_str(p.album))
+        know(mut f, talk.Entry { size: p.size, when: p.when })
+    }
+    .None
+}
+
+/// A small picture of a file on the phone, made there.
+fn Desk.shoot_afar(d: Desk, path: [u8], most: u32) -> Option<thumbs.Shot> needs { std.os.Libc } {
+    let Where.OnPhone { key, inner } = where_of(path) else { return .None }
+    let got = d.ask_phone(key, line.THUMB, talk.Thumb { path: std.text.from_utf8_lossy(inner), edge: most.to_u64() }.body(), 20_000)
+    let Ok(b) = move got else { return .None }
+    // How large the whole one is comes first.
+    let r = vein.Slip.of(b)
+    let (w, h) = (r.n(), r.n())
+    let s = (try thumbs.shrink(r.rest(), most)).ok()
+    let Some(s) = move s else { return .None }
+    let s = move s
+    s.full_w = w.to_u32()
+    s.full_h = h.to_u32()
+    .Some(move s)
+}
+
+/// Waits for files on their way, and says how far they are. The error is a sentence.
+priv fn Desk.carry(d: Desk, key: str, op: u64, tail: |mut vein.Pen| -> ()) -> std.Result<Vec<Vec<u8>>, str> needs { std.os.Libc } {
+    let got = d.dial(key)
+    match move got {
+        .Err(e) => .Err(move e)
+        .Ok(x) => {
+            let (c, i) = move x
+            let c = move c
+            let _ = c.ask(desk.WATCH, "")
+            let p = vein.Pen.new()
+            p.n(i)
+            tail(mut p)
+            let id = c.ask(op, p.b)
+            let ours: u64 = 0
+            let stopped = false
+            let out: std.Result<Vec<Vec<u8>>, str> = .Err("The phone's link ended")
+            loop {
+                let got = c.hear(100)
+                if d.meter.stopped() && !stopped {
+                    stopped = true
+                    if ours == 0 {
+                        out = .Err("Stopped")
+                        break
+                    }
+                    let q = vein.Pen.new()
+                    q.n(ours)
+                    q.n(0)
+                    let _ = c.ask(desk.LOAD_DO, q.b)
+                }
+                let Some(m) = move got else { if c.fd < 0 { break } else { continue } }
+                if m.op == desk.LOADS_NEW && m.kind is .News {
+                    // The newest between us that goes the right way.
+                    for l in desk.get_loads(m.body) { if l.peer == i && l.ours == (op == desk.SEND) && l.state == desk.GOING && l.id >= ours {
+                        ours = l.id
+                        d.meter.all.store(l.bytes, .Relaxed)
+                        d.meter.bytes.store(l.moved, .Relaxed)
+                        d.meter.things.store(l.files, .Relaxed)
+                        d.meter.all_things.store(l.count, .Relaxed)
+                    } }
+                    continue
+                }
+                if m.id != id { continue }
+                if m.kind is .Answer {
+                    let r = vein.Slip.of(m.body)
+                    let _ = (r.n(), r.n(), r.n())
+                    let paths: Vec<Vec<u8>> = []
+                    for _ in 0..r.many() { paths.push(r.bytes()) }
+                    out = .Ok(move paths)
+                } else { out = .Err(if stopped { "Stopped" } else { first_up(std.text.from_utf8_lossy(m.body)) }) }
+                break
+            }
+            c.close()
+            move out
+        }
+    }
+}
+
+priv fn Desk.fail(d: Desk, why: str) needs { std.os.Libc } { d.tell(.Worked { note: why.clone(), bad: why != "Stopped", seek: [], edit: false, undoable: false }) }
+
+/// Has the phone send what `op` names into a folder here.
+fn Desk.from_phone(d: Desk, key: str, op: u64, body: [u8], into: [u8], then: Option<Then>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    ops.make_folders(into)
+    let got = d.carry(key, desk.GET, |mut p: vein.Pen| {
+        p.bytes(into)
+        p.n(op)
+        p.b.push_bytes(body)
+    })
+    match move got {
+        .Err(e) => d.fail(e)
+        .Ok(paths) => {
+            if then is .Some(t) { return d.tell(.Fetched { paths: move paths, then: t }) }
+            let r = ops.Report.new()
+            for p in paths { r.deeds.push(.Made { path: p.clone() }) }
+            let first = if paths.len() > 0 { paths[0].clone() } else { [] }
+            d.keep(move r, "Copied ${if paths.len() == 1 { std.text.from_utf8_lossy(disk.name_of(first)) } else { things(paths.len()) }} from the phone", first.clone(), false)
+        }
+    }
+}
+
+fn Desk.to_phone(d: Desk, key: str, paths: Vec<Vec<u8>>, into: str) needs { std.os.Libc } {
+    let got = d.carry(key, desk.SEND, |mut p: vein.Pen| {
+        p.n(paths.len())
+        for x in paths { p.bytes(x) }
+        p.text(into)
+    })
+    match move got {
+        .Err(e) => d.fail(e)
+        .Ok(_) => d.tell(.Worked { note: "Sent ${if paths.len() == 1 { std.text.from_utf8_lossy(disk.name_of(paths[0])) } else { things(paths.len()) }}", bad: false, seek: [], edit: false, undoable: false })
+    }
+}
+
+/// Something small on the phone: a new folder, another name, away with it.
+fn Desk.on_phone(d: Desk, key: str, op: u64, body: [u8], good: str) needs { std.os.Libc } {
+    match d.ask_phone(key, op, body, 60_000) {
+        .Err(e) => d.fail(e)
+        .Ok(_) => d.tell(.Worked { note: good.clone(), bad: false, seek: [], edit: false, undoable: false })
+    }
+}
+
+/// Starts the program that keeps the link: this one, told to do that instead.
+fn Desk.start_link(d: Desk) needs { kernel.Calls, std.os.Libc, std.sys.Process } {
+    let buf: [u8; 4096] = [0; 4096]
+    let got = try kernel.Calls.readlink(kernel.z("/proc/self/exe"), mut buf)
+    let n = std.num.max(got.ok() ?? 0, 0).to_u64()
+    d.run([buf[0..n].to_vec(), std.bytes.of_str("link"), std.bytes.of_str("serve")], d.home, false, "The phone's link")
+}
