@@ -1,0 +1,455 @@
+/// The thorough LZMA2 encoder: every earlier place that matches is found with a search tree, and
+/// among all ways to write the next stretch the one that takes the fewest bits is chosen, with
+/// prices taken from the coder's own state.
+namespace xz
+
+/// How far to look: matches of `nice` bytes are taken at once, and `depth` places are tried.
+@derive(Copy)
+pub struct Effort { pub nice: u64, pub depth: u64 }
+
+/// About what `xz -6` does, and more than that.
+pub fn Effort.usual() -> Effort { Effort { nice: 64, depth: 48 } }
+pub fn Effort.most() -> Effort { Effort { nice: 273, depth: 400 } }
+
+priv const H3: u64 = 65536
+/// So many steps are weighed at once.
+priv const AHEAD: u64 = 4096
+priv const ROOM: u64 = 4400
+priv const DEAR: u32 = 0x3fff_ffff
+/// Neither a repeat nor a match: a plain byte.
+priv const PLAIN: u32 = 0xffff_ffff
+
+/// Places are kept plus one, so that 0 is none.
+priv struct Finder { two: Vec<u32>, three: Vec<u32>, four: Vec<u32>, mask: u64, sons: Vec<u32>, lens: [u32; 280], dists: [u32; 280] }
+
+priv fn Finder.new(len: u64) -> Finder {
+    let bits: u64 = 10
+    while bits < 22 && 1u64 << bits < len { bits += 1 }
+    Finder { two: std.Vec.filled<u32>(65536, 0), three: std.Vec.filled<u32>(H3, 0), four: std.Vec.filled<u32>(1 << bits, 0), mask: (1 << bits) - 1, sons: std.Vec.filled<u32>(2 * len + 2, 0), lens: [0; 280], dists: [0; 280] }
+}
+
+/// Puts `pos` into the tree. With `tell`, the matches there are listed too, each longer and
+/// farther away than the one before; returns how many.
+@overflow(wrap)
+priv fn Finder.at(mut f: Finder, data: [u8], pos: u64, effort: Effort, tell: bool) -> u64 {
+    let left = data.len() - pos
+    if left < 4 { return 0 }
+    let limit = std.num.min<u64>(left, effort.nice)
+    let w = std.bytes.load_u32_le(data, pos)
+    let me = pos.to_u32() + 1
+    let h3 = ((w << 8) * 0x9e37_79b1 >> 16).to_u64()
+    let h4 = (w.to_u64() * 0x9e37_79b1 >> 12) & f.mask
+    let second = f.two[(w & 0xffff).to_u64()]
+    let third = f.three[h3]
+    f.two[(w & 0xffff).to_u64()] = me
+    f.three[h3] = me
+    let cur = f.four[h4]
+    f.four[h4] = me
+    let n: u64 = 0
+    let best: u64 = 1
+    if tell {
+        if second != 0 && second != cur {
+            let l = enc_match_len(data, second.to_u64() - 1, pos, limit)
+            if l > best {
+                f.lens[n] = l.to_u32()
+                f.dists[n] = me - second - 1
+                n += 1
+                best = l
+            }
+        }
+        if third != 0 && third != second && third != cur && best < limit {
+            let l = enc_match_len(data, third.to_u64() - 1, pos, limit)
+            if l > best && l > 2 {
+                f.lens[n] = l.to_u32()
+                f.dists[n] = me - third - 1
+                n += 1
+                best = l
+            }
+        }
+    }
+    let low = 2 * pos
+    let high = 2 * pos + 1
+    let (low_len, high_len) = (0u64, 0u64)
+    let depth = effort.depth
+    let sons = f.sons.items.slice_mut(0, f.sons.len())
+    loop {
+        if cur == 0 || depth == 0 {
+            sons[low] = 0
+            sons[high] = 0
+            break
+        }
+        depth -= 1
+        let m = cur.to_u64() - 1
+        let l = std.num.min<u64>(low_len, high_len)
+        if data[m + l] == data[pos + l] { l = l + enc_match_len(data, m + l, pos + l, limit - l) }
+        if tell && l > best {
+            f.lens[n] = l.to_u32()
+            f.dists[n] = me - cur - 1
+            n += 1
+            best = l
+        }
+        if l == limit {
+            // As good as it gets: this one takes the other's place.
+            sons[low] = sons[2 * m]
+            sons[high] = sons[2 * m + 1]
+            break
+        }
+        if data[m + l] < data[pos + l] {
+            sons[low] = cur
+            low = 2 * m + 1
+            cur = sons[low]
+            low_len = l
+        } else {
+            sons[high] = cur
+            high = 2 * m
+            cur = sons[high]
+            high_len = l
+        }
+    }
+    n
+}
+
+/// What a bit costs by how likely it is, in sixteenths of a bit.
+priv const COSTS: [u8; 128] = costs()
+
+priv fn costs() -> [u8; 128] {
+    let t: [u8; 128] = [0; 128]
+    for i in 0..128u64 {
+        let w: u64 = i * 16 + 8
+        let bits: u64 = 0
+        for _ in 0..4 {
+            w = w * w
+            bits = bits << 1
+            while w >= 65536 {
+                w = w >> 1
+                bits += 1
+            }
+        }
+        t[i] = (11 * 16 - 15 - bits).to_u8()
+    }
+    t
+}
+
+@inline
+@overflow(wrap)
+priv fn cost(st: LzmaEnc, ix: u64, bit: u64) -> u32 {
+    let p = st.probs[ix].to_u32()
+    COSTS[((if bit == 0 { p } else { 2048 - p }) >> 4 & 127).to_u64()].to_u32()
+}
+
+@overflow(wrap)
+priv fn cost_tree(st: LzmaEnc, base: u64, bits: u64, symbol: u64) -> u32 {
+    let sum: u32 = 0
+    let m: u64 = 1
+    let i = bits
+    while i > 0 {
+        i -= 1
+        let bit = symbol >> i & 1
+        sum += cost(st, base + m, bit)
+        m = m << 1 | bit
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn cost_back(st: LzmaEnc, base: u64, bits: u64, symbol: u64) -> u32 {
+    let sum: u32 = 0
+    let m: u64 = 1
+    for i in 0..bits {
+        let bit = symbol >> i & 1
+        sum += cost(st, base + m, bit)
+        m = m << 1 | bit
+    }
+    sum
+}
+
+/// Prices that are asked for all the time, taken anew every so often.
+priv struct Prices { len: [u32; 1120], rep_len: [u32; 1120], slot: [u32; 256], near: [u32; 512], align: [u32; 16] }
+
+@overflow(wrap)
+priv fn cost_lens(st: LzmaEnc, base: u64, mut to: [u32]) {
+    for ps in 0..4u64 {
+        let (a, b) = (cost(st, base, 0), cost(st, base, 1))
+        let (c, d) = (b + cost(st, base + 1, 0), b + cost(st, base + 1, 1))
+        for l in 0..8u64 {
+            to[ps * 280 + l + 2] = a + cost_tree(st, base + 2 + ps * 8, 3, l)
+            to[ps * 280 + l + 10] = c + cost_tree(st, base + 130 + ps * 8, 3, l)
+        }
+        for l in 0..256u64 { to[ps * 280 + l + 18] = if ps == 0 { d + cost_tree(st, base + 258, 8, l) } else { to[l + 18] } }
+    }
+}
+
+@overflow(wrap)
+priv fn Prices.renew(mut p: Prices, st: LzmaEnc) {
+    cost_lens(st, OFF_LEN, mut p.len)
+    cost_lens(st, OFF_REP_LEN, mut p.rep_len)
+    for k in 0..4u64 {
+        for s in 0..64u64 {
+            let direct: u32 = if s >= 14 { ((s >> 1) - 5).to_u32() * 16 } else { 0 }
+            p.slot[k * 64 + s] = cost_tree(st, OFF_POS_SLOT + k * 64, 6, s) + direct
+        }
+        for d in 0..128u64 {
+            let s = enc_pos_slot(d)
+            let more: u32 = if s < 4 { 0 } else {
+                let n = (s >> 1) - 1
+                let from = (2 | s & 1) << n
+                cost_back(st, OFF_POS_DECODERS + (from - s), n, d - from)
+            }
+            p.near[k * 128 + d] = p.slot[k * 64 + s] + more
+        }
+    }
+    for a in 0..16u64 { p.align[a] = cost_back(st, OFF_ALIGN, 4, a) }
+}
+
+@inline
+@overflow(wrap)
+priv fn Prices.dist(p: Prices, d: u64, len: u64) -> u32 {
+    let k = if len > 5 { 3 } else { len - 2 }
+    if d < 128 { p.near[k * 128 + d] } else { p.slot[k * 64 + enc_pos_slot(d)] + p.align[d & 15] }
+}
+
+/// The ways to get to each of the next places: the cheapest so far, and its last step.
+priv struct Ways { price: [u32; 4400], from: [u32; 4400], dist: [u32; 4400], state: [u8; 4400], reps: [[u32; 4]; 4400] }
+
+@derive(Copy)
+priv struct Step { len: u32, dist: u32 }
+
+/// The state after a step, as the coder has it.
+@inline
+priv fn after(state: u64, len: u64, rep: u64) -> u64 {
+    // `rep`: 0 a plain byte, 1 a repeat, 2 a match.
+    if rep == 0 { if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 } } else if rep == 1 { if len == 1 { if state < 7 { 9 } else { 11 } } else if state < 7 { 8 } else { 11 } } else if state < 7 { 7 } else { 10 }
+}
+
+@overflow(wrap)
+priv fn cost_plain(st: LzmaEnc, data: [u8], pos: u64, state: u64, rep0: u64) -> u32 {
+    let prev: u64 = if pos == 0 { 0 } else { data[pos - 1].to_u64() }
+    let base = OFF_LITERAL + (prev >> 5) * 0x300
+    let b = data[pos].to_u64() | 0x100
+    let sum: u32 = 0
+    let shift: u64 = 8
+    if state >= 7 {
+        let m = data[pos - rep0 - 1].to_u64()
+        while shift > 0 {
+            shift -= 1
+            let want = m >> shift & 1
+            let bit = b >> shift & 1
+            sum += cost(st, base + (1 + want << 8) + (b >> shift + 1), bit)
+            if want != bit { break }
+        }
+    }
+    while shift > 0 {
+        shift -= 1
+        sum += cost(st, base + (b >> shift + 1), b >> shift & 1)
+    }
+    sum
+}
+
+/// Plans the steps from `pos` on into `steps`, last one first. Everything they cover is in the
+/// tree afterwards.
+@overflow(wrap)
+priv fn plan(data: [u8], pos: u64, st: LzmaEnc, p: Prices, mut f: Finder, mut w: Ways, effort: Effort, mut steps: Vec<Step>) {
+    let left = data.len() - pos
+    w.state[0] = st.state.to_u8()
+    w.reps[0] = [st.reps[0].to_u32(), st.reps[1].to_u32(), st.reps[2].to_u32(), st.reps[3].to_u32()]
+    w.price[0] = 0
+    let end: u64 = 0
+    let cur: u64 = 0
+    loop {
+        if cur > 0 {
+            if cur == end || cur >= AHEAD { break }
+            // What the cheapest way here leaves behind.
+            let from = w.from[cur].to_u64()
+            let (state, reps) = (w.state[from].to_u64(), w.reps[from])
+            let d = w.dist[cur]
+            let len = cur - from
+            if d == PLAIN { state = after(state, 1, 0) } else {
+                let k: u64 = 0
+                while k < 4 && reps[k] != d { k += 1 }
+                state = after(state, len, if k < 4 { 1 } else { 2 })
+                if k > 3 { k = 3 }
+                while k > 0 {
+                    reps[k] = reps[k - 1]
+                    k -= 1
+                }
+                reps[0] = d
+            }
+            w.state[cur] = state.to_u8()
+            w.reps[cur] = reps
+        }
+        let at = pos + cur
+        let room = std.num.min<u64>(left - cur, LZMA_MAX_MATCH)
+        let n = f.at(data, at, effort, true)
+        let price = w.price[cur]
+        let state = w.state[cur].to_u64()
+        let reps = w.reps[cur]
+        let ps = at & 3
+        let long: u64 = if n > 0 { f.lens[n - 1].to_u64() } else { 0 }
+        // A long one ends the search.
+        let (rep, rep_len) = (0u64, 0u64)
+        let lens: [u64; 4] = [0; 4]
+        if room >= 2 {
+            for k in 0..4u64 {
+                let d = reps[k].to_u64()
+                if d >= at { continue }
+                if std.bytes.load_u16_le(data, at - d - 1) != std.bytes.load_u16_le(data, at) { continue }
+                lens[k] = enc_match_len(data, at - d - 1, at, room)
+                if lens[k] > rep_len {
+                    rep_len = lens[k]
+                    rep = k
+                }
+            }
+        }
+        if rep_len >= effort.nice || long >= effort.nice {
+            let (len, d) = if rep_len >= effort.nice { (rep_len, reps[rep]) } else { (enc_match_len(data, at - f.dists[n - 1].to_u64() - 1, at, room), f.dists[n - 1]) }
+            for i in 1..len { let _ = f.at(data, at + i, effort, false) }
+            steps.push(Step { len: len.to_u32(), dist: d })
+            end = cur
+            break
+        }
+        while end < cur + std.num.max<u64>(std.num.max<u64>(long, rep_len), 1) {
+            end += 1
+            w.price[end] = DEAR
+        }
+        let match_bit = OFF_IS_MATCH + state * 16 + ps
+        // A plain byte.
+        let c = price + cost(st, match_bit, 0) + cost_plain(st, data, at, state, reps[0].to_u64())
+        if c < w.price[cur + 1] {
+            w.price[cur + 1] = c
+            w.from[cur + 1] = cur.to_u32()
+            w.dist[cur + 1] = PLAIN
+        }
+        let any = price + cost(st, match_bit, 1)
+        let again = any + cost(st, OFF_IS_REP + state, 1)
+        // The byte at the last distance once more.
+        if reps[0].to_u64() < at && data[at - reps[0].to_u64() - 1] == data[at] {
+            let c = again + cost(st, OFF_IS_REP_G0 + state, 0) + cost(st, OFF_IS_REP0_LONG + state * 16 + ps, 0)
+            if c < w.price[cur + 1] {
+                w.price[cur + 1] = c
+                w.from[cur + 1] = cur.to_u32()
+                w.dist[cur + 1] = reps[0]
+            }
+        }
+        for k in 0..4u64 {
+            if lens[k] < 2 { continue }
+            let base = again + (if k == 0 { cost(st, OFF_IS_REP_G0 + state, 0) + cost(st, OFF_IS_REP0_LONG + state * 16 + ps, 1) } else {
+                cost(st, OFF_IS_REP_G0 + state, 1) + (if k == 1 { cost(st, OFF_IS_REP_G1 + state, 0) } else { cost(st, OFF_IS_REP_G1 + state, 1) + cost(st, OFF_IS_REP_G2 + state, k - 2) })
+            })
+            for l in 2..(lens[k] + 1) {
+                let c = base + p.rep_len[ps * 280 + l]
+                if c < w.price[cur + l] {
+                    w.price[cur + l] = c
+                    w.from[cur + l] = cur.to_u32()
+                    w.dist[cur + l] = reps[k]
+                }
+            }
+        }
+        if n > 0 {
+            let base = any + cost(st, OFF_IS_REP + state, 0)
+            let l: u64 = 2
+            for i in 0..n {
+                let d = f.dists[i]
+                let to = f.lens[i].to_u64()
+                while l <= to {
+                    let c = base + p.len[ps * 280 + l] + p.dist(d.to_u64(), l)
+                    if c < w.price[cur + l] {
+                        w.price[cur + l] = c
+                        w.from[cur + l] = cur.to_u32()
+                        w.dist[cur + l] = d
+                    }
+                    l += 1
+                }
+            }
+        }
+        cur += 1
+    }
+    // Back along the cheapest way.
+    let at = if steps.len() > 0 { end } else { cur }
+    while at > 0 {
+        let from = w.from[at].to_u64()
+        steps.push(Step { len: (at - from).to_u32(), dist: w.dist[at] })
+        at = from
+    }
+}
+
+/// Bytes in one chunk at most, and when to end one because of what came out.
+priv const CHUNK: u64 = 2097152
+priv const FULL: u64 = 65536 - 64
+
+/// `input` as LZMA2 with its end mark, as small as it gets. Reading it needs a dictionary as
+/// large as `input`: see `best_prop`.
+@overflow(wrap)
+pub fn lzma2_best(input: [u8], effort: Effort) -> Vec<u8> {
+    if input.len() <= ENC_STORED_ONLY_MAX { return encode_stored_chunks(input) }
+    let out: Vec<u8> = Vec.with_capacity_u8(input.len() / 2 + 1024)
+    let f = Finder.new(input.len())
+    let w = Ways { price: [0; 4400], from: [0; 4400], dist: [0; 4400], state: [0; 4400], reps: [[0; 4]; 4400] }
+    let p = Prices { len: [0; 1120], rep_len: [0; 1120], slot: [0; 256], near: [0; 512], align: [0; 16] }
+    let st = lzma_enc_new()
+    let steps: Vec<Step> = []
+    let pos: u64 = 0
+    let stale: u64 = 1000
+    let dict_ready = false
+    let state_valid = false
+    while pos < input.len() {
+        let start = pos
+        let comp: Vec<u8> = Vec.with_capacity_u8(FULL + 1024)
+        let e = range_enc_new()
+        while pos < input.len() && comp.len() + e.cache_size < FULL && pos - start < CHUNK - LZMA_MAX_MATCH {
+            if steps.len() == 0 {
+                if stale >= 128 {
+                    p.renew(st)
+                    stale = 0
+                }
+                plan(input, pos, st, p, mut f, mut w, effort, mut steps)
+            }
+            let s = steps[steps.len() - 1]
+            steps.truncate(steps.len() - 1)
+            stale += 1
+            let len = s.len.to_u64()
+            let d = s.dist.to_u64()
+            // The plan was made with the state it had then; whatever it is now, the step stays right.
+            if s.dist == PLAIN || len == 1 && st.reps[0] != d { encode_literal(mut st, mut e, mut comp, input, pos) }
+            else if len == 1 { encode_short_rep(mut st, mut e, mut comp, pos) }
+            else {
+                let k: u64 = 0
+                while k < 4 && st.reps[k] != d { k += 1 }
+                if k < 4 { encode_rep_match(mut st, mut e, mut comp, pos, k, len) } else { encode_match(mut st, mut e, mut comp, pos, len, d) }
+            }
+            pos += len
+        }
+        range_enc_flush(mut e, mut comp)
+        let take = pos - start
+        let reset: u8 = if !dict_ready { 0x60 } else if state_valid { 0 } else { 0x40 }
+        if comp.len() <= STORED_CHUNK_MAX && comp.len() + 6 < stored_payload_len(take) {
+            out.push(0x80u8 | reset | (take - 1 >> 16 & 0x1f).to_u8())
+            out.push((take - 1 >> 8 & 255).to_u8())
+            out.push((take - 1 & 255).to_u8())
+            out.push((comp.len() - 1 >> 8).to_u8())
+            out.push((comp.len() - 1 & 255).to_u8())
+            if reset != 0 { out.push(ENC_PROPS) }
+            out.push_bytes(comp)
+            dict_ready = true
+            state_valid = true
+        } else {
+            push_stored_chunks(mut out, input[start..pos], mut dict_ready)
+            state_valid = false
+            lzma_enc_reset(mut st)
+        }
+    }
+    out.push(0)
+    move out
+}
+
+/// The dictionary that data of `len` bytes needs, as LZMA2 writes it.
+pub fn best_prop(len: u64) -> u8 {
+    let p: u8 = 0
+    while p < 40 && (2u64 | p.to_u64() & 1) << (p.to_u64() / 2 + 11) < len { p += 1 }
+    p
+}
+
+/// `input` as an xz file, as small as it gets.
+pub fn compress_best(input: [u8], effort: Effort) -> Vec<u8> {
+    if input.len() == 0 { return compress(input) }
+    wrapped(input, lzma2_best(input, effort), best_prop(input.len()), Check.Crc64)
+}
