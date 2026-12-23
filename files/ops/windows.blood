@@ -1,0 +1,99 @@
+/// What Windows makes of files: names it can't hold, its paths, and what it marks files as.
+namespace ops
+
+priv fn upper(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    for c in b { out.push(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The name closest to `name` that Windows can hold: `a:b?.txt` becomes `a_b_.txt`, `nul.txt`
+/// becomes `nul_.txt`, and dots and spaces at the end go.
+pub fn windows_name(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in name { out.push(match c { '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*' => '_', _ => if c < 32 { '_' } else { c } }) }
+    while out.len() > 0 && (out[out.len() - 1] == '.' || out[out.len() - 1] == ' ') { let _ = (try out.pop()).ok() }
+    let dot = out.view_of().find_byte(0, out.len(), '.')
+    let end = dot
+    while end > 0 && out[end - 1] == ' ' { end -= 1 }
+    let stem = upper(out.view_range(0, end))
+    let taken = stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.byte(3) >= '1' && stem.byte(3) <= '9'
+    if taken {
+        let new = out.view_range(0, end).to_vec()
+        new.push('_')
+        new.push_bytes(out.view_range(dot, out.len()))
+        out = move new
+    }
+    if out.len() == 0 { out.push('_') }
+    move out
+}
+
+/// Everything in and at `paths` with a name Windows can't hold, what's deepest first, and the names
+/// it could have. Two that would come out the same get numbers.
+pub fn unfit(paths: Vec<Vec<u8>>, mut old: Vec<Vec<u8>>, mut new: Vec<Vec<u8>>) needs { std.os.Libc } {
+    for p in paths {
+        if disk.is_dir(p) && disk.lstat(p) is .Some(m) && m.kind == .Dir {
+            let read = try disk.list_path(p, false)
+            if read is .Ok(l) {
+                let inside: Vec<Vec<u8>> = []
+                for e in l.entries { inside.push(disk.join(p, l.name(e))) }
+                unfit(inside, mut old, mut new)
+            }
+        }
+        let name = disk.name_of(p)
+        let fixed = windows_name(name)
+        if fixed.view_of() == name { continue }
+        let n: u64 = 2
+        let to = fixed.clone()
+        let dot = ending(fixed)
+        loop {
+            let path = disk.join(disk.parent(p), to)
+            if !disk.exists(path) && !new_at(old, new, path) { break }
+            to = fixed.view_range(0, dot).to_vec()
+            to.push_bytes(std.bytes.of_str(" ($n)"))
+            to.push_bytes(fixed.view_range(dot, fixed.len()))
+            n += 1
+        }
+        old.push(p.clone())
+        new.push(move to)
+    }
+}
+
+priv fn new_at(old: Vec<Vec<u8>>, new: Vec<Vec<u8>>, path: [u8]) -> bool {
+    for i in 0..old.len() { if disk.join(disk.parent(old[i]), new[i]).view_of() == path { return true } }
+    false
+}
+
+/// `D:\Films\a.mkv`: a path on the drive mounted at `root`.
+pub fn windows_path(root: [u8], letter: str, path: [u8]) -> str {
+    let out = std.bytes.of_str("$letter:\\")
+    for c in disk.below(path, root) { out.push(if c == '/' { '\\' } else { c }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// What NTFS marks files as.
+pub const ONLY_READ: u32 = 1
+pub const UNSEEN: u32 = 2
+pub const OF_SYSTEM: u32 = 4
+
+/// `None` on any other disk.
+pub fn marks_of(path: [u8]) -> Option<u32> needs { kernel.Calls } {
+    let to: [u8; 4] = [0; 4]
+    let got = try kernel.Calls.lgetxattr(kernel.z(path), kernel.z("system.ntfs_attrib"), mut to)
+    if got is .Ok(4) { .Some(std.bytes.load_u32_le(to, 0)) } else { .None }
+}
+
+/// Sets the marks in `mask` to those of `set`.
+pub fn set_marks(paths: Vec<Vec<u8>>, set: u32, mask: u32) -> Report needs { kernel.Calls } {
+    let r = Report.new()
+    for p in paths {
+        let Some(was) = marks_of(p) else {
+            r.blame(p, 95)
+            continue
+        }
+        let b: [u8; 4] = [0; 4]
+        std.bytes.store_u32_le_slice(mut b, 0, was & ~mask | set & mask)
+        if (try kernel.Calls.lsetxattr(kernel.z(p), kernel.z("system.ntfs_attrib"), b, 0)) is .Err(e) { r.blame(p, e.code) }
+    }
+    move r
+}
