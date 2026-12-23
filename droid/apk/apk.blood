@@ -1,0 +1,149 @@
+/// A package is a zip whose files lie where Android can map them, with a signature between the
+/// files and the list of them.
+namespace apk
+
+pub struct File { pub name: str, pub bytes: Vec<u8> }
+
+/// Libraries start on a page of the largest kind phones have; everything else on four bytes.
+const PAGE: u64 = 16384
+
+priv fn u64le(mut b: Vec<u8>, n: u64) {
+    binary.u32(mut b, n & 0xffffffff)
+    binary.u32(mut b, n >> 32)
+}
+
+/// What both of a zip's headers say about a file.
+priv fn about(mut b: Vec<u8>, f: File, crc: u32) {
+    binary.u16(mut b, 0)
+    // Kept as it is, on 1 January 1980.
+    binary.u16(mut b, 0)
+    binary.u16(mut b, 0)
+    binary.u16(mut b, 33)
+    binary.u32(mut b, crc.to_u64())
+    binary.u32(mut b, f.bytes.len())
+    binary.u32(mut b, f.bytes.len())
+    binary.u16(mut b, f.name.len())
+}
+
+struct Zip { files: Vec<u8>, list: Vec<u8>, count: u64 }
+
+priv fn zip(files: Vec<File>) -> Zip {
+    let z = Zip { files: [], list: [], count: files.len() }
+    for f in files {
+        let crc = std.hash.crc32(f.bytes)
+        let at = z.files.len()
+        let align = if f.name.ends_with(".so") { PAGE } else { 4 }
+        // Room is made in the part for extras: a number, a length, and zeros.
+        let pad = (align - (at + 30 + f.name.len()) % align) % align
+        while pad > 0 && pad < 4 { pad += align }
+        binary.u32(mut z.files, 0x04034b50)
+        binary.u16(mut z.files, 10)
+        about(mut z.files, f, crc)
+        binary.u16(mut z.files, pad)
+        z.files.push_bytes(std.bytes.of_str(f.name))
+        if pad > 0 {
+            binary.u16(mut z.files, 0xd935)
+            binary.u16(mut z.files, pad - 4)
+            for _ in 4..pad { z.files.push(0) }
+        }
+        z.files.push_bytes(f.bytes)
+        binary.u32(mut z.list, 0x02014b50)
+        binary.u16(mut z.list, 10)
+        binary.u16(mut z.list, 10)
+        about(mut z.list, f, crc)
+        for _ in 0..4u64 { binary.u16(mut z.list, 0) }
+        binary.u32(mut z.list, 0)
+        binary.u32(mut z.list, at)
+        z.list.push_bytes(std.bytes.of_str(f.name))
+    }
+    move z
+}
+
+/// The end of a zip whose list starts at `at`.
+priv fn end(z: Zip, at: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    binary.u32(mut b, 0x06054b50)
+    binary.u32(mut b, 0)
+    binary.u16(mut b, z.count)
+    binary.u16(mut b, z.count)
+    binary.u32(mut b, z.list.len())
+    binary.u32(mut b, at)
+    binary.u16(mut b, 0)
+    move b
+}
+
+/// With its length in front.
+priv fn sized(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    binary.u32(mut out, b.len())
+    out.push_bytes(b)
+    move out
+}
+
+const CHUNK: u64 = 1 << 20
+const RSA_SHA256: u64 = 0x0103
+
+/// One digest over the digests of every megabyte.
+priv fn digest(parts: Vec<[u8]>) -> [u8; 32] {
+    let all: Vec<u8> = []
+    let n: u64 = 0
+    for p in parts {
+        let at: u64 = 0
+        while at < p.len() {
+            let to = std.num.min(at + CHUNK, p.len())
+            let h = std.crypto.Sha256.new()
+            let head: Vec<u8> = [0xa5]
+            binary.u32(mut head, to - at)
+            h.update(head)
+            h.update(p[at..to])
+            all.push_bytes(h.finish())
+            n += 1
+            at = to
+        }
+    }
+    let top: Vec<u8> = [0x5a]
+    binary.u32(mut top, n)
+    top.push_bytes(all)
+    std.crypto.sha256(top)
+}
+
+priv fn signature(z: Zip, key: sign.Key, name: str) -> Vec<u8> {
+    let last = end(z, z.files.len())
+    let d = digest([z.files.view_of(), z.list.view_of(), last.view_of()])
+    let one: Vec<u8> = []
+    binary.u32(mut one, RSA_SHA256)
+    one.push_bytes(sized(d))
+    let data: Vec<u8> = []
+    data.push_bytes(sized(sized(one)))
+    data.push_bytes(sized(sized(key.certificate(name))))
+    binary.u32(mut data, 0)
+    let signed: Vec<u8> = []
+    binary.u32(mut signed, RSA_SHA256)
+    signed.push_bytes(sized(key.sign(data)))
+    let signer = sized(data)
+    signer.push_bytes(sized(sized(signed)))
+    signer.push_bytes(sized(key.public()))
+    let value = sized(sized(signer))
+    let pairs: Vec<u8> = []
+    u64le(mut pairs, value.len() + 4)
+    binary.u32(mut pairs, 0x7109871a)
+    pairs.push_bytes(value)
+    let b: Vec<u8> = []
+    u64le(mut b, pairs.len() + 24)
+    b.push_bytes(pairs)
+    u64le(mut b, pairs.len() + 24)
+    b.push_bytes(b"APK Sig Block 42")
+    move b
+}
+
+/// The finished package, signed by `key`, whose owner is called `name`.
+pub fn pack(files: Vec<File>, key: sign.Key, name: str) -> Vec<u8> {
+    let z = zip(files)
+    let s = signature(z, key, name)
+    let last = end(z, z.files.len() + s.len())
+    let Zip { files: out, list, .. } = move z
+    out.push_bytes(s)
+    out.push_bytes(list)
+    out.push_bytes(last)
+    move out
+}
