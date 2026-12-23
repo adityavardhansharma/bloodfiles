@@ -1,0 +1,82 @@
+/// `efblood drives`, `mount`, `unmount` and `eject`.
+namespace efblood
+
+/// `efblood mount` alone looks for "mount", and so does `efblood drives x`.
+pub fn is_drives(first: str, rest: [Vec<u8>]) -> bool {
+    let n = plain(rest, []).len()
+    match first { "drives" => n == 0, "mount" | "unmount" | "umount" | "eject" => n == 1, _ => false }
+}
+
+/// The drives someone means: by letter, name, device, UUID or where it's mounted.
+fn meant(all: Vec<volumes.Volume>, what: str) -> Vec<u64> {
+    let w = std.text.from_utf8_lossy(fold.fold(std.bytes.of_str(what)))
+    let out: Vec<u64> = []
+    for i in 0..all.len() {
+        let v = all[i].clone()
+        let is = v.device == what || v.device == "/dev/$what" || v.uuid == what
+        for m in v.at { if shown(m) == what { is = true } }
+        for n in [v.letter.clone(), "${v.letter}:", v.name(), v.label.clone(), v.part.clone()] { if n != "" && n != ":" && std.text.from_utf8_lossy(fold.fold(std.bytes.of_str(n))) == w { is = true } }
+        if is { out.push(i) }
+    }
+    move out
+}
+
+priv fn padded(s: str, to: u64) -> str {
+    let out = s.clone()
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    for _ in std.num.min(n, to)..to { out = "$out " }
+    "$out  "
+}
+
+pub fn drives_main(first: str, argv: [Vec<u8>], at: Place) -> u8 needs { ipc.Messages, kernel.Calls, std.os.Libc, std.sys.Env, std.sys.Stdio } {
+    let Some(b) = bus.Bus.open(true) else { return failed("there's no system bus to ask about drives") }
+    let b = move b
+    let Some(all) = volumes.list(mut b) else { return failed("UDisks2, the system's keeper of drives, doesn't answer") }
+    let all = move all
+    let letters = volumes.Letters.load(at.places.state)
+    letters.give(mut all)
+    if first == "drives" {
+        let wide: u64 = 0
+        for v in all {
+            let n: u64 = 0
+            for _ in v.name().chars() { n += 1 }
+            wide = std.num.max(wide, n)
+        }
+        for v in all {
+            let room = if v.at.len() > 0 && kernel.room(v.at[0]) is .Some(r) { "${kinds.size(r.free)} free of ${kinds.size(r.all)}" } else { kinds.size(v.size) }
+            let state = if v.locked { "locked" } else if v.at.len() == 0 { "not mounted" } else { shown(v.at[0]) }
+            print("${padded(v.name(), wide)}${padded(v.format(), 9)}${padded(v.device, 16)}${padded(room, 26)}$state")
+        }
+        return 0
+    }
+    let what = shown(plain(argv, [])[0])
+    let found = meant(all, what)
+    if found.len() == 0 { return failed("no drive is called '$what': see efblood drives") }
+    if found.len() > 1 {
+        let hint = ""
+        for i in found { hint = if hint == "" { all[i].device.clone() } else { "$hint, ${all[i].device}" } }
+        return failed("there are ${found.len()} drives called '$what': say which, $hint")
+    }
+    let v = all[found[0]].clone()
+    let went = match first {
+        "unmount" | "umount" => if v.at.len() == 0 { return failed("${v.name()} isn't mounted") } else { volumes.unmount(mut b, v) }
+        "eject" => volumes.eject(mut b, v, all)
+        _ => {
+            let write = flag(argv, "--write") || !flag(argv, "--read") && letters.may_write(v)
+            if v.locked {
+                let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("The password of ${v.name()}: "))
+                let word = kernel.secret_line()
+                let _ = try std.sys.Stdio.write_err_bytes(b"\n")
+                volumes.unlock(mut b, v, word)
+            } else if flag(argv, "--write") || flag(argv, "--read") { volumes.remount(mut b, v, write) } else { volumes.mount(mut b, v, write) }
+        }
+    }
+    if went.why != "" { return failed("${v.name()}: ${went.why}") }
+    if first == "mount" {
+        if letters.learn(v, went.at) { letters.save(at.places.state) }
+        print(shown(went.at))
+        if went.only_read && v.is_windows() { say(if flag(argv, "--write") { "Windows is asleep on it, or didn't shut down fully, so it's only read from" } else { "only read from, as it's a drive of Windows: efblood mount '$what' --write" }) }
+    }
+    0
+}
