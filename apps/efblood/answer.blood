@@ -1,0 +1,174 @@
+/// Where a search looks, and everything it found there.
+namespace efblood
+
+pub struct Root {
+    pub view: RootView
+    /// The folder with every link resolved.
+    pub real: Vec<u8>
+}
+
+/// `p` as seen from the folder `base`.
+pub fn relative_to(p: [u8], base: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let up = base.to_vec()
+    while !disk.is_under(p, up) {
+        if out.len() > 0 { out.push('/') }
+        out.push_bytes("..")
+        up = disk.parent(up).to_vec()
+    }
+    let rest = disk.below(p, up)
+    if rest.len() > 0 {
+        if out.len() > 0 { out.push('/') }
+        out.push_bytes(rest)
+    }
+    if out.len() == 0 { out.push('.') }
+    out
+}
+
+/// Files that mark the top folder of a project.
+const MARKERS: [str; 15] = [
+    ".git", "Cargo.toml", "package.json", "pyproject.toml", "go.mod", "build.gradle", "build.gradle.kts", "pom.xml", "Gemfile",
+    "composer.json", "mix.exs", "deno.json", "Makefile", "CMakeLists.txt", ".hg"
+]
+
+/// The project around the folder `from`: the outermost folder with a marker, but no further up
+/// than a repository's top.
+pub fn project_root(from: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let best: Option<Vec<u8>> = .None
+    let dir = from
+    while dir.len() > 0 {
+        for m in MARKERS {
+            if disk.exists(disk.join(dir, m)) {
+                best = .Some(dir.to_vec())
+                break
+            }
+        }
+        if best is .Some(b) && b.view_of() == dir && disk.exists(disk.join(dir, ".git")) { return best }
+        dir = disk.parent(dir)
+    }
+    best
+}
+
+/// Where a run of the project commands looks when not told: the project around the current
+/// folder, else that folder.
+pub fn Place.around(at: Place) -> Vec<u8> needs { std.os.Libc } { project_root(at.cwd) ?? at.cwd.clone() }
+
+/// The folders a search covers, and whether they are all of those in the settings.
+pub struct Scope { pub roots: Vec<Root>, pub everywhere: bool }
+
+pub fn scope_of(a: Args, at: Place) -> Scope needs { std.os.Libc } fails { search.BadValue } {
+    let typed: Vec<Vec<u8>> = a.paths.clone()
+    let everywhere = false
+    if typed.len() == 0 {
+        if a.flavor == .Fd || a.here {
+            typed.push(std.bytes.of_str("."))
+        } else if a.project {
+            match project_root(at.cwd) {
+                .Some(p) => { typed.push(p) }
+                .None => { fail search.BadValue { why: "no project folder (with .git, Cargo.toml, package.json and so on) at or above the current folder" } }
+            }
+        } else {
+            everywhere = true
+            typed = at.set.roots(at.places)
+        }
+    }
+    let strip = match a.strip_cwd_prefix ?? .Auto { .Always => true, .Never => false, .Auto => !(a.print0 || a.list_details || a.exec.len() > 0) }
+    let default = a.flavor == .Fd && a.paths.len() == 0
+    let out: Vec<Root> = []
+    for i in 0..typed.len() {
+        let t = typed[i].view_of()
+        let lex = at.path(t)
+        match disk.real_dir(lex) {
+            .None => {
+                if everywhere { continue }
+                fail search.BadValue { why: "Search path '${std.text.from_utf8_lossy(t)}' is not a directory." }
+            }
+            .Some(real) => {
+                let walk = if a.flavor == .Fd { lex } else { real.clone() }
+                let shown: Vec<u8> = if a.absolute || (a.flavor == .Ef && !a.relative) {
+                    walk.clone()
+                } else if a.flavor == .Ef {
+                    relative_to(walk, at.cwd)
+                } else if default {
+                    if strip { [] } else { std.bytes.of_str(".") }
+                } else if t.len() > 1 && t[t.len() - 1] == '/' {
+                    t[0..(t.len() - 1)].to_vec()
+                } else {
+                    t.to_vec()
+                }
+                // The same folder twice gives nothing new.
+                let again = false
+                if a.flavor == .Ef { for r in out { if r.view.walk == walk { again = true } } }
+                if !again { out.push(Root { view: RootView { walk: move walk, shown: move shown }, real: real.clone() }) }
+            }
+        }
+    }
+    Scope { roots: move out, everywhere }
+}
+
+/// Everything a search found.
+pub struct Answer {
+    pub hits: search.Hits
+    pub scope: Scope
+    /// Which roots an index answered for.
+    pub indexed: Vec<bool>
+    pub errors: Vec<search.WalkError>
+}
+
+/// Leaves out what the settings keep out of the index, wherever it's read.
+pub fn respect(mut s: search.Search, at: Place) {
+    for n in at.set.search.exclude_names { s.skip_names.push(std.bytes.of_str(n)) }
+    for p in at.set.search.exclude_paths { s.skip_paths.push(at.places.expand(p)) }
+    s.skip_cache_tagged = at.set.search.skip_cache_folders
+}
+
+/// Searches one root; whether an index answered.
+pub fn search_root(a: Args, s: search.Search, r: Root, i: u16, at: Place, found: std.sync.Atomic<u64>, mut out: search.Found) -> bool needs { std.os.Libc, std.tasks.Tasks, search.Taker } {
+    if !a.live && (at.set.search.index || a.indexed) { return search.search_folder(s, at.cache, r.view.walk, r.real, i, at.homes, found, mut out) }
+    search.search_live(s, r.view.walk, i, at.homes, found, mut out)
+    false
+}
+
+/// Runs a search and keeps all it finds, in no particular order.
+pub fn answer(a: Args, s: search.Search, move sc: Scope, at: Place) -> Answer needs { std.os.Libc, std.tasks.Tasks } {
+    let found = std.sync.Atomic.new<u64>(0)
+    let got = search.Found {}
+    let indexed: Vec<bool> = []
+    provide { search.Taker.Keep } { for i in 0..sc.roots.len() { indexed.push(search_root(a, s, sc.roots[i], i.to_u16(), at, found, mut got)) } }
+    let errors = std.mem.replace(mut got.errors, [])
+    let hits = got.joined()
+    if a.flavor == .Ef && sc.roots.len() > 1 { once(mut hits, sc.roots) }
+    Answer { hits, scope: move sc, indexed, errors }
+}
+
+/// The usual way: from arguments to everything found.
+pub fn ask(a: Args, at: Place) -> Answer needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks } fails { search.BadValue } {
+    let s = build_search(a)?
+    if a.respect_settings { respect(mut s, at) }
+    answer(a, s, scope_of(a, at)?, at)
+}
+
+/// A root inside another one is searched by itself, so what the outer one found there goes.
+priv fn once(mut h: search.Hits, roots: Vec<Root>) {
+    let inner: Vec<Vec<u64>> = []
+    let any = false
+    for i in 0..roots.len() {
+        let list: Vec<u64> = []
+        for j in 0..roots.len() { if i != j && disk.is_under(roots[j].view.walk, roots[i].view.walk) { list.push(j) } }
+        if list.len() > 0 { any = true }
+        inner.push(move list)
+    }
+    if !any { return }
+    let rows: Vec<search.Hit> = std.mem.replace(mut h.rows, [])
+    let kept: Vec<search.Hit> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let twice = false
+        for j in inner[r.root.to_u64()] {
+            let w = roots[j].view.walk.view_of()
+            let p = h.path(r)
+            if p.len() > w.len() && disk.is_under(p, w) { twice = true }
+        }
+        if !twice { kept.push(r) }
+    }
+    h.rows = move kept
+}
