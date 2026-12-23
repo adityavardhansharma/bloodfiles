@@ -1,0 +1,129 @@
+/// The letters Windows gives its drives. They're in its registry, which can be read once the drive
+/// with Windows on it is mounted; from then on they're remembered.
+namespace volumes
+
+/// Who has which letter, by the partition's GUID, and which hold Windows.
+pub struct Letters { pub of: Map<str, str>, pub windows: Vec<str>, pub write: Vec<str> }
+
+pub fn Letters.new() -> Letters { Letters { of: Map.new(), windows: [], write: [] } }
+
+priv fn at16(b: [u8], i: u64) -> u64 { if i + 2 > b.len() { 0 } else { b[i].to_u64() | b[i + 1].to_u64() << 8 } }
+priv fn at32(b: [u8], i: u64) -> u64 { if i + 4 > b.len() { 0 } else { std.bytes.load_u32_le(b, i).to_u64() } }
+
+/// Where a cell's contents start. The file has a head of 4096 bytes; each cell, its size.
+priv fn cell(off: u64) -> u64 { 4096 + off + 4 }
+
+priv fn is_at(b: [u8], i: u64, what: [u8]) -> bool { i + what.len() <= b.len() && b[i..(i + what.len())] == what }
+
+/// A name in a key or a value: a byte for each letter, or two.
+priv fn name_at(b: [u8], i: u64, n: u64, narrow: bool) -> str {
+    if i + n > b.len() { return "" }
+    let out: Vec<u8> = []
+    let step: u64 = if narrow { 1 } else { 2 }
+    let k: u64 = 0
+    while k < n {
+        out.push(b[i + k])
+        k += step
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The keys right below the one at `key`.
+priv fn below(b: [u8], list: u64, deep: u64, mut out: Vec<u64>) {
+    let n = at16(b, list + 2)
+    if is_at(b, list, b"lf") || is_at(b, list, b"lh") { for i in 0..n { out.push(cell(at32(b, list + 4 + 8 * i))) } }
+    else if is_at(b, list, b"li") { for i in 0..n { out.push(cell(at32(b, list + 4 + 4 * i))) } }
+    else if is_at(b, list, b"ri") && deep < 4 { for i in 0..n { below(b, cell(at32(b, list + 4 + 4 * i)), deep + 1, mut out) } }
+}
+
+/// Windows writes the first three numbers of a GUID back to front.
+priv fn guid(b: [u8]) -> str {
+    let hex = b"0123456789abcdef"
+    let out: Vec<u8> = []
+    for i in [3u64, 2, 1, 0, 99, 5, 4, 99, 7, 6, 99, 8, 9, 99, 10, 11, 12, 13, 14, 15] {
+        if i == 99 { out.push('-') } else {
+            out.push(hex[(b[i] >> 4).to_u64()])
+            out.push(hex[(b[i] & 15).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The letters in the text of `Windows/System32/config/SYSTEM`, by GUID.
+pub fn letters_in(b: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !is_at(b, 0, b"regf") { return move out }
+    let root = cell(at32(b, 36))
+    if !is_at(b, root, b"nk") { return move out }
+    let keys: Vec<u64> = []
+    below(b, cell(at32(b, root + 28)), 0, mut keys)
+    for k in keys {
+        if !is_at(b, k, b"nk") || cased(name_at(b, k + 76, at16(b, k + 72), true), false) != "mounteddevices" { continue }
+        let list = cell(at32(b, k + 40))
+        for i in 0..std.num.min(at32(b, k + 36), 4096) {
+            let v = cell(at32(b, list + 4 * i))
+            if !is_at(b, v, b"vk") { continue }
+            let name = name_at(b, v + 20, at16(b, v + 2), at16(b, v + 16) & 1 != 0)
+            let data = cell(at32(b, v + 8))
+            // `\DosDevices\C:` with `DMIO:ID:` and the GUID of a partition.
+            if !name.starts_with("\\DosDevices\\") || name.len() != 14 || at32(b, v + 4) != 24 || !is_at(b, data, b"DMIO:ID:") || data + 24 > b.len() { continue }
+            out.push((guid(b[(data + 8)..(data + 24)]), cased(name[12..13], true)))
+        }
+    }
+    move out
+}
+
+/// Reads the lines `guid=C`, `system=guid` and `write=guid`: ours, and before there are any, those
+/// of EchoFiles.
+pub fn Letters.load(state: [u8]) -> Letters needs { std.os.Libc } {
+    let out = Letters.new()
+    let text = disk.read(disk.join(state, "blood_file/letters")) ?? disk.read(disk.join(state, "echofiles/drive-letters")) ?? []
+    for l in std.text.from_utf8_lossy(text).lines() {
+        let Ok(cut) = (try l.find("=")) else { continue }
+        let (name, to) = ("${l[0..cut]}", "${l[(cut + 1)..l.len()]}")
+        match name { "system" => out.windows.push(to), "write" => out.write.push(to), "data" => {}, _ => { let _ = out.of.insert(name, to) } }
+    }
+    move out
+}
+
+pub fn Letters.save(l: Letters, state: [u8]) needs { std.os.Libc, kernel.Calls } {
+    let out = ""
+    for g in l.of.keys() { if l.of.lookup(g) is .Some(x) { out = "$out$g=$x\n" } }
+    for g in l.windows { out = "${out}system=$g\n" }
+    for g in l.write { out = "${out}write=$g\n" }
+    let dir = disk.join(state, "blood_file")
+    ops.make_folders(dir)
+    let _ = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(disk.join(dir, "letters")), std.bytes.of_str(out))
+}
+
+pub fn Letters.may_write(l: Letters, v: Volume) -> bool { l.write.contains(v.guid.clone()) && v.guid != "" }
+
+/// Puts the letters on the drives, those with one first.
+pub fn Letters.give(l: Letters, mut to: Vec<Volume>) {
+    for i in 0..to.len() {
+        if to[i].guid == "" { continue }
+        if l.of.lookup(to[i].guid) is .Some(x) { to[i].letter = x.clone() }
+        if l.windows.contains(to[i].guid.clone()) { to[i].windows = true }
+    }
+}
+
+/// Looks for Windows on a drive just mounted at `at`, and takes the letters of all drives from it.
+/// Whether something new was learnt.
+pub fn Letters.learn(mut l: Letters, v: Volume, at: [u8]) -> bool needs { std.os.Libc } {
+    if !v.is_ntfs() { return false }
+    for p in ["Windows/System32/config/SYSTEM", "WINDOWS/system32/config/SYSTEM", "Windows/system32/config/SYSTEM"] {
+        let Some(b) = disk.read(disk.join(at, p)) else { continue }
+        let found = letters_in(b)
+        for x in found { let _ = l.of.insert(x.0.clone(), x.1.clone()) }
+        if v.guid != "" && !l.windows.contains(v.guid.clone()) { l.windows.push(v.guid.clone()) }
+        return true
+    }
+    false
+}
+
+/// The same with small letters, or with large ones.
+fn cased(s: str, up: bool) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) { out.push(if up && c >= 'a' && c <= 'z' { c - 32 } else if !up && c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out)
+}

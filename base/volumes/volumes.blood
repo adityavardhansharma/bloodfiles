@@ -1,0 +1,214 @@
+/// Asking UDisks2, the system's keeper of drives.
+namespace volumes
+
+const WHO: str = "org.freedesktop.UDisks2"
+
+pub struct Volume {
+    /// What UDisks2 calls it.
+    pub object: str = ""
+    /// `/dev/sda1`
+    pub device: str = ""
+    pub uuid: str = ""
+    pub label: str = ""
+    /// The name of the partition, or of the one an unlocked volume lies on.
+    pub part: str = ""
+    /// `ntfs`, `btrfs`, `crypto_LUKS`…
+    pub kind: str = ""
+    pub size: u64 = 0
+    pub at: Vec<Vec<u8>> = []
+    /// What Windows knows the partition by.
+    pub guid: str = ""
+    /// Encrypted, and not unlocked.
+    pub locked: bool = false
+    /// An unlocked volume's encrypted one.
+    pub under: str = ""
+    /// The drive it's on, whether it can be pulled out, and whether a medium comes out of it.
+    pub drive: str = ""
+    pub loose: bool = false
+    pub ejects: bool = false
+    /// Its letter in Windows, if that's known, and whether Windows itself is on it.
+    pub letter: str = ""
+    pub windows: bool = false
+}
+
+/// Partitions smaller than this start computers and mend them; nobody keeps files there.
+const SMALLEST: u64 = 1 << 30
+
+pub fn Volume.mounted(v: Volume) -> bool { v.at.len() > 0 }
+pub fn Volume.is_ntfs(v: Volume) -> bool { v.kind.starts_with("ntfs") }
+/// Whether Windows uses it.
+pub fn Volume.is_windows(v: Volume) -> bool { v.is_ntfs() || v.kind == "BitLocker" }
+
+/// What it's formatted as, for people.
+pub fn Volume.format(v: Volume) -> str { match v.kind { "crypto_LUKS" => "LUKS", "vfat" => "FAT", "exfat" => "exFAT", _ => if v.is_ntfs() { "NTFS" } else { v.kind.clone() } } }
+
+/// Names that partitioning programs give by themselves.
+priv fn is_dull(name: str) -> bool {
+    let n = cased(name, false)
+    for x in ["linux ", "microsoft ", "efi "] { if n.starts_with(x) { return true } }
+    for x in ["", "basic data partition", "primary", "logical", "extended", "data", "linux"] { if n == x { return true } }
+    false
+}
+
+/// What to call it: `Windows (C:)`, the name someone gave it, or what it is.
+pub fn Volume.name(v: Volume) -> str {
+    let n = if !v.is_windows() && !is_dull(v.part) { v.part.clone() } else if v.label != "" { v.label.clone() } else if v.windows { "Windows" } else if v.at.len() > 0 && v.at[0].len() > 1 { std.text.from_utf8_lossy(disk.name_of(v.at[0])) } else if v.loose && !v.locked { "${v.format()} stick" } else { "${v.format()} drive" }
+    if v.letter != "" { "$n (${v.letter}:)" } else { n }
+}
+
+/// Part of the running system.
+priv fn Volume.is_system(v: Volume) -> bool {
+    for m in v.at {
+        if m.len() == 1 { return true }
+        for p in ["/boot", "/efi", "/home", "/nix", "/opt", "/root", "/snap", "/srv", "/tmp", "/usr", "/var"] { if disk.is_under(m, p) { return true } }
+    }
+    false
+}
+
+priv fn word(face: bus.Value, name: str) -> str { (face.at(name) ?? .Byte(0)).str() }
+priv fn number(face: bus.Value, name: str) -> i64 { (face.at(name) ?? .Byte(0)).int() }
+
+/// A path as UDisks2 writes it: bytes, with a zero at the end.
+priv fn bytes_of(v: bus.Value) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v.items() { if x.int() > 0 { out.push(x.int().to_u8()) } }
+    move out
+}
+
+/// Reads the answer to `GetManagedObjects`.
+fn read(all: bus.Value) -> Vec<Volume> {
+    let faces: Map<str, bus.Value> = Map.new()
+    let objects = all.items()
+    for o in objects {
+        let kv = o.items()
+        if kv.len() == 2 { let _ = faces.insert(kv[0].str(), kv[1].clone()) }
+    }
+    let out: Vec<Volume> = []
+    for o in objects {
+        let kv = o.items()
+        if kv.len() != 2 { continue }
+        let f = kv[1].clone()
+        let Some(block) = f.at("$WHO.Block") else { continue }
+        let kind = word(block, "IdType")
+        let clear = match f.at("$WHO.Encrypted") { .Some(e) => word(e, "CleartextDevice"), .None => "/" }
+        let locked = (kind == "BitLocker" || kind == "crypto_LUKS") && (clear == "/" || clear == "")
+        let files = f.at("$WHO.Filesystem")
+        if files is .None && !locked || number(block, "HintIgnore") != 0 || number(block, "Size").to_u64() < SMALLEST && number(block, "HintSystem") != 0 || kind == "squashfs" { continue }
+        let v = Volume { object: kv[0].str(), device: std.text.from_utf8_lossy(bytes_of(block.at("Device") ?? .Byte(0))), uuid: word(block, "IdUUID"), label: word(block, "IdLabel"), kind, size: number(block, "Size").to_u64(), locked, drive: word(block, "Drive") }
+        if files is .Some(x) { for m in (x.at("MountPoints") ?? .Byte(0)).items() { v.at.push(bytes_of(m)) } }
+        if f.at("$WHO.Partition") is .Some(p) {
+            v.part = word(p, "Name")
+            v.guid = cased(word(p, "UUID"), false)
+        }
+        let back = word(block, "CryptoBackingDevice")
+        if back.len() > 1 {
+            v.under = back.clone()
+            if faces.lookup(back) is .Some(b) {
+                if b.at("$WHO.Partition") is .Some(p) { v.part = word(p, "Name") }
+                if b.at("$WHO.Block") is .Some(k) { v.drive = word(k, "Drive") }
+            }
+        }
+        if v.drive.len() > 1 && faces.lookup(v.drive) is .Some(d) && d.at("$WHO.Drive") is .Some(d) {
+            v.loose = number(d, "Removable") != 0 || number(d, "CanPowerOff") != 0
+            v.ejects = number(d, "Ejectable") != 0
+        }
+        if !v.is_system() { out.push(move v) }
+    }
+    out.sort_by(|x: Volume, y: Volume| -> std.Ordering { if x.device < y.device { .Less } else { .Greater } })
+    move out
+}
+
+/// Every drive but the system's own. `None` without UDisks2.
+pub fn list(mut b: bus.Bus) -> Option<Vec<Volume>> needs { std.os.Libc } {
+    let m = b.ask(WHO, "/org/freedesktop/UDisks2", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", [], 5000)?
+    .Some(read(m.arg(0)))
+}
+
+/// Has the bus tell when drives come, go, are mounted or let go of.
+pub fn listen(mut b: bus.Bus) needs { std.os.Libc } {
+    b.listen("sender='$WHO',interface='org.freedesktop.DBus.ObjectManager'")
+    b.listen("sender='$WHO',interface='org.freedesktop.DBus.Properties',arg0='$WHO.Filesystem'")
+}
+
+/// How something went: where the drive is now, or in `why` what stood in the way.
+pub struct Went { pub at: Vec<u8> = [], pub why: str = "", pub only_read: bool = false }
+
+/// Someone may have to type a password first.
+const PATIENCE: u64 = 180_000
+
+priv fn told(m: Option<bus.Message>) -> Went {
+    let Some(m) = m else { return Went { why: "The system's keeper of drives doesn't answer" } }
+    if m.kind == 2 { return Went { at: std.bytes.of_str(m.arg(0).str()) } }
+    let why = m.arg(0).str()
+    if m.trouble.contains("NotAuthorized") || m.trouble.contains("Dismissed") { return Went { why: "That needs your password, and it wasn't given" } }
+    if m.trouble.contains("DeviceBusy") || why.contains("target is busy") { return Went { why: "It's in use: something still has files open there" } }
+    // `Error unlocking /dev/x: Failed to activate device: Incorrect passphrase`
+    if why.contains("ncorrect passphrase") || why.contains("not permitted") && why.contains("nlock") { return Went { why: "That isn't the password" } }
+    let last = why.clone()
+    for part in why.split(": ") { if part.trim().len() > 0 { last = part.trim().clone() } }
+    Went { why: if last == "" { m.trouble.clone() } else { last } }
+}
+
+priv fn mount_as(mut b: bus.Bus, v: Volume, only_read: bool) -> Went needs { std.os.Libc } {
+    let how: Vec<bus.Value> = []
+    let opts = ""
+    if v.is_ntfs() {
+        how.push(bus.entry("fstype", bus.text("ntfs3")))
+        let uid = std.os.current_euid() ?? 0
+        opts = "uid=$uid,windows_names,iocharset=utf8"
+    }
+    if only_read { opts = if opts == "" { "ro" } else { "$opts,ro" } }
+    if opts != "" { how.push(bus.entry("options", bus.text(opts))) }
+    let w = told(b.hear_back(WHO, v.object, "$WHO.Filesystem", "Mount", [bus.dict(move how)], PATIENCE))
+    w.only_read = only_read
+    move w
+}
+
+/// Mounts it. A drive of Windows is only read from, unless `write`: Windows may be asleep on it.
+/// One that can't be written to is opened for reading; `only_read` says so.
+pub fn mount(mut b: bus.Bus, v: Volume, write: bool) -> Went needs { std.os.Libc } {
+    if v.at.len() > 0 { return Went { at: v.at[0].clone() } }
+    let first = mount_as(mut b, v, v.is_windows() && !write)
+    if first.why == "" || !v.is_windows() || !write { return move first }
+    let again = mount_as(mut b, v, true)
+    if again.why == "" { move again } else { move first }
+}
+
+/// Lets go of it.
+pub fn unmount(mut b: bus.Bus, v: Volume) -> Went needs { std.os.Libc } {
+    let w = told(b.hear_back(WHO, v.object, "$WHO.Filesystem", "Unmount", [bus.dict([])], PATIENCE))
+    if w.why != "" || v.under == "" { return move w }
+    // What was unlocked for this is locked again.
+    let _ = b.hear_back(WHO, v.under, "$WHO.Encrypted", "Lock", [bus.dict([])], PATIENCE)
+    move w
+}
+
+/// Mounts a drive of Windows again, to be written to or only read.
+pub fn remount(mut b: bus.Bus, v: Volume, write: bool) -> Went needs { std.os.Libc } {
+    if v.at.len() > 0 {
+        let w = unmount(mut b, v)
+        if w.why != "" { return move w }
+    }
+    let x = Volume { at: [], ..v.clone() }
+    mount(mut b, x, write)
+}
+
+/// Lets go of everything on its drive, so that it can be pulled out.
+pub fn eject(mut b: bus.Bus, v: Volume, all: Vec<Volume>) -> Went needs { std.os.Libc } {
+    for x in all { if x.at.len() > 0 && (x.object == v.object || x.drive == v.drive && v.drive.len() > 1) {
+        let w = unmount(mut b, x)
+        if w.why != "" { return move w }
+    } }
+    if v.drive.len() < 2 { return Went {} }
+    if v.ejects { return told(b.hear_back(WHO, v.drive, "$WHO.Drive", "Eject", [bus.dict([])], PATIENCE)) }
+    told(b.hear_back(WHO, v.drive, "$WHO.Drive", "PowerOff", [bus.dict([])], PATIENCE))
+}
+
+/// Unlocks an encrypted one and mounts what's in it.
+pub fn unlock(mut b: bus.Bus, v: Volume, word: str) -> Went needs { std.os.Libc } {
+    let w = told(b.hear_back(WHO, v.object, "$WHO.Encrypted", "Unlock", [bus.text(word), bus.dict([])], PATIENCE))
+    if w.why != "" { return move w }
+    let inside = std.text.from_utf8_lossy(w.at)
+    for x in list(mut b) ?? [] { if x.object == inside { return mount(mut b, x, false) } }
+    move w
+}
