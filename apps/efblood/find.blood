@@ -1,0 +1,262 @@
+/// `efblood find` and `efblood fd`: from arguments to output.
+namespace efblood
+
+/// Turns the arguments into a search.
+pub fn build_search(a: Args) -> search.Search needs { std.sys.Clock, std.os.Libc } fails { search.BadValue } {
+    let text = a.pattern ?? ""
+    let syntax: search.Syntax = if a.syntax is .Some(s) { s } else if a.flavor == .Fd { .Regex } else if search.looks_like_glob(text) { .Glob } else { .Words }
+    let full_path = a.full_path
+    if text.contains("/") && !full_path {
+        if a.flavor == .Fd {
+            fail search.BadValue { why: "The search pattern '$text' contains a path-separation character ('/') and will not lead to any search results.\n\nIf you want to search for all files inside the '$text' directory, use a match-all pattern:\n\n  efblood fd . '$text'\n\nInstead, if you want your pattern to match the full file path, use:\n\n  efblood fd --full-path '$text'" }
+        }
+        full_path = true
+    }
+    let texts: Vec<str> = []
+    if a.pattern is .Some(p) { texts.push(if a.flavor == .Ef && syntax == .Words && p.trim() == "*" { "" } else { p.clone() }) }
+    for p in a.and { texts.push(p.clone()) }
+    // Smart case is decided once for all patterns, as in fd.
+    let case = a.case
+    if case == .Smart {
+        case = .Insensitive
+        for t in texts { if search.needs_case(t, syntax) { case = .Sensitive } }
+    }
+    let f = search.Filters {
+        types: a.types
+        sizes: a.sizes.clone()
+        bare_ext: a.flavor == .Fd
+        min_depth: a.min_depth ?? 0
+        max_depth: a.max_depth ?? 0xFFFF_FFFF
+        hidden: a.hidden
+        follow: a.follow
+        prune: a.prune
+        one_fs: a.one_fs
+        ignore_contain: a.ignore_contain.clone()
+        want_meta: a.json || a.details || (a.sort is .Some(s) && (s == .Size || s == .Modified))
+    }
+    for t in texts {
+        let p = try search.Pattern.new(t, syntax, case, full_path)
+        match move p {
+            .Ok(p) => { if !p.matches_all() { f.patterns.push(move p) } }
+            .Err(e) => {
+                fail search.BadValue { why: if syntax == .Regex { "${e.why}\n\nNote: search for literal text with '--fixed-strings' (-F), or for a glob with '--glob' (-g)." } else { e.why } }
+            }
+        }
+    }
+    for e in a.exts { f.exts.push(search.lower_bytes(e)) }
+    let now = search.Time.now()
+    if a.newer is .Some(t) {
+        f.newer = search.parse_time(t, now)
+        if f.newer is .None { fail search.BadValue { why: "--changed-within: can't read '$t' (try 2d, 10h, 2024-01-05)" } }
+    }
+    if a.older is .Some(t) {
+        f.older = search.parse_time(t, now)
+        if f.older is .None { fail search.BadValue { why: "--changed-before: can't read '$t' (try 2d, 10h, 2024-01-05)" } }
+    }
+    if a.owner is .Some(o) { f.owner = .Some(search.parse_owner(o)?) }
+    let s = search.Search {
+        filters: move f
+        ignore: search.IgnoreOptions {
+            vcs: !(a.no_ignore || a.no_ignore_vcs), dot: !a.no_ignore, parents: !a.no_ignore_parent,
+            require_git: !a.no_require_git, global: !(a.no_ignore || a.no_global_ignore_file)
+        }
+        excludes: a.excludes.clone()
+        ignore_files: a.ignore_files.clone()
+    }
+    // Ranked results can't stop early: the best may come last.
+    s.rank = a.flavor == .Ef && (a.sort ?? .Rank) == .Rank
+    if a.quiet { s.max_results = 1 } else if !s.rank { s.max_results = a.max_results ?? 0 }
+    s
+}
+
+/// Where a run happens.
+pub struct Place {
+    pub cwd: Vec<u8>
+    pub homes: search.Homes
+    pub tty: bool
+    pub ls_colors: Option<str>
+    pub no_color: bool
+}
+
+pub fn Place.path(p: Place, typed: [u8]) -> Vec<u8> { disk.absolute(search.expand_home(typed, p.homes.home), p.cwd) }
+
+pub struct Root {
+    pub view: RootView
+    /// The folder with every link resolved.
+    pub real: Vec<u8>
+}
+
+/// `p` as seen from the folder `base`.
+pub fn relative_to(p: [u8], base: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let up = base.to_vec()
+    while !disk.is_under(p, up) {
+        if out.len() > 0 { out.push('/') }
+        out.push_bytes("..")
+        up = disk.parent(up).to_vec()
+    }
+    let rest = disk.below(p, up)
+    if rest.len() > 0 {
+        if out.len() > 0 { out.push('/') }
+        out.push_bytes(rest)
+    }
+    if out.len() == 0 { out.push('.') }
+    out
+}
+
+pub fn roots(a: Args, at: Place, move typed: Vec<Vec<u8>>, everywhere: bool) -> Vec<Root> needs { std.os.Libc } fails { search.BadValue } {
+    let strip = match a.strip_cwd_prefix ?? .Auto { .Always => true, .Never => false, .Auto => !(a.print0 || a.exec.len() > 0) }
+    let default = a.flavor == .Fd && a.paths.len() == 0
+    let out: Vec<Root> = []
+    for i in 0..typed.len() {
+        let t = typed[i].view_of()
+        let lex = at.path(t)
+        match disk.real_dir(lex) {
+            .None => {
+                if everywhere { continue }
+                fail search.BadValue { why: "Search path '${std.text.from_utf8_lossy(t)}' is not a directory." }
+            }
+            .Some(real) => {
+                let walk = if a.flavor == .Fd { lex } else { real.clone() }
+                let shown: Vec<u8> = if a.absolute || (a.flavor == .Ef && !a.relative) {
+                    walk.clone()
+                } else if a.flavor == .Ef {
+                    relative_to(walk, at.cwd)
+                } else if default {
+                    if strip { [] } else { std.bytes.of_str(".") }
+                } else if t.len() > 1 && t[t.len() - 1] == '/' {
+                    t[0..(t.len() - 1)].to_vec()
+                } else {
+                    t.to_vec()
+                }
+                out.push(Root { view: RootView { walk: move walk, shown: move shown }, real: real.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Prints each worker's results as they're found: nothing is kept, and output starts at once.
+pub layer PrintHits(move views: Vec<RootView>, move st: Style, max: u64, end: u8, count_only: bool): search.Taker needs { std.os.Libc, std.sys.Stdio } {
+    let printed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let open: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(true)
+    fn taken() -> u64 { printed.load(.Relaxed) }
+    fn take(move hits: search.Hits) -> Option<search.Hits> {
+        let n = hits.len()
+        let before = printed.fetch_add(n, .Relaxed)
+        let keep = if max == 0 { n } else if before >= max { 0 } else { std.num.min(n, max - before) }
+        if count_only || keep == 0 { return .None }
+        let buf: Vec<u8> = Vec.with_capacity(keep * 64)
+        for i in 0..keep {
+            let r = hits.rows[i]
+            line(hits, r, views[r.root.to_u64()], st, mut buf)
+            buf.push(end)
+        }
+        // One whole block at a time. After a failed write (`| head`), nothing more.
+        std.sync.Shared.with_mutex<bool, ()>(open, |mut on: bool| {
+            if on {
+                let sent = try std.sys.Stdio.write_out(buf)
+                if sent is .Err(_) { on = false }
+            }
+        })
+        .None
+    }
+}
+
+priv fn use_color(w: When, at: Place) -> bool { match w { .Always => true, .Never => false, .Auto => !at.no_color && at.tty } }
+
+pub fn style(a: Args, at: Place) -> Style needs { std.os.Libc } {
+    let st = Style { slash: a.flavor == .Fd && a.format is .None, tty: at.tty }
+    if a.path_separator is .Some(s) { st.separator = .Some(std.bytes.of_str(s)) }
+    if use_color(a.color, at) && !a.json { st.color = .Some(LsColors.parse(at.ls_colors)) }
+    if a.hyperlink == .Always || (a.hyperlink == .Auto && at.tty) {
+        let host = disk.read("/proc/sys/kernel/hostname") ?? []
+        st.link_host = .Some(std.text.from_utf8_lossy(host).trim().clone())
+    }
+    if a.format is .Some(f) { st.format = .Some(Template.parse(f)) }
+    st
+}
+
+pub fn complain(flavor: Flavor, msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(if flavor == .Fd { "[efblood error]: $msg" } else { "efblood: $msg" }) }
+
+/// Runs `find` or `fd`; the exit code.
+pub fn find_main(flavor: Flavor, argv: [Vec<u8>], at: Place) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    try {
+        let a = parse(flavor, argv)?
+        run_find(a, at)
+    } catch {
+        search.BadValue { why } => {
+            complain(flavor, why)
+            2
+        }
+    }
+}
+
+priv fn run_find(a: Args, at: Place) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    try {
+        let place = Place { cwd: at.cwd.clone(), homes: search.Homes { home: at.homes.home.clone(), config: at.homes.config.clone() }, tty: at.tty, ls_colors: at.ls_colors.clone(), no_color: at.no_color }
+        if a.base_dir is .Some(d) {
+            place.cwd = at.path(d)
+            if !disk.is_dir(place.cwd) { fail search.BadValue { why: "Could not set '${std.text.from_utf8_lossy(d)}' as the base directory: not a directory" } }
+        }
+        let s = build_search(a)?
+        let typed: Vec<Vec<u8>> = a.paths.clone()
+        if typed.len() == 0 { typed.push(std.bytes.of_str(".")) }
+        let rs = roots(a, place, move typed, false)?
+        let st = style(a, place)
+        let execs: Vec<Exec> = a.exec.clone()
+        if a.list_details {
+            let cmd: Vec<Vec<u8>> = []
+            for w in ["ls", "-l", "-h", "-d", if use_color(a.color, place) { "--color=always" } else { "--color=never" }] { cmd.push(std.bytes.of_str(w)) }
+            execs.push(Exec { batch: true, cmd: move cmd })
+        }
+        let found = std.sync.Atomic.new<u64>(0)
+        let got = search.Found {}
+        let sort: Sort = a.sort ?? if a.flavor == .Fd { .None } else { .Rank }
+        let end: u8 = if a.print0 { 0 } else { '\n' }
+        if sort == .None && !a.json && !a.details && a.budget is .None && !a.summary && execs.len() == 0 && !a.quiet {
+            let views: Vec<RootView> = []
+            for r in rs { views.push(RootView { walk: r.view.walk.clone(), shown: r.view.shown.clone() }) }
+            provide { PrintHits(move views, move st, a.max_results ?? 0, end, a.count) } {
+                for i in 0..rs.len() { search.search_live(s, rs[i].view.walk, i.to_u16(), place.homes, found, mut got) }
+                if a.count {
+                    let n = search.Taker.taken()
+                    let _ = try std.sys.Stdio.write_out("${if a.max_results is .Some(m) { std.num.min(m, n) } else { n }}\n")
+                }
+            }
+            return report(got.errors, a.show_errors)
+        }
+        provide { search.Taker.Keep } { for i in 0..rs.len() { search.search_live(s, rs[i].view.walk, i.to_u16(), place.homes, found, mut got) } }
+        let failed = report(got.errors, a.show_errors)
+        let hits = got.joined()
+        if a.quiet { return if hits.len() > 0 { 0 } else { 1 } }
+        if execs.len() > 0 {
+            if hits.len() == 0 { return failed }
+            let paths: Vec<Vec<u8>> = []
+            for r in hits.rows {
+                let p: Vec<u8> = []
+                show(hits.path(r), rs[r.root.to_u64()].view, false, mut p)
+                paths.push(move p)
+            }
+            return run_all(execs, paths, RunOptions { sep: st.separator, threads: a.threads, batch_size: a.batch_size, print0: a.print0, dir: if a.base_dir is .Some(_) { .Some(place.cwd.clone()) } else { .None } })
+        }
+        let buf: Vec<u8> = []
+        for r in hits.rows {
+            line(hits, r, rs[r.root.to_u64()].view, st, mut buf)
+            buf.push(end)
+        }
+        let _ = try std.sys.Stdio.write_out(buf)
+        failed
+    } catch {
+        search.BadValue { why } => {
+            complain(a.flavor, why)
+            1
+        }
+    }
+}
+
+priv fn report(errors: Vec<search.WalkError>, wanted: bool) -> u8 needs { std.sys.Stdio } {
+    if !wanted || errors.len() == 0 { return 0 }
+    for e in errors { std.sys.Stdio.eprintln("[efblood error]: ${std.text.from_utf8_lossy(e.path)}: ${e.why}") }
+    1
+}

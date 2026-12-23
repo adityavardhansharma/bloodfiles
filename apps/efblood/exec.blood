@@ -1,0 +1,175 @@
+/// `-x` (a command per result, many at once) and `-X` (one command for many results).
+namespace efblood
+
+priv fn error_line(msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("[efblood error]: $msg") }
+
+priv fn templates(cmd: Vec<Vec<u8>>) -> Vec<Template> {
+    let t: Vec<Template> = []
+    let slots = false
+    for i in 0..cmd.len() {
+        let one = Template.parse(cmd[i])
+        if one.has_slots() { slots = true }
+        t.push(move one)
+    }
+    if !slots { t.push(Template.path()) }
+    t
+}
+
+priv fn command(move argv: Vec<Vec<u8>>, dir: Option<Vec<u8>>) -> std.sys.RawCommand {
+    let words: Vec<std.bytes.Bytes> = []
+    for i in 0..argv.len() {
+        let b = std.bytes.Bytes.with_capacity(argv[i].len())
+        b.push_bytes(argv[i])
+        words.push(move b)
+    }
+    let c = std.sys.RawCommand.new(move words)
+    if dir is .Some(d) { std.sys.RawCommand.in_dir(mut c, std.text.from_utf8_lossy(d)) }
+    c
+}
+
+priv fn not_found(name: [u8], why: str) needs { std.sys.Stdio } { error_line("Command not found: ${std.text.from_utf8_lossy(name)} ($why)") }
+
+priv fn succeeded(e: std.sys.Exit) -> bool { e is .Code { code } && code == 0 }
+
+/// Runs `cmd` with our own input and output. False if it failed.
+priv fn run_here(move argv: Vec<Vec<u8>>, dir: Option<Vec<u8>>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let name = argv[0].clone()
+    let ended = try std.sys.run_raw_inherit(command(move argv, dir), std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })
+    match ended {
+        .Ok(e) => succeeded(e)
+        .Err(e) => {
+            not_found(name, std.sys.IoKind.message(e.kind))
+            false
+        }
+    }
+}
+
+/// Options for running commands.
+pub struct RunOptions {
+    pub sep: Option<Vec<u8>> = .None
+    pub threads: u64 = 0
+    pub batch_size: u64 = 0
+    pub print0: bool = false
+    pub dir: Option<Vec<u8>> = .None
+}
+
+/// Runs the commands on `paths`; the exit code.
+pub fn run_all(execs: Vec<Exec>, paths: Vec<Vec<u8>>, o: RunOptions) -> u8 needs { std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let code: u8 = 0
+    if execs[0].batch {
+        for x in execs { if run_batch(x, paths, o) != 0 { code = 1 } }
+        return code
+    }
+    let all: Vec<Vec<Template>> = []
+    for x in execs { all.push(templates(x.cmd)) }
+    let jobs = if o.threads > 0 { o.threads } else { std.num.max(std.os.cpu_count(), 1) }
+    if jobs == 1 || paths.len() == 1 {
+        for i in 0..paths.len() {
+            for k in 0..all.len() {
+                if !run_here(argv_for(all[k], paths[i], o), o.dir) {
+                    code = 1
+                    break
+                }
+            }
+            if o.print0 { let _ = try std.sys.Stdio.write_out(b"\0") }
+        }
+        return code
+    }
+    // A few rounds' worth at a time, so output appears as it goes and stays in order.
+    let start: u64 = 0
+    while start < paths.len() {
+        let n = std.num.min(paths.len() - start, jobs * 8)
+        let out: Vec<Vec<u8>> = []
+        let errs: Vec<Vec<u8>> = []
+        let alive: Vec<bool> = []
+        for _i in 0..n {
+            out.push([])
+            errs.push([])
+            alive.push(true)
+        }
+        for k in 0..all.len() {
+            let cmds: Vec<std.sys.RawCommand> = []
+            let rows: Vec<u64> = []
+            for i in 0..n {
+                if alive[i] {
+                    cmds.push(command(argv_for(all[k], paths[start + i], o), o.dir))
+                    rows.push(i)
+                }
+            }
+            if rows.len() == 0 { break }
+            let done = try std.sys.run_bytes_batch(cmds, jobs)
+            match move done {
+                .Err(e) => {
+                    not_found(e.path, std.sys.IoKind.message(e.kind))
+                    return 1
+                }
+                .Ok(outs) => {
+                    for j in 0..outs.len() {
+                        let i = rows[j]
+                        if outs[j].spawn is .Some(e) {
+                            errs[i].push_bytes("[efblood error]: Command not found: ${e.path} (${std.sys.IoKind.message(e.kind)})\n")
+                            alive[i] = false
+                            code = 1
+                            continue
+                        }
+                        out[i].push_bytes(outs[j].stdout.view_of())
+                        errs[i].push_bytes(outs[j].stderr.view_of())
+                        if !succeeded(outs[j].status) {
+                            alive[i] = false
+                            code = 1
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            if o.print0 { out[i].push(0) }
+            let sent = try std.sys.Stdio.write_out(out[i])
+            if sent is .Err(_) { return code }
+            let _ = try std.sys.Stdio.write_err_bytes(errs[i])
+        }
+        start += n
+    }
+    code
+}
+
+priv fn argv_for(t: Vec<Template>, path: [u8], o: RunOptions) -> Vec<Vec<u8>> {
+    let argv: Vec<Vec<u8>> = []
+    for k in t { argv.push(k.fill(path, o.sep)) }
+    argv
+}
+
+/// Bytes of arguments per command, well under the kernel's limit.
+const MOST_BYTES: u64 = 1 << 20
+
+/// The words before the last one with a slot, that word once per path, then the rest.
+priv fn run_batch(x: Exec, paths: Vec<Vec<u8>>, o: RunOptions) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let t = templates(x.cmd)
+    if t[0].has_slots() {
+        error_line("First argument of --exec-batch must be a fixed executable, not a placeholder")
+        return 1
+    }
+    let slot: u64 = 0
+    for i in 0..t.len() { if t[i].has_slots() { slot = i } }
+    let fixed: u64 = 0
+    for w in x.cmd { fixed += w.len() + 1 }
+    let code: u8 = 0
+    let start: u64 = 0
+    while start < paths.len() {
+        let argv: Vec<Vec<u8>> = []
+        for i in 0..slot { if !t[i].has_slots() { argv.push(t[i].fill("", .None)) } }
+        let bytes = fixed
+        let end = start
+        while end < paths.len() && (o.batch_size == 0 || end - start < o.batch_size) {
+            let one = t[slot].fill(paths[end], o.sep)
+            if end > start && bytes + one.len() + 1 >= MOST_BYTES { break }
+            bytes += one.len() + 1
+            argv.push(move one)
+            end += 1
+        }
+        for i in (slot + 1)..t.len() { argv.push(t[i].fill("", .None)) }
+        if !run_here(move argv, o.dir) { code = 1 }
+        start = end
+    }
+    code
+}

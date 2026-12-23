@@ -1,0 +1,397 @@
+/// Command-line options: all of fd's, under the same names and with the same clustering of
+/// short flags, `--flag=value` and `-x … ;`, plus our own.
+namespace efblood
+
+/// `efblood find` (our defaults) or `efblood fd` (fd's, exactly).
+@derive(Copy, Eq)
+pub enum Flavor { Ef, Fd }
+
+@derive(Copy, Eq)
+pub enum When { Auto, Always, Never }
+
+priv fn when_of(v: str) -> When fails { search.BadValue } {
+    match v {
+        "auto" => .Auto
+        "always" => .Always
+        "never" => .Never
+        _ => { fail search.BadValue { why: "expected auto, always or never, not '$v'" } }
+    }
+}
+
+/// A command to run on the results.
+pub struct Exec {
+    /// `-X`: once for all of them.
+    pub batch: bool
+    pub cmd: Vec<Vec<u8>>
+}
+
+@derive(Copy, Eq)
+pub enum Sort { Rank, Path, Name, Size, Modified, None }
+
+pub struct Args {
+    pub flavor: Flavor
+    pub pattern: Option<str> = .None
+    pub and: Vec<str> = []
+    pub paths: Vec<Vec<u8>> = []
+    pub syntax: Option<search.Syntax> = .None
+    pub case: search.Case = .Smart
+    pub full_path: bool = false
+    pub hidden: bool = false
+    pub no_ignore: bool = false
+    pub no_ignore_vcs: bool = false
+    pub no_require_git: bool = false
+    pub no_ignore_parent: bool = false
+    pub no_global_ignore_file: bool = false
+    pub ignore_files: Vec<Vec<u8>> = []
+    pub ignore_contain: Vec<Vec<u8>> = []
+    pub excludes: Vec<Vec<u8>> = []
+    pub types: search.Types = search.Types {}
+    pub exts: Vec<str> = []
+    pub sizes: Vec<search.SizeRule> = []
+    pub newer: Option<str> = .None
+    pub older: Option<str> = .None
+    pub owner: Option<str> = .None
+    pub max_depth: Option<u32> = .None
+    pub min_depth: Option<u32> = .None
+    pub prune: bool = false
+    pub follow: bool = false
+    pub one_fs: bool = false
+    pub absolute: bool = false
+    pub relative: bool = false
+    pub print0: bool = false
+    pub list_details: bool = false
+    pub format: Option<str> = .None
+    pub color: When = .Auto
+    pub hyperlink: When = .Never
+    pub path_separator: Option<str> = .None
+    pub strip_cwd_prefix: Option<When> = .None
+    pub exec: Vec<Exec> = []
+    pub batch_size: u64 = 0
+    /// 0: one per processor.
+    pub threads: u64 = 0
+    pub quiet: bool = false
+    pub max_results: Option<u64> = .None
+    pub show_errors: bool = false
+    pub base_dir: Option<Vec<u8>> = .None
+    // Ours.
+    pub count: bool = false
+    pub json: bool = false
+    pub budget: Option<u64> = .None
+    pub summary: bool = false
+    pub live: bool = false
+    pub indexed: bool = false
+    pub sort: Option<Sort> = .None
+    pub project: bool = false
+    pub here: bool = false
+    pub verbose: bool = false
+    pub details: bool = false
+    /// Ask Google Drive itself too, not just its index.
+    pub drive_live: bool = false
+    /// Leave out what the search settings exclude, also where read live.
+    pub respect_settings: bool = false
+    pub help: bool = false
+    pub version: bool = false
+}
+
+/// The long name of a short flag, and whether it takes a value.
+priv fn short(c: u8) -> Option<(str, bool)> {
+    match c {
+        'e' => .Some(("extension", true))
+        't' => .Some(("type", true))
+        'S' => .Some(("size", true))
+        'd' => .Some(("max-depth", true))
+        'E' => .Some(("exclude", true))
+        'o' => .Some(("owner", true))
+        'c' => .Some(("color", true))
+        'j' => .Some(("threads", true))
+        'n' => .Some(("limit", true))
+        'C' => .Some(("base-directory", true))
+        'H' => .Some(("hidden", false))
+        'I' => .Some(("no-ignore", false))
+        'u' => .Some(("unrestricted", false))
+        's' => .Some(("case-sensitive", false))
+        'i' => .Some(("ignore-case", false))
+        'g' => .Some(("glob", false))
+        'r' => .Some(("regex", false))
+        'F' => .Some(("fixed-strings", false))
+        'a' => .Some(("absolute-path", false))
+        'l' => .Some(("list-details", false))
+        'L' => .Some(("follow", false))
+        'p' => .Some(("full-path", false))
+        '0' => .Some(("print0", false))
+        '1' => .Some(("1", false))
+        'q' => .Some(("quiet", false))
+        'h' => .Some(("help", false))
+        'V' => .Some(("version", false))
+        'v' => .Some(("verbose", false))
+        'x' => .Some(("exec", false))
+        'X' => .Some(("exec-batch", false))
+        _ => .None
+    }
+}
+
+const VALUED: [str; 32] = [
+    "extension", "ext", "type", "size", "max-depth", "maxdepth", "min-depth", "exact-depth", "exclude", "ignore-file",
+    "ignore-contain", "owner", "changed-within", "change-newer-than", "newer", "changed-after", "changed-before",
+    "change-older-than", "older", "color", "threads", "max-results", "limit", "batch-size", "base-directory",
+    "path-separator", "search-path", "in", "format", "and", "budget", "sort"
+]
+
+priv fn takes_value(name: str) -> bool {
+    for v in VALUED { if v == name { return true } }
+    false
+}
+
+priv fn number(flag: str, v: str) -> u64 fails { search.BadValue } {
+    match (try std.num.parse_u64(v)).ok() { .Some(n) => n, .None => { fail search.BadValue { why: "--$flag: '$v' is not a number" } } }
+}
+
+priv fn depth_of(flag: str, v: str) -> u32 fails { search.BadValue } { std.num.min(number(flag, v)?, 0xFFFF_FFFE).to_u32() }
+
+priv fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+priv fn split_exts(v: str, mut out: Vec<str>) {
+    for e in v.split(",") {
+        let from: u64 = 0
+        while from < e.len() && e.byte(from) == '.' { from += 1 }
+        if from < e.len() { out.push(e[from..e.len()].clone()) }
+    }
+}
+
+priv fn clash(when: bool, a: str, b: str) fails { search.BadValue } { if when { fail search.BadValue { why: "the argument '$a' cannot be used with '$b'" } } }
+
+/// Which pattern flags were given, for the rules on combining them.
+struct Given {
+    glob: Option<bool> = .None
+    fixed: bool = false
+    exact: bool = false
+    exact_depth: Option<u32> = .None
+    one: bool = false
+    max: bool = false
+    search_path: bool = false
+    strip: bool = false
+}
+
+pub fn parse(flavor: Flavor, argv: [Vec<u8>]) -> Args fails { search.BadValue } {
+    let a = Args { flavor }
+    let g = Given {}
+    let positional: Vec<Vec<u8>> = []
+    let plain = false
+    let i: u64 = 0
+    while i < argv.len() {
+        let raw = argv[i].view_of()
+        i += 1
+        if plain || raw.len() < 2 || raw[0] != '-' {
+            positional.push(raw.to_vec())
+            continue
+        }
+        if raw == b"--" {
+            plain = true
+            continue
+        }
+        let arg = text(raw)
+        if raw[1] == '-' {
+            let eq = raw.find_byte(0, raw.len(), '=')
+            let name = text(raw[2..eq])
+            if eq < raw.len() {
+                if !takes_value(name) && name != "hyperlink" && name != "strip-cwd-prefix" { fail search.BadValue { why: "--$name doesn't take a value" } }
+                set(mut a, mut g, name, .Some(raw[(eq + 1)..raw.len()].to_vec()), argv, mut i)?
+            } else {
+                set(mut a, mut g, name, .None, argv, mut i)?
+            }
+            continue
+        }
+        let k: u64 = 1
+        while k < raw.len() {
+            let c = raw[k]
+            k += 1
+            match short(c) {
+                .None => {
+                    let end = k
+                    while end < raw.len() && raw[end] & 0xC0 == 0x80 { end += 1 }
+                    fail search.BadValue { why: "unknown option '-${text(raw[(k - 1)..end])}'" }
+                }
+                .Some((name, valued)) => {
+                    if (c == 'x' || c == 'X') && k < raw.len() { fail search.BadValue { why: "-${text(raw[(k - 1)..k])} must come last in '$arg'" } }
+                    if valued && k < raw.len() {
+                        set(mut a, mut g, name, .Some(raw[k..raw.len()].to_vec()), argv, mut i)?
+                        k = raw.len()
+                    } else {
+                        set(mut a, mut g, name, .None, argv, mut i)?
+                    }
+                }
+            }
+        }
+    }
+    if flavor == .Fd { fd_rules(a, g, positional.len())? }
+    if a.prune { clash(a.sizes.len() > 0, "--prune", "--size")? }
+    if a.prune { clash(g.exact_depth is .Some(_), "--prune", "--exact-depth")? }
+    if a.syntax is .None {
+        let is_glob = (g.glob ?? false)
+        if is_glob { a.syntax = .Some(.Glob) } else if g.exact { a.syntax = .Some(.Exact) } else if g.fixed { a.syntax = .Some(.Fixed) } else if g.glob is .Some(_) { a.syntax = .Some(.Regex) }
+    }
+    if g.exact_depth is .Some(d) {
+        if a.max_depth is .Some(_) || a.min_depth is .Some(_) { fail search.BadValue { why: "--exact-depth can't be used with --max-depth or --min-depth" } }
+        a.min_depth = .Some(d)
+        a.max_depth = .Some(d)
+    }
+    a.types.finish()
+    // The first is the pattern, the rest are paths, before those from flags.
+    let paths: Vec<Vec<u8>> = []
+    for n in 0..positional.len() { if n == 0 { a.pattern = .Some(text(positional[0])) } else { paths.push(positional[n].clone()) } }
+    for n in 0..a.paths.len() { paths.push(a.paths[n].clone()) }
+    a.paths = move paths
+    a
+}
+
+/// fd's conflicts, in the order it reports them.
+priv fn fd_rules(a: Args, g: Given, positional: u64) fails { search.BadValue } {
+    let is_glob = (g.glob ?? false)
+    let batch = a.exec.len() > 0 && a.exec[0].batch
+    let execs = a.exec.len() > 0
+    let runs = execs || a.list_details
+    let exec_name = if batch { "--exec-batch <cmd>..." } else { "--exec <cmd>..." }
+    let run_name = if a.list_details { "--list-details" } else { exec_name }
+    clash(is_glob && g.fixed, "--glob", "--fixed-strings")?
+    clash(g.exact && is_glob, "--exact", "--glob")?
+    clash(g.exact && g.fixed, "--exact", "--fixed-strings")?
+    clash(a.list_details && a.absolute, "--list-details", "--absolute-path")?
+    clash(a.list_details && a.print0, "--print0", "--list-details")?
+    clash(a.list_details && a.format is .Some(_), "--format <fmt>", "--list-details")?
+    clash(a.list_details && execs, exec_name, "--list-details")?
+    clash(a.quiet && g.max, "--quiet", "--max-results <count>")?
+    clash(runs && g.max, run_name, "--max-results <count>")?
+    clash(runs && g.one, run_name, "-1")?
+    clash(runs && a.quiet, run_name, "--quiet")?
+    clash(g.search_path && positional > 1, "--search-path <search-path>", "[path]...")?
+    clash(g.strip && (g.search_path || positional > 1), "--strip-cwd-prefix[=<when>]", "[path]...")?
+    if a.batch_size > 0 && !batch { fail search.BadValue { why: "the following required arguments were not provided:\n  --exec-batch <cmd>..." } }
+}
+
+/// One flag. `i` moves past what it takes from `argv`.
+priv fn set(mut a: Args, mut g: Given, name: str, inline: Option<Vec<u8>>, argv: [Vec<u8>], mut i: u64) fails { search.BadValue } {
+    let raw: Vec<u8> = []
+    if inline is .Some(v) {
+        raw = v.clone()
+    } else if takes_value(name) {
+        if i >= argv.len() { fail search.BadValue { why: "--$name needs a value" } }
+        raw = argv[i].clone()
+        i += 1
+    }
+    let v = text(raw)
+    match name {
+        "extension" | "ext" => { split_exts(v, mut a.exts) }
+        "type" => { for t in v.split(",") { a.types.add(t)? } }
+        "size" => {
+            match search.parse_size(v) { .Some(r) => { a.sizes.push(r) }, .None => { fail search.BadValue { why: "--size: can't read '$v' (try +1m, -500k, 10KiB)" } } }
+        }
+        "max-depth" | "maxdepth" => { a.max_depth = .Some(depth_of(name, v)?) }
+        "min-depth" => { a.min_depth = .Some(depth_of(name, v)?) }
+        "exact-depth" => { g.exact_depth = .Some(depth_of(name, v)?) }
+        "exclude" => { a.excludes.push(move raw) }
+        "ignore-file" => { a.ignore_files.push(move raw) }
+        "ignore-contain" => { a.ignore_contain.push(move raw) }
+        "owner" => { a.owner = .Some(v) }
+        "changed-within" | "change-newer-than" | "newer" | "changed-after" => { a.newer = .Some(v) }
+        "changed-before" | "change-older-than" | "older" => { a.older = .Some(v) }
+        "color" => { a.color = when_of(v)? }
+        "hyperlink" => { a.hyperlink = if v.is_empty() { .Auto } else { when_of(v)? } }
+        "strip-cwd-prefix" => {
+            g.strip = true
+            a.strip_cwd_prefix = .Some(if v.is_empty() { .Always } else { when_of(v)? })
+        }
+        "threads" => { a.threads = number(name, v)? }
+        "max-results" | "limit" => {
+            g.max = true
+            a.max_results = .Some(number(name, v)?)
+        }
+        "batch-size" => { a.batch_size = number(name, v)? }
+        "base-directory" => { a.base_dir = .Some(move raw) }
+        "path-separator" => { a.path_separator = .Some(v) }
+        "search-path" | "in" => {
+            if name == "search-path" { g.search_path = true }
+            a.paths.push(move raw)
+        }
+        "format" => { a.format = .Some(v) }
+        "and" => { a.and.push(v) }
+        "budget" => { a.budget = .Some(number(name, v)?) }
+        "sort" => {
+            a.sort = .Some(match v {
+                "rank" | "best" => .Rank
+                "path" => .Path
+                "name" => .Name
+                "size" => .Size
+                "modified" | "mtime" | "time" | "recent" => .Modified
+                "none" => .None
+                _ => { fail search.BadValue { why: "--sort: use rank, path, name, size or modified, not '$v'" } }
+            })
+        }
+        "hidden" => { a.hidden = true }
+        "no-hidden" => { a.hidden = false }
+        "no-ignore" => { a.no_ignore = true }
+        "ignore" => { a.no_ignore = false }
+        "unrestricted" => {
+            a.no_ignore = true
+            a.hidden = true
+        }
+        "no-ignore-vcs" => { a.no_ignore_vcs = true }
+        "ignore-vcs" => { a.no_ignore_vcs = false }
+        "no-require-git" => { a.no_require_git = true }
+        "require-git" => { a.no_require_git = false }
+        "no-ignore-parent" => { a.no_ignore_parent = true }
+        "no-global-ignore-file" => { a.no_global_ignore_file = true }
+        "case-sensitive" => { a.case = .Sensitive }
+        "ignore-case" => { a.case = .Insensitive }
+        "glob" => { g.glob = .Some(true) }
+        "regex" => { g.glob = .Some(false) }
+        "fixed-strings" | "literal" => { g.fixed = true }
+        "exact" => { g.exact = true }
+        "words" => { a.syntax = .Some(.Words) }
+        "absolute-path" => { a.absolute = true }
+        "relative-path" | "relative" => {
+            a.relative = true
+            a.absolute = false
+        }
+        "list-details" => { a.list_details = true }
+        "follow" => { a.follow = true }
+        "no-follow" => { a.follow = false }
+        "full-path" => { a.full_path = true }
+        "print0" => { a.print0 = true }
+        "1" => {
+            g.one = true
+            a.max_results = .Some(1)
+        }
+        "quiet" | "has-results" => { a.quiet = true }
+        "show-errors" => { a.show_errors = true }
+        "one-file-system" | "mount" | "xdev" => { a.one_fs = true }
+        "prune" => { a.prune = true }
+        "help" => { a.help = true }
+        "version" => { a.version = true }
+        "exec" | "exec-batch" => {
+            let cmd: Vec<Vec<u8>> = []
+            while i < argv.len() && argv[i].view_of() != b";" {
+                cmd.push(argv[i].clone())
+                i += 1
+            }
+            i += 1
+            if cmd.len() == 0 { fail search.BadValue { why: "--$name needs a command" } }
+            let batch = name == "exec-batch"
+            if a.exec.len() > 0 && a.exec[0].batch != batch { fail search.BadValue { why: "the argument '--exec-batch <cmd>...' cannot be used with '--exec <cmd>...'" } }
+            a.exec.push(Exec { batch, cmd: move cmd })
+        }
+        "dirs" => { a.types.dir = true }
+        "files" => { a.types.not_dir = true }
+        "count" => { a.count = true }
+        "json" => { a.json = true }
+        "summary" => { a.summary = true }
+        "live" => { a.live = true }
+        "indexed" => { a.indexed = true }
+        "project" => { a.project = true }
+        "here" => { a.here = true }
+        "verbose" | "meta" => { a.verbose = true }
+        "details" => { a.details = true }
+        "drive-live" => { a.drive_live = true }
+        "respect-settings" => { a.respect_settings = true }
+        _ => { fail search.BadValue { why: "unknown option '--$name'" } }
+    }
+}

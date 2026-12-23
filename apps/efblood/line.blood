@@ -1,0 +1,223 @@
+/// One line of output per result, as fd writes it: relative or absolute, `./`, a trailing `/`
+/// on folders, colours, links, `--format`, `--path-separator`.
+namespace efblood
+
+/// How one search root's results are shown.
+pub struct RootView {
+    /// The absolute path walked.
+    pub walk: Vec<u8>
+    /// What replaces it: `src`, `./src`, `/abs/src`, or nothing.
+    pub shown: Vec<u8>
+}
+
+pub struct Style {
+    pub slash: bool = false
+    pub separator: Option<Vec<u8>> = .None
+    pub color: Option<LsColors> = .None
+    /// The host for `file://` links.
+    pub link_host: Option<str> = .None
+    pub format: Option<Template> = .None
+    /// The output is a terminal: names can't be let near it with control characters in them.
+    pub tty: bool = false
+}
+
+pub fn Style.plain(s: Style) -> bool { !s.tty && s.separator is .None && s.color is .None && s.link_host is .None && s.format is .None }
+
+/// A result's path as shown, without colour.
+@inline
+pub fn show(path: [u8], v: RootView, is_dir: bool, mut out: Vec<u8>) {
+    let start = out.len()
+    let rel = disk.below(path, v.walk)
+    if v.shown.len() > 0 {
+        out.push_bytes(v.shown)
+        if rel.len() > 0 && v.shown[v.shown.len() - 1] != '/' { out.push('/') }
+    }
+    out.push_bytes(rel)
+    if is_dir && out.len() > start && out[out.len() - 1] != '/' { out.push('/') }
+}
+
+priv fn hidden_char(c: u32) -> bool {
+    c != 9 && (c < 0x20 || (c >= 0x7F && c <= 0x9F) || c == 0xAD || c == 0x180E || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) ||
+        (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF || (c >= 0xFFF9 && c <= 0xFFFB) || (c >= 0xE0000 && c <= 0xE007F))
+}
+
+const HEX: str = "0123456789ABCDEF"
+
+/// Names for a terminal: control, direction-changing and invisible characters show as `\xNN` or
+/// `\u{NNNN}`, bytes that aren't UTF-8 as `�`.
+pub fn sanitize(raw: [u8], tty: bool, mut out: Vec<u8>) {
+    let clean = true
+    for b in raw { if b < 0x20 || b >= 0x7F { clean = false } }
+    if clean {
+        out.push_bytes(raw)
+        return
+    }
+    let s = std.text.from_utf8_lossy(raw)
+    for c in s.chars() {
+        let v: u32 = c
+        if tty && hidden_char(v) {
+            let digits: u64 = if v <= 0xFF { 2 } else if v <= 0xFFFF { 4 } else { 5 }
+            out.push_bytes(if v <= 0xFF { "\\x" } else { "\\u{" })
+            let k = digits
+            while k > 0 {
+                k -= 1
+                out.push(HEX.byte(((v >> (4 * k).to_u32()) & 15).to_u64()))
+            }
+            if v > 0xFF { out.push('}') }
+        } else {
+            fold.push_char(v, mut out)
+        }
+    }
+}
+
+priv fn with_separator(raw: [u8], sep: Option<Vec<u8>>) -> Vec<u8> {
+    match sep {
+        .None => raw.to_vec()
+        .Some(s) => {
+            let out: Vec<u8> = []
+            for b in raw { if b == '/' { out.push_bytes(s) } else { out.push(b) } }
+            out
+        }
+    }
+}
+
+/// One result's line, without its end.
+pub fn line(h: search.Hits, r: search.Hit, v: RootView, st: Style, mut out: Vec<u8>) needs { std.os.Libc } {
+    let path = h.path(r)
+    let is_dir = r.kind == .Dir
+    if st.plain() {
+        show(path, v, st.slash && is_dir, mut out)
+        return
+    }
+    let raw: Vec<u8> = []
+    show(path, v, false, mut raw)
+    if st.link_host is .Some(host) {
+        out.push_bytes("\x1b]8;;file://")
+        out.push_bytes(host)
+        for b in path {
+            if std.text.is_ascii_alnum(b) || b == '/' || b == ':' || b == '-' || b == '.' || b == '_' || b == '~' {
+                out.push(b)
+            } else {
+                out.push('%')
+                out.push(HEX.byte((b >> 4).to_u64()))
+                out.push(HEX.byte((b & 15).to_u64()))
+            }
+        }
+        out.push_bytes("\x1b\\")
+    }
+    let slash = st.slash && is_dir
+    if st.format is .Some(t) {
+        sanitize(t.fill(raw, st.separator), st.tty, mut out)
+    } else if st.color is .Some(c) {
+        // The folders above in the folder style, the name in its own.
+        let dir = c.mark(DI)
+        let cut: u64 = match raw.view_of().rfind_byte('/') { .Some(i) => i + 1, .None => 0 }
+        if cut > 0 {
+            let part: Vec<u8> = []
+            sanitize(with_separator(raw[0..cut], st.separator), st.tty, mut part)
+            dir.paint(part, mut out)
+        }
+        let name: Vec<u8> = []
+        sanitize(raw[cut..raw.len()], st.tty, mut name)
+        c.style_of(r.kind, h.name(r), path, h.meta(r)).paint(name, mut out)
+        if slash { dir.paint(with_separator("/", st.separator), mut out) }
+    } else {
+        sanitize(with_separator(raw, st.separator), st.tty, mut out)
+        if slash { out.push_bytes(with_separator("/", st.separator)) }
+    }
+    if st.link_host is .Some(_) { out.push_bytes("\x1b]8;;\x1b\\") }
+}
+
+@derive(Copy, Eq)
+enum Slot { Text, Path, Base, Parent, NoExt, BaseNoExt }
+
+struct Tok { slot: Slot, text: Vec<u8> }
+
+/// A template: `{}` the path, `{/}` its name, `{//}` its folder, `{.}` the path without its
+/// extension, `{/.}` the name without it; `{{` and `}}` are braces.
+pub struct Template { toks: Vec<Tok> }
+
+priv fn slot_at(b: [u8], i: u64) -> Option<(Slot, u64)> {
+    let rest = b[i..b.len()]
+    if rest.starts_with(b"{//}") { return .Some((.Parent, 4)) }
+    if rest.starts_with(b"{/.}") { return .Some((.BaseNoExt, 4)) }
+    if rest.starts_with(b"{/}") { return .Some((.Base, 3)) }
+    if rest.starts_with(b"{.}") { return .Some((.NoExt, 3)) }
+    if rest.starts_with(b"{}") { return .Some((.Path, 2)) }
+    .None
+}
+
+pub fn Template.parse(b: [u8]) -> Template {
+    let t = Template { toks: [] }
+    let text: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if i + 1 < b.len() && (b[i] == '{' || b[i] == '}') && b[i + 1] == b[i] {
+            text.push(b[i])
+            i += 2
+            continue
+        }
+        match slot_at(b, i) {
+            .None => {
+                text.push(b[i])
+                i += 1
+            }
+            .Some((slot, n)) => {
+                let end = i + n
+                if end < b.len() && b[end] == '}' {
+                    // `{}}` is the text `{}`.
+                    text.push_bytes(b[i..end])
+                    i = end + 1
+                } else {
+                    if text.len() > 0 { t.toks.push(Tok { slot: .Text, text: text.clone() }) }
+                    text.clear()
+                    t.toks.push(Tok { slot, text: [] })
+                    i = end
+                }
+            }
+        }
+    }
+    if text.len() > 0 { t.toks.push(Tok { slot: .Text, text: move text }) }
+    t
+}
+
+/// Just `{}`.
+pub fn Template.path() -> Template { Template { toks: [Tok { slot: .Path, text: [] }] } }
+
+pub fn Template.has_slots(t: Template) -> bool {
+    for k in t.toks { if k.slot != .Text { return true } }
+    false
+}
+
+priv fn folder(p: [u8]) -> [u8] {
+    let d = disk.parent(p)
+    if d.len() > 0 { d } else if p.len() == 1 && p[0] == '/' { p } else { b"." }
+}
+
+/// The name without what follows its last dot; a leading dot stays.
+priv fn stem(name: [u8]) -> [u8] {
+    match name.rfind_byte('.') { .Some(i) => if i > 0 && name != b".." { name[0..i] } else { name }, .None => name }
+}
+
+priv fn no_ext(p: [u8]) -> Vec<u8> {
+    let joined = disk.join(folder(p), stem(disk.name_of(p)))
+    if joined.view_of().starts_with(b"./") { joined[2..joined.len()].to_vec() } else { joined }
+}
+
+/// The template for `path`; `sep` replaces `/` in the slots.
+pub fn Template.fill(t: Template, path: [u8], sep: Option<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // `a/b/` names the same as `a/b`.
+    let p = if path.len() > 1 && path[path.len() - 1] == '/' { path[0..(path.len() - 1)] } else { path }
+    for k in t.toks {
+        match k.slot {
+            .Text => { out.push_bytes(k.text) }
+            .Path => { out.push_bytes(with_separator(path, sep)) }
+            .Base => { out.push_bytes(with_separator(disk.name_of(p), sep)) }
+            .Parent => { out.push_bytes(with_separator(folder(p), sep)) }
+            .NoExt => { out.push_bytes(with_separator(no_ext(p), sep)) }
+            .BaseNoExt => { out.push_bytes(stem(disk.name_of(p))) }
+        }
+    }
+    out
+}

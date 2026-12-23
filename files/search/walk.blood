@@ -191,14 +191,49 @@ priv fn work(s: Search, r: Rules, p: Plan, job: Job, share: u64, found: std.sync
     b
 }
 
+priv fn pass_on(move b: Batch) -> Batch needs { Taker } {
+    if b.hits.len() == 0 { return b }
+    let Batch { hits, left, links, errors } = move b
+    let kept = Taker.take(move hits)
+    Batch { hits: match move kept { .Some(h) => h, .None => Hits {} }, left: move left, links: move links, errors: move errors }
+}
+
 /// Everything found, and what couldn't be read.
 pub struct Found {
-    pub hits: Hits = Hits {}
+    /// One part per worker's share, so nothing is copied together until someone needs it whole.
+    pub parts: Vec<Hits> = []
     pub errors: Vec<WalkError> = []
 }
 
-/// Walks the folders in `jobs` and all below them.
-pub fn walk(s: Search, mut r: Rules, root: [u8], root_no: u16, move jobs: Vec<Job>, found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks } {
+pub fn Found.len(f: Found) -> u64 {
+    let n: u64 = 0
+    for p in f.parts { n += p.len() }
+    n
+}
+
+/// All hits in one piece.
+pub fn Found.joined(move f: Found) -> Hits {
+    let all = Hits {}
+    for p in move f.parts { all.append(move p) }
+    all
+}
+
+/// Takes each worker's share of hits as it's found, on that worker.
+pub shareable service Taker default Taker.Keep {
+    /// Prints or counts them (`None`), or gives them back to be kept.
+    fn take(move hits: Hits) -> Option<Hits>;
+    /// How many it has taken for itself.
+    fn taken() -> u64;
+}
+
+/// Keeps every hit.
+pub layer Taker.Keep: Taker {
+    fn take(move hits: Hits) -> Option<Hits> { .Some(hits) }
+    fn taken() -> u64 { 0 }
+}
+
+/// Walks the folders in `jobs` and all below them. What `Taker` gives back is kept in `out`.
+pub fn walk(s: Search, mut r: Rules, root: [u8], root_no: u16, move jobs: Vec<Job>, found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks, Taker } {
     let f = s.filters
     let p = Plan {
         root: root_no
@@ -215,15 +250,15 @@ pub fn walk(s: Search, mut r: Rules, root: [u8], root_no: u16, move jobs: Vec<Jo
         // Few folders: read a little and spread out. Many: bigger shares, fewer rounds.
         let share: u64 = if todo.len() < 64 { 512 } else { SHARE }
         let batches: Vec<Batch> = if todo.len() == 1 {
-            [work(s, r, p, todo[0], share, found)]
+            [pass_on(work(s, r, p, todo[0], share, found))]
         } else {
-            std.tasks.par_map_dynamic(todo.view_of(), 1, |j: Job| -> Batch { work(s, r, p, j, share, found) })
+            std.tasks.par_map_dynamic(todo.view_of(), 1, |j: Job| -> Batch { pass_on(work(s, r, p, j, share, found)) })
         }
         todo = []
         for b in move batches {
             let Batch { hits, left, links, errors } = move b
             let base = r.adopt(move links)
-            out.hits.append(move hits)
+            if hits.len() > 0 { out.parts.push(move hits) }
             out.errors.append_move(move errors)
             for j in move left {
                 j.rules = shared(j.rules, base)
@@ -234,7 +269,7 @@ pub fn walk(s: Search, mut r: Rules, root: [u8], root_no: u16, move jobs: Vec<Jo
 }
 
 /// Searches the folder `root` (absolute) on disk.
-pub fn search_live(s: Search, root: [u8], root_no: u16, homes: Homes, found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks } {
+pub fn search_live(s: Search, root: [u8], root_no: u16, homes: Homes, found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks, Taker } {
     let buf: Vec<u8> = []
     for i in 0..s.filters.ignore_contain.len() { if holds(root, s.filters.ignore_contain[i], mut buf) { return } }
     let (r, at) = Rules.new(s.ignore, root, s.excludes, s.ignore_files, homes)
