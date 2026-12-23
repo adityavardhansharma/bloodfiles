@@ -1,0 +1,294 @@
+/// Filter values as people write them: sizes (`+1m`), durations (`2weeks`), dates
+/// (`2026-01-05`) and owners (`me:staff`); and the same things written back out.
+namespace search
+
+/// A moment: seconds and nanoseconds since 1970, UTC.
+@derive(Copy, Eq)
+pub struct Time { pub s: i64, pub ns: i64 = 0 }
+
+pub fn Time.now() -> Time needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall().ns
+    Time { s: t.div_floor(1_000_000_000), ns: t.rem_floor(1_000_000_000) }
+}
+
+/// Seconds east of UTC at `s`.
+priv fn zone(s: i64) -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: s * 1_000_000_000 }) ?? 0
+}
+
+@derive(Copy, Eq)
+pub enum SizeRule { AtLeast { n: u64 }, AtMost { n: u64 }, Exactly { n: u64 } }
+
+pub fn SizeRule.accepts(r: SizeRule, size: u64) -> bool {
+    match r { .AtLeast(n) => size >= n, .AtMost(n) => size <= n, .Exactly(n) => size == n }
+}
+
+priv fn digits(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    i
+}
+
+priv fn number(s: str) -> Option<u64> { (try std.num.parse_u64(s)).ok() }
+
+/// `+10k` (at least), `-1m` (at most), `500` (exactly). `k` is 1000 and `ki` 1024, likewise
+/// `m`, `g` and `t`; case doesn't matter.
+pub fn parse_size(text: str) -> Option<SizeRule> {
+    let s = text.trim()
+    if s.is_empty() { return .None }
+    let sign = s.byte(0)
+    let from: u64 = if sign == '+' || sign == '-' { 1 } else { 0 }
+    let end = digits(s, from)
+    if end == from { return .None }
+    let unit = std.text.from_utf8_lossy(lower_bytes(s[end..s.len()]))
+    let mult: u64 = match unit {
+        "" | "b" => 1
+        "k" | "kb" => 1_000
+        "ki" | "kib" => 1 << 10
+        "m" | "mb" => 1_000_000
+        "mi" | "mib" => 1 << 20
+        "g" | "gb" => 1_000_000_000
+        "gi" | "gib" => 1 << 30
+        "t" | "tb" => 1_000_000_000_000
+        "ti" | "tib" => 1 << 40
+        _ => { return .None }
+    }
+    let n = number(s[from..end])?
+    if n > std.u64.MAX / mult { return .None }
+    if sign == '+' { .Some(.AtLeast(n * mult)) } else if sign == '-' { .Some(.AtMost(n * mult)) } else { .Some(.Exactly(n * mult)) }
+}
+
+/// `1.2 MB`, for people.
+pub fn human_size(n: u64) -> str {
+    if n < 1000 { return "$n B" }
+    let names: [str; 5] = ["kB", "MB", "GB", "TB", "PB"]
+    let v = n.to_f64() / 1000.0
+    let i: u64 = 0
+    while v >= 1000.0 && i < 4 {
+        v = v / 1000.0
+        i += 1
+    }
+    // One decimal below ten, rounded.
+    if v < 10.0 {
+        let tenths = (v * 10.0 + 0.5).to_u64()
+        "${tenths / 10}.${tenths % 10} ${names[i]}"
+    } else {
+        "${(v + 0.5).to_u64()} ${names[i]}"
+    }
+}
+
+/// `10h`, `2weeks`, `1h 30min`, `3d12h`: how long, in nanoseconds.
+pub fn parse_duration(text: str) -> Option<i64> {
+    let s = text.trim()
+    if s.is_empty() { return .None }
+    let total: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && s.byte(i) == ' ' { i += 1 }
+        let end = digits(s, i)
+        if end == i { return .None }
+        let n = number(s[i..end])?
+        i = end
+        while i < s.len() && s.byte(i) == ' ' { i += 1 }
+        let from = i
+        while i < s.len() && std.text.is_ascii_alpha(s.byte(i)) { i += 1 }
+        let ns: u64 = match s[from..i].clone() {
+            "nsec" | "ns" | "nanos" => 1
+            "usec" | "us" | "micros" => 1_000
+            "msec" | "ms" | "millis" => 1_000_000
+            "seconds" | "second" | "secs" | "sec" | "s" => 1_000_000_000
+            "minutes" | "minute" | "mins" | "min" | "m" => 60_000_000_000
+            "hours" | "hour" | "hrs" | "hr" | "h" => 3_600_000_000_000
+            "days" | "day" | "d" => 86_400_000_000_000
+            "weeks" | "week" | "w" => 604_800_000_000_000
+            "months" | "month" | "M" => 2_630_016_000_000_000
+            "years" | "year" | "y" => 31_557_600_000_000_000
+            _ => { return .None }
+        }
+        if n > (std.i64.MAX - total).to_u64() / ns { return .None }
+        total += (n * ns).to_i64()
+    }
+    .Some(total)
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's algorithm).
+pub fn days_from_civil(year: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { year - 1 } else { year }
+    let era = y.div_floor(400)
+    let yoe = y - era * 400
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Year, month and day of a day count since 1970-01-01.
+pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = z.div_floor(146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400
+    (if m <= 2 { y + 1 } else { y }, m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// Wall-clock seconds here, as UTC.
+priv fn local_to_utc(local: i64) -> i64 needs { std.sys.Clock } {
+    // Refining settles near a change to or from summer time.
+    let utc = local - zone(local)
+    utc = local - zone(utc)
+    local - zone(utc)
+}
+
+/// The number written in `s[at..at + n]`.
+priv fn field(s: str, at: u64, n: u64) -> Option<i64> {
+    if at + n > s.len() || digits(s, at) < at + n { return .None }
+    let v: i64 = 0
+    for i in at..(at + n) { v = v * 10 + (s.byte(i) - '0').to_i64() }
+    .Some(v)
+}
+
+/// A point in time: a duration back from `now`, `YYYY-MM-DD` (local midnight),
+/// `YYYY-MM-DD HH:MM[:SS]` (local), the same with `Z` or `+02:00`, or `@unix-seconds`.
+pub fn parse_time(text: str, now: Time) -> Option<Time> needs { std.sys.Clock } {
+    let s = text.trim()
+    if parse_duration(s) is .Some(d) {
+        let ns = now.ns - d % 1_000_000_000
+        let back = d / 1_000_000_000
+        return .Some(if ns < 0 { Time { s: now.s - back - 1, ns: ns + 1_000_000_000 } } else { Time { s: now.s - back, ns } })
+    }
+    if s.starts_with("@") {
+        let v = (try std.num.parse_i64(s[1..s.len()])).ok()?
+        return .Some(Time { s: v })
+    }
+    if s.len() < 10 || s.byte(4) != '-' || s.byte(7) != '-' { return .None }
+    let y = field(s, 0, 4)?
+    let mo = field(s, 5, 2)?
+    let d = field(s, 8, 2)?
+    if mo < 1 || mo > 12 || d < 1 || d > 31 { return .None }
+    let at: u64 = 10
+    let secs: i64 = 0
+    let ns: i64 = 0
+    if s.len() > 10 {
+        let sep = s.byte(10)
+        if (sep != ' ' && sep != 'T' && sep != 't') || s.len() < 16 || s.byte(13) != ':' { return .None }
+        let h = field(s, 11, 2)?
+        let mi = field(s, 14, 2)?
+        let sec: i64 = 0
+        at = 16
+        if s.len() >= 19 && s.byte(16) == ':' {
+            sec = field(s, 17, 2)?
+            at = 19
+            if s.len() > 19 && s.byte(19) == '.' {
+                at = digits(s, 20)
+                let unit: i64 = 100_000_000
+                for i in 20..at {
+                    ns += (s.byte(i) - '0').to_i64() * unit
+                    unit = unit / 10
+                }
+            }
+        }
+        if h > 23 || mi > 59 || sec > 60 { return .None }
+        secs = h * 3600 + mi * 60 + sec
+    }
+    let local = days_from_civil(y, mo, d) * 86_400 + secs
+    if at == s.len() { return .Some(Time { s: local_to_utc(local), ns }) }
+    let sign = s.byte(at)
+    let rest = s[(at + 1)..s.len()]
+    if (sign == 'Z' || sign == 'z') && rest.is_empty() { return .Some(Time { s: local, ns }) }
+    if sign != '+' && sign != '-' { return .None }
+    let oh = field(rest, 0, 2)?
+    let om: i64 = 0
+    if rest.len() == 5 && rest.byte(2) == ':' {
+        om = field(rest, 3, 2)?
+    } else if rest.len() == 4 {
+        om = field(rest, 2, 2)?
+    } else if rest.len() != 2 {
+        return .None
+    }
+    let off = oh * 3600 + om * 60
+    .Some(Time { s: if sign == '+' { local - off } else { local + off }, ns })
+}
+
+/// `n` with leading zeros up to `width`.
+pub fn pad(n: i64, width: u64) -> str {
+    let t = "$n"
+    let out = ""
+    for _ in t.len()..std.num.max(width, t.len()) { out.push("0") }
+    out.push(t)
+    out
+}
+
+/// `2026-10-13 14:05` in local time.
+pub fn format_local(t: Time) -> str needs { std.sys.Clock } {
+    let l = t.s + zone(t.s)
+    let (y, m, d) = civil_from_days(l.div_floor(86_400))
+    let s = l.rem_floor(86_400)
+    "${pad(y, 4)}-${pad(m, 2)}-${pad(d, 2)} ${pad(s / 3600, 2)}:${pad(s / 60 % 60, 2)}"
+}
+
+/// RFC 3339 in UTC, for JSON.
+pub fn format_utc(t: Time) -> str {
+    let (y, m, d) = civil_from_days(t.s.div_floor(86_400))
+    let s = t.s.rem_floor(86_400)
+    "${pad(y, 4)}-${pad(m, 2)}-${pad(d, 2)}T${pad(s / 3600, 2)}:${pad(s / 60 % 60, 2)}:${pad(s % 60, 2)}Z"
+}
+
+/// `3 min ago`, `2 h ago`, `5 days ago`.
+pub fn ago(t: Time, now: Time) -> str {
+    let s = if now.s > t.s { now.s - t.s } else { 0 }
+    if s < 60 { "$s s ago" } else if s < 3600 { "${s / 60} min ago" } else if s < 172_800 { "${s / 3600} h ago" } else { "${s / 86_400} days ago" }
+}
+
+@derive(Copy)
+pub struct IdRule { pub id: u32, pub negated: bool }
+
+/// `-o user`, `-o :group`, `-o user:group`; names or ids, `!` negates either part.
+@derive(Copy)
+pub struct OwnerRule { pub uid: Option<IdRule>, pub gid: Option<IdRule> }
+
+pub fn OwnerRule.accepts(o: OwnerRule, uid: u32, gid: u32) -> bool {
+    if o.uid is .Some(u) && (u.id == uid) == u.negated { return false }
+    if o.gid is .Some(g) && (g.id == gid) == g.negated { return false }
+    true
+}
+
+/// (name, id) of every line of `/etc/passwd` or `/etc/group`.
+pub fn accounts(file: str) -> Vec<(str, u32)> needs { std.os.Libc } {
+    let out: Vec<(str, u32)> = []
+    if disk.read(file) is .Some(text) {
+        for line in std.text.from_utf8_lossy(text).lines() {
+            let f = line.split(":")
+            if f.len() > 2 && number(f[2]) is .Some(id) && id <= 0xFFFF_FFFF { out.push((f[0].clone(), id.to_u32())) }
+        }
+    }
+    out
+}
+
+/// The name of `id`, or the number itself.
+pub fn account_name(db: Vec<(str, u32)>, id: u32) -> str {
+    for i in 0..db.len() { if db[i].1 == id { return db[i].0.clone() } }
+    "$id"
+}
+
+priv fn id_rule(p: str, file: str, what: str) -> Option<IdRule> needs { std.os.Libc } fails { BadValue } {
+    let negated = p.starts_with("!")
+    let name = if negated { p[1..p.len()].clone() } else { p.clone() }
+    if name.is_empty() { return .None }
+    if number(name) is .Some(n) && n <= 0xFFFF_FFFF { return .Some(IdRule { id: n.to_u32(), negated }) }
+    let db = accounts(file)
+    for i in 0..db.len() { if db[i].0 == name { return .Some(IdRule { id: db[i].1, negated }) } }
+    fail BadValue { why: "no $what named '$name'" }
+}
+
+/// A filter value that can't be used, and why.
+pub struct BadValue { pub why: str }
+
+pub fn parse_owner(s: str) -> OwnerRule needs { std.os.Libc } fails { BadValue } {
+    let cut = s.find(":") ?? s.len()
+    let uid = id_rule(s[0..cut], "/etc/passwd", "user")?
+    let gid: Option<IdRule> = if cut < s.len() { id_rule(s[(cut + 1)..s.len()], "/etc/group", "group")? } else { .None }
+    if uid is .None && gid is .None { fail BadValue { why: "'$s' names no user or group" } }
+    OwnerRule { uid, gid }
+}

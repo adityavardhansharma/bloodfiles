@@ -1,0 +1,302 @@
+/// Name patterns: words, regular expressions, globs and plain text, on the name or the whole
+/// path, with fd's smart case. Also how well a name matches, for ranking.
+namespace search
+
+@derive(Copy, Eq)
+pub enum Syntax {
+    /// Words that must all appear, in any order, ignoring case and accents; `"quoted phrases"`
+    /// stay together; `*` alone matches everything.
+    Words
+    Regex
+    Glob
+    /// Plain text anywhere.
+    Fixed
+    /// Plain text, the whole name.
+    Exact
+}
+
+@derive(Copy, Eq)
+pub enum Case {
+    /// Ignores case unless the pattern has a capital.
+    Smart
+    Sensitive
+    Insensitive
+}
+
+/// A word query, folded.
+pub struct Words {
+    needles: Vec<Vec<u8>>
+    /// The longest needle, which drives scans.
+    scan: u64
+    /// All needles with spaces between: what an exact name looks like.
+    phrase: Vec<u8>
+}
+
+priv fn push_words(part: str, mut out: Vec<Vec<u8>>) {
+    let b = std.bytes.of_str(part)
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && b[i] <= ' ' { i += 1 }
+        let from = i
+        while i < b.len() && b[i] > ' ' { i += 1 }
+        if i > from { out.push(fold.fold(b.view_range(from, i))) }
+    }
+}
+
+/// `None` if there is nothing to look for.
+pub fn Words.new(text: str) -> Option<Words> {
+    let needles: Vec<Vec<u8>> = []
+    if text.trim() == "*" {
+        needles.push([])
+    } else {
+        let quoted = false
+        for part in text.split("\"") {
+            if quoted {
+                let f = fold.fold(part)
+                if f.len() > 0 { needles.push(move f) }
+            } else {
+                push_words(part, mut needles)
+            }
+            quoted = !quoted
+        }
+    }
+    if needles.len() == 0 { return .None }
+    let scan: u64 = 0
+    let phrase: Vec<u8> = []
+    for i in 0..needles.len() {
+        if needles[i].contains(0) { return .None }
+        if needles[i].len() >= needles[scan].len() { scan = i }
+        if i > 0 { phrase.push(' ') }
+        phrase.push_bytes(needles[i])
+    }
+    .Some(Words { needles: move needles, scan, phrase: move phrase })
+}
+
+@inline
+pub fn has(hay: [u8], needle: [u8]) -> bool { needle.len() == 0 || (hay.len() >= needle.len() && hay.find(0, hay.len(), needle) < hay.len()) }
+
+/// Where lowercase `needle` first appears in `hay`, ignoring case; `hay.len()` if nowhere.
+/// Allocates only for names that aren't ASCII.
+pub fn find_folded(hay: [u8], needle: [u8]) -> u64 {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0 { return 0 }
+    if std.bytes.find_non_ascii(hay, 0, n) < n {
+        let low = lower_bytes(hay)
+        let at = std.bytes.find(low, 0, low.len(), needle)
+        return if at < low.len() { std.num.min(at, n - 1) } else { n }
+    }
+    if m > n { return n }
+    let first = needle[0]
+    for i in 0..=(n - m) {
+        if std.text.ascii_lower(hay[i]) == first {
+            let k: u64 = 1
+            while k < m && std.text.ascii_lower(hay[i + k]) == needle[k] { k += 1 }
+            if k == m { return i }
+        }
+    }
+    n
+}
+
+/// Whether folded `name` has every word.
+pub fn Words.matches(w: Words, name: [u8]) -> bool {
+    for i in 0..w.needles.len() { if !has(name, w.needles[i]) { return false } }
+    true
+}
+
+priv fn in_word(b: u8) -> bool { b >= 0x80 || std.text.is_ascii_alnum(b) }
+
+/// Match class in the top byte (0 the exact name or stem, 1 prefix, 2 start of a word,
+/// 3 anywhere), then the length. Smaller is better.
+pub fn rank_key(class: u64, len: u64) -> u64 { (class << 56) | (std.num.min(len, 0xFF_FFFF) << 32) }
+
+pub fn Words.rank(w: Words, name: [u8]) -> u64 {
+    let lead: [u8] = w.needles[0]
+    let n = name.len()
+    let stem = name[0..(name.rfind_byte('.') ?? n)]
+    let class: u64 = 3
+    if lead.len() > 0 {
+        if name == w.phrase.view_of() || stem == w.phrase.view_of() {
+            class = 0
+        } else if name.starts_with(lead) {
+            class = 1
+        } else {
+            let at = name.find(0, n, lead)
+            while at < n {
+                if at > 0 && !in_word(name[at - 1]) {
+                    class = 2
+                    break
+                }
+                // Matches don't overlap.
+                at = name.find(std.num.min(at + lead.len(), n), n, lead)
+            }
+        }
+    }
+    rank_key(class, n)
+}
+
+pub enum Engine {
+    All
+    Words { w: Words }
+    Regex { re: regex.Matcher }
+    Glob { g: Glob }
+    Fixed { needle: Vec<u8> }
+    Exact { needle: Vec<u8> }
+}
+
+pub struct Pattern {
+    engine: Engine
+    pub syntax: Syntax
+    pub full_path: bool
+    pub fold_case: bool
+    pub source: str
+    /// Folded text every matching name has in its folded form. Empty if there is none.
+    pub literal: Vec<u8>
+}
+
+priv fn is_upper(c: u32) -> bool { std.text.lower_char(std.text.Char(c)) != c }
+
+/// Whether the regex has a capital in its text or a class. Escapes such as `\S` don't count;
+/// `\w` and the POSIX letter classes do, because fd sees the `A` in their ranges.
+priv fn regex_has_upper(p: str) -> bool {
+    for name in ["[:alpha:]", "[:alnum:]", "[:upper:]", "[:word:]"] { if p.contains(name) { return true } }
+    let b = std.bytes.of_str(p)
+    let u: Vec<u32> = []
+    units(b, false, mut u)
+    let i: u64 = 0
+    while i < u.len() {
+        if u[i] == '\\' && i + 1 < u.len() {
+            i += 1
+            if u[i] == 'w' { return true }
+            if (u[i] == 'p' || u[i] == 'P' || u[i] == 'x') && i + 1 < u.len() && u[i + 1] == '{' {
+                while i < u.len() && u[i] != '}' { i += 1 }
+            }
+        } else if u[i] == '(' && i + 3 < u.len() && u[i + 1] == '?' && (u[i + 2] == 'P' || u[i + 2] == '<') {
+            while i < u.len() && u[i] != '>' { i += 1 }
+        } else if is_upper(u[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether smart case makes `p` case-sensitive.
+pub fn needs_case(p: str, syntax: Syntax) -> bool {
+    if syntax == .Regex { return regex_has_upper(p) }
+    let u: Vec<u32> = []
+    units(p, false, mut u)
+    for c in u { if c < RAW && is_upper(c) { return true } }
+    false
+}
+
+/// Whether text typed as words looks like a glob.
+pub fn looks_like_glob(s: str) -> bool { (s.contains("*") || s.contains("?") || s.contains("[")) && s.trim() != "*" }
+
+/// Whether text typed as words looks like a regex.
+pub fn looks_like_regex(s: str) -> bool {
+    for t in ["^", "$$", "(", ")", "|", "+", "\\", "{", "}", ".*", ".+"] { if s.contains(t) { return true } }
+    false
+}
+
+/// `l` as a literal to scan folded names for, if it is one: only ASCII folds predictably.
+priv fn scannable(l: [u8], full_path: bool) -> Vec<u8> {
+    if full_path || l.len() < 2 || std.bytes.find_non_ascii(l, 0, l.len()) < l.len() || l.find_byte(0, l.len(), '/') < l.len() { return [] }
+    lower_bytes(l)
+}
+
+pub fn Pattern.new(source: str, syntax: Syntax, case: Case, full_path: bool) -> Pattern fails { BadValue } {
+    let fold_case = match case { .Sensitive => false, .Insensitive => true, .Smart => !needs_case(source, syntax) }
+    let p = Pattern { engine: .All, syntax, full_path, fold_case, source: source.clone(), literal: [] }
+    if source.is_empty() { return p }
+    match syntax {
+        .Words => {
+            let made = Words.new(source)
+            match move made {
+                .None => { fail BadValue { why: "the pattern has no words to search for" } }
+                .Some(w) => {
+                    if !full_path { p.literal = w.needles[w.scan].clone() }
+                    p.engine = .Words(move w)
+                }
+            }
+        }
+        .Regex => {
+            let text = if fold_case { "(?i:$source)" } else { source.clone() }
+            let shift: u64 = if fold_case { 4 } else { 0 }
+            try {
+                let parsed = regex.parse_runtime(text)?
+                let info = parsed.info()
+                // The longest text every match has.
+                for l in info.required_literals {
+                    let s = scannable(l.text, full_path)
+                    if s.len() > p.literal.len() { p.literal = move s }
+                }
+                p.engine = .Regex(regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime })?)
+            } catch {
+                regex.Refused { from, why, .. } => { fail BadValue { why: "invalid regex: $why (at character ${if from >= shift { from - shift + 1 } else { 1 }})" } }
+            }
+        }
+        .Glob => {
+            let g = Glob.new(source, GlobOptions { fold_case, braces: true, nonempty_tail: true }) catch {
+                BadGlob { why } => { fail BadValue { why: "invalid glob: $why" } }
+            }
+            p.literal = scannable(g.required_literal(), full_path)
+            p.engine = .Glob(move g)
+        }
+        .Fixed => {
+            let needle = if fold_case { lower_bytes(source) } else { std.bytes.of_str(source) }
+            p.literal = scannable(needle, full_path)
+            p.engine = .Fixed(move needle)
+        }
+        .Exact => {
+            let needle = if fold_case { lower_bytes(source) } else { std.bytes.of_str(source) }
+            p.literal = scannable(needle, full_path)
+            p.engine = .Exact(move needle)
+        }
+    }
+    p
+}
+
+pub fn Pattern.matches_all(p: Pattern) -> bool {
+    p.engine is .All || (p.syntax == .Words && p.source.trim() == "*")
+}
+
+/// Whether matching or ranking wants the folded name.
+pub fn Pattern.wants_fold(p: Pattern) -> bool { p.engine is .Words(_) }
+
+/// Matches `subject`: the name, or the whole path if `full_path`. `folded` is its folded form,
+/// needed only if [`wants_fold`](Pattern.wants_fold) says so.
+pub fn Pattern.matches(p: Pattern, subject: [u8], folded: [u8]) -> bool {
+    match p.engine {
+        .All => true
+        .Words(w) => w.matches(folded)
+        .Regex(re) => regex.is_match_bytes(re, subject)
+        .Glob(g) => g.matches(subject)
+        .Fixed(needle) => if p.fold_case { find_folded(subject, needle) < subject.len() || needle.len() == 0 } else { has(subject, needle) }
+        .Exact(needle) => if p.fold_case { lower_bytes(subject) == needle } else { subject == needle.view_of() }
+    }
+}
+
+/// How well `name` matches; smaller is better.
+pub fn Pattern.rank(p: Pattern, name: [u8], folded: [u8]) -> u64 {
+    let n = name.len()
+    if p.engine is .Words(w) { return w.rank(folded) }
+    if p.full_path || p.engine is .All { return rank_key(3, n) }
+    let lo = n
+    let hi = n
+    match p.engine {
+        .Regex(re) => {
+            if regex.find_bytes(re, name) is .Some(at) {
+                lo = at.lo
+                hi = at.hi
+            }
+        }
+        .Fixed(needle) => {
+            lo = if p.fold_case { find_folded(name, needle) } else { name.find(0, n, needle) }
+            hi = lo + needle.len()
+        }
+        _ => { return rank_key(3, n) }
+    }
+    if lo >= n { return rank_key(3, n) }
+    rank_key(if lo == 0 && hi == n { 0 } else if lo == 0 { 1 } else if !std.text.is_ascii_alnum(name[lo - 1]) { 2 } else { 3 }, n)
+}
