@@ -1,0 +1,296 @@
+/// Locked files: RC4 and AES, with the key made from the password.
+namespace paper
+
+fn rc4(key: [u8], d: [u8]) -> Vec<u8> {
+    let s: Vec<u8> = []
+    for i in 0..256u64 { s.push(i.to_u8()) }
+    if key.len() == 0 { return d.to_vec() }
+    let j: u64 = 0
+    for i in 0..256u64 {
+        j = (j + s[i].to_u64() + key[i % key.len()].to_u64()) & 255
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+    }
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    j = 0
+    for b in d {
+        i = (i + 1) & 255
+        j = (j + s[i].to_u64()) & 255
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+        out.push(b ^ s[(s[i].to_u64() + s[j].to_u64()) & 255])
+    }
+    out
+}
+
+/// AES with its tables and round keys, for blocks one after another.
+struct Aes { box: Vec<u8>, back: Vec<u8>, keys: Vec<u8>, rounds: u64 }
+
+@inline
+priv fn twice(x: u8) -> u8 { if x & 128 != 0 { (x << 1) ^ 0x1b } else { x << 1 } }
+
+priv fn times(a: u8, b: u8) -> u8 {
+    let out: u8 = 0
+    let x = a
+    let y = b
+    while y != 0 {
+        if y & 1 != 0 { out = out ^ x }
+        x = twice(x)
+        y = y >> 1
+    }
+    out
+}
+
+fn Aes.new(key: [u8]) -> Aes {
+    let box = std.Vec.zeroed_u8(256)
+    let back = std.Vec.zeroed_u8(256)
+    // The inverse of every number, by walking the powers of 3 both ways, and then bits mixed.
+    let p: u8 = 1
+    let q: u8 = 1
+    for _ in 0..255 {
+        p = p ^ twice(p)
+        q = q ^ (q << 1)
+        q = q ^ (q << 2)
+        q = q ^ (q << 4)
+        if q & 128 != 0 { q = q ^ 9 }
+        let x = q ^ (q << 1 | q >> 7) ^ (q << 2 | q >> 6) ^ (q << 3 | q >> 5) ^ (q << 4 | q >> 4)
+        box[p.to_u64()] = x ^ 0x63
+    }
+    box[0] = 0x63
+    for i in 0..256u64 { back[box[i].to_u64()] = i.to_u8() }
+    let n = key.len() / 4
+    let rounds = n + 6
+    let k = key.to_vec()
+    let turn: u8 = 1
+    for i in n..(4 * (rounds + 1)) {
+        let t: [u8; 4] = [k[4 * i - 4], k[4 * i - 3], k[4 * i - 2], k[4 * i - 1]]
+        if i % n == 0 {
+            t = [box[t[1].to_u64()] ^ turn, box[t[2].to_u64()], box[t[3].to_u64()], box[t[0].to_u64()]]
+            turn = twice(turn)
+        } else if n > 6 && i % n == 4 { t = [box[t[0].to_u64()], box[t[1].to_u64()], box[t[2].to_u64()], box[t[3].to_u64()]] }
+        for c in 0..4u64 {
+            let x = k[4 * (i - n) + c] ^ t[c]
+            k.push(x)
+        }
+    }
+    Aes { box: move box, back: move back, keys: move k, rounds }
+}
+
+priv fn Aes.lock(a: Aes, mut s: [u8; 16]) {
+    for i in 0..16u64 { s[i] = s[i] ^ a.keys[i] }
+    for r in 1..(a.rounds + 1) {
+        let t = s
+        for i in 0..16u64 { t[i] = a.box[s[(i + 4 * (i % 4)) % 16].to_u64()] }
+        for c in 0..4u64 {
+            let (w, x, y, z) = (t[4 * c], t[4 * c + 1], t[4 * c + 2], t[4 * c + 3])
+            if r < a.rounds {
+                t[4 * c] = twice(w) ^ twice(x) ^ x ^ y ^ z
+                t[4 * c + 1] = w ^ twice(x) ^ twice(y) ^ y ^ z
+                t[4 * c + 2] = w ^ x ^ twice(y) ^ twice(z) ^ z
+                t[4 * c + 3] = twice(w) ^ w ^ x ^ y ^ twice(z)
+            }
+        }
+        for i in 0..16u64 { s[i] = t[i] ^ a.keys[16 * r + i] }
+    }
+}
+
+/// What each byte becomes by the four numbers a column is mixed with on the way back.
+struct Mix { m9: Vec<u8>, m11: Vec<u8>, m13: Vec<u8>, m14: Vec<u8> }
+
+priv fn Mix.new() -> Mix {
+    let m = Mix { m9: [], m11: [], m13: [], m14: [] }
+    for i in 0..256u64 {
+        m.m9.push(times(i.to_u8(), 9))
+        m.m11.push(times(i.to_u8(), 11))
+        m.m13.push(times(i.to_u8(), 13))
+        m.m14.push(times(i.to_u8(), 14))
+    }
+    m
+}
+
+/// Blocks chained one to the next, unlocked. `start`: what the first is chained to.
+fn Aes.open_chain(a: Aes, start: [u8], d: [u8]) -> Vec<u8> {
+    let m = Mix.new()
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let last: [u8; 16] = [0; 16]
+    for i in 0..16u64 { last[i] = start[i] }
+    let s: [u8; 16] = [0; 16]
+    for b in 0..d.len() / 16 {
+        for i in 0..16u64 { s[i] = d[16 * b + i] ^ a.keys[16 * a.rounds + i] }
+        let r = a.rounds
+        while r > 0 {
+            r -= 1
+            let t = s
+            for i in 0..16u64 { t[i] = a.back[s[(i + 16 - 4 * (i % 4)) % 16].to_u64()] ^ a.keys[16 * r + i] }
+            if r > 0 { for c in 0..4u64 {
+                let (w, x, y, z) = (t[4 * c].to_u64(), t[4 * c + 1].to_u64(), t[4 * c + 2].to_u64(), t[4 * c + 3].to_u64())
+                t[4 * c] = m.m14[w] ^ m.m11[x] ^ m.m13[y] ^ m.m9[z]
+                t[4 * c + 1] = m.m9[w] ^ m.m14[x] ^ m.m11[y] ^ m.m13[z]
+                t[4 * c + 2] = m.m13[w] ^ m.m9[x] ^ m.m14[y] ^ m.m11[z]
+                t[4 * c + 3] = m.m11[w] ^ m.m13[x] ^ m.m9[y] ^ m.m14[z]
+            } }
+            s = t
+        }
+        for i in 0..16u64 { out.push(s[i] ^ last[i]) }
+        for i in 0..16u64 { last[i] = d[16 * b + i] }
+    }
+    out
+}
+
+priv fn Aes.lock_chain(a: Aes, start: [u8], d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let s: [u8; 16] = [0; 16]
+    for i in 0..16u64 { s[i] = start[i] }
+    for b in 0..d.len() / 16 {
+        for i in 0..16u64 { s[i] = s[i] ^ d[16 * b + i] }
+        a.lock(mut s)
+        for i in 0..16u64 { out.push(s[i]) }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+enum Cipher { Open, Rc4, Aes, Aes256 }
+
+/// How to unlock a file's strings and streams.
+struct Lock { how: Cipher, key: Vec<u8>, plain_meta: bool }
+
+const FILL: [u8; 32] = [0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A]
+
+priv fn filled(p: [u8]) -> Vec<u8> {
+    let out = p[0..std.num.min(p.len(), 32)].to_vec()
+    for i in 0..(32 - out.len()) { out.push(FILL[i]) }
+    out
+}
+
+priv fn md5(d: [u8]) -> Vec<u8> {
+    let h = std.crypto.md5(d)
+    h[0..16].to_vec()
+}
+
+/// The key of a file with `/Encrypt` `e` and the first part of its `/ID`, when `password` opens it.
+/// The one an owner has works too.
+fn unlock(e: Obj, id: [u8], password: [u8]) -> Option<Lock> {
+    let v = e.raw(b"V").whole(0)
+    let r = e.raw(b"R").whole(2)
+    let o = e.raw(b"O").bytes()
+    let u = e.raw(b"U").bytes()
+    let how: Cipher = if v < 4 { .Rc4 } else {
+        let f = e.raw(b"CF").raw(e.raw(b"StmF").bytes()).raw(b"CFM")
+        if f.is_name(b"V2") { .Rc4 } else if f.is_name(b"AESV2") { .Aes } else if f.is_name(b"AESV3") || v == 5 { .Aes256 } else { .Open }
+    }
+    let meta = !(e.raw(b"EncryptMetadata") is .Bool { on } && !on)
+    if how == .Aes256 {
+        if o.len() < 48 || u.len() < 48 { return .None }
+        let empty: Vec<u8> = []
+        let none = std.Vec.zeroed_u8(16)
+        let p = password[0..std.num.min(password.len(), 127)]
+        if hash5(p, u[32..40], empty, r) == u[0..32].to_vec() {
+            let k = Aes.new(hash5(p, u[40..48], empty, r))
+            return .Some(Lock { how, key: k.open_chain(none, e.raw(b"UE").bytes()), plain_meta: !meta })
+        }
+        if hash5(p, o[32..40], u[0..48], r) == o[0..32].to_vec() {
+            let k = Aes.new(hash5(p, o[40..48], u[0..48], r))
+            return .Some(Lock { how, key: k.open_chain(none, e.raw(b"OE").bytes()), plain_meta: !meta })
+        }
+        return .None
+    }
+    let len = if v == 1 { 5 } else { std.num.min(std.num.max(e.raw(b"Length").whole(if v >= 4 { 128 } else { 40 }) / 8, 5), 16) }
+    let flags = e.raw(b"P").num(0.0).to_i64()
+    if user_key(filled(password), o, u, flags, id, r, len, meta) is .Some(k) { return .Some(Lock { how, key: move k, plain_meta: !meta }) }
+    // As the owner: the password the user has lies under it.
+    let h = md5(filled(password))
+    if r >= 3 { for _ in 0..50 { h = md5(h[0..len]) } }
+    let below = o.clone()
+    let turns: u64 = if r >= 3 { 20 } else { 1 }
+    for i in 0..turns {
+        let k: Vec<u8> = []
+        for b in h[0..len] { k.push(b ^ (turns - 1 - i).to_u8()) }
+        below = rc4(k, below)
+    }
+    match user_key(below, o, u, flags, id, r, len, meta) {
+        .Some(k) => .Some(Lock { how, key: move k, plain_meta: !meta })
+        .None => .None
+    }
+}
+
+priv fn user_key(p: [u8], o: [u8], u: [u8], flags: i64, id: [u8], r: u64, len: u64, meta: bool) -> Option<Vec<u8>> {
+    let m = p.to_vec()
+    m.push_bytes(o[0..std.num.min(o.len(), 32)])
+    for i in 0..4u64 { m.push((flags >> (8 * i.to_i64()) & 255).to_u8()) }
+    m.push_bytes(id)
+    if r >= 4 && !meta { m.push_bytes([255, 255, 255, 255]) }
+    let k = md5(m)
+    if r >= 3 { for _ in 0..50 { k = md5(k[0..len]) } }
+    k = k[0..len].to_vec()
+    if r == 2 { return if rc4(k, FILL) == u { .Some(move k) } else { .None } }
+    let c = FILL[0..32].to_vec()
+    c.push_bytes(id)
+    let h = md5(c)
+    for i in 0..20u8 {
+        let t: Vec<u8> = []
+        for b in k { t.push(b ^ i) }
+        h = rc4(t, h)
+    }
+    if u.len() >= 16 && h.view_of() == u[0..16] { .Some(move k) } else { .None }
+}
+
+/// The hash of the fifth and sixth kind of lock.
+priv fn hash5(p: [u8], salt: [u8], u: [u8], r: u64) -> Vec<u8> {
+    let m = p.to_vec()
+    m.push_bytes(salt)
+    m.push_bytes(u)
+    let first = std.crypto.sha256(m)
+    let k = first[0..32].to_vec()
+    if r < 6 { return k }
+    let i: u64 = 0
+    loop {
+        let one = p.to_vec()
+        one.push_bytes(k)
+        one.push_bytes(u)
+        let all: Vec<u8> = []
+        for _ in 0..64 { all.push_bytes(one) }
+        let e = Aes.new(k[0..16]).lock_chain(k[16..32], all)
+        let sum: u64 = 0
+        for b in e[0..16] { sum += b.to_u64() }
+        k = match sum % 3 {
+            0 => {
+                let h = std.crypto.sha256(e)
+                h[0..32].to_vec()
+            }
+            1 => {
+                let h = std.crypto.sha384(e)
+                h[0..48].to_vec()
+            }
+            _ => {
+                let h = std.crypto.sha512(e)
+                h[0..64].to_vec()
+            }
+        }
+        i += 1
+        if i >= 64 && e[e.len() - 1].to_u64() + 32 <= i { break }
+    }
+    k[0..32].to_vec()
+}
+
+/// Unlocks what belongs to object `n`.
+fn Lock.open(l: Lock, n: u64, g: u64, d: [u8]) -> Vec<u8> {
+    if l.how == .Open { return d.to_vec() }
+    let key = l.key.clone()
+    if l.how != .Aes256 {
+        for i in 0..3u64 { key.push((n >> (8 * i) & 255).to_u8()) }
+        for i in 0..2u64 { key.push((g >> (8 * i) & 255).to_u8()) }
+        if l.how == .Aes { key.push_bytes(b"sAlT") }
+        let k = md5(key)
+        key = k[0..std.num.min(l.key.len() + 5, 16)].to_vec()
+    }
+    if l.how == .Rc4 { return rc4(key, d) }
+    if d.len() < 32 { return [] }
+    let out = Aes.new(key).open_chain(d[0..16], d[16..d.len()])
+    let fill = out[out.len() - 1].to_u64()
+    if fill >= 1 && fill <= 16 { out.truncate(out.len() - fill) }
+    out
+}

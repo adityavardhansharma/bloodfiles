@@ -1,0 +1,283 @@
+/// PDF pages: the file, its fonts and pictures, and what's drawn on every page.
+///
+/// Files are often damaged and sometimes hostile: every read checks where it is, every loop over
+/// something the file counts has a bound, and what can't be understood is left out of the page.
+namespace paper
+
+/// Anything that can stand in a PDF. `Word` is an operator, packed into a number.
+pub enum Obj {
+    Nil
+    Bool { on: bool }
+    Num { x: f64 }
+    Name { n: Vec<u8> }
+    Text { b: Vec<u8> }
+    List { v: Vec<Obj> }
+    Dict { d: Vec<Pair> }
+    Stream { d: Vec<Pair>, from: u64, to: u64, id: u64 }
+    Ref { id: u64 }
+    Word { w: u64 }
+    End
+}
+
+pub struct Pair { key: Vec<u8>, val: Obj }
+
+/// Things in things in things stop here.
+const DEEPEST: u32 = 40
+
+@inline
+fn is_space(c: u8) -> bool { c == 32 || c == 10 || c == 13 || c == 9 || c == 12 || c == 0 }
+
+@inline
+fn is_edge(c: u8) -> bool { c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%' }
+
+@inline
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn hex_of(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 99 }
+}
+
+/// An operator as a number: its letters, the last one lowest.
+fn word(s: [u8]) -> u64 {
+    let w: u64 = 0
+    for c in s { w = w << 8 | c.to_u64() }
+    w
+}
+
+fn skip_space(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() {
+        let c = d[at]
+        if is_space(c) { at += 1 } else if c == '%' {
+            while at < d.len() && d[at] != 10 && d[at] != 13 { at += 1 }
+        } else { break }
+    }
+    at
+}
+
+/// Reads one thing at `at` and moves past it. `refs`: whether "3 0 R" can stand here.
+fn read(d: [u8], mut at: u64, refs: bool, deep: u32) -> Obj {
+    at = skip_space(d, at)
+    if at >= d.len() { return .End }
+    let c = d[at]
+    if is_digit(c) || c == '-' || c == '+' || c == '.' { return number_or_ref(d, mut at, refs) }
+    if c == '/' {
+        at += 1
+        return .Name { n: name(d, mut at) }
+    }
+    if c == '(' { return .Text { b: text(d, mut at) } }
+    if c == '<' {
+        if at + 1 < d.len() && d[at + 1] == '<' {
+            at += 2
+            return .Dict { d: pairs(d, mut at, refs, deep) }
+        }
+        return .Text { b: hex(d, mut at) }
+    }
+    if c == '[' {
+        at += 1
+        let v: Vec<Obj> = []
+        if deep > DEEPEST { return .Nil }
+        loop {
+            at = skip_space(d, at)
+            if at >= d.len() { break }
+            if d[at] == ']' {
+                at += 1
+                break
+            }
+            let o = read(d, mut at, refs, deep + 1)
+            if o is .End { break }
+            // An operator in a list: the end of it is missing.
+            v.push(move o)
+        }
+        return .List { v: move v }
+    }
+    if is_edge(c) {
+        at += 1
+        return .Word { w: c.to_u64() }
+    }
+    let from = at
+    while at < d.len() && !is_space(d[at]) && !is_edge(d[at]) { at += 1 }
+    let s = d[from..at]
+    if s == b"true" { return .Bool { on: true } }
+    if s == b"false" { return .Bool { on: false } }
+    if s == b"null" { return .Nil }
+    .Word { w: word(s[0..std.num.min(s.len(), 8)]) }
+}
+
+fn pairs(d: [u8], mut at: u64, refs: bool, deep: u32) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    if deep > DEEPEST { return out }
+    loop {
+        at = skip_space(d, at)
+        if at >= d.len() { break }
+        if d[at] == '>' {
+            at += if at + 1 < d.len() && d[at + 1] == '>' { 2 } else { 1 }
+            break
+        }
+        if d[at] != '/' {
+            // Not a key: something broken. Step over it.
+            let before = at
+            let o = read(d, mut at, refs, deep + 1)
+            if o is .Word { w } { if w == word(b"stream") || w == word(b"endobj") {
+                at = before
+                break
+            } }
+            if at == before { break }
+            continue
+        }
+        at += 1
+        let key = name(d, mut at)
+        at = skip_space(d, at)
+        if at < d.len() && d[at] == '>' { continue }
+        out.push(Pair { key: move key, val: read(d, mut at, refs, deep + 1) })
+    }
+    out
+}
+
+priv fn name(d: [u8], mut at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while at < d.len() && !is_space(d[at]) && !is_edge(d[at]) {
+        if d[at] == '#' && at + 2 < d.len() && hex_of(d[at + 1]) < 16 && hex_of(d[at + 2]) < 16 {
+            out.push((hex_of(d[at + 1]) * 16 + hex_of(d[at + 2])).to_u8())
+            at += 3
+        } else {
+            out.push(d[at])
+            at += 1
+        }
+    }
+    out
+}
+
+/// A plain number; `at` moves past it.
+fn number(d: [u8], mut at: u64) -> f64 {
+    let minus = false
+    while at < d.len() && (d[at] == '-' || d[at] == '+') {
+        if d[at] == '-' { minus = true }
+        at += 1
+    }
+    let x: f64 = 0.0
+    while at < d.len() && is_digit(d[at]) {
+        x = x * 10.0 + (d[at] - '0').to_f64()
+        at += 1
+    }
+    if at < d.len() && d[at] == '.' {
+        at += 1
+        let part: f64 = 0.0
+        let by: f64 = 1.0
+        while at < d.len() && is_digit(d[at]) {
+            if by < 1.0e15 {
+                part = part * 10.0 + (d[at] - '0').to_f64()
+                by *= 10.0
+            }
+            at += 1
+        }
+        x += part / by
+    }
+    // "12-34" and the like: some programs write that. What follows is dropped.
+    while at < d.len() && !is_space(d[at]) && !is_edge(d[at]) && (d[at] == '-' || d[at] == '.' || is_digit(d[at])) { at += 1 }
+    if minus { -x } else { x }
+}
+
+priv fn number_or_ref(d: [u8], mut at: u64, refs: bool) -> Obj {
+    let from = at
+    let x = number(d, mut at)
+    if at == from { at += 1 }
+    if !refs || !is_digit(d[from]) { return .Num { x } }
+    // Two whole numbers and an R.
+    let p = at
+    while p < d.len() && is_space(d[p]) { p += 1 }
+    let g = p
+    while p < d.len() && is_digit(d[p]) { p += 1 }
+    if p == g || p - g > 5 { return .Num { x } }
+    while p < d.len() && is_space(d[p]) { p += 1 }
+    if p >= d.len() || d[p] != 'R' || (p + 1 < d.len() && !is_space(d[p + 1]) && !is_edge(d[p + 1])) { return .Num { x } }
+    at = p + 1
+    .Ref { id: x.to_u64() }
+}
+
+priv fn text(d: [u8], mut at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    at += 1
+    let open: u64 = 1
+    while at < d.len() {
+        let c = d[at]
+        at += 1
+        if c == '(' {
+            open += 1
+            out.push(c)
+        } else if c == ')' {
+            open -= 1
+            if open == 0 { break }
+            out.push(c)
+        } else if c == '\\' && at < d.len() {
+            let e = d[at]
+            at += 1
+            match e {
+                'n' => { out.push(10) }
+                'r' => { out.push(13) }
+                't' => { out.push(9) }
+                'b' => { out.push(8) }
+                'f' => { out.push(12) }
+                13 => { if at < d.len() && d[at] == 10 { at += 1 } }
+                10 => {}
+                _ => if e >= '0' && e <= '7' {
+                    let v = (e - '0').to_u64()
+                    for _ in 0..2 { if at < d.len() && d[at] >= '0' && d[at] <= '7' {
+                        v = v * 8 + (d[at] - '0').to_u64()
+                        at += 1
+                    } }
+                    out.push((v & 255).to_u8())
+                } else { out.push(e) }
+            }
+        } else { out.push(c) }
+    }
+    out
+}
+
+priv fn hex(d: [u8], mut at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    at += 1
+    let half: Option<u64> = .None
+    while at < d.len() {
+        let c = d[at]
+        at += 1
+        if c == '>' { break }
+        let h = hex_of(c)
+        if h > 15 { continue }
+        match half {
+            .None => { half = .Some(h) }
+            .Some(a) => {
+                out.push((a * 16 + h).to_u8())
+                half = .None
+            }
+        }
+    }
+    if half is .Some(a) { out.push((a * 16).to_u8()) }
+    out
+}
+
+fn find_in(d: Vec<Pair>, key: [u8]) -> Obj {
+    for p in d { if p.key.view_of() == key { return p.val.clone() } }
+    .Nil
+}
+
+/// What's under `key` in a dictionary, as it stands there.
+fn Obj.raw(o: Obj, key: [u8]) -> Obj {
+    match o {
+        .Dict { d } => find_in(d, key)
+        .Stream { d, from: _, to: _, id: _ } => find_in(d, key)
+        _ => .Nil
+    }
+}
+
+fn Obj.is_nil(o: Obj) -> bool { o is .Nil || o is .End }
+
+fn Obj.num(o: Obj, or: f64) -> f64 { match o { .Num { x } => x, _ => or } }
+
+fn Obj.whole(o: Obj, or: u64) -> u64 { match o { .Num { x } => if x >= 0.0 && x < 1.0e15 { x.to_u64() } else { or }, _ => or } }
+
+fn Obj.is_name(o: Obj, n: [u8]) -> bool { match o { .Name { n: x } => x.view_of() == n, _ => false } }
+
+fn Obj.bytes(o: Obj) -> Vec<u8> { match o { .Name { n } => n.clone(), .Text { b } => b.clone(), _ => [] } }
+
+fn Obj.list(o: Obj) -> Vec<Obj> { match o { .List { v } => v.clone(), _ => [] } }
