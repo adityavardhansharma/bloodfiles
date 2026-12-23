@@ -1,0 +1,150 @@
+/// What goes to stderr after a search: where answers came from and, when there are none, why,
+/// and what would have matched.
+namespace efblood
+
+pub fn say(msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("efblood: $msg") }
+
+/// `~/Work (index), /data (read from disk)`.
+priv fn sources(x: Answer, at: Place) -> str {
+    let parts: Vec<str> = []
+    for i in 0..x.scope.roots.len() {
+        if i == 2 && x.scope.roots.len() > 3 {
+            parts.push("${x.scope.roots.len() - 2} more")
+            break
+        }
+        parts.push("${at.places.short(x.scope.roots[i].view.walk)} (${if x.indexed[i] { "index" } else { "read from disk" }})")
+    }
+    std.text.join(parts, ", ")
+}
+
+pub fn notes(a: Args, x: Answer, total: u64, shown: u64, at: Place) needs { std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if a.verbose { say("$total results from ${sources(x, at)}") }
+    if a.flavor == .Fd { return }
+    if shown < total && a.budget is .None && !a.count { say("showing the best $shown of $total (--limit to change)") }
+    if total == 0 && !a.count {
+        say("no matches in ${sources(x, at)}")
+        for l in why_nothing(a, at) { say(l) }
+        if x.scope.everywhere && at.set.cloud.accounts.len() > 0 {
+            if !at.set.agents.gdrive { say("Google Drive wasn't searched: it's off for the command line (Settings, AI agents)") } else if !at.set.cloud.index { say("Google Drive wasn't searched: it isn't indexed (Settings, Google Drive)") }
+        }
+    }
+}
+
+/// Looser searches are tried until this much time (ns) has gone by.
+const PATIENCE: u64 = 1_500_000_000
+
+@derive(Copy, Eq)
+enum Loosen { Hidden, Ignored, Both, Exts, Types, Limits, Depth, Words, Glob, Regex, Everywhere }
+
+priv fn applies(l: Loosen, a: Args) -> bool {
+    let p = a.pattern ?? ""
+    let strict = match a.syntax { .Some(s) => s == .Regex || s == .Glob || s == .Fixed, .None => false }
+    match l {
+        .Hidden => !a.hidden
+        .Ignored => !a.no_ignore
+        .Both => !a.hidden && !a.no_ignore
+        .Exts => a.exts.len() > 0
+        .Types => !a.types.any()
+        .Limits => a.sizes.len() > 0 || a.newer is .Some(_) || a.older is .Some(_) || a.owner is .Some(_)
+        .Depth => a.max_depth is .Some(_) || a.min_depth is .Some(_)
+        .Words => strict || (a.syntax is .None && search.looks_like_glob(p))
+        .Glob => !strict && a.syntax is .Some(_) && search.looks_like_glob(p)
+        .Regex => !strict && !search.looks_like_glob(p) && search.looks_like_regex(p)
+        .Everywhere => a.paths.len() > 0 || a.here || a.project
+    }
+}
+
+priv fn loosened(l: Loosen, a: Args) -> (Args, str) {
+    let b = a.clone()
+    let what = match l {
+        .Hidden => {
+            b.hidden = true
+            "include hidden files (-H)"
+        }
+        .Ignored => {
+            b.no_ignore = true
+            "include files hidden by .gitignore/.ignore (-I)"
+        }
+        .Both => {
+            b.hidden = true
+            b.no_ignore = true
+            "include both (-u)"
+        }
+        .Exts => {
+            b.exts = []
+            "drop the extension filter"
+        }
+        .Types => {
+            b.types = search.Types {}
+            "drop the type filter"
+        }
+        .Limits => {
+            b.sizes = []
+            b.newer = .None
+            b.older = .None
+            b.owner = .None
+            "drop the size/date/owner filters"
+        }
+        .Depth => {
+            b.max_depth = .None
+            b.min_depth = .None
+            "drop the depth limits"
+        }
+        .Words => {
+            b.syntax = .Some(.Words)
+            "search the words instead (--words)"
+        }
+        .Glob => {
+            b.syntax = .Some(.Glob)
+            "read the pattern as a glob (-g)"
+        }
+        .Regex => {
+            b.syntax = .Some(.Regex)
+            "read the pattern as a regex (--regex)"
+        }
+        .Everywhere => {
+            b.paths = []
+            b.here = false
+            b.project = false
+            "search everywhere (no path)"
+        }
+    }
+    (move b, what)
+}
+
+/// Why nothing was found: how much looser searches find, and names that come close.
+pub fn why_nothing(a: Args, at: Place) -> Vec<str> needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    let t0 = std.sys.Clock.now()
+    for l in [Loosen.Hidden, .Ignored, .Both, .Exts, .Types, .Limits, .Depth, .Words, .Glob, .Regex, .Everywhere] {
+        if !applies(l, a) || std.sys.Clock.now() - t0 > PATIENCE { continue }
+        let (b, what) = loosened(l, a)
+        b.sort = .Some(.None)
+        b.max_results = .None
+        b.quiet = false
+        b.json = false
+        b.details = false
+        let got = try ask(b, at)
+        if got is .Ok(x) && x.hits.len() > 0 { out.push("${x.hits.len()} would match if you $what") }
+    }
+    let p = a.pattern ?? ""
+    let plain = match a.syntax { .Some(s) => s == .Words || s == .Fixed, .None => true }
+    if plain && p.len() >= 4 && !p.contains("/") && std.sys.Clock.now() - t0 < PATIENCE {
+        let b = a.clone()
+        b.pattern = .None
+        b.and = []
+        b.exts = []
+        b.types = search.Types {}
+        b.sort = .Some(.None)
+        b.max_results = .None
+        b.quiet = false
+        b.json = false
+        b.details = false
+        let got = try ask(b, at)
+        if got is .Ok(x) {
+            let names = search.similar(x.hits, p, 5)
+            if names.len() > 0 { out.push("did you mean: \"${std.text.join(names, "\", \"")}\"") }
+        }
+    }
+    out
+}
