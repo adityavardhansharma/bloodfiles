@@ -1,0 +1,130 @@
+/// Opening, reading and replacing index files.
+namespace search
+
+pub struct Broken { pub why: str }
+
+/// The sizes in an index file's header, if it is one of ours and as long as it says.
+pub fn read_layout(d: [u8]) -> Option<Layout> {
+    if d.len() < HEADER || !d.starts_with(MAGIC) { return .None }
+    let x: [u64; 7] = [0; 7]
+    for i in 0..7u64 {
+        x[i] = std.bytes.load_u64_le(d, 8 + 8 * i)
+        // Any larger and the sums below could overflow.
+        if x[i] > 0xFFFF_FFFF { return .None }
+    }
+    let l = Layout.of(x[0], x[1], x[2], x[3], x[4], x[6])
+    if l.n == 0 || l.total != d.len() { return .None }
+    .Some(move l)
+}
+
+/// An index file's bytes and where its parts lie: everything a search reads. A damaged file
+/// can give wrong answers or stop the program, but every read is checked to be inside it.
+pub struct View { d: [u8], pub l: Layout }
+
+pub fn View.of(d: [u8]) -> Option<View> from { d } {
+    match move read_layout(d) { .Some(l) => .Some(View { d, l: move l }), .None => .None }
+}
+
+@inline
+priv fn View.at32(v: View, part: u64, i: u32) -> u32 { std.bytes.load_u32_le(v.d, part + 4 * i.to_u64()) }
+
+@inline
+pub fn View.parent(v: View, id: u32) -> u32 { v.at32(v.l.parent, id) }
+@inline
+pub fn View.end(v: View, id: u32) -> u32 { v.at32(v.l.end, id) }
+@inline
+pub fn View.flags(v: View, id: u32) -> u8 { v.d[v.l.flags + id.to_u64()] }
+@inline
+priv fn View.start(v: View, id: u32) -> u32 { v.at32(v.l.foff, id) }
+
+@inline
+pub fn View.folded(v: View, id: u32) -> [u8] from { v } {
+    let a = v.l.folded + v.start(id).to_u64()
+    v.d[a..(v.l.folded + v.start(id + 1).to_u64() - 1)]
+}
+
+pub fn View.name(v: View, id: u32) -> [u8] from { v } {
+    let o = v.at32(v.l.ooff, id)
+    if o == NONE { return v.folded(id) }
+    let a = v.l.orig + o.to_u64()
+    v.d[a..v.d.find_byte(a, v.l.orig + v.l.orig_len, 0)]
+}
+
+pub fn View.root(v: View) -> [u8] from { v } { v.d[v.l.root..v.l.left_out] }
+
+pub fn View.is_dir(v: View, id: u32) -> bool { v.flags(id) & 3 == 1 }
+
+/// When the crawl began (ns since 1970).
+pub fn View.built(v: View) -> i64 { std.bytes.load_u64_le(v.d, v.l.built).to_i64() }
+
+/// What was left out.
+pub fn View.left_out(v: View) -> LeaveOut {
+    let lo = LeaveOut { cache_tagged: std.bytes.load_u64_le(v.d, 48) != 0 }
+    let end = v.l.left_out + std.bytes.load_u64_le(v.d, 40)
+    let at = v.l.left_out
+    while at < end {
+        let stop = v.d.find_byte(at, end, 0)
+        // Names hold no `/`, and paths start with one.
+        if v.d[at] == '/' { lo.paths.push(v.d[at..stop].to_vec()) } else { lo.names.push(v.d[at..stop].to_vec()) }
+        at = stop + 1
+    }
+    lo
+}
+
+/// The entry at `path`, if it is indexed.
+pub fn View.find(v: View, path: [u8]) -> Option<u32> {
+    let root = v.root()
+    if !disk.is_under(path, root) { return .None }
+    let rel = disk.below(path, root)
+    let id: u32 = 0
+    let at: u64 = 0
+    while at < rel.len() {
+        let stop = rel.find_byte(at, rel.len(), '/')
+        let want = rel[at..stop]
+        let end = v.end(id)
+        let c = id + 1
+        while c < end && v.name(c) != want { c = v.end(c) }
+        if c >= end { return .None }
+        id = c
+        at = stop + 1
+    }
+    .Some(id)
+}
+
+/// Where the index of the folder `root` is kept, under the user's cache folder.
+pub fn index_file(cache: [u8], root: [u8]) -> Vec<u8> {
+    let out = disk.join(cache, "blood_file/index/")
+    let name = disk.name_of(root)
+    for b in name { out.push(if std.text.is_ascii_alnum(b) || b == '-' || b == '_' { b } else { '_' }) }
+    if name.len() == 0 || name == b"/" { out.push_bytes("root") }
+    out.push('-')
+    let h = fnv(root)
+    for i in 0..16u64 { out.push("0123456789abcdef".byte((h >> (60 - 4 * i)) & 15)) }
+    out.push_bytes(".blix")
+    out
+}
+
+@overflow(wrap)
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for c in b { h = (h ^ c.to_u64()) * 0x0000_0100_0000_01b3 }
+    h
+}
+
+/// Puts `image` at `path` in one step: whoever has the old file mapped keeps it, and nobody sees
+/// half a file. It is only a cache, so it isn't forced to the disk; a file cut short by a power
+/// loss fails the length check and is built again.
+pub fn save_index(path: [u8], image: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = disk.parent(path)
+    std.os.mkdir_all(std.text.from_utf8_lossy(dir))?
+    let tmp = path.to_vec()
+    tmp.push_bytes(".${std.perf.now_ns()}.tmp")
+    let fd = std.os.open_bytes(tmp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o600)?
+    let sent = try std.os.write_all(fd, image)
+    std.os.close_quiet(move fd)
+    if sent is .Err(e) {
+        std.os.unlink_bytes_quiet(tmp)
+        fail e
+    }
+    std.os.rename_bytes(tmp, path)?
+}
