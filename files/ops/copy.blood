@@ -1,0 +1,255 @@
+/// Copying. A file on a disk that can share blocks (btrfs, xfs) takes no longer than making its
+/// name; elsewhere the kernel copies it without the bytes coming by here. Many files go through
+/// several threads.
+namespace ops
+
+/// What to do when something with that name is already there.
+@derive(Copy, Eq, Show)
+pub enum Clash { Skip, Replace, Both }
+
+/// One thing to put somewhere: `to` is its whole new path.
+pub struct Task { pub from: Vec<u8>, pub to: Vec<u8>, pub clash: Clash }
+
+struct Step { from: Vec<u8>, to: Vec<u8> }
+
+/// A folder that gets its mode and times once everything is in it.
+struct Later { path: Vec<u8>, mode: u32, times: [i64; 4] }
+
+struct Crew {
+    steps: std.sync.Channel<Step>
+    left: std.sync.Atomic<u64>
+    /// Sharing blocks didn't work here: no use trying it for every file.
+    plain: std.sync.Atomic<u32>
+}
+
+priv struct Part { report: Report, later: Vec<Later>, buf: Vec<u8> }
+
+const FICLONE: u64 = 0x40049409
+const RDONLY: i32 = 0o2400000
+/// To write, new, and only if it isn't there.
+const FRESH: i32 = 0o2000301
+
+/// The highest place in a chain of copies the kernel does at once, so that stopping doesn't take long.
+const GULP: u64 = 32 << 20
+
+fn code_of(e: std.os.Errno) -> i32 { e.code }
+
+/// Copies one file with everything about it. 0, or what went wrong.
+fn copy_file(from: [u8], to: [u8], m: disk.Meta, meter: Meter, plain: std.sync.Atomic<u32>, mut buf: Vec<u8>) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let opened = try kernel.Calls.openat(kernel.HERE, kernel.z(from), RDONLY, 0)
+    let src = match opened { .Ok(fd) => fd, .Err(e) => { return e.code } }
+    let made = try kernel.Calls.openat(kernel.HERE, kernel.z(to), FRESH, 0o600)
+    let dst = match made {
+        .Ok(fd) => fd
+        .Err(e) => {
+            let _ = kernel.Calls.close(src)
+            return e.code
+        }
+    }
+    let code = fill(src, dst, m.size, meter, plain, mut buf)
+    if code == 0 {
+        carry_labels(src, dst)
+        let _ = try kernel.Calls.fchmod(dst, m.mode & 0o7777)
+        let _ = try kernel.Calls.futimens(dst, [m.mtime, m.mtime_ns, m.mtime, m.mtime_ns])
+    }
+    let _ = kernel.Calls.close(src)
+    let _ = kernel.Calls.close(dst)
+    // Half a file is worse than none.
+    if code != 0 { let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(to), 0) }
+    code
+}
+
+/// Stopped by the user: no error the kernel has.
+const STOPPED: i32 = -1
+
+priv fn fill(src: i32, dst: i32, size: u64, meter: Meter, plain: std.sync.Atomic<u32>, mut buf: Vec<u8>) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if size > 0 && plain.load(.Relaxed) & 1 == 0 {
+        let shared = try kernel.Calls.ioctl(dst, FICLONE, src.to_i64())
+        match shared {
+            .Ok(_) => {
+                let _ = meter.bytes.fetch_add(size, .Relaxed)
+                return 0
+            }
+            .Err(_) => { plain.store(plain.load(.Relaxed) | 1, .Relaxed) }
+        }
+    }
+    let done: u64 = 0
+    // Files that claim to be empty (in /proc) may not be: they're read below.
+    while size > 0 && plain.load(.Relaxed) & 2 == 0 {
+        if !meter.goes() { return STOPPED }
+        let got = try kernel.Calls.copy_file_range(src, 0, dst, 0, GULP, 0)
+        match got {
+            .Ok(n) => {
+                if n == 0 { return 0 }
+                done += n.to_u64()
+                let _ = meter.bytes.fetch_add(n.to_u64(), .Relaxed)
+            }
+            .Err(e) => {
+                if done > 0 || e.code == 28 || e.code == 5 { return e.code }
+                plain.store(plain.load(.Relaxed) | 2, .Relaxed)
+            }
+        }
+    }
+    if buf.len() == 0 { buf = std.Vec.zeroed_u8(1 << 20) }
+    loop {
+        if !meter.goes() { return STOPPED }
+        let got = try kernel.Calls.read(src, mut buf)
+        let n: u64 = match got { .Ok(n) => n.to_u64(), .Err(e) => { return e.code } }
+        if n == 0 { return 0 }
+        let at: u64 = 0
+        while at < n {
+            let put = try std.os.Libc.write(dst, buf.view_range(at, n))
+            match put { .Ok(w) => { at += w.to_u64() }, .Err(e) => { return e.code } }
+        }
+        let _ = meter.bytes.fetch_add(n, .Relaxed)
+    }
+}
+
+/// Labels that programs hang on files (colour tags, where a download came from). Those the
+/// system keeps for itself can't be carried, and that's fine.
+priv fn carry_labels(src: i32, dst: i32) needs { kernel.Calls } {
+    let names: [u8; 4096] = [0; 4096]
+    let got = try kernel.Calls.flistxattr(src, mut names)
+    let Ok(n) = got else { return }
+    if n <= 0 { return }
+    let value = std.Vec.zeroed_u8(65536)
+    let at: u64 = 0
+    while at < n.to_u64() {
+        let end = names[0..n.to_u64()].find_byte(at, n.to_u64(), 0)
+        let name = kernel.z(names[at..end])
+        let size = try kernel.Calls.fgetxattr(src, name, mut value)
+        if size is .Ok(k) { let _ = try kernel.Calls.fsetxattr(dst, name, value.view_range(0, k.to_u64()), 0) }
+        at = end + 1
+    }
+}
+
+/// A name that is free: "report (2).pdf". The ending stays.
+pub fn free_name(path: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    if !disk.exists(path) { return path.to_vec() }
+    let name = disk.name_of(path)
+    let dir = disk.parent(path)
+    let dot = name.len()
+    for i in 1..name.len() { if name[i] == '.' { dot = i } }
+    // "a.tar.gz" keeps both of its endings.
+    if dot < name.len() && dot > 4 && name[(dot - 4)..dot] == b".tar" { dot -= 4 }
+    let n: u64 = 2
+    loop {
+        let next = name[0..dot].to_vec()
+        next.push_bytes(std.bytes.of_str(" ($n)"))
+        next.push_bytes(name[dot..name.len()])
+        let whole = disk.join(dir, next)
+        if !disk.exists(whole) { return move whole }
+        n += 1
+    }
+}
+
+/// Copies everything in `tasks`. Folders that are there already are filled up.
+pub fn copy(tasks: Vec<Task>, meter: Meter, width: u64, home: [u8]) -> Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let crew = Crew { steps: std.sync.Channel.unbounded<Step>(), left: std.sync.Atomic.new<u64>(0), plain: std.sync.Atomic.new<u32>(0) }
+    let out = Report.new()
+    for t in tasks {
+        let to = t.to.clone()
+        if disk.lstat(t.to) is .Some(there) {
+            let Some(here) = disk.lstat(t.from) else {
+                out.blame(t.from, 2)
+                continue
+            }
+            let itself = there.ino == here.ino && there.dev == here.dev
+            match if itself { Clash.Both } else { t.clash } {
+                .Skip => { continue }
+                .Both => { to = free_name(t.to) }
+                .Replace => { if !(there.kind == .Dir && here.kind == .Dir) {
+                    match trash_one(t.to, home) {
+                        .Ok(d) => out.deeds.push(move d)
+                        .Err(c) => {
+                            out.blame(t.to, c)
+                            continue
+                        }
+                    }
+                } }
+            }
+        }
+        if disk.is_under(to, t.from) && to.len() > t.from.len() && disk.is_dir(t.from) {
+            // A folder can't go into itself.
+            out.blame(t.from, 22)
+            continue
+        }
+        if !disk.exists(to) { out.deeds.push(.Made { path: to.clone() }) }
+        let _ = crew.left.fetch_add(1, .Relaxed)
+        let _ = crew.steps.try_send(Step { from: t.from.clone(), to: move to })
+    }
+    let later: Vec<Later> = []
+    if crew.left.load(.Relaxed) > 0 {
+        for p in move std.tasks.run_workers<Part>(std.num.max(width, 1), |_i: u64| -> Part { crew.work(meter) }) {
+            out.troubles.append_move(move p.report.troubles)
+            later.append_move(move p.later)
+        }
+    }
+    // The innermost first: putting something into a folder changes its time.
+    later.sort_by(|a: Later, b: Later| -> std.Ordering { std.bytes.cmp(b.path, a.path) })
+    for l in later {
+        let p = kernel.z(l.path)
+        let _ = try kernel.Calls.fchmodat(kernel.HERE, p, l.mode & 0o7777, 0)
+        let _ = try kernel.Calls.utimensat(kernel.HERE, p, l.times, 0)
+    }
+    out.stopped = meter.stopped()
+    let Crew { steps, left, plain } = move crew
+    std.sync.Channel.release(move steps)
+    let _ = std.sync.Atomic.into_inner(move left)
+    let _ = std.sync.Atomic.into_inner(move plain)
+    move out
+}
+
+priv fn Crew.work(c: Crew, meter: Meter) -> Part needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let p = Part { report: Report.new(), later: [], buf: [] }
+    loop {
+        // Closed by whoever does the last step.
+        let next = try c.steps.recv()
+        let Ok(step) = move next else { break }
+        if !meter.stopped() { c.step(step, meter, mut p) }
+        if c.left.fetch_sub(1, .AcqRel) == 1 {
+            std.sync.Channel.close(c.steps)
+            break
+        }
+    }
+    move p
+}
+
+priv fn Crew.step(c: Crew, s: Step, meter: Meter, mut p: Part) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let Some(m) = disk.lstat(s.from) else { return p.report.blame(s.from, 2) }
+    let _ = meter.all_things.fetch_add(1, .Relaxed)
+    let code = match m.kind {
+        .Dir => c.folder(s, m, mut p)
+        .Symlink => copy_link(s.from, s.to)
+        .File => {
+            let _ = meter.all.fetch_add(m.size, .Relaxed)
+            copy_file(s.from, s.to, m, meter, c.plain, mut p.buf)
+        }
+        // Sockets and pipes mean nothing elsewhere.
+        _ => 95
+    }
+    let _ = meter.things.fetch_add(1, .Relaxed)
+    if code > 0 { p.report.blame(s.from, code) }
+}
+
+fn copy_link(from: [u8], to: [u8]) -> i32 needs { kernel.Calls } {
+    let buf: [u8; 4096] = [0; 4096]
+    let got = try kernel.Calls.readlink(kernel.z(from), mut buf)
+    let n: u64 = match got { .Ok(n) => n.to_u64(), .Err(e) => { return e.code } }
+    let made = try kernel.Calls.symlinkat(kernel.z(buf[0..n]), kernel.HERE, kernel.z(to))
+    match made { .Ok(_) => 0, .Err(e) => e.code }
+}
+
+priv fn Crew.folder(c: Crew, s: Step, m: disk.Meta, mut p: Part) -> i32 needs { kernel.Calls, std.os.Libc } {
+    let made = try kernel.Calls.mkdirat(kernel.HERE, kernel.z(s.to), 0o700)
+    match made {
+        .Ok(_) => p.later.push(Later { path: s.to.clone(), mode: m.mode, times: [m.mtime, m.mtime_ns, m.mtime, m.mtime_ns] })
+        // One that's there already is filled up.
+        .Err(e) => { if e.code != 17 || !disk.is_dir(s.to) { return e.code } }
+    }
+    let read = try disk.list_path(s.from, false)
+    let l = match move read { .Ok(l) => move l, .Err(e) => { return e.code } }
+    let _ = c.left.fetch_add(l.entries.len(), .Relaxed)
+    for e in l.entries { let _ = c.steps.try_send(Step { from: disk.join(s.from, l.name(e)), to: disk.join(s.to, l.name(e)) }) }
+    0
+}
