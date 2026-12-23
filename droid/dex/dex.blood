@@ -1,0 +1,553 @@
+/// Writes `classes.dex` (format 035) without a Java compiler.
+///
+/// Android only starts services, receivers, tiles and widgets that exist as classes. Ours are thin:
+/// a constructor, a static block that loads the native library, and methods that are `native` (Blood
+/// implements them) or call `super` first and then the native one.
+namespace dex
+
+pub const ACC_PUBLIC: u32 = 0x1
+pub const ACC_PRIVATE: u32 = 0x2
+pub const ACC_PROTECTED: u32 = 0x4
+pub const ACC_STATIC: u32 = 0x8
+pub const ACC_FINAL: u32 = 0x10
+pub const ACC_NATIVE: u32 = 0x100
+pub const ACC_CONSTRUCTOR: u32 = 0x10000
+
+const NO_INDEX: u32 = 0xffffffff
+const ENDIAN_TAG: u32 = 0x12345678
+const HEADER_LEN: u64 = 0x70
+
+/// A method's name and type, in descriptor form (`V`, `I`, `Landroid/os/Bundle;`).
+pub struct Sig {
+    pub name: str
+    pub ret: str
+    pub params: Vec<str>
+}
+
+pub enum Body {
+    /// Declared `native`: the library exports `Java_<class>_<name>`.
+    Native
+    /// Calls `super.<name>` with the same arguments, then the private native `<native>`.
+    SuperThenNative { native_name: str }
+    /// A constructor that passes its arguments to the parent class.
+    Constructor
+    /// The static block: `System.loadLibrary(<name>)`.
+    LoadLibrary { lib: str }
+}
+
+pub struct Method {
+    pub sig: Sig
+    pub access: u32
+    pub body: Body
+}
+
+pub struct Class {
+    /// Descriptor, `Lapp/echoblood/Main;`.
+    pub name: str
+    pub parent: str
+    pub interfaces: Vec<str>
+    pub methods: Vec<Method>
+    /// Instance fields holding a native handle: `(name, descriptor)`.
+    pub fields: Vec<(str, str)>
+}
+
+/// `app.echoblood.Main` or `app/echoblood/Main` as a descriptor.
+pub fn desc(name: str) -> str {
+    let slashed = name.replace(".", "/")
+    "L$slashed;"
+}
+
+pub fn sig(name: str, ret: str, move params: Vec<str>) -> Sig {
+    Sig { name: name.clone(), ret: ret.clone(), params: move params }
+}
+
+/// A class with its constructor and library loader already in place.
+pub fn Class.new(name: str, parent: str, lib: str) -> Class {
+    let c = Class { name: desc(name), parent: desc(parent), interfaces: [], methods: [], fields: [] }
+    c.methods.push(Method {
+        sig: sig("<clinit>", "V", []), access: ACC_STATIC | ACC_CONSTRUCTOR, body: .LoadLibrary(lib.clone()),
+    })
+    c.constructor([])
+    c
+}
+
+pub fn Class.constructor(mut c: Class, move params: Vec<str>) {
+    c.methods.push(Method { sig: sig("<init>", "V", move params), access: ACC_PUBLIC | ACC_CONSTRUCTOR, body: .Constructor })
+}
+
+pub fn Class.implement(mut c: Class, iface: str) { c.interfaces.push(desc(iface)) }
+
+/// An override implemented in Blood.
+pub fn Class.native(mut c: Class, name: str, ret: str, move params: Vec<str>) {
+    c.methods.push(Method { sig: sig(name, ret, move params), access: ACC_PUBLIC | ACC_NATIVE, body: .Native })
+}
+
+/// An override that must call its parent: `super.name(..)`, then Blood's `n_name(..)`.
+pub fn Class.after_super(mut c: Class, name: str, move params: Vec<str>) {
+    let inner = "n_$name"
+    c.methods.push(Method { sig: sig(inner, "V", params.clone()), access: ACC_PRIVATE | ACC_NATIVE, body: .Native })
+    c.methods.push(Method { sig: sig(name, "V", move params), access: ACC_PUBLIC, body: .SuperThenNative(move inner) })
+}
+
+/// The symbol the library must export for a native method (JNI name mangling).
+pub fn jni_symbol(class_desc: str, method: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Java_")
+    mangle(mut out, class_desc[1..(class_desc.len() - 1)])
+    out.push_byte('_')
+    mangle(mut out, method)
+    out.to_str() ?? ""
+}
+
+priv fn mangle(mut out: std.bytes.Bytes, src: [u8]) {
+    for c in src {
+        if c == '/' {
+            out.push_byte('_')
+        } else if c == '_' {
+            out.push_str("_1")
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+// ---- pools ----
+
+@derive(Copy)
+priv struct MethodKey { class_ix: u32, proto_ix: u32, name_ix: u32 }
+
+priv struct Proto { shorty: str, ret: str, params: Vec<str> }
+
+priv struct Pools {
+    strings: Vec<str>
+    types: Vec<str>
+    protos: Vec<Proto>
+    methods: Vec<MethodKey>
+    fields: Vec<MethodKey>
+    string_ix: Map<str, u32>
+    type_ix: Map<str, u32>
+    proto_ix: Map<str, u32>
+    method_ix: Map<str, u32>
+    field_ix: Map<str, u32>
+}
+
+priv fn shorty_of(d: str) -> str {
+    let c = d.byte(0)
+    if c == '[' || c == 'L' { "L" } else { d[0..1] }
+}
+
+priv fn proto_key(ret: str, params: Vec<str>) -> str {
+    let k = "("
+    for p in params { k.push(p) }
+    k.push(")")
+    k.push(ret)
+    k
+}
+
+priv fn is_wide(d: str) -> bool { d == "J" || d == "D" }
+
+/// Registers a parameter list takes, without `this`.
+priv fn param_words(params: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for p in params { n += if is_wide(p) { 2 } else { 1 } }
+    n
+}
+
+priv struct Need { class_name: str, sig: Sig }
+
+/// Every method the classes define or call.
+priv fn needed_methods(classes: Vec<Class>) -> Vec<Need> {
+    let out: Vec<Need> = []
+    for c in classes {
+        for m in c.methods {
+            out.push(Need { class_name: c.name.clone(), sig: m.sig.clone() })
+            match m.body {
+                .Constructor => out.push(Need { class_name: c.parent.clone(), sig: m.sig.clone() })
+                .SuperThenNative(_) => out.push(Need { class_name: c.parent.clone(), sig: m.sig.clone() })
+                .LoadLibrary(_) => out.push(load_library_need())
+                .Native => {}
+            }
+        }
+    }
+    out
+}
+
+priv fn load_library_need() -> Need {
+    Need { class_name: "Ljava/lang/System;", sig: sig("loadLibrary", "V", ["Ljava/lang/String;"]) }
+}
+
+priv fn method_key(class_name: str, s: Sig) -> str {
+    let p = proto_key(s.ret, s.params)
+    "$class_name.${s.name}$p"
+}
+
+priv fn build_pools(classes: Vec<Class>) -> Pools {
+    let strings: Set<str> = Set.new()
+    let types: Set<str> = Set.new()
+    let protos: Map<str, Proto> = Map.new()
+    let needs = needed_methods(classes)
+    for c in classes {
+        types.insert(c.name.clone())
+        types.insert(c.parent.clone())
+        for i in c.interfaces { types.insert(i.clone()) }
+        for f in c.fields {
+            strings.insert(f.0.clone())
+            types.insert(f.1.clone())
+        }
+        for m in c.methods {
+            if m.body is .LoadLibrary(lib) { strings.insert(lib.clone()) }
+        }
+    }
+    for n in needs {
+        types.insert(n.class_name.clone())
+        types.insert(n.sig.ret.clone())
+        strings.insert(n.sig.name.clone())
+        let shorty = shorty_of(n.sig.ret).clone()
+        for p in n.sig.params {
+            types.insert(p.clone())
+            shorty.push(shorty_of(p))
+        }
+        strings.insert(shorty.clone())
+        protos.insert(proto_key(n.sig.ret, n.sig.params), Proto { shorty: move shorty, ret: n.sig.ret.clone(), params: n.sig.params.clone() })
+    }
+    for t in types.items_view() { strings.insert(t.clone()) }
+
+    let p = Pools {
+        strings: strings.items(), types: types.items(), protos: [], methods: [], fields: [],
+        string_ix: Map.new(), type_ix: Map.new(), proto_ix: Map.new(), method_ix: Map.new(), field_ix: Map.new(),
+    }
+    p.strings.sort()
+    p.types.sort()
+    for i in 0..p.strings.len() { p.string_ix.insert(p.strings[i].clone(), i.to_u32()) }
+    for i in 0..p.types.len() { p.type_ix.insert(p.types[i].clone(), i.to_u32()) }
+
+    // Prototypes sort by return type, then by parameter types.
+    let plist = protos.values()
+    let tix = p.type_ix.clone()
+    plist.sort_by { a, b => cmp_proto(a, b, tix) }
+    for i in 0..plist.len() { p.proto_ix.insert(proto_key(plist[i].ret, plist[i].params), i.to_u32()) }
+    p.protos = move plist
+
+    // Methods sort by class, then name, then prototype.
+    let rows: Vec<(u64, str)> = []
+    let seen: Set<str> = Set.new()
+    for n in needs {
+        let k = method_key(n.class_name, n.sig)
+        if !seen.insert(k.clone()) { continue }
+        let ci = ix(p.type_ix, n.class_name).to_u64()
+        let ni = ix(p.string_ix, n.sig.name).to_u64()
+        let pi = ix(p.proto_ix, proto_key(n.sig.ret, n.sig.params)).to_u64()
+        rows.push(((ci << 40) | (ni << 16) | pi, move k))
+    }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..rows.len() {
+        let packed = rows[i].0
+        p.methods.push(MethodKey {
+            class_ix: (packed >> 40).to_u32(), proto_ix: (packed & 0xffff).to_u32(), name_ix: ((packed >> 16) & 0xffffff).to_u32(),
+        })
+        p.method_ix.insert(rows[i].1.clone(), i.to_u32())
+    }
+
+    let frows: Vec<(u64, str)> = []
+    for c in classes {
+        for f in c.fields {
+            let ci = ix(p.type_ix, c.name).to_u64()
+            let ni = ix(p.string_ix, f.0).to_u64()
+            let ti = ix(p.type_ix, f.1).to_u64()
+            frows.push(((ci << 40) | (ni << 16) | ti, "${c.name}.${f.0}"))
+        }
+    }
+    frows.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..frows.len() {
+        let packed = frows[i].0
+        p.fields.push(MethodKey {
+            class_ix: (packed >> 40).to_u32(), proto_ix: (packed & 0xffff).to_u32(), name_ix: ((packed >> 16) & 0xffffff).to_u32(),
+        })
+        p.field_ix.insert(frows[i].1.clone(), i.to_u32())
+    }
+    p
+}
+
+priv fn ix(m: Map<str, u32>, k: str) -> u32 {
+    m.get(k) ?? NO_INDEX
+}
+
+priv fn cmp_proto(a: Proto, b: Proto, tix: Map<str, u32>) -> Ordering {
+    let r = ix(tix, a.ret).cmp(ix(tix, b.ret))
+    if !(r is .Equal) { return r }
+    let n = std.num.min(a.params.len(), b.params.len())
+    for i in 0..n {
+        let c = ix(tix, a.params[i]).cmp(ix(tix, b.params[i]))
+        if !(c is .Equal) { return c }
+    }
+    a.params.len().cmp(b.params.len())
+}
+
+// ---- code ----
+
+/// `op {vFirst .. vFirst+count-1}, method`: the range form, so argument registers never need packing.
+priv fn invoke_range(mut code: Vec<u16>, op: u16, count: u64, method: u32, first: u64) {
+    code.push(op | (count.to_u16() << 8))
+    code.push(method.to_u16())
+    code.push(first.to_u16())
+}
+
+const OP_RETURN_VOID: u16 = 0x0e
+const OP_CONST_STRING: u16 = 0x1a
+const OP_SUPER_RANGE: u16 = 0x75
+const OP_DIRECT_RANGE: u16 = 0x76
+const OP_STATIC_RANGE: u16 = 0x77
+
+priv struct Code { registers: u64, ins: u64, outs: u64, words: Vec<u16> }
+
+priv fn code_for(c: Class, m: Method, p: Pools) -> Option<Code> {
+    let ins = param_words(m.sig.params) + 1
+    let words: Vec<u16> = []
+    match m.body {
+        .Native => .None
+        .LoadLibrary(lib) => {
+            words.push(OP_CONST_STRING)
+            words.push(ix(p.string_ix, lib).to_u16())
+            let n = load_library_need()
+            invoke_range(mut words, OP_STATIC_RANGE, 1, ix(p.method_ix, method_key(n.class_name, n.sig)), 0)
+            words.push(OP_RETURN_VOID)
+            .Some(Code { registers: 1, ins: 0, outs: 1, words: move words })
+        }
+        .Constructor => {
+            invoke_range(mut words, OP_DIRECT_RANGE, ins, ix(p.method_ix, method_key(c.parent, m.sig)), 0)
+            words.push(OP_RETURN_VOID)
+            .Some(Code { registers: ins, ins, outs: ins, words: move words })
+        }
+        .SuperThenNative(inner) => {
+            invoke_range(mut words, OP_SUPER_RANGE, ins, ix(p.method_ix, method_key(c.parent, m.sig)), 0)
+            let own = sig(inner, "V", m.sig.params.clone())
+            invoke_range(mut words, OP_DIRECT_RANGE, ins, ix(p.method_ix, method_key(c.name, own)), 0)
+            words.push(OP_RETURN_VOID)
+            .Some(Code { registers: ins, ins, outs: ins, words: move words })
+        }
+    }
+}
+
+// ---- file ----
+
+priv fn uleb(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while v >= 0x80 {
+        out.push((v & 0x7f).to_u8() | 0x80)
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+priv fn align4(mut out: Vec<u8>) { while out.len() % 4 != 0 { out.push(0) } }
+
+/// The checksum the header carries.
+pub fn adler32(data: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for x in data {
+        a = (a + x.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+priv fn type_list(mut data: Vec<u8>, base: u64, types: Vec<str>, p: Pools, mut seen: Map<str, u64>, mut count: u64) -> u64 {
+    if types.len() == 0 { return 0 }
+    let key = proto_key("", types)
+    if seen.lookup(key) is .Some(at) { return at }
+    align4(mut data)
+    let at = base + data.len()
+    data.push_u32_le(types.len().to_u32())
+    for t in types { data.push_u16_le(ix(p.type_ix, t).to_u16()) }
+    seen.insert(move key, at)
+    count += 1
+    at
+}
+
+@derive(Copy)
+priv struct MapItem { kind: u16, count: u64, at: u64 }
+
+/// The finished file for `classes`.
+///
+/// A class whose parent is also in `classes` must come after it.
+pub fn write(classes: Vec<Class>) -> Vec<u8> {
+    let p = build_pools(classes)
+    let string_ids = HEADER_LEN
+    let type_ids = string_ids + 4 * p.strings.len()
+    let proto_ids = type_ids + 4 * p.types.len()
+    let field_ids = proto_ids + 12 * p.protos.len()
+    let method_ids = field_ids + 8 * p.fields.len()
+    let class_defs = method_ids + 8 * p.methods.len()
+    let base = class_defs + 32 * classes.len()
+
+    let data: Vec<u8> = []
+    let map: Vec<MapItem> = []
+
+    // Code comes first, so class data can point back at it.
+    let code_at: Map<str, u64> = Map.new()
+    let code_first: u64 = 0
+    let code_count: u64 = 0
+    for c in classes {
+        for m in c.methods {
+            if code_for(c, m, p) is .Some(code) {
+                align4(mut data)
+                let at = base + data.len()
+                if code_count == 0 { code_first = at }
+                code_count += 1
+                data.push_u16_le(code.registers.to_u16())
+                data.push_u16_le(code.ins.to_u16())
+                data.push_u16_le(code.outs.to_u16())
+                data.push_u16_le(0)
+                data.push_u32_le(0)
+                data.push_u32_le(code.words.len().to_u32())
+                for w in code.words { data.push_u16_le(w) }
+                code_at.insert(method_key(c.name, m.sig), at)
+            }
+        }
+    }
+    if code_count > 0 { map.push(MapItem { kind: 0x2001, count: code_count, at: code_first }) }
+
+    let lists: Map<str, u64> = Map.new()
+    let list_count: u64 = 0
+    align4(mut data)
+    let list_first = base + data.len()
+    let proto_params: Vec<u64> = []
+    for pr in p.protos { proto_params.push(type_list(mut data, base, pr.params, p, mut lists, mut list_count)) }
+    let class_ifaces: Vec<u64> = []
+    for c in classes { class_ifaces.push(type_list(mut data, base, c.interfaces, p, mut lists, mut list_count)) }
+    if list_count > 0 { map.push(MapItem { kind: 0x1001, count: list_count, at: list_first }) }
+
+    let string_first = base + data.len()
+    let string_at: Vec<u64> = []
+    for s in p.strings {
+        string_at.push(base + data.len())
+        uleb(mut data, s.len())
+        data.push_str(s)
+        data.push(0)
+    }
+    map.push(MapItem { kind: 0x2002, count: p.strings.len(), at: string_first })
+
+    let class_data_first = base + data.len()
+    let class_data_at: Vec<u64> = []
+    for c in classes {
+        class_data_at.push(base + data.len())
+        class_data(mut data, c, p, code_at)
+    }
+    map.push(MapItem { kind: 0x2000, count: classes.len(), at: class_data_first })
+
+    align4(mut data)
+    let map_at = base + data.len()
+    let heads: Vec<MapItem> = [
+        MapItem { kind: 0, count: 1, at: 0 },
+        MapItem { kind: 1, count: p.strings.len(), at: string_ids },
+        MapItem { kind: 2, count: p.types.len(), at: type_ids },
+        MapItem { kind: 3, count: p.protos.len(), at: proto_ids },
+    ]
+    if p.fields.len() > 0 { heads.push(MapItem { kind: 4, count: p.fields.len(), at: field_ids }) }
+    heads.push(MapItem { kind: 5, count: p.methods.len(), at: method_ids })
+    heads.push(MapItem { kind: 6, count: classes.len(), at: class_defs })
+    for m in map { heads.push(m) }
+    heads.push(MapItem { kind: 0x1000, count: 1, at: map_at })
+    data.push_u32_le(heads.len().to_u32())
+    for h in heads {
+        data.push_u16_le(h.kind)
+        data.push_u16_le(0)
+        data.push_u32_le(h.count.to_u32())
+        data.push_u32_le(h.at.to_u32())
+    }
+
+    let out: Vec<u8> = []
+    out.push_str("dex\n035")
+    out.push(0)
+    out.resize_u8(HEADER_LEN, 0)
+    out.put_u32_le(32, (base + data.len()).to_u32())
+    out.put_u32_le(36, HEADER_LEN.to_u32())
+    out.put_u32_le(40, ENDIAN_TAG)
+    out.put_u32_le(52, map_at.to_u32())
+    let table_ats: [(u64, u64); 6] = [
+        (p.strings.len(), string_ids), (p.types.len(), type_ids), (p.protos.len(), proto_ids),
+        (p.fields.len(), field_ids), (p.methods.len(), method_ids), (classes.len(), class_defs),
+    ]
+    for i in 0..6u64 {
+        let (count, at) = table_ats[i]
+        out.put_u32_le(56 + i * 8, count.to_u32())
+        out.put_u32_le(60 + i * 8, if count == 0 { 0 } else { at.to_u32() })
+    }
+    out.put_u32_le(104, data.len().to_u32())
+    out.put_u32_le(108, base.to_u32())
+
+    for at in string_at { out.push_u32_le(at.to_u32()) }
+    for t in p.types { out.push_u32_le(ix(p.string_ix, t)) }
+    for i in 0..p.protos.len() {
+        out.push_u32_le(ix(p.string_ix, p.protos[i].shorty))
+        out.push_u32_le(ix(p.type_ix, p.protos[i].ret))
+        out.push_u32_le(proto_params[i].to_u32())
+    }
+    for f in p.fields {
+        out.push_u16_le(f.class_ix.to_u16())
+        out.push_u16_le(f.proto_ix.to_u16())
+        out.push_u32_le(f.name_ix)
+    }
+    for m in p.methods {
+        out.push_u16_le(m.class_ix.to_u16())
+        out.push_u16_le(m.proto_ix.to_u16())
+        out.push_u32_le(m.name_ix)
+    }
+    for i in 0..classes.len() {
+        out.push_u32_le(ix(p.type_ix, classes[i].name))
+        out.push_u32_le(ACC_PUBLIC)
+        out.push_u32_le(ix(p.type_ix, classes[i].parent))
+        out.push_u32_le(class_ifaces[i].to_u32())
+        out.push_u32_le(NO_INDEX)
+        out.push_u32_le(0)
+        out.push_u32_le(class_data_at[i].to_u32())
+        out.push_u32_le(0)
+    }
+    out.append_copy(data)
+
+    let digest = std.crypto.sha1(out.view_of()[32..])
+    out.copy_from_slice(12, digest, 0, 20)
+    let sum = adler32(out.view_of()[12..])
+    out.put_u32_le(8, sum)
+    out
+}
+
+/// Fields, then direct methods (static, private and constructors), then virtual ones, each by index.
+priv fn class_data(mut data: Vec<u8>, c: Class, p: Pools, code_at: Map<str, u64>) {
+    let direct: Vec<(u32, u32, u64)> = []
+    let virt: Vec<(u32, u32, u64)> = []
+    for m in c.methods {
+        let k = method_key(c.name, m.sig)
+        let at = code_at.get(k) ?? 0
+        let row = (ix(p.method_ix, k), m.access, at)
+        if m.access & (ACC_STATIC | ACC_PRIVATE | ACC_CONSTRUCTOR) != 0 { direct.push(row) } else { virt.push(row) }
+    }
+    direct.sort_by { a, b => a.0.cmp(b.0) }
+    virt.sort_by { a, b => a.0.cmp(b.0) }
+    uleb(mut data, 0)
+    uleb(mut data, c.fields.len())
+    uleb(mut data, direct.len())
+    uleb(mut data, virt.len())
+    let fx: Vec<u32> = []
+    for f in c.fields { fx.push(ix(p.field_ix, "${c.name}.${f.0}")) }
+    fx.sort()
+    let last: u32 = 0
+    for f in fx {
+        uleb(mut data, (f - last).to_u64())
+        uleb(mut data, ACC_PUBLIC.to_u64())
+        last = f
+    }
+    encode_methods(mut data, direct)
+    encode_methods(mut data, virt)
+}
+
+priv fn encode_methods(mut data: Vec<u8>, rows: Vec<(u32, u32, u64)>) {
+    let last: u32 = 0
+    for r in rows {
+        uleb(mut data, (r.0 - last).to_u64())
+        uleb(mut data, r.1.to_u64())
+        uleb(mut data, r.2)
+        last = r.0
+    }
+}
