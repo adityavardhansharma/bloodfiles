@@ -21,9 +21,9 @@ priv fn Face.new(move font: type.Font) -> Face {
     Face { font: move font, glyphs: move glyphs, wide: move wide, kerns: std.Vec.filled<f32>(128 * 128, std.f32.NAN) }
 }
 
-/// A drawn glyph's place in the pool.
+/// A drawn glyph's place in the pool. `colour`: four bytes a pixel, for emoji.
 @derive(Copy)
-struct Sprite { left: i32, top: i32, w: u32, h: u32, at: u64 }
+struct Sprite { left: i32, top: i32, w: u32, h: u32, at: u64, colour: bool }
 
 /// A letter of a run being laid out: `x` is how far it moves the pen, in pixels.
 @derive(Copy)
@@ -94,7 +94,7 @@ priv fn Text.file(mut t: Text, names: [str]) -> Option<Vec<u8>> needs { std.os.L
 const SANS: [str; 6] = ["AdwaitaSans-Regular", "InterVariable", "Inter-Regular", "NotoSans-Regular", "DejaVuSans.", "LiberationSans-Regular"]
 const MONO: [str; 6] = ["AdwaitaMono-Regular", "JetBrainsMono-Regular", "JetBrainsMonoNerdFont-Regular", "NotoSansMono-Regular", "DejaVuSansMono.", "LiberationMono-Regular"]
 /// Tried in this order for letters the chosen face lacks.
-const OTHERS: [str; 9] = ["DejaVuSans.", "NotoSans-Regular", "LiberationSans-Regular", "NotoSansDevanagari-Regular", "NotoSansArabic-Regular", "NotoSansHebrew-Regular", "NotoSansThai-Regular", "NotoSansSymbols2-Regular", "JetBrainsMonoNerdFont-Regular"]
+const OTHERS: [str; 11] = ["DejaVuSans.", "NotoSans-Regular", "LiberationSans-Regular", "NotoSansDevanagari-Regular", "NotoSansArabic-Regular", "NotoSansHebrew-Regular", "NotoSansThai-Regular", "NotoSansSymbols2-Regular", "NotoSansCJK-Regular", "JetBrainsMonoNerdFont-Regular", "NotoColorEmoji"]
 
 /// Tall, narrow, heavy letters for titles.
 pub const DISPLAY: u8 = 16
@@ -152,7 +152,9 @@ fn Text.set_face(mut t: Text, slot: u64, spec: [u8], weight: u64) -> bool needs 
 priv fn Text.find(mut t: Text, slot: u8, c: u32) -> (u8, u32) needs { std.os.Libc } {
     let g = t.faces[slot.to_u64()][0].font.glyph(c)
     if g != 0 || c < 32 { return (slot, g) }
-    for n in 0..OTHERS.len() {
+    for k in 0..OTHERS.len() {
+        // Emoji in colour come before the outlines some fonts have of them.
+        let n = if c < 0x1F000 { k } else if k == 0 { OTHERS.len() - 1 } else { k - 1 }
         let f = FALLBACK + n.to_u8()
         if !t.ready(f) { continue }
         let g = t.faces[f.to_u64()][0].font.glyph(c)
@@ -199,8 +201,8 @@ fn Text.shape(mut t: Text, slot: u8, s: [u8], px: f32) -> f32 needs { std.os.Lib
         let (face, g) = t.find(slot, cp)
         let f: view type.Font = t.faces[face.to_u64()][0].font
         // Marks that sit on the letter before don't move the pen.
-        let step = if cp >= 0x300 && cp < 0x370 || cp == 0x200D || (cp >= 0xFE00 && cp < 0xFE10) { 0.0 } else { f.advance(g) * px / f.units }
-        t.letters.push(Letter { face, glyph: g, x: step, byte: i.to_u32(), space: false })
+        let step = if cp >= 0x300 && cp < 0x370 || cp == 0x200D || cp >= 0x1F3FB && cp <= 0x1F3FF || (cp >= 0xFE00 && cp < 0xFE10) { 0.0 } else { f.advance(g) * px / f.units }
+        t.letters.push(Letter { face, glyph: g, x: step, byte: i.to_u32(), space: cp == 0x200D || cp >= 0xFE00 && cp < 0xFE10 || cp >= 0x1F3FB && cp <= 0x1F3FF })
         sum += step
         before = 0
         i += n
@@ -228,9 +230,26 @@ fn Text.sprite(mut t: Text, face: u8, glyph: u32, px: f32, sub: u32) -> u32 {
     let key = face.to_u64() << 56 | (glyph.to_u64() & 0xFF_FFFF) << 32 | (size & 0x3FFF_FFFF) << 2 | sub.to_u64()
     if t.known.lookup(key) is .Some(i) { return i }
     let f: view type.Font = t.faces[face.to_u64()][0].font
-    let d = type.draw(f.outline(glyph), px / f.units, sub.to_f32() * 0.25)
     let i = t.sprites.len().to_u32()
-    t.sprites.push(Sprite { left: d.left, top: d.top, w: d.w, h: d.h, at: t.pool.len() })
+    if f.stamp(glyph) is .Some(m) {
+        let by = px / m.size
+        let s = Sprite { left: (m.left * by).to_i32(), top: -(m.top * by + 0.5).to_i32(), w: 0, h: 0, at: t.pool.len(), colour: true }
+        let caps = image.Caps { max_pixels: 1_000_000 }
+        let got = try image.decode(f.bytes(m.from, m.to), caps)
+        if got is .Ok(p) {
+            let small = try image.resample(p, std.num.max((p.w.to_f32() * by + 0.5).to_u32(), 1), std.num.max((p.h.to_f32() * by + 0.5).to_u32(), 1), .Box)
+            if small is .Ok(q) {
+                s.w = q.w
+                s.h = q.h
+                t.pool.push_bytes(q.pixels)
+            }
+        }
+        t.sprites.push(s)
+        t.known.insert(key, i)
+        return i
+    }
+    let d = type.draw(f.outline(glyph), px / f.units, sub.to_f32() * 0.25)
+    t.sprites.push(Sprite { left: d.left, top: d.top, w: d.w, h: d.h, at: t.pool.len(), colour: false })
     t.pool.push_bytes(d.cover)
     t.known.insert(key, i)
     i
@@ -358,5 +377,5 @@ fn Text.place(mut t: Text, r: ui.engine.TextRun, all: [u8], scale: f32, mut out:
 
 priv fn is_font(path: [u8]) -> bool {
     let n = path.len()
-    n > 4 && (path[(n - 4)..n] == b".ttf" || path[(n - 4)..n] == b".ttc")
+    n > 4 && (path[(n - 4)..n] == b".ttf" || path[(n - 4)..n] == b".ttc" || path[(n - 4)..n] == b".otf")
 }
