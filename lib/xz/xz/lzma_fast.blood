@@ -1,0 +1,220 @@
+/// The same as `lzma_run` as long as there's plenty of input left: no step can run out of it, so
+/// nothing has to be asked on the way, and the coder stays in registers.
+namespace xz
+
+/// No step reads more than this.
+priv const PLENTY: u64 = 24
+
+@inline(always)
+@overflow(wrap)
+priv fn q_bit(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, ix: u64) -> u64 {
+    if range < RANGE_TOP {
+        range = range << 8
+        code = code << 8 | src[at].to_u32()
+        at += 1
+    }
+    let p = all.probs[ix & 16383].to_u32()
+    let bound = (range >> 11) * p
+    if code < bound {
+        range = bound
+        all.probs[ix & 16383] = (p + (2048 - p >> 5)).to_u16()
+        return 0
+    }
+    range -= bound
+    code -= bound
+    all.probs[ix & 16383] = (p - (p >> 5)).to_u16()
+    1
+}
+
+/// The same without a branch on the bit, for bits that can't be foreseen.
+@inline(always)
+@overflow(wrap)
+priv fn q_even(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, ix: u64) -> u64 {
+    if range < RANGE_TOP {
+        range = range << 8
+        code = code << 8 | src[at].to_u32()
+        at += 1
+    }
+    let p = all.probs[ix & 16383].to_u32()
+    let bound = (range >> 11) * p
+    // All ones when the bit is 0: what's below the bound borrows.
+    let zero = ((code.to_u64() - bound.to_u64()) >> 32 & 0xffff_ffff).to_u32()
+    let rest = range - bound
+    range = rest ^ (rest ^ bound) & zero
+    code -= bound & ~zero
+    all.probs[ix & 16383] = (p + ((2048 - p >> 5) & zero) - ((p >> 5) & ~zero) & 0xffff).to_u16()
+    (zero + 1).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_tree3(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u64) -> u64 {
+    let m = 2 | q_bit(src, mut range, mut code, mut at, mut all, base + 1)
+    m = m << 1 | q_bit(src, mut range, mut code, mut at, mut all, base + m)
+    m = m << 1 | q_bit(src, mut range, mut code, mut at, mut all, base + m)
+    m - 8
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_len(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u64, ps: u64) -> u64 {
+    if q_bit(src, mut range, mut code, mut at, mut all, base) == 0 { return 2 + q_tree3(src, mut range, mut code, mut at, mut all, base + 2 + ps * 8) }
+    if q_bit(src, mut range, mut code, mut at, mut all, base + 1) == 0 { return 10 + q_tree3(src, mut range, mut code, mut at, mut all, base + 130 + ps * 8) }
+    let m: u64 = 1
+    while m < 256 { m = m << 1 | q_bit(src, mut range, mut code, mut at, mut all, base + 258 + m) }
+    m - 238
+}
+
+/// Stops at `stop`, or when the input gets short. The coder's state is the one between two steps
+/// that `lzma_run` has too, which fills up after a bit instead of before the next.
+@overflow(wrap)
+priv fn lzma_quick(src: [u8], mut rc: RangeDec, mut place: u64, stop: u64, goal: u64, dict_start: u64, mut all: Lzma2, mut st: LzmaState, mut dst: [u8]) fails { Error } {
+    if rc.end < PLENTY || rc.overrun { return }
+    let enough = rc.end - PLENTY
+    let (range, code, at) = (rc.range, rc.code, rc.at)
+    let pos = place
+    let state = st.state
+    let (rep0, rep1, rep2, rep3) = (st.rep0, st.rep1, st.rep2, st.rep3)
+    let pb_mask = (1u64 << st.pb) - 1
+    let lp_mask = (1u64 << st.lp) - 1
+    let lc = st.lc
+    let dict = st.dict_size
+    let bad = false
+    while pos < stop && at < enough {
+        let seen = pos - dict_start
+        let ps = seen & pb_mask
+        if q_bit(src, mut range, mut code, mut at, mut all, OFF_IS_MATCH + state * 16 + ps) == 0 {
+            let prev: u64 = if seen == 0 { 0 } else { dst[pos - 1].to_u64() }
+            let base = OFF_LITERAL + (((seen & lp_mask) << lc) + (prev >> (8 - lc))) * 0x300
+            let s: u64 = 1
+            if state >= 7 {
+                if rep0 >= seen {
+                    bad = true
+                    break
+                }
+                let m = dst[pos - rep0 - 1].to_u64()
+                let off: u64 = 0x100
+                while s < 0x100 {
+                    m = m << 1
+                    let want = m & off
+                    let bit = q_even(src, mut range, mut code, mut at, mut all, base + off + want + s)
+                    s = s << 1 | bit
+                    off = off & (want ^ bit - 1)
+                }
+            } else { while s < 0x100 { s = s << 1 | q_even(src, mut range, mut code, mut at, mut all, base + s) } }
+            state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
+            dst[pos] = (s & 255).to_u8()
+            pos += 1
+            continue
+        }
+        let len: u64 = 0
+        if q_bit(src, mut range, mut code, mut at, mut all, OFF_IS_REP + state) == 0 {
+            state = if state < 7 { 7 } else { 10 }
+            len = q_len(src, mut range, mut code, mut at, mut all, OFF_LEN, ps)
+            let base = OFF_POS_SLOT + (if len > 5 { 3 } else { len - 2 }) * 64
+            let m: u64 = 1
+            while m < 64 { m = m << 1 | q_even(src, mut range, mut code, mut at, mut all, base + m) }
+            let slot = m - 64
+            let dist = slot
+            if slot >= 4 {
+                let n = (slot >> 1) - 1
+                dist = (2 | slot & 1) << n
+                if slot < 14 {
+                    let base = OFF_POS_DECODERS + dist - slot
+                    let m: u64 = 1
+                    for i in 0..n {
+                        let bit = q_bit(src, mut range, mut code, mut at, mut all, base + m)
+                        m = m << 1 | bit
+                        dist += bit << i
+                    }
+                } else {
+                    let v: u32 = 0
+                    for _ in 4..n {
+                        if range < RANGE_TOP {
+                            range = range << 8
+                            code = code << 8 | src[at].to_u32()
+                            at += 1
+                        }
+                        range = range >> 1
+                        code -= range
+                        let less = 0 - (code >> 31)
+                        code += range & less
+                        v = (v << 1) + less + 1
+                    }
+                    dist += v.to_u64() << 4
+                    let m: u64 = 1
+                    for i in 0..4u64 {
+                        let bit = q_even(src, mut range, mut code, mut at, mut all, OFF_ALIGN + m)
+                        m = m << 1 | bit
+                        dist += bit << i
+                    }
+                }
+            }
+            rep3 = rep2
+            rep2 = rep1
+            rep1 = rep0
+            rep0 = dist
+            if dist == 0xffff_ffff {
+                if st.marked { st.ended = true } else { bad = true }
+                break
+            }
+        } else if q_bit(src, mut range, mut code, mut at, mut all, OFF_IS_REP_G0 + state) == 0 {
+            if q_bit(src, mut range, mut code, mut at, mut all, OFF_IS_REP0_LONG + state * 16 + ps) == 0 {
+                state = if state < 7 { 9 } else { 11 }
+                if rep0 >= seen {
+                    bad = true
+                    break
+                }
+                dst[pos] = dst[pos - rep0 - 1]
+                pos += 1
+                continue
+            }
+            state = if state < 7 { 8 } else { 11 }
+            len = q_len(src, mut range, mut code, mut at, mut all, OFF_REP_LEN, ps)
+        } else {
+            let d = rep1
+            if q_bit(src, mut range, mut code, mut at, mut all, OFF_IS_REP_G1 + state) == 1 {
+                if q_bit(src, mut range, mut code, mut at, mut all, OFF_IS_REP_G2 + state) == 0 { d = rep2 } else {
+                    d = rep3
+                    rep3 = rep2
+                }
+                rep2 = rep1
+            }
+            rep1 = rep0
+            rep0 = d
+            state = if state < 7 { 8 } else { 11 }
+            len = q_len(src, mut range, mut code, mut at, mut all, OFF_REP_LEN, ps)
+        }
+        if rep0 >= seen || rep0 >= dict || len > goal - pos {
+            bad = true
+            break
+        }
+        let from = pos - rep0 - 1
+        if rep0 >= 7 && len <= 64 && pos + 72 <= dst.len() {
+            // Eight bytes at a time; what's too many is written over by the next step.
+            let i: u64 = 0
+            while i < len {
+                std.bytes.store_u64_le_slice(mut dst, pos + i, std.bytes.load_u64_le(dst, from + i))
+                i += 8
+            }
+        } else if rep0 + 1 >= len { std.slice.copy_within(mut dst, pos, from, len) } else {
+            for i in 0..len { dst[pos + i] = dst[from + i] }
+        }
+        pos += len
+    }
+    if bad { fail Error.Corrupt }
+    if range < RANGE_TOP {
+        range = range << 8
+        code = code << 8 | src[at].to_u32()
+        at += 1
+    }
+    rc.range = range
+    rc.code = code
+    rc.at = at
+    place = pos
+    st.state = state
+    st.rep0 = rep0
+    st.rep1 = rep1
+    st.rep2 = rep2
+    st.rep3 = rep3
+}
