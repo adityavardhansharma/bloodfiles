@@ -1,0 +1,107 @@
+/// Android's own calls, and the line between its thread and ours.
+///
+/// Android calls the classes in `classes.dex` on its thread, and each call must be over at once.
+/// So all a call does is to say on the line what happened. Our thread, `Heart`, hears it, does the
+/// work and draws. What must happen on Android's thread goes the other way.
+namespace bridge
+
+pub shareable extern service Os {
+    fn ANativeWindow_fromSurface(env: u64, surface: u64) -> u64 = "ANativeWindow_fromSurface";
+    fn ANativeWindow_release(w: u64) = "ANativeWindow_release";
+    fn ANativeWindow_setBuffersGeometry(w: u64, wide: i32, high: i32, format: i32) -> i32 = "ANativeWindow_setBuffersGeometry";
+    fn ANativeWindow_lock(w: u64, @ptr mut buffer: [u64], @ptr mut dirty: [i32]) -> i32 = "ANativeWindow_lock";
+    fn ANativeWindow_unlockAndPost(w: u64) -> i32 = "ANativeWindow_unlockAndPost";
+    fn AAssetManager_fromJava(env: u64, m: u64) -> u64 = "AAssetManager_fromJava";
+    fn AAssetManager_open(m: u64, @ptr name: [u8], mode: i32) -> u64 = "AAssetManager_open";
+    fn AAsset_getLength64(a: u64) -> i64 = "AAsset_getLength64";
+    fn AAsset_read(a: u64, mut to: [u8]) -> i32 = "AAsset_read";
+    fn AAsset_close(a: u64) = "AAsset_close";
+    fn log_write(level: i32, @ptr tag: [u8], @ptr text: [u8]) -> i32 = "__android_log_write";
+    fn socketpair(domain: i32, kind: i32, protocol: i32, @ptr mut ends: [i32]) -> i32 = "socketpair";
+    fn dup3(from: i32, to: i32, flags: i32) -> i32 = "dup3";
+    fn fcntl(fd: i32, what: i32, ...arg: i32) -> i32 = "fcntl";
+    fn close(fd: i32) -> i32 = "close";
+    fn send(fd: i32, from: [u8], flags: i32) -> i64 = "send";
+    fn recv(fd: i32, mut to: [u8], flags: i32) -> i64 = "recv";
+    fn poll(@ptr mut fds: [i32], n: u64, ms: i32) -> i32 = "poll";
+    /// A slice goes to C as where it lies and how long it is.
+    fn copy(to: u64, from: [u8]) -> u64 = "memcpy";
+    fn copy_far(to: u64, from: u64, n: u64) -> u64 = "memmove";
+}
+
+/// Nothing in a program without globals lasts from one call of Android's to the next, except what
+/// the kernel keeps: the line's ends are always these files.
+pub const ANDROID_END: i32 = 900
+pub const OUR_END: i32 = 901
+/// Where "the screen may go" is answered.
+const LET_GO: i32 = 902
+const LET_GO_END: i32 = 903
+
+pub fn log(text: str) needs { Os } {
+    let t = std.bytes.of_str(text)
+    t.push(0)
+    let _ = Os.log_write(4, b"echoblood\0", t)
+}
+
+/// Whether the line is there; the first call makes it.
+pub fn line() -> bool needs { Os } {
+    // F_GETFD
+    if Os.fcntl(ANDROID_END, 1, 0) >= 0 { return true }
+    for p in [(ANDROID_END, OUR_END), (LET_GO, LET_GO_END)] {
+        let ends: [i32; 2] = [-1, -1]
+        // Unix, whole messages, closed in other programs.
+        let _ = Os.socketpair(1, 5 | 0x80000, 0, mut ends)
+        let _ = Os.dup3(ends[0], p.0, 0x80000)
+        let _ = Os.dup3(ends[1], p.1, 0x80000)
+        let _ = Os.close(ends[0])
+        let _ = Os.close(ends[1])
+    }
+    false
+}
+
+/// One thing that happened: what, up to eight numbers, and text.
+pub struct Note { pub what: u32, pub n: [i64; 8], pub text: Vec<u8> }
+
+pub fn note(what: u32, n: [i64], text: [u8]) -> Note {
+    let all: [i64; 8] = [0; 8]
+    for i in 0..n.len() { all[i] = n[i] }
+    Note { what, n: all, text: text.to_vec() }
+}
+
+/// Says something at one end of the line.
+pub fn say(end: i32, m: Note) needs { Os } {
+    let b = std.Vec.zeroed_u8(72)
+    std.bytes.store_u32_le_slice(mut b, 0, m.what)
+    for i in 0..8u64 { for k in 0..8u64 { b[8 + i * 8 + k] = (m.n[i].to_u64() >> (k * 8) & 255).to_u8() } }
+    b.push_bytes(m.text)
+    // Longer ones than a socket takes go in pieces; the last is marked.
+    let _ = Os.send(end, b, 0x4000)
+}
+
+/// The next thing said, if there is one.
+pub fn hear(end: i32) -> Option<Note> needs { Os } {
+    let b = std.Vec.zeroed_u8(200000)
+    let got = Os.recv(end, mut b, 0x40)
+    if got < 72 { return .None }
+    let n: [i64; 8] = [0; 8]
+    for i in 0..8u64 {
+        let x: u64 = 0
+        for k in 0..8u64 { x |= b[8 + i * 8 + k].to_u64() << (k * 8) }
+        n[i] = x.to_i64()
+    }
+    .Some(Note { what: std.bytes.load_u32_le(b, 0), n, text: b.view_range(72, got.to_u64()).to_vec() })
+}
+
+/// Waits until our thread has let go of the screen, or half a second.
+pub fn wait_let_go() needs { Os } {
+    let p: [i32; 2] = [LET_GO, 1]
+    if Os.poll(mut p, 1, 500) > 0 {
+        let b = std.Vec.zeroed_u8(16)
+        let _ = Os.recv(LET_GO, mut b, 0x40)
+    }
+}
+
+pub fn let_go() needs { Os } { let _ = Os.send(LET_GO_END, b"!", 0x4000) }
+
+/// Copies `n` bytes between places only Android and the kernel know.
+pub fn copy_far(to: u64, from: u64, n: u64) needs { Os } { let _ = Os.copy_far(to, from, n) }
