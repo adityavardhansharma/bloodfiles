@@ -1,0 +1,817 @@
+/// `efblood phone`: the phone, from the command line. A small program in the background keeps the
+/// link; it's started when it's needed.
+namespace efblood
+
+/// A line to the program that keeps the link. Starts it if it isn't running.
+priv fn joined(at: Place) -> Option<desk.Caller> needs { kernel.Calls, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    if desk.Caller.open(at.places) is .Some(_) { return desk.Caller.open(at.places) }
+    let buf: [u8; 4096] = [0; 4096]
+    let n = std.num.max((try kernel.Calls.readlink(kernel.z("/proc/self/exe"), mut buf)).ok() ?? 0, 0).to_u64()
+    let me: Vec<u8> = buf[0..n].to_vec()
+    let words: Vec<std.bytes.Bytes> = []
+    for w in [std.bytes.of_str("setsid"), std.bytes.of_str("-f"), me.clone(), std.bytes.of_str("link"), std.bytes.of_str("serve")] {
+        let b = std.bytes.Bytes.with_capacity(w.len())
+        b.push_bytes(w)
+        words.push(move b)
+    }
+    let c = std.sys.RawCommand.new(move words)
+    let _ = try std.sys.run_raw_inherit(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })
+    for _ in 0..100u64 {
+        let c = desk.Caller.open(at.places)
+        if move c is .Some(x) { return .Some(move x) }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    .None
+}
+
+/// Every word that isn't an option, with the options that take a value left out too.
+const HAS_VALUE: [str; 12] = ["--to", "--phone", "-n", "--last", "--since", "--until", "--set", "--max", "--max-size", "--from", "--key", "--icon"]
+
+priv fn said_with(argv: [Vec<u8>], name: str) -> Option<str> { match value(argv, name) { .Some(v) => .Some(shown(v)), .None => .None } }
+
+/// The phone named with `--phone`, or whichever is there.
+priv fn which(mut c: desk.Caller, argv: [Vec<u8>]) -> std.Result<u64, str> needs { std.os.Libc } {
+    let Some(name) = said_with(argv, "--phone") else { return .Ok(desk.ANY) }
+    let got = c.get(desk.PEERS, "", 5000)
+    match got {
+        .Err(e) => .Err(e.clone())
+        .Ok(b) => {
+            let all = desk.get_peers(b)
+            for i in 0..all.len() { if all[i].name.lower().contains(name.lower()) { return .Ok(i) } }
+            .Err("no phone is called $name")
+        }
+    }
+}
+
+/// Waits for the link, a few seconds at most: it may only just have started.
+priv fn wait_up(mut c: desk.Caller, peer: u64, ms: u64) -> std.Result<(), str> needs { std.os.Libc, std.sys.Clock } {
+    let end = std.perf.now_ns() + ms * 1_000_000
+    loop {
+        let got = c.get(desk.PEERS, "", 5000)
+        match got {
+            .Err(e) => { return .Err(e.clone()) }
+            .Ok(b) => {
+                let all = desk.get_peers(b)
+                if all.len() == 0 { return .Err("no phone is paired yet: efblood phone pair") }
+                for i in 0..all.len() { if all[i].up && (peer == desk.ANY || peer == i) { return .Ok(()) } }
+            }
+        }
+        if std.perf.now_ns() > end { return .Err("the phone isn't there") }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Asks the phone something and waits for the answer.
+priv fn phone_says(mut c: desk.Caller, peer: u64, op: u64, body: [u8], ms: i32) -> std.Result<Vec<u8>, str> needs { std.os.Libc, std.sys.Clock } {
+    let got = c.get(desk.TO, desk.to_phone(peer, op, body), ms)
+    if got is .Err(e) && e == desk.AWAY {
+        if wait_up(mut c, peer, 6000) is .Err(why) { return .Err(why.clone()) }
+        return c.get(desk.TO, desk.to_phone(peer, op, body), ms)
+    }
+    move got
+}
+
+/// What came of a transfer.
+struct Came { files: u64, bytes: u64, ms: u64, paths: Vec<Vec<u8>> }
+
+/// Waits for a transfer, with a line that tells how far it is if someone's watching.
+priv fn transfer(mut c: desk.Caller, op: u64, body: [u8]) -> std.Result<Came, str> needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+    let seen = std.sys.Stdio.is_tty(2)
+    if seen { let _ = c.ask(desk.WATCH, "") }
+    let id = c.ask(op, body)
+    let out: std.Result<Came, str> = .Err("the link's program ended")
+    loop {
+        let got = c.hear(-1)
+        let Some(m) = move got else { break }
+        if m.op == desk.LOADS_NEW && seen {
+            for l in desk.get_loads(m.body) { if l.state == desk.GOING && l.bytes > 0 {
+                let part = l.moved.to_f64() / l.bytes.to_f64()
+                let spent = std.num.max(m_now() - std.num.min(l.began, m_now()), 1)
+                let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r${(part * 100.0).to_u64()}%  ${l.files} of ${l.count}  ${size_words(l.moved)} of ${size_words(l.bytes)}  ${size_words(l.moved * 1000 / spent)}/s\x1b[K"))
+            } }
+            continue
+        }
+        if m.id != id { continue }
+        if m.kind is .Answer {
+            let r = vein.Slip.of(m.body)
+            let x = Came { files: r.n(), bytes: r.n(), ms: r.n(), paths: [] }
+            for _ in 0..r.many() { x.paths.push(r.bytes()) }
+            out = .Ok(move x)
+        } else { out = .Err(shown(m.body)) }
+        break
+    }
+    if seen { let _ = try std.sys.Stdio.write_err_bytes(b"\r\x1b[K") }
+    move out
+}
+
+priv fn m_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+fn size_words(n: u64) -> str {
+    if n < 1000 { return "$n B" }
+    let units: [str; 4] = ["KB", "MB", "GB", "TB"]
+    let v = n.to_f64() / 1000.0
+    let u: u64 = 0
+    while v >= 999.95 && u < 3 {
+        v /= 1000.0
+        u += 1
+    }
+    let t = (v * 10.0).round().to_u64()
+    if t >= 100 || t % 10 == 0 { "${(t + 5) / 10} ${units[u]}" } else { "${t / 10}.${t % 10} ${units[u]}" }
+}
+
+/// Whether `argv` is one of the phone's commands. `efblood phone` alone is one; `efblood phone
+/// bill` looks for a phone bill.
+pub fn is_phone(first: str, rest: [Vec<u8>]) -> bool {
+    if first == "link" { return rest.len() == 1 && (shown(rest[0]) == "serve" || shown(rest[0]) == "stop") }
+    if first != "phone" { return false }
+    if rest.len() == 0 || rest[0].len() > 0 && rest[0][0] == '-' { return true }
+    match shown(rest[0]) {
+        "status" | "pair" | "forget" | "send" | "get" | "ls" | "find" | "rm" | "mkdir" | "mv" | "photos" | "videos" | "media" | "clip" | "notify" | "open" | "notes" | "press" | "reply" | "dismiss" | "ring" | "quiet" | "capture" | "texts" | "text" | "people" | "call" | "play" | "next" | "previous" | "volume" | "transfers" | "cache" | "help" => true
+        _ => false
+    }
+}
+
+priv fn why(e: str) -> u8 needs { std.sys.Stdio } {
+    let _ = failed(e)
+    1
+}
+
+pub fn phone_main(first: str, argv: [Vec<u8>], at: Place) -> u8 needs { std.sys.Host, line.Net, kernel.Calls, std.os.Libc, ipc.Messages, std.tasks.Tasks } {
+    if first == "link" {
+        if shown(argv[0]) == "serve" { return desk.run(at.places) }
+        let c = desk.Caller.open(at.places)
+        if move c is .Some(x) {
+            let x = move x
+            let _ = x.get(desk.QUIT, "", 3000)
+        }
+        return 0
+    }
+    let what = if argv.len() == 0 || argv[0].len() > 0 && argv[0][0] == '-' { "status" } else { shown(argv[0]) }
+    if what == "help" || flag(argv, "--help") || flag(argv, "-h") { return phone_help() }
+    let rest: Vec<Vec<u8>> = []
+    for i in 1..std.num.max(argv.len(), 1) { rest.push(argv[i].clone()) }
+    let words = plain(rest, HAS_VALUE)
+    let got = joined(at)
+    let Some(c) = move got else { return failed("the program that keeps the link can't be started") }
+    let c = move c
+    let peer: u64 = match which(mut c, argv) { .Ok(p) => p, .Err(e) => { return why(e) } }
+    let one = if words.len() > 0 { shown(words[0]) } else { "" }
+    let all_words = ""
+    for w in words { all_words = if all_words == "" { shown(w) } else { "$all_words ${shown(w)}" } }
+    match what {
+        "status" => status(mut c, argv)
+        "pair" => pair(mut c)
+        "forget" => {
+            if one != "" {
+                let got = c.get(desk.PEERS, "", 3000)
+                if got is .Ok(b) {
+                    let all = desk.get_peers(b)
+                    for i in 0..all.len() { if all[i].name.lower() == all_words.lower() { peer = i } }
+                    if peer == desk.ANY { return why("no phone is called $all_words") }
+                }
+            }
+            let p = vein.Pen.new()
+            p.n(peer)
+            done(c.get(desk.UNPAIR, p.b, 3000), "Forgotten.")
+        }
+        "send" => {
+            if words.len() == 0 { return failed("efblood phone send FILE...") }
+            let p = vein.Pen.new()
+            p.n(peer)
+            p.n(words.len())
+            for w in words {
+                let path = at.path(w)
+                if !disk.exists(path) { return why("there's no ${shown(w)}") }
+                p.bytes(path)
+            }
+            if wait_up(mut c, peer, 6000) is .Err(e) { return why(e) }
+            match transfer(mut c, desk.SEND, p.b) {
+                .Err(e) => why(e)
+                .Ok(x) => {
+                    say(pace("Sent", x))
+                    0
+                }
+            }
+        }
+        "get" => {
+            if words.len() == 0 { return failed("efblood phone get PATH... [--to FOLDER]") }
+            let paths: Vec<str> = []
+            for w in words { paths.push(on_phone(shown(w))) }
+            let to = match value(argv, "--to") { .Some(d) => at.path(d), .None => at.cwd.clone() }
+            match pull(mut c, peer, paths, to) {
+                .Err(e) => why(e)
+                .Ok(x) => {
+                    for p in x.paths { print(shown(p)) }
+                    say(pace("Got", x))
+                    0
+                }
+            }
+        }
+        "ls" => {
+            if one == "" {
+                let got = phone_says(mut c, peer, line.ROOTS, "", 10_000)
+                match got {
+                    .Err(e) => { return why(e) }
+                    .Ok(b) => {
+                        // A phone has one place for files, a laptop perhaps several.
+                        let roots = talk.get_entries(b)
+                        if roots.len() != 1 {
+                            for r in roots { print(r.name.replace("\n", "\t")) }
+                            return 0
+                        }
+                        one = after_line(roots[0].name)
+                    }
+                }
+            }
+            let dir = on_phone(one)
+            let got = phone_says(mut c, peer, line.LIST, talk.Look { path: dir.clone() }.body(), 30_000)
+            match got {
+                .Err(e) => why(e)
+                .Ok(b) => {
+                    let all = talk.get_entries(b)
+                    all.sort_by(|a: talk.Entry, b: talk.Entry| -> std.Ordering { if a.dir != b.dir { if a.dir { .Less } else { .Greater } } else { std.bytes.cmp(std.bytes.of_str(a.name.lower()), std.bytes.of_str(b.name.lower())) } })
+                    if !flag(argv, "-a") && !flag(argv, "--all") { all = visible(all) }
+                    listing(all, if dir == "/" { "" } else { dir }, argv)
+                }
+            }
+        }
+        "find" => {
+            if one == "" { return failed("efblood phone find WORDS [-n N]") }
+            let q = talk.Look { words: all_words, most: number_after(argv, "-n", 50) }
+            // The first time, the phone reads all its folders.
+            let got = phone_says(mut c, peer, line.FIND, q.body(), 120_000)
+            match got { .Err(e) => why(e), .Ok(b) => listing(talk.get_entries(b), "", argv) }
+        }
+        "rm" => {
+            if words.len() == 0 { return failed("efblood phone rm PATH...") }
+            let p = talk.Pull {}
+            for w in words { p.paths.push(on_phone(shown(w))) }
+            done(phone_says(mut c, peer, line.REMOVE, p.body(), 60_000), "")
+        }
+        "mkdir" => {
+            if one == "" { return failed("efblood phone mkdir PATH") }
+            done(phone_says(mut c, peer, line.MAKE, talk.words(on_phone(one)), 10_000), "")
+        }
+        "mv" => {
+            if words.len() != 2 { return failed("efblood phone mv FROM TO") }
+            done(phone_says(mut c, peer, line.RENAME, talk.Move { from: on_phone(one), to: on_phone(shown(words[1])) }.body(), 10_000), "")
+        }
+        "photos" | "videos" | "media" => photos(mut c, peer, what, words, argv, at)
+        "clip" => {
+            let set = said_with(argv, "--set") ?? all_words
+            if set == "-" { set = shown(input()) }
+            if set != "" { return done(phone_says(mut c, peer, line.CLIP, talk.Clip { text: set }.body(), 10_000), "") }
+            let p = vein.Pen.new()
+            p.n(peer)
+            let b: Vec<u8> = match c.get(desk.LAST, p.b, 3000) { .Ok(x) => x.clone(), .Err(e) => { return why(e) } }
+            if b.len() == 0 {
+                // Nothing came by itself; perhaps the phone tells when it's asked.
+                match phone_says(mut c, peer, line.CLIP, "", 10_000) { .Ok(x) => b = x.clone(), .Err(e) => { return why(e) } }
+            }
+            let x = talk.Clip.of(b)
+            let _ = try std.sys.Stdio.write_out(if x.kind == "" { std.bytes.of_str(x.text) } else { x.bytes })
+            if at.tty && x.kind == "" { print("") }
+            0
+        }
+        "notify" => {
+            if one == "" { return failed("efblood phone notify TITLE [TEXT]") }
+            let more = ""
+            for i in 1..words.len() { more = if more == "" { shown(words[i]) } else { "$more ${shown(words[i])}" } }
+            done(phone_says(mut c, peer, line.NOTIFY, talk.Alert { title: one, text: more }.body(), 10_000), "")
+        }
+        "open" => done(phone_says(mut c, peer, line.OPEN, talk.words(one), 10_000), "")
+        "ring" => done(phone_says(mut c, peer, line.RING, talk.words(if one == "stop" { "stop" } else { "" }), 10_000), "")
+        "quiet" => {
+            let p = vein.Pen.new()
+            p.flag(one != "off")
+            done(phone_says(mut c, peer, line.QUIET, p.b, 10_000), "")
+        }
+        "notes" => notes_list(mut c, peer, argv)
+        "press" | "reply" | "dismiss" => {
+            let n = (try std.num.parse_u64(one)).ok() ?? 0
+            let p = vein.Pen.new()
+            p.n(peer)
+            let all: Vec<talk.Note> = match c.get(desk.NOTED, p.b, 3000) { .Ok(b) => talk.get_notes(b), .Err(e) => { return why(e) } }
+            if n == 0 || n > all.len() { return why("there's no notification $one; see efblood phone notes") }
+            let x: view talk.Note = all[all.len() - n]
+            let said = ""
+            for i in 1..words.len() { said = if said == "" { shown(words[i]) } else { "$said ${shown(words[i])}" } }
+            let act: u64 = 0
+            if what == "reply" {
+                if x.reply == 0 { return why("that one can't be answered") }
+                if said == "" { return failed("efblood phone reply N TEXT") }
+                act = x.reply
+            } else if what == "press" {
+                for i in 0..x.actions.len() { if x.actions[i].lower() == said.lower() || said == "${i + 1}" { act = i + 1 } }
+                if act == 0 { return why("its buttons are: ${std.text.join(x.actions, ", ")}") }
+            }
+            done(phone_says(mut c, peer, line.NOTE_DO, talk.NoteDo { key: x.key.clone(), action: act, text: if what == "reply" { said } else { "" } }.body(), 10_000), "")
+        }
+        "texts" => texts(mut c, peer, all_words, argv)
+        "text" => {
+            if words.len() < 2 { return failed("efblood phone text NUMBER|NAME MESSAGE") }
+            let said = ""
+            for i in 1..words.len() { said = if said == "" { shown(words[i]) } else { "$said ${shown(words[i])}" } }
+            let (number, name) = match number_of(mut c, peer, one) { .Ok(x) => (x.0.clone(), x.1.clone()), .Err(e) => { return why(e) } }
+            done(phone_says(mut c, peer, line.TEXT_SEND, talk.Letter { address: number, text: said, ours: true }.body(), 20_000), "Sent to $name.")
+        }
+        "people" => {
+            let got = phone_says(mut c, peer, line.PEOPLE, talk.words(all_words), 20_000)
+            match got {
+                .Err(e) => why(e)
+                .Ok(b) => {
+                    for p in talk.get_people(b) { print("${p.name}\t${std.text.join(p.numbers, ", ")}") }
+                    0
+                }
+            }
+        }
+        "call" => {
+            if one == "" { return failed("efblood phone call NUMBER|NAME, or answer, hangup, silence") }
+            let x = talk.CallDo {}
+            match one {
+                "answer" => x.what = 1
+                "hangup" => x.what = 0
+                "silence" => x.what = 2
+                _ => {
+                    x.what = 3
+                    x.number = match number_of(mut c, peer, all_words) { .Ok(n) => n.0.clone(), .Err(e) => { return why(e) } }
+                }
+            }
+            done(phone_says(mut c, peer, line.CALL_DO, x.body(), 10_000), "")
+        }
+        "play" | "next" | "previous" | "volume" => {
+            let x = talk.MediaDo { what: match what { "play" => 0, "next" => 1, "previous" => 2, _ => 4 }, value: (try std.num.parse_u64(one)).ok() ?? 50 }
+            done(phone_says(mut c, peer, line.MEDIA_DO, x.body(), 10_000), "")
+        }
+        "capture" => {
+            let to = match value(argv, "--to") { .Some(d) => at.path(d), .None => at.cwd.clone() }
+            say("Take the ${if flag(argv, "--scan") { "scan" } else { "photo" }} on the phone.")
+            match fetch(mut c, peer, line.CAPTURE, talk.Sight { scan: flag(argv, "--scan"), title: all_words }.body(), to) {
+                .Err(e) => why(e)
+                .Ok(x) => {
+                    for p in x.paths { print(shown(p)) }
+                    0
+                }
+            }
+        }
+        "transfers" => {
+            let b: Vec<u8> = match c.get(desk.LOADS, "", 3000) { .Ok(x) => x.clone(), .Err(e) => { return why(e) } }
+            for l in desk.get_loads(b) {
+                if one != "" && one == "${l.id}" {
+                    let p = vein.Pen.new()
+                    p.n(l.id)
+                    p.n(if flag(argv, "--accept") { 1 } else if flag(argv, "--refuse") { 2 } else { 0 })
+                    return done(c.get(desk.LOAD_DO, p.b, 3000), "")
+                }
+                let state = match l.state { 0 => "waiting", 1 => "${if l.bytes == 0 { 0 } else { l.moved * 100 / l.bytes }}%", 2 => "waiting for the phone", 3 => "done", 4 => "failed", 5 => "refused", _ => "stopped" }
+                if one == "" { print("${l.id}\t${if l.ours { "to phone" } else { "from phone" }}\t$state\t${size_words(l.bytes)}\t${l.title}${if l.count > 1 { " (${l.count})" } else { "" }}") }
+            }
+            0
+        }
+        "cache" => {
+            let dir = disk.join(at.cache, "blood_file/phone")
+            if flag(argv, "--clear") {
+                if disk.exists(dir) { let _ = ops.delete([dir.clone()], ops.Meter.new(), 4) }
+                return 0
+            }
+            let (n, all) = weigh(dir)
+            print("$n files, ${size_words(all)} in ${at.places.short(dir)}")
+            0
+        }
+        _ => 1
+    }
+}
+
+/// Files and bytes in a folder and all below it.
+priv fn weigh(dir: [u8]) -> (u64, u64) needs { std.os.Libc } {
+    let (n, all): (u64, u64) = (0, 0)
+    let l = try disk.list_path(dir, false)
+    if move l is .Ok(x) { for e in x.entries {
+        let p = disk.join(dir, x.name(e))
+        if disk.lstat(p) is .Some(m) { if m.kind == .Dir {
+            let (a, b) = weigh(p)
+            n += a
+            all += b
+        } else {
+            n += 1
+            all += m.size
+        } }
+    } }
+    (n, all)
+}
+
+priv fn input() -> Vec<u8> needs { std.os.Libc } {
+    let out: Vec<u8> = []
+    let b: [u8; 65536] = [0; 65536]
+    loop {
+        let n = (try std.sys.read_raw(0, mut b)).ok() ?? 0
+        if n == 0 { break }
+        out.push_bytes(b[0..n])
+    }
+    move out
+}
+
+priv fn done(r: std.Result<Vec<u8>, str>, good: str) -> u8 needs { std.sys.Stdio } {
+    match r {
+        .Ok(_) => {
+            if good != "" { say(good) }
+            0
+        }
+        .Err(e) => why(e)
+    }
+}
+
+priv fn pace(did: str, x: Came) -> str {
+    let n = if x.files == 1 { "1 file" } else { "${x.files} files" }
+    if x.ms < 50 || x.bytes < 1_000_000 { "$did $n, ${size_words(x.bytes)}." } else { "$did $n, ${size_words(x.bytes)} at ${size_words(x.bytes * 1000 / x.ms)}/s." }
+}
+
+priv fn after_line(s: str) -> str { 
+    let i = (try s.find("\n")).ok()
+    if i is .Some(n) { "${s[(n + 1)..s.len()]}" } else { s.clone() }
+ }
+
+/// A path on the phone. `Download/x` and `~/Download/x` mean the shared storage.
+priv fn on_phone(p: str) -> str {
+    let s = if p.starts_with("~/") { "${p[2..p.len()]}" } else if p == "~" { "" } else { p.clone() }
+    if s.starts_with("/") { return s }
+    if s == "" { "/storage/emulated/0" } else { "/storage/emulated/0/$s" }
+}
+
+priv fn visible(all: Vec<talk.Entry>) -> Vec<talk.Entry> {
+    let out: Vec<talk.Entry> = []
+    for e in all { if !e.name.starts_with(".") { out.push(e.clone()) } }
+    move out
+}
+
+priv fn listing(all: Vec<talk.Entry>, dir: str, argv: [Vec<u8>]) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let out: Vec<u8> = []
+    let json = flag(argv, "--json")
+    let long = flag(argv, "-l") || flag(argv, "--long") || std.sys.Stdio.is_tty(1)
+    if json { out.push('[') }
+    for i in 0..all.len() {
+        let e: view talk.Entry = all[i]
+        let path = if dir == "" { e.name.clone() } else { "$dir/${e.name}" }
+        if json {
+            if i > 0 { out.push(',') }
+            out.push_bytes(b"{\"path\":")
+            push_json(mut out, std.bytes.of_str(path))
+            out.push_bytes(std.bytes.of_str(",\"dir\":${e.dir},\"size\":${e.size},\"modified\":\"${search.format_utc(search.Time { s: e.when / 1000 })}\"}"))
+        } else if long { out.push_bytes(std.bytes.of_str("${right(if e.dir { "-" } else { size_words(e.size) }, 9)}  ${search.format_local(search.Time { s: e.when / 1000 })}  ${e.name}${if e.dir { "/" } else { "" }}\n")) }
+        else { out.push_bytes(std.bytes.of_str("$path${if e.dir { "/" } else { "" }}\n")) }
+    }
+    if json { out.push_bytes(b"]\n") }
+    let _ = try std.sys.Stdio.write_out(out)
+    if all.len() == 0 && !json { 1 } else { 0 }
+}
+
+/// Has the phone send what `op` names, into `to`.
+priv fn fetch(mut c: desk.Caller, peer: u64, op: u64, body: [u8], to: [u8]) -> std.Result<Came, str> needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+    if wait_up(mut c, peer, 6000) is .Err(e) { return .Err(e.clone()) }
+    let _ = try std.os.mkdir_all(shown(to))
+    let p = vein.Pen.new()
+    p.n(peer)
+    p.bytes(to)
+    p.n(op)
+    p.b.push_bytes(body)
+    transfer(mut c, desk.GET, p.b)
+}
+
+priv fn pull(mut c: desk.Caller, peer: u64, paths: Vec<str>, to: [u8]) -> std.Result<Came, str> needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } { fetch(mut c, peer, line.PULL, talk.Pull { paths: paths.clone() }.body(), to) }
+
+priv fn status(mut c: desk.Caller, argv: [Vec<u8>]) -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    let _ = wait_up(mut c, desk.ANY, 1500)
+    let all: Vec<desk.Peer> = match c.get(desk.PEERS, "", 3000) { .Ok(b) => desk.get_peers(b), .Err(e) => { return why(e) } }
+    if flag(argv, "--json") {
+        let out: Vec<u8> = ['[']
+        for i in 0..all.len() {
+            let p: view desk.Peer = all[i]
+            if i > 0 { out.push(',') }
+            out.push_bytes(b"{\"name\":")
+            push_json(mut out, std.bytes.of_str(p.name))
+            out.push_bytes(std.bytes.of_str(",\"connected\":${p.up},\"address\":\"${p.place}\""))
+            if p.up { out.push_bytes(std.bytes.of_str(",\"battery\":${p.status.battery},\"charging\":${p.status.charging},\"free\":${p.status.free},\"total\":${p.status.total},\"quiet\":${p.status.quiet}")) }
+            out.push('}')
+        }
+        out.push_bytes(b"]\n")
+        let _ = try std.sys.Stdio.write_out(out)
+        return 0
+    }
+    if all.len() == 0 {
+        print("No phone is paired yet. To pair one: efblood phone pair")
+        return 1
+    }
+    for p in all {
+        if !p.up {
+            print("${p.name}: not there")
+            continue
+        }
+        let s: view talk.Status = p.status
+        let words = "${p.name}: connected (${p.place})"
+        if s.battery <= 100 { words = "$words, ${s.battery}%${if s.charging { " charging" } else { "" }}" }
+        if s.net != "" { words = "$words, ${s.net}" }
+        if s.total > 0 { words = "$words, ${size_words(s.free)} free of ${size_words(s.total)}" }
+        if s.quiet { words = "$words, do not disturb" }
+        print(words)
+    }
+    0
+}
+
+/// Shows the code, and the number for those who'd rather compare.
+priv fn pair(mut c: desk.Caller) -> u8 needs { std.sys.Stdio, std.os.Libc } {
+    let code: str = match c.get(desk.PAIR, "1", 3000) { .Ok(b) => talk.words_of(b), .Err(e) => { return why(e) } }
+    if qr.make(std.bytes.of_str(code)) is .Some(q) { print(q.blocks()) }
+    print("Scan this with echoblood on the phone, or pick this computer there and compare the numbers.")
+    print(code)
+    loop {
+        let got = c.hear(300_000)
+        let Some(m) = move got else {
+            say("Nobody came.")
+            return 1
+        }
+        if m.op == desk.PAIRED {
+            print("Paired with ${talk.words_of(m.body)}.")
+            return 0
+        }
+        if m.op == desk.MEET {
+            let r = vein.Slip.of(m.body)
+            let (conn, n) = (r.n(), r.n())
+            let t = "${1_000_000 + n}"
+            let _ = try std.sys.Stdio.write_out("Does the phone show ${t[1..4]} ${t[4..7]}? [y/n] ")
+            let b: [u8; 64] = [0; 64]
+            let k = (try std.sys.read_raw(0, mut b)).ok() ?? 0
+            let p = vein.Pen.new()
+            p.n(conn)
+            p.flag(k > 0 && (b[0] == 'y' || b[0] == 'Y'))
+            let _ = c.ask(desk.AGREE, p.b)
+        }
+    }
+}
+
+priv fn notes_list(mut c: desk.Caller, peer: u64, argv: [Vec<u8>]) -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    let p = vein.Pen.new()
+    p.n(peer)
+    let all: Vec<talk.Note> = match c.get(desk.NOTED, p.b, 3000) { .Ok(b) => talk.get_notes(b), .Err(e) => { return why(e) } }
+    let now = search.Time.now()
+    // The newest first, and that is number 1.
+    for i in 0..all.len() {
+        let n: view talk.Note = all[all.len() - 1 - i]
+        print("${i + 1}  ${n.name} · ${n.title}  (${search.ago(search.Time { s: n.when / 1000 }, now)})")
+        if n.text != "" { print("   ${n.text.replace("\n", "\n   ")}") }
+        if n.actions.len() > 0 { print("   [${std.text.join(n.actions, "] [")}]") }
+    }
+    0
+}
+
+/// Conversations; or, with a name or number, what was said with them.
+priv fn texts(mut c: desk.Caller, peer: u64, who: str, argv: [Vec<u8>]) -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    let all: Vec<talk.Thread> = match phone_says(mut c, peer, line.THREADS, "", 20_000) { .Ok(b) => talk.get_threads(b), .Err(e) => { return why(e) } }
+    let now = search.Time.now()
+    if who == "" {
+        let n: u64 = 0
+        for t in all {
+            if n == number_after(argv, "-n", 20) { break }
+            n += 1
+            print("${if t.unread > 0 { "*" } else { " " }} ${if t.name == "" { t.address.clone() } else { t.name.clone() }}  (${search.ago(search.Time { s: t.when / 1000 }, now)})\n    ${t.last.replace("\n", " ")}")
+        }
+        return 0
+    }
+    for t in all {
+        if !t.name.lower().contains(who.lower()) && !digits_of(t.address).ends_with(tail(digits_of(who))) { continue }
+        let p = vein.Pen.new()
+        p.i(t.id)
+        p.n(number_after(argv, "-n", 20))
+        let l: Vec<talk.Letter> = match phone_says(mut c, peer, line.TEXTS, p.b, 20_000) { .Ok(b) => talk.get_letters(b), .Err(e) => { return why(e) } }
+        for m in l { print("${search.format_local(search.Time { s: m.when / 1000 })}  ${if m.ours { "me" } else if t.name == "" { t.address.clone() } else { t.name.clone() }}: ${m.text}") }
+        return 0
+    }
+    why("no conversation with $who")
+}
+
+priv fn digits_of(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() { if s.byte(i) >= '0' && s.byte(i) <= '9' { out.push("${s[i..(i + 1)]}") } }
+    out
+}
+
+/// The end of a number, which is the same with and without the country's.
+priv fn tail(s: str) -> str { if s == "" { "none" } else if s.len() > 8 { "${s[(s.len() - 8)..s.len()]}" } else { s.clone() } }
+
+/// The number of whoever is meant, and what to call them.
+priv fn number_of(mut c: desk.Caller, peer: u64, who: str) -> std.Result<(str, str), str> needs { std.os.Libc, std.sys.Clock } {
+    if digits_of(who).len() >= 3 && digits_of(who).len() + 4 >= who.len() { return .Ok((who.clone(), who.clone())) }
+    match phone_says(mut c, peer, line.PEOPLE, talk.words(who), 20_000) {
+        .Err(e) => .Err(e.clone())
+        .Ok(b) => {
+            let all = talk.get_people(b)
+            let names: Vec<str> = []
+            for p in all { if p.numbers.len() > 0 {
+                if p.name.lower() == who.lower() { return .Ok((p.numbers[0].clone(), p.name.clone())) }
+                names.push(p.name.clone())
+            } }
+            if names.len() == 1 { for p in all { if p.numbers.len() > 0 { return .Ok((p.numbers[0].clone(), p.name.clone())) } } }
+            if names.len() == 0 { .Err("nobody is called $who") } else { .Err("which one: ${std.text.join(names, ", ")}?") }
+        }
+    }
+}
+
+// --- Photos ---
+
+/// Midnight here, `back` days ago (ms).
+priv fn midnight(back: i64) -> i64 needs { std.sys.Clock } {
+    let now = search.Time.now()
+    let day = search.format_local(search.Time { s: now.s - back * 86_400 })
+    match search.parse_time(day[0..10], now) { .Some(t) => t.s * 1000, .None => 0 }
+}
+
+priv fn day_of(s: str) -> Option<i64> needs { std.sys.Clock } { if s.len() == 10 && s.byte(4) == '-' { .Some((search.parse_time(s, search.Time.now())?).s * 1000) } else { .None } }
+
+/// Which photos the words mean. `None` if one of them means nothing.
+fn shots_of(what: str, words: Vec<Vec<u8>>, argv: [Vec<u8>]) -> Option<talk.Shots> needs { std.sys.Clock } {
+    let q = talk.Shots { photos: what != "videos", videos: what != "photos" }
+    let timed = false
+    let day: i64 = 86_400_000
+    let now = search.Time.now().s * 1000
+    for w in words {
+        let s = shown(w).lower()
+        if (try std.num.parse_u64(s)).ok() is .Some(n) {
+            q.most = n
+            continue
+        }
+        timed = true
+        match s {
+            "today" => q.since = midnight(0)
+            "yesterday" => {
+                q.since = midnight(1)
+                q.until = midnight(0)
+            }
+            "week" => q.since = midnight(6)
+            "month" => q.since = midnight(29)
+            "all" => {}
+            _ => if s.contains("..") {
+                let i = (try s.find("..")).ok() ?? 0
+                let (a, b) = ("${s[0..i]}", "${s[(i + 2)..s.len()]}")
+                if a != "" { q.since = day_of(a)? }
+                if b != "" { q.until = day_of(b)? + day }
+            } else if day_of(s) is .Some(t) {
+                q.since = t
+                q.until = t + day
+            } else if s.ends_with("h") { q.since = now - search.parse_duration(s)? / 1_000_000 } else {
+                // Whole days: "3d" is today and the two before.
+                let d = search.parse_duration(s)? / 86_400_000_000_000
+                q.since = midnight(std.num.max(d, 1) - 1)
+            }
+        }
+    }
+    if said_with(argv, "--since") is .Some(t) {
+        q.since = (search.parse_time(t, search.Time.now())?).s * 1000
+        timed = true
+    }
+    if said_with(argv, "--until") is .Some(t) {
+        q.until = (search.parse_time(t, search.Time.now())?).s * 1000
+        timed = true
+    }
+    if flag(argv, "-n") || flag(argv, "--last") { q.most = number_after(argv, if flag(argv, "-n") { "-n" } else { "--last" }, 10) }
+    if q.most == 0 && !timed { q.most = 10 }
+    for x in [("--camera", 1u64), ("--screenshots", 2u64), ("--chats", 4u64), ("--other", 8u64)] { if flag(argv, x.0) { q.kinds = q.kinds | x.1 } }
+    if flag(argv, "--videos") { q.videos = true }
+    if flag(argv, "--only-videos") {
+        q.videos = true
+        q.photos = false
+    }
+    .Some(q)
+}
+
+priv fn photos(mut c: desk.Caller, peer: u64, what: str, words: Vec<Vec<u8>>, argv: [Vec<u8>], at: Place) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+    let Some(q) = shots_of(what, words, argv) else { return failed("when? today, yesterday, week, month, all, 3d, 6h, 2026-10-20, 2026-10-20..2026-10-25, or how many") }
+    let all: Vec<talk.Photo> = match phone_says(mut c, peer, line.PHOTOS, q.body(), 60_000) { .Ok(b) => talk.get_photos(b), .Err(e) => { return why(e) } }
+    if flag(argv, "--list") || flag(argv, "--json") && flag(argv, "--list") {
+        if flag(argv, "--json") { return photo_json(all, []) }
+        for p in all { print("${search.format_local(search.Time { s: p.when / 1000 })}  ${right(size_words(p.size), 8)}  ${right("${p.wide}x${p.high}", 10)}  ${p.path}") }
+        return if all.len() == 0 { 1 } else { 0 }
+    }
+    let most = number_after(argv, "--max", 50)
+    let left: u64 = 0
+    if all.len() > most {
+        left = all.len() - most
+        all.truncate(most)
+    }
+    // What was fetched before needn't come again. Each album has a folder of its own, since two
+    // of them may have pictures of the same name.
+    let keep = disk.join(at.cache, "blood_file/phone")
+    let paths: Vec<Vec<u8>> = []
+    let albums: Vec<str> = []
+    for p in all {
+        let dir = disk.join(keep, std.bytes.of_str(p.album.replace("/", "_")))
+        paths.push(disk.join(dir, disk.name_of(std.bytes.of_str(p.path))))
+        if !albums.contains(p.album) { albums.push(p.album.clone()) }
+    }
+    for a in albums {
+        let want: Vec<str> = []
+        for i in 0..all.len() { if all[i].album == a && !(disk.stat(paths[i]) is .Some(m) && m.size == all[i].size) {
+            // A half or an older one would make the new one take another name.
+            std.os.unlink_bytes_quiet(paths[i])
+            want.push(all[i].path.clone())
+        } }
+        if want.len() == 0 { continue }
+        if pull(mut c, peer, want, disk.join(keep, std.bytes.of_str(a.replace("/", "_")))) is .Err(e) { return why(e) }
+    }
+    if value(argv, "--to") is .Some(d) {
+        let to = at.path(d)
+        let _ = try std.os.mkdir_all(shown(to))
+        for i in 0..paths.len() {
+            // A name that's taken gets a number.
+            let name = disk.name_of(paths[i]).to_vec()
+            let dot = name.view_of().rfind_byte('.') ?? name.len()
+            let new = disk.join(to, name)
+            let n: u64 = 2
+            while disk.exists(new) {
+                let x = name[0..dot].to_vec()
+                x.push_bytes(std.bytes.of_str(" ($n)"))
+                x.push_bytes(name[dot..name.len()])
+                new = disk.join(to, x)
+                n += 1
+            }
+            if disk.read(paths[i]) is .Some(b) { let _ = try std.fs_ops.write_atomic(shown(new), b) }
+            paths[i] = move new
+        }
+    }
+    if flag(argv, "--json") { return photo_json(all, paths) }
+    for p in paths { print(shown(p)) }
+    if left > 0 { say("$left more; --max N gets more of them") }
+    if all.len() == 0 {
+        say("no such photos")
+        return 1
+    }
+    0
+}
+
+priv fn photo_json(all: Vec<talk.Photo>, here: Vec<Vec<u8>>) -> u8 needs { std.sys.Stdio } {
+    let out: Vec<u8> = ['[']
+    for i in 0..all.len() {
+        let p: view talk.Photo = all[i]
+        if i > 0 { out.push(',') }
+        if i < here.len() {
+            out.push_bytes(b"{\"path\":")
+            push_json(mut out, here[i])
+            out.push_bytes(b",\"on_phone\":")
+        } else { out.push_bytes(b"{\"on_phone\":") }
+        push_json(mut out, std.bytes.of_str(p.path))
+        out.push_bytes(b",\"album\":")
+        push_json(mut out, std.bytes.of_str(p.album))
+        out.push_bytes(std.bytes.of_str(",\"taken\":\"${search.format_utc(search.Time { s: p.when / 1000 })}\",\"size\":${p.size},\"width\":${p.wide},\"height\":${p.high},\"seconds\":${p.lasts / 1000},\"kind\":\"${match p.kind { 0 => "camera", 1 => "screenshot", 2 => "chat", _ => "other" }}\"}"))
+    }
+    out.push_bytes(b"]\n")
+    let _ = try std.sys.Stdio.write_out(out)
+    0
+}
+
+const HELP_PHONE: [str; 45] = [
+    "efblood phone: your phone, with echoblood on it",
+    "",
+    "  efblood phone                        is it there, its battery and room; --json",
+    "  efblood phone pair                   shows a code to scan;  forget [NAME]  ends it",
+    "",
+    "FILES",
+    "  send FILE...                         files and folders to the phone",
+    "  get PATH... [--to FOLDER]            from the phone; Download/x is in its shared storage",
+    "  ls [PATH] [-a] [-l] [--json]         find WORDS [-n N]",
+    "  mkdir PATH      mv FROM TO           rm PATH...",
+    "  transfers       transfers ID [--accept|--refuse]     what's under way; an ID alone stops it",
+    "",
+    "PHOTOS",
+    "  photos [WHEN...]   videos [WHEN...]   media [WHEN...]     copies them, prints their paths",
+    "    WHEN  today  yesterday  week  month  all  3d  2w  6h  2026-10-20  2026-10-20..2026-10-25",
+    "          or how many (usually the newest 10)",
+    "    --camera  --screenshots  --chats  --other     only these",
+    "    --since T  --until T  -n N  --max N  --videos  --only-videos",
+    "    --to FOLDER                        a copy there too",
+    "    --list                             only says which;  --json  for programs",
+    "  cache [--clear]                      copies kept here",
+    "  capture [--scan] [--to FOLDER]       a photo or a scanned document, taken now",
+    "",
+    "CLIPBOARD AND NOTIFICATIONS",
+    "  clip                                 what the phone copied last",
+    "  clip TEXT, clip -                    copies it there; - reads it from stdin",
+    "  notify TITLE [TEXT]                  open LINK",
+    "  notes                                reply N TEXT     press N BUTTON     dismiss N",
+    "",
+    "PEOPLE",
+    "  texts [WHO] [-n N]                   conversations, or one of them",
+    "  text WHO MESSAGE                     sends one",
+    "  people [WORDS]                       the address book",
+    "  call WHO        call answer|hangup|silence",
+    "",
+    "THE PHONE ITSELF",
+    "  ring [stop]                          to find it;  quiet on|off  do not disturb",
+    "  play   next   previous   volume N    its music",
+    "",
+    "  --phone NAME                         which one, when there are several",
+    "",
+    "  Everything goes straight between the two devices, sealed with keys only they have.",
+    "",
+    "  efblood link serve                   keeps the link; started by itself when it's needed",
+    "  efblood link stop"
+]
+
+priv fn phone_help() -> u8 needs { std.sys.Stdio } { page(HELP_PHONE) }

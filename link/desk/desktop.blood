@@ -1,0 +1,176 @@
+/// The desktop: notifications, and whatever plays music.
+namespace desk
+
+const N: str = "org.freedesktop.Notifications"
+const N_AT: str = "/org/freedesktop/Notifications"
+const PLAYER: str = "org.mpris.MediaPlayer2"
+const PLAYER_AT: str = "/org/mpris/MediaPlayer2"
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+
+fn Desk.join_desktop(mut d: Desk) needs { std.os.Libc } {
+    let Some(b) = d.take_bus() else { return }
+    let b = move b
+    b.listen("interface='$N'")
+    b.listen("interface='$PROPERTIES',path='$PLAYER_AT'")
+    d.bus = .Some(move b)
+}
+
+priv fn Desk.take_bus(mut d: Desk) -> Option<bus.Bus> { std.mem.replace(mut d.bus, .None) }
+
+/// Shows something on the desktop. `actions`: what each button says after its own name.
+/// `urgent`: 0 low, 1 normal, 2 stays until it's dealt with.
+fn Desk.notify(mut d: Desk, peer: u64, key: str, load: u64, title: str, text: str, actions: Vec<str>, urgent: u8) needs { std.os.Libc } {
+    let old: u32 = 0
+    for s in d.shown { if s.peer == peer && key != "" && s.key == key { old = s.id } }
+    let Some(b) = d.take_bus() else { return }
+    let b = move b
+    let plain = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let got = b.ask(N, N_AT, N, "Notify", [bus.text("blood_file"), .U32(old), bus.text("phone"), bus.text(title), bus.text(plain), bus.texts(actions), bus.dict([bus.entry("urgency", .Byte(urgent)), bus.entry("desktop-entry", bus.text("blood_file"))]), .I32(if urgent == 2 { 0 } else { -1 })], 1000)
+    d.bus = .Some(move b)
+    if move got is .Some(m) {
+        let id = m.arg(0).int().to_u32()
+        for i in 0..d.shown.len() { if d.shown[i].id == id { return } }
+        d.shown.push(Shown { id, peer, key: key.clone(), load, actions: actions.len() / 2 })
+    }
+}
+
+/// Takes it off the desktop again.
+fn Desk.unnotify(mut d: Desk, peer: u64, key: str) needs { std.os.Libc } {
+    let i: u64 = 0
+    while i < d.shown.len() {
+        if d.shown[i].peer != peer || d.shown[i].key != key {
+            i += 1
+            continue
+        }
+        let id = d.shown[i].id
+        let _ = (try d.shown.swap_remove(i)).ok()
+        let Some(b) = d.take_bus() else { return }
+        let b = move b
+        let _ = b.call(N, N_AT, N, "CloseNotification", [.U32(id)])
+        d.bus = .Some(move b)
+    }
+}
+
+/// Files that came by themselves.
+fn Desk.arrived(mut d: Desk, peer: u64, load: u64) needs { std.os.Libc } {
+    let (title, first) = ("", "")
+    for l in d.s.loads { if l.id == load {
+        title = if l.tops.len() > 1 { "${l.tops[0].1} and ${l.tops.len() - 1} more" } else if l.tops.len() == 1 { l.tops[0].1.clone() } else { l.title.clone() }
+        first = std.text.from_utf8_lossy(l.first)
+    } }
+    d.notify(peer, first, 0, "From ${d.s.me.peers[peer].name}", title, ["open", "Open", "folder", "Show"], 1)
+}
+
+/// What the desktop says.
+fn Desk.hear_desktop(mut d: Desk) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let Some(b) = d.take_bus() else { return }
+    let b = move b
+    let all = b.news()
+    if b.fd < 0 { return }
+    d.bus = .Some(move b)
+    let music = false
+    for m in all {
+        if m.kind != 4 { continue }
+        if m.name == "ActionInvoked" { d.pressed(m.arg(0).int().to_u32(), m.arg(1).str()) }
+        if m.name == "NotificationClosed" { d.closed(m.arg(0).int().to_u32(), m.arg(1).int()) }
+        if m.name == "PropertiesChanged" && m.path == PLAYER_AT { music = true }
+    }
+    if music { d.tell_media() }
+}
+
+/// A button on one of our notifications.
+priv fn Desk.pressed(mut d: Desk, id: u32, what: str) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Process } {
+    for i in 0..d.shown.len() {
+        if d.shown[i].id != id { continue }
+        let (peer, load, key) = (d.shown[i].peer, d.shown[i].load, d.shown[i].key.clone())
+        if load != 0 {
+            if what == "yes" || what == "default" { d.accept(load) } else { d.s.refuse(load) }
+        } else if key == "call" {
+            let n: u64 = match what { "answer" => 1, "silence" => 2, _ => 0 }
+            let _ = d.s.ask(peer, line.CALL_DO, talk.CallDo { what: n }.body())
+        } else if what == "open" { d.open(key) }
+        else if what == "folder" { d.open(std.text.from_utf8_lossy(disk.parent(std.bytes.of_str(key)))) }
+        else if (try std.num.parse_u64(what)).ok() is .Some(n) { let _ = d.s.ask(peer, line.NOTE_DO, talk.NoteDo { key: key.clone(), action: n }.body()) }
+        return
+    }
+}
+
+/// Swiped away here: away on the phone too. Reason 2 is that the user did it.
+priv fn Desk.closed(mut d: Desk, id: u32, why: i64) needs { line.Net } {
+    for i in 0..d.shown.len() {
+        if d.shown[i].id != id { continue }
+        let (peer, key, load) = (d.shown[i].peer, d.shown[i].key.clone(), d.shown[i].load)
+        if why == 2 && load == 0 { for n in d.about[peer].notes { if n.key == key {
+            let _ = d.s.ask(peer, line.NOTE_DO, talk.NoteDo { key: key.clone(), action: 0 }.body())
+            break
+        } } }
+        let _ = (try d.shown.swap_remove(i)).ok()
+        return
+    }
+}
+
+/// What plays on this computer, the one that's playing first.
+fn Desk.players(mut d: Desk) -> Vec<talk.Media> needs { std.os.Libc } {
+    let out: Vec<talk.Media> = []
+    let Some(b) = d.take_bus() else { return move out }
+    let b = move b
+    let names = b.ask("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", [], 500)
+    if move names is .Some(m) { for n in m.arg(0).items() {
+        let name = n.str()
+        if !name.starts_with("$PLAYER.") { continue }
+        let got = b.ask(name, PLAYER_AT, PROPERTIES, "GetAll", [bus.text("$PLAYER.Player")], 300)
+        let Some(p) = move got else { continue }
+        let all = p.arg(0)
+        let about = all.at("Metadata") ?? bus.Value.Byte(0)
+        let artist = ""
+        for a in (about.at("xesam:artist") ?? bus.Value.Byte(0)).items() { artist = if artist == "" { a.str() } else { "$artist, ${a.str()}" } }
+        let x = talk.Media {
+            app: "${name[(PLAYER.len() + 1)..name.len()]}", title: (about.at("xesam:title") ?? bus.Value.Byte(0)).str(), artist, album: (about.at("xesam:album") ?? bus.Value.Byte(0)).str()
+            playing: (all.at("PlaybackStatus") ?? bus.Value.Byte(0)).str() == "Playing"
+            at: std.num.max((all.at("Position") ?? bus.Value.Byte(0)).int(), 0).to_u64() / 1000, length: std.num.max((about.at("mpris:length") ?? bus.Value.Byte(0)).int(), 0).to_u64() / 1000
+            volume: ((all.at("Volume") ?? bus.Value.Byte(0)).float().max(0.0).min(2.0) * 100.0).to_u64()
+        }
+        if x.playing { let _ = (try out.insert(0, move x)).ok() } else { out.push(move x) }
+    } }
+    d.bus = .Some(move b)
+    move out
+}
+
+/// Tells the phones what plays, if that changed.
+fn Desk.tell_media(mut d: Desk) needs { line.Net, std.os.Libc, std.sys.Clock } {
+    d.media_at = ms()
+    let any = false
+    for i in 0..d.s.me.peers.len() { if d.s.is_up(i) { any = true } }
+    if !any { return }
+    let b = talk.put_media(d.players())
+    if b == d.media { return }
+    d.media = b.clone()
+    for i in 0..d.s.me.peers.len() { let _ = d.s.say(i, line.MEDIA, b) }
+}
+
+/// The phone as a remote control.
+fn Desk.play(mut d: Desk, m: talk.MediaDo) needs { std.os.Libc } {
+    let app = m.app.clone()
+    if app == "" {
+        let all = d.players()
+        if all.len() == 0 { return }
+        app = all[0].app.clone()
+    }
+    let Some(b) = d.take_bus() else { return }
+    let b = move b
+    let to = "$PLAYER.$app"
+    let face = "$PLAYER.Player"
+    match m.what {
+        0 | 1 | 2 | 5 => { let _ = b.call(to, PLAYER_AT, face, match m.what { 0 => "PlayPause", 1 => "Next", 2 => "Previous", _ => "Stop" }, []) }
+        3 => {
+            let got = b.ask(to, PLAYER_AT, PROPERTIES, "Get", [bus.text(face), bus.text("Metadata")], 300)
+            let id = ""
+            if move got is .Some(x) { id = (x.arg(0).at("mpris:trackid") ?? bus.Value.Byte(0)).str() }
+            if id == "" { id = "/org/mpris/MediaPlayer2/TrackList/NoTrack" }
+            let _ = b.call(to, PLAYER_AT, face, "SetPosition", [.Path(id), .I64((std.num.min(m.value, 1 << 40) * 1000).to_i64())])
+        }
+        4 => { let _ = b.call(to, PLAYER_AT, PROPERTIES, "Set", [bus.text(face), bus.text("Volume"), bus.any(.F64(std.num.min(m.value, 100).to_f64() / 100.0))]) }
+        _ => {}
+    }
+    d.bus = .Some(move b)
+}

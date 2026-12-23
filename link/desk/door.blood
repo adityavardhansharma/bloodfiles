@@ -1,0 +1,206 @@
+/// The socket on this computer: the same messages as on the link, each with its length before it.
+namespace desk
+
+// What the ones on this computer may ask, beyond what goes on to the phone.
+pub const PEERS: u64 = 200
+/// Opens the door to a new phone; the answer is the code to scan. Empty: closes it.
+pub const PAIR: u64 = 201
+/// Whether the numbers were the same: connection, yes or no.
+pub const AGREE: u64 = 202
+/// Passed on to a phone: which one, the subject, and what's said.
+pub const TO: u64 = 203
+/// Files to a phone: which one, paths. The answer comes when they're there.
+pub const SEND: u64 = 204
+/// Files from a phone: which one, a folder here, the subject and the question that names them.
+pub const GET: u64 = 205
+/// To hear all news from now on.
+pub const WATCH: u64 = 206
+pub const LOADS: u64 = 207
+/// To a transfer: its number, then 0 stop, 1 accept, 2 refuse.
+pub const LOAD_DO: u64 = 208
+/// What the phone copied last.
+pub const LAST: u64 = 209
+pub const UNPAIR: u64 = 210
+/// All notifications that are on a phone's screen: which phone.
+pub const NOTED: u64 = 211
+/// Ends the program.
+pub const QUIT: u64 = 212
+
+// News, for those who watch.
+pub const PEERS_NEW: u64 = 220
+pub const MEET: u64 = 221
+pub const LOADS_NEW: u64 = 222
+pub const PAIRED: u64 = 223
+/// Something a phone said: which one, the subject, and what.
+pub const FROM: u64 = 224
+
+/// Whichever phone is there.
+pub const ANY: u64 = 0xffff_ffff
+
+pub struct Peer { pub name: str = "", pub key: str = "", pub up: bool = false, pub place: str = "", pub status: talk.Status = talk.Status {} }
+
+pub struct Load { pub id: u64, pub peer: u64, pub ours: bool, pub state: u64, pub title: str, pub count: u64, pub files: u64, pub bytes: u64, pub moved: u64, pub failed: u64, pub began: u64, pub ended: u64, pub first: str }
+
+// `Load.state`.
+pub const ASKED: u64 = 0
+pub const GOING: u64 = 1
+pub const BROKEN: u64 = 2
+pub const DONE: u64 = 3
+pub const FAILED: u64 = 4
+pub const REFUSED: u64 = 5
+pub const STOPPED: u64 = 6
+
+pub fn put_peers(all: Vec<Peer>) -> Vec<u8> {
+    let p = vein.Pen.new()
+    p.n(all.len())
+    for x in all {
+        p.text(x.name)
+        p.text(x.key)
+        p.flag(x.up)
+        p.text(x.place)
+        x.status.put(mut p)
+    }
+    p.b
+}
+
+pub fn get_peers(b: [u8]) -> Vec<Peer> {
+    let s = vein.Slip.of(b)
+    let out: Vec<Peer> = []
+    for _ in 0..s.many() { out.push(Peer { name: s.text(), key: s.text(), up: s.flag(), place: s.text(), status: talk.Status.get(mut s) }) }
+    move out
+}
+
+pub fn put_loads(all: Vec<Load>) -> Vec<u8> {
+    let p = vein.Pen.new()
+    p.n(all.len())
+    for x in all {
+        for n in [x.id, x.peer, if x.ours { 1 } else { 0 }, x.state, x.count, x.files, x.bytes, x.moved, x.failed, x.began, x.ended] { p.n(n) }
+        p.text(x.title)
+        p.text(x.first)
+    }
+    p.b
+}
+
+pub fn get_loads(b: [u8]) -> Vec<Load> {
+    let s = vein.Slip.of(b)
+    let out: Vec<Load> = []
+    for _ in 0..s.many() {
+        let n: [u64; 11] = [0; 11]
+        for i in 0..11u64 { n[i] = s.n() }
+        out.push(Load { id: n[0], peer: n[1], ours: n[2] == 1, state: n[3], count: n[4], files: n[5], bytes: n[6], moved: n[7], failed: n[8], began: n[9], ended: n[10], title: s.text(), first: s.text() })
+    }
+    move out
+}
+
+/// The body of [`TO`] and of [`FROM`].
+pub fn to_phone(peer: u64, op: u64, body: [u8]) -> Vec<u8> {
+    let p = vein.Pen.new()
+    p.n(peer)
+    p.n(op)
+    p.b.push_bytes(body)
+    p.b
+}
+
+pub fn from_phone(b: [u8]) -> (u64, u64, Vec<u8>) {
+    let s = vein.Slip.of(b)
+    let (peer, op) = (s.n(), s.n())
+    (peer, op, s.rest())
+}
+
+fn frame(kind: u64, id: u64, op: u64, body: [u8]) -> Vec<u8> {
+    let m = line.wrap(kind, id, op, body)
+    let b: Vec<u8> = [0, 0, 0, 0]
+    std.bytes.store_u32_le_slice(mut b, 0, m.len().to_u32())
+    b.append_move(move m)
+    move b
+}
+
+const LONGEST: u64 = 80 << 20
+
+/// Takes the first message off `b`. False if what's there makes no sense.
+fn unframe(mut b: Vec<u8>, mut out: Vec<line.Said>) -> bool {
+    let at: u64 = 0
+    while b.len() - at >= 4 {
+        let n = std.bytes.load_u32_le(b, at).to_u64()
+        if n > LONGEST { return false }
+        if b.len() - at - 4 < n { break }
+        let Some(m) = line.unwrap(b.view_range(at + 4, at + 4 + n)) else { return false }
+        out.push(move m)
+        at += 4 + n
+    }
+    if at > 0 { b = b.view_range(at, b.len()).to_vec() }
+    true
+}
+
+pub fn socket_of(p: settings.Places) -> Vec<u8> { disk.join(p.runtime, "blood_file/link.sock") }
+
+/// A program's connection to the one that keeps the link.
+pub struct Caller { pub fd: i32, have: Vec<u8>, heard: Vec<line.Said>, next: u64 }
+
+/// None if it isn't running.
+pub fn Caller.open(p: settings.Places) -> Option<Caller> needs { std.os.Libc } {
+    let fd = std.os.into_raw((try std.os.unix_connect(std.text.from_utf8_lossy(socket_of(p)))).ok()?)
+    .Some(Caller { fd, have: [], heard: [], next: 0 })
+}
+
+pub fn Caller.close(mut c: Caller) needs { std.os.Libc } {
+    if c.fd >= 0 { std.os.close_quiet(std.os.from_raw(c.fd)) }
+    c.fd = -1
+}
+
+/// Asks something; the answer comes with this number.
+pub fn Caller.ask(mut c: Caller, op: u64, body: [u8]) -> u64 needs { std.os.Libc } {
+    c.next += 1
+    if c.fd >= 0 && (try std.os.write_raw_all(c.fd, frame(1, c.next, op, body))) is .Err(_) { c.close() }
+    c.next
+}
+
+/// Waits for whatever is said next, `ms` at most; 0 doesn't wait, and less than 0 waits forever.
+pub fn Caller.hear(mut c: Caller, ms: i32) -> Option<line.Said> needs { std.os.Libc } {
+    let end = std.perf.now_ns() + std.num.max(ms, 0).to_u64() * 1_000_000
+    loop {
+        if c.heard.len() > 0 { return (try c.heard.remove(0)).ok() }
+        if c.fd < 0 { return .None }
+        let left: i32 = if ms < 0 { -1 } else { till(end) }
+        let p = std.os.poll_batch(c.fd, std.os.POLLIN)
+        let _ = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), left)
+        if p.items[0].revents == 0 { return .None }
+        let b: [u8; 65536] = [0; 65536]
+        let n = (try std.sys.read_raw(c.fd, mut b)).ok() ?? 0
+        c.have.push_bytes(b[0..n])
+        if n == 0 || !unframe(mut c.have, mut c.heard) { c.close() }
+    }
+}
+
+priv fn till(end: u64) -> i32 {
+    let now = std.perf.now_ns()
+    if now >= end { 0 } else { std.num.min((end - now) / 1_000_000 + 1, 1 << 30).to_i32() }
+}
+
+/// Asks and waits. `Err` holds why not.
+pub fn Caller.get(mut c: Caller, op: u64, body: [u8], ms: i32) -> std.Result<Vec<u8>, str> needs { std.os.Libc } {
+    let id = c.ask(op, body)
+    let later: Vec<line.Said> = []
+    let end = std.perf.now_ns() + std.num.max(ms, 0).to_u64() * 1_000_000
+    let out: std.Result<Vec<u8>, str> = .Err("the phone doesn't answer")
+    loop {
+        let left: i32 = if ms < 0 { -1 } else { till(end) }
+        let got = c.hear(left)
+        let Some(m) = move got else {
+            if c.fd < 0 { out = .Err("the link's program ended") }
+            break
+        }
+        if m.id == id && m.kind is .Answer {
+            out = .Ok(m.body.clone())
+            break
+        }
+        if m.id == id && m.kind is .Sorry {
+            out = .Err(std.text.from_utf8_lossy(m.body))
+            break
+        }
+        later.push(move m)
+    }
+    later.append_move(std.mem.take(mut c.heard))
+    c.heard = move later
+    move out
+}

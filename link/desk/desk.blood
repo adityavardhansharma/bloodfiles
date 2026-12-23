@@ -1,0 +1,257 @@
+/// The program that keeps the link: one loop that waits for the phone, for programs on this
+/// computer, for the desktop and for the clipboard.
+namespace desk
+
+/// Someone on this computer.
+struct Client { id: u64, fd: i32, have: Vec<u8>, out: Vec<u8>, watch: bool, gone: bool }
+
+/// A question that went on to a phone: whose it was, and which.
+@derive(Copy)
+struct Relay { ask: u64, client: u64, id: u64, op: u64 }
+
+/// Files that were asked for, or sent, and who waits for them. `ask` names the question, `load`
+/// the transfer once there is one.
+struct Waiter { ask: u64, load: u64, client: u64, id: u64, dest: Vec<u8> }
+
+/// What a phone has told about itself.
+pub struct About { pub status: talk.Status = talk.Status {}, pub clip: Option<talk.Clip> = .None, pub notes: Vec<talk.Note> = [], pub media: Vec<talk.Media> = [], pub call: Option<talk.Call> = .None }
+
+/// A notification on this desktop: its number there, and what it stands for.
+struct Shown { id: u32, peer: u64, key: str, load: u64, actions: u64 }
+
+pub struct Desk {
+    pub s: line.Station
+    bus: Option<bus.Bus>, clip: Option<clip.Clip>
+    set: settings.Settings, places: settings.Places, set_at: i64
+    door: i32, clients: Vec<Client>, next: u64
+    about: Vec<About>, relays: Vec<Relay>, waiters: Vec<Waiter>, shown: Vec<Shown>
+    /// What this computer copied last.
+    mine: talk.Clip
+    /// When a transfer's progress and our own state were last told (ms), and what that was.
+    told: u64, moved: u64, checked: u64, was: Vec<u8>, media: Vec<u8>, media_at: u64
+    done: bool
+}
+
+fn ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+fn file_text(path: str) -> str needs { std.os.Libc } { std.text.from_utf8_lossy(disk.read(std.bytes.of_str(path)) ?? []).trim().clone() }
+
+/// How this computer is doing.
+fn own_status(p: settings.Places) -> talk.Status needs { std.os.Libc, kernel.Calls } {
+    let s = talk.Status { battery: 255, signal: 255, ringer: 2, system: "Linux", model: file_text("/etc/hostname") }
+    let dir = "/sys/class/power_supply"
+    let l = try disk.list_path(std.bytes.of_str(dir), true)
+    if move l is .Ok(all) { for e in all.entries {
+        let at = "$dir/${std.text.from_utf8_lossy(all.name(e))}"
+        if file_text("$at/type") == "Battery" && file_text("$at/scope") != "Device" {
+            s.battery = (try std.num.parse_u64(file_text("$at/capacity"))).ok() ?? 255
+            s.charging = file_text("$at/status") != "Discharging"
+        }
+    } }
+    if kernel.room(p.home) is .Some(r) {
+        s.free = r.free
+        s.total = r.all
+    }
+    s
+}
+
+/// Runs until it's told to end. The exit code.
+pub fn run(places: settings.Places) -> u8 needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, ipc.Messages, std.tasks.Tasks } {
+    let path = socket_of(places)
+    let at = std.text.from_utf8_lossy(path)
+    let _ = try std.os.mkdir_all(std.text.from_utf8_lossy(disk.parent(path)))
+    if (try std.os.unix_connect(at)) is .Ok(fd) {
+        std.os.close_quiet(move fd)
+        return 0
+    }
+    std.os.unlink_bytes_quiet(path)
+    let opened = try std.os.unix_listen(at, 16)
+    let Ok(l) = move opened else { return 1 }
+    let door = std.os.into_raw(move l)
+    let state = disk.join(places.state, "blood_file")
+    let _ = try std.os.mkdir_all(std.text.from_utf8_lossy(state))
+    let set = (try settings.Settings.load(places)).ok() ?? settings.Settings {}
+    let name = file_text("/etc/hostname")
+    let s = line.Station.new(disk.join(state, "link"), if name == "" { "Laptop" } else { name }, vein.PORT)
+    let about: Vec<About> = []
+    for _ in 0..s.me.peers.len() { about.push(About {}) }
+    let roots: Vec<share.Root> = [share.Root { name: "Home", path: places.home.clone() }]
+    for r in set.roots(places) { if r != places.home { roots.push(share.Root { name: std.text.from_utf8_lossy(disk.name_of(r)), path: r.clone() }) } }
+    let Some(crew) = share.Crew.new(share.Shelf { roots: move roots, cache: disk.join(places.cache, "blood_file/index"), home: places.home.clone(), bin: true }) else { return 1 }
+    let d = Desk {
+        s: move s, bus: bus.Bus.open(false), clip: clip.Clip.open(), set: move set, places: places.clone(), set_at: 0, door, clients: [], next: 1, about: move about, relays: [], waiters: [], shown: []
+        mine: talk.Clip {}, told: 0, moved: 0, checked: 0, was: [], media: [], media_at: 0, done: false
+    }
+    if d.bus is .Some(_) { d.join_desktop() }
+    scope {
+        let w1 = fork { crew.work() }
+        let w2 = fork { crew.work() }
+        let w3 = fork { crew.work() }
+        d.loop_on(crew)
+        crew.close()
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        std.tasks.Task.join_ok(move w3)
+    }
+    crew.release()
+    std.os.unlink_bytes_quiet(path)
+    0
+}
+
+priv fn Desk.loop_on(mut d: Desk, crew: share.Crew) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, ipc.Messages, std.tasks.Tasks } {
+    while !d.done {
+        let extra: Vec<i32> = [d.door, crew.bell.hears]
+        if d.bus is .Some(b) && b.fd >= 0 { extra.push(b.fd) }
+        if d.clip is .Some(c) && !c.gone() {
+            extra.push(c.fd())
+            if c.reading >= 0 { extra.push(c.reading) }
+        }
+        let owed = false
+        for c in d.clients {
+            extra.push(c.fd)
+            if c.out.len() > 0 { owed = true }
+        }
+        let going = false
+        for l in d.s.loads { if l.state == .Going { going = true } }
+        for e in d.s.turn(extra, if owed { 20 } else if going { 200 } else { 10_000 }) { d.happened(crew, e) }
+        crew.deliver(mut d.s)
+        d.let_in()
+        d.hear_clients(crew)
+        d.hear_desktop()
+        d.hear_clip()
+        d.look_up()
+        for i in 0..d.clients.len() { d.flush(i) }
+        let i: u64 = 0
+        while i < d.clients.len() {
+            if d.clients[i].gone {
+                std.os.close_quiet(std.os.from_raw(d.clients[i].fd))
+                let _ = (try d.clients.swap_remove(i)).ok()
+            } else { i += 1 }
+        }
+    }
+}
+
+/// Programs that knock.
+priv fn Desk.let_in(mut d: Desk) needs { std.os.Libc, kernel.Calls } {
+    loop {
+        let p = std.os.poll_batch(d.door, std.os.POLLIN)
+        let _ = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), 0)
+        if p.items[0].revents == 0 { return }
+        let l = std.os.from_raw(d.door)
+        let got = try std.os.unix_accept(l)
+        let _ = std.os.into_raw(move l)
+        let Ok(c) = move got else { return }
+        let ours = (try std.os.unix_peer(c)).ok() is .Some(who) && who.uid() == (std.os.current_euid() ?? 0)
+        let fd = std.os.into_raw(move c)
+        if !ours {
+            std.os.close_quiet(std.os.from_raw(fd))
+            continue
+        }
+        // Not waiting, for reads and writes both.
+        let _ = try kernel.Calls.fcntl(fd, 4, 0o4000)
+        d.next += 1
+        d.clients.push(Client { id: d.next, fd, have: [], out: [], watch: false, gone: false })
+    }
+}
+
+priv fn Desk.hear_clients(mut d: Desk, crew: share.Crew) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Random, std.sys.Clock, ipc.Messages } {
+    let b = std.Vec.zeroed_u8(65536)
+    for i in 0..d.clients.len() {
+        loop {
+            let r = try kernel.Calls.read(d.clients[i].fd, mut b)
+            match r {
+                .Ok(n) => {
+                    if n <= 0 {
+                        d.clients[i].gone = true
+                        break
+                    }
+                    d.clients[i].have.push_bytes(b.view_range(0, n.to_u64()))
+                }
+                .Err(e) => {
+                    if e.code != std.os.EAGAIN && e.code != std.os.EINTR { d.clients[i].gone = true }
+                    break
+                }
+            }
+        }
+        let said: Vec<line.Said> = []
+        if !unframe(mut d.clients[i].have, mut said) { d.clients[i].gone = true }
+        for m in said { d.asked(crew, i, m) }
+    }
+}
+
+priv fn Desk.flush(mut d: Desk, i: u64) needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < d.clients[i].out.len() && !d.clients[i].gone {
+        let r = try std.os.Libc.write(d.clients[i].fd, d.clients[i].out.view_range(at, d.clients[i].out.len()))
+        match r {
+            .Ok(n) => at += std.num.max(n, 0).to_u64()
+            .Err(e) => {
+                if e.code == std.os.EAGAIN { break }
+                d.clients[i].gone = true
+            }
+        }
+    }
+    if at > 0 { d.clients[i].out = d.clients[i].out.view_range(at, d.clients[i].out.len()).to_vec() }
+}
+
+/// Answers a program, if it's still there.
+fn Desk.tell(mut d: Desk, client: u64, ok: bool, id: u64, op: u64, body: [u8]) {
+    for i in 0..d.clients.len() { if d.clients[i].id == client { d.clients[i].out.push_bytes(frame(if ok { 2 } else { 3 }, id, op, body)) } }
+}
+
+/// News for everyone who watches.
+fn Desk.spread(mut d: Desk, op: u64, body: [u8]) {
+    for i in 0..d.clients.len() { if d.clients[i].watch { d.clients[i].out.push_bytes(frame(0, 0, op, body)) } }
+}
+
+fn Desk.peers(d: Desk) -> Vec<u8> {
+    let out: Vec<Peer> = []
+    for i in 0..d.s.me.peers.len() {
+        let key = ""
+        for j in 0..4u64 { key = "$key${std.text.fmt_hex_u64(d.s.me.peers[i].key[j].to_u64(), 2)}" }
+        out.push(Peer { name: d.s.me.peers[i].name.clone(), key, up: d.s.is_up(i), place: match d.s.where(i) { .Some(p) => p.text(), .None => "" }, status: d.about[i].status.clone() })
+    }
+    put_peers(out)
+}
+
+fn Desk.loads(d: Desk) -> Vec<u8> {
+    let out: Vec<Load> = []
+    for l in d.s.loads {
+        out.push(Load {
+            id: l.id, peer: l.peer, ours: l.ours, title: l.title.clone(), count: l.count, files: l.files, bytes: l.bytes, moved: l.moved, failed: l.failed, began: l.began, ended: l.ended, first: std.text.from_utf8_lossy(l.first)
+            state: match l.state { .Asked => ASKED, .Going => GOING, .Broken => BROKEN, .Done => DONE, .Failed => FAILED, .Refused => REFUSED, .Stopped => STOPPED }
+        })
+    }
+    put_loads(out)
+}
+
+/// What's due now and then: progress for those who watch, and our own state for the phones.
+priv fn Desk.look_up(mut d: Desk) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let now = ms()
+    let moved: u64 = 0
+    for l in d.s.loads { moved += l.moved }
+    if moved != d.moved && now > d.told + 100 {
+        d.moved = moved
+        d.told = now
+        let b = d.loads()
+        d.spread(LOADS_NEW, b)
+    }
+    if now > d.checked + 30_000 {
+        d.checked = now
+        d.tell_status(false)
+        let t = disk.changed_at_path(d.places.settings_file(), true)
+        if t != d.set_at {
+            d.set_at = t
+            if (try settings.Settings.load(d.places)) is .Ok(s) { d.set = s.clone() }
+        }
+        if d.media_at == 0 || now > d.media_at + 60_000 { d.tell_media() }
+    }
+}
+
+/// Tells the phones how we're doing, if that changed.
+fn Desk.tell_status(mut d: Desk, anyway: bool) needs { line.Net, kernel.Calls, std.os.Libc } {
+    let b = own_status(d.places).body()
+    if b == d.was && !anyway { return }
+    d.was = b.clone()
+    for i in 0..d.s.me.peers.len() { let _ = d.s.say(i, line.STATUS, b) }
+}

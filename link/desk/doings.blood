@@ -1,0 +1,416 @@
+/// What to do about each thing that's said: by a phone, or by a program on this computer.
+namespace desk
+
+/// The phone that's meant; whichever is there if none is named.
+priv fn Desk.which(d: Desk, peer: u64) -> Option<u64> {
+    if peer != ANY { return if peer < d.s.me.peers.len() { .Some(peer) } else { .None } }
+    for i in 0..d.s.me.peers.len() { if d.s.is_up(i) { return .Some(i) } }
+    if d.s.me.peers.len() > 0 { .Some(0) } else { .None }
+}
+
+const NO_PHONE: str = "no phone is paired yet: efblood phone pair"
+pub const AWAY: str = "the phone isn't there"
+
+/// A program on this computer asks.
+fn Desk.asked(mut d: Desk, crew: share.Crew, i: u64, m: line.Said) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Random, std.sys.Clock, ipc.Messages } {
+    let who = d.clients[i].id
+    let r = vein.Slip.of(m.body)
+    match m.op {
+        PEERS => {
+            let b = d.peers()
+            d.tell(who, true, m.id, m.op, b)
+        }
+        LOADS => {
+            let b = d.loads()
+            d.tell(who, true, m.id, m.op, b)
+        }
+        WATCH => {
+            d.clients[i].watch = true
+            d.tell(who, true, m.id, m.op, "")
+        }
+        PAIR => {
+            if m.body.len() == 0 {
+                d.s.close_door()
+                d.tell(who, true, m.id, m.op, "")
+                return
+            }
+            d.clients[i].watch = true
+            let secret = d.s.open_door(300_000)
+            d.tell(who, true, m.id, m.op, talk.words(d.s.card(secret).code()))
+        }
+        AGREE => {
+            let conn = r.n()
+            d.s.agree(conn, r.flag())
+            d.tell(who, true, m.id, m.op, "")
+        }
+        UNPAIR => {
+            if d.which(r.n()) is .Some(p) {
+                d.s.forget(p)
+                d.tell(who, true, m.id, m.op, "")
+            } else { d.tell(who, false, m.id, m.op, std.bytes.of_str(NO_PHONE)) }
+        }
+        LAST => {
+            let p = d.which(r.n()) ?? 0
+            let b: Vec<u8> = []
+            if p < d.about.len() && d.about[p].clip is .Some(c) { b = c.body() }
+            d.tell(who, true, m.id, m.op, b)
+        }
+        NOTED => {
+            let p = d.which(r.n()) ?? 0
+            d.tell(who, true, m.id, m.op, if p < d.about.len() { talk.put_notes(d.about[p].notes) } else { talk.put_notes([]) })
+        }
+        LOAD_DO => {
+            let (id, what) = (r.n(), r.n())
+            match what { 0 => d.s.stop(id), 1 => d.accept(id), _ => d.s.refuse(id) }
+            d.tell(who, true, m.id, m.op, "")
+        }
+        TO | SEND | GET => {
+            let peer = r.n()
+            let Some(p) = d.which(peer) else {
+                d.tell(who, false, m.id, m.op, std.bytes.of_str(NO_PHONE))
+                return
+            }
+            if !d.s.is_up(p) {
+                // Whoever asks wants it now.
+                d.s.hurry()
+                d.tell(who, false, m.id, m.op, std.bytes.of_str(AWAY))
+                return
+            }
+            if m.op == SEND {
+                let paths: Vec<Vec<u8>> = []
+                for _ in 0..r.many() { paths.push(r.bytes()) }
+                let load = d.s.send(p, paths, 0)
+                d.waiters.push(Waiter { ask: 0, load, client: who, id: m.id, dest: [] })
+                return
+            }
+            let dest: Vec<u8> = if m.op == GET { r.bytes() } else { [] }
+            let op = r.n()
+            let body = r.rest()
+            if op == line.CLIP {
+                // It's known there, so it needn't come back.
+                d.mine = talk.Clip.of(body)
+            }
+            let ask = d.s.ask(p, op, body)
+            if m.op == GET { d.waiters.push(Waiter { ask, load: 0, client: who, id: m.id, dest: move dest }) }
+            d.relays.push(Relay { ask, client: who, id: m.id, op })
+        }
+        QUIT => {
+            d.tell(who, true, m.id, m.op, "")
+            d.done = true
+        }
+        _ => d.tell(who, false, m.id, m.op, b"that isn't known here")
+    }
+}
+
+/// Lets an offer in, to where the phone's files go.
+fn Desk.accept(mut d: Desk, id: u64) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let to = d.places.expand(std.bytes.of_str(d.set.phone.save_to))
+    let _ = try std.os.mkdir_all(std.text.from_utf8_lossy(to))
+    d.s.accept(id, to)
+}
+
+fn sized(n: u64) -> str {
+    if n < 1000 { return "$n bytes" }
+    let v = n.to_f64()
+    let units: [str; 4] = ["KB", "MB", "GB", "TB"]
+    let u: u64 = 0
+    v /= 1000.0
+    while v >= 1000.0 && u < 3 {
+        v /= 1000.0
+        u += 1
+    }
+    let tenths = (v * 10.0).round().to_u64()
+    if tenths >= 100 || tenths % 10 == 0 { "${(tenths + 5) / 10} ${units[u]}" } else { "${tenths / 10}.${tenths % 10} ${units[u]}" }
+}
+
+/// Something happened on the link.
+fn Desk.happened(mut d: Desk, crew: share.Crew, e: line.Event) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process, ipc.Messages } {
+    match e {
+        .Up { peer } => {
+            let b = own_status(d.places).body()
+            let _ = d.s.say(peer, line.STATUS, b)
+            d.media = []
+            d.tell_media()
+            d.peers_new()
+        }
+        .Down { .. } => d.peers_new()
+        .Paired { peer } => {
+            while d.about.len() < d.s.me.peers.len() { d.about.push(About {}) }
+            d.spread(PAIRED, talk.words(d.s.me.peers[peer].name))
+            d.peers_new()
+        }
+        .Forgotten { peer } => {
+            if peer < d.about.len() { let _ = (try d.about.remove(peer)).ok() }
+            d.peers_new()
+        }
+        .Meet { conn, number } => {
+            let p = vein.Pen.new()
+            p.n(conn)
+            p.n(number.to_u64())
+            d.spread(MEET, p.b)
+        }
+        .Parted { .. } | .Nearby { .. } => {}
+        .Offered { load, peer, title, count, bytes, pull } => {
+            for w in 0..d.waiters.len() { if d.waiters[w].ask == pull && pull != 0 {
+                d.waiters[w].load = load
+                let dest = d.waiters[w].dest.clone()
+                d.forget_relay(pull)
+                d.s.accept(load, dest)
+                return
+            } }
+            if d.set.phone.auto_accept || pull != 0 { d.accept(load) } else {
+                let what = if count == 1 { title.clone() } else { "$title and ${count - 1} more" }
+                d.notify(peer, "", load, "${d.s.me.peers[peer].name} sends files", "$what, ${sized(bytes)}", ["yes", "Save", "no", "Decline"], 1)
+                let b = d.loads()
+                d.spread(LOADS_NEW, b)
+            }
+        }
+        .Ended { load, ok, failed } => {
+            let b = d.loads()
+            d.spread(LOADS_NEW, b)
+            let one: Vec<u8> = []
+            let ours = true
+            let peer: u64 = 0
+            let state: line.State = .Failed
+            for l in d.s.loads { if l.id == load {
+                peer = l.peer
+                ours = l.ours
+                state = l.state
+                // What it was named here, for each thing that came.
+                let p = vein.Pen.new()
+                p.n(l.files)
+                p.n(l.bytes)
+                p.n(l.ended - std.num.min(l.began, l.ended))
+                p.n(l.tops.len())
+                for t in l.tops { p.bytes(disk.join(l.dest, std.bytes.of_str(t.1))) }
+                one = p.b
+            } }
+            let waited = false
+            let i: u64 = 0
+            while i < d.waiters.len() {
+                if d.waiters[i].load != load {
+                    i += 1
+                    continue
+                }
+                waited = true
+                let (client, id) = (d.waiters[i].client, d.waiters[i].id)
+                let why = match state { .Refused => "the phone said no", .Stopped => "it was stopped", _ => "$failed of the files didn't make it" }
+                if ok { d.tell(client, true, id, SEND, one) } else { d.tell(client, false, id, SEND, std.bytes.of_str(why)) }
+                let _ = (try d.waiters.swap_remove(i)).ok()
+            }
+            if !ours && !waited && ok { d.arrived(peer, load) }
+        }
+        .Heard { peer, said } => if said.kind is .News { d.news(peer, said) } else if said.kind is .Ask {
+            if !crew.take(peer, said) { d.question(peer, said) }
+        } else {
+            // An answer: to a program here, if it's still waiting.
+            for r in d.relays { if r.ask == said.id {
+                let ok = said.kind is .Answer
+                d.tell(r.client, ok, r.id, r.op, said.body)
+                // The refusal was the answer; no files will come.
+                for w in 0..d.waiters.len() { if d.waiters[w].ask == said.id && !ok {
+                    let _ = (try d.waiters.swap_remove(w)).ok()
+                    break
+                } }
+                break
+            } }
+            d.forget_relay(said.id)
+        }
+    }
+}
+
+priv fn Desk.forget_relay(mut d: Desk, ask: u64) {
+    let i: u64 = 0
+    while i < d.relays.len() { if d.relays[i].ask == ask { let _ = (try d.relays.swap_remove(i)).ok() } else { i += 1 } }
+}
+
+fn Desk.peers_new(mut d: Desk) {
+    let b = d.peers()
+    d.spread(PEERS_NEW, b)
+}
+
+/// The phone tells something.
+priv fn Desk.news(mut d: Desk, peer: u64, m: line.Said) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process, ipc.Messages } {
+    d.spread(FROM, to_phone(peer, m.op, m.body))
+    match m.op {
+        line.STATUS => {
+            let was = d.about[peer].status.battery
+            d.about[peer].status = talk.Status.of(m.body)
+            let now = d.about[peer].status.battery
+            if d.set.phone.battery_warning && !d.about[peer].status.charging && now <= 15 && was > 15 && was <= 100 { d.notify(peer, "battery", 0, "${d.s.me.peers[peer].name} needs charging", "$now% left", [], 1) }
+            d.peers_new()
+        }
+        line.CLIP => {
+            let c = talk.Clip.of(m.body)
+            if d.set.phone.clipboard { if d.clip is .Some(_) { d.set_clip(c) } }
+            if !c.secret { d.about[peer].clip = .Some(move c) }
+        }
+        line.NOTE => {
+            let n = talk.Note.of(m.body)
+            let at = d.about[peer].notes.len()
+            for i in 0..d.about[peer].notes.len() { if d.about[peer].notes[i].key == n.key { at = i } }
+            if at < d.about[peer].notes.len() { d.about[peer].notes[at] = n.clone() } else {
+                d.about[peer].notes.push(n.clone())
+                if d.about[peer].notes.len() > 200 { let _ = (try d.about[peer].notes.remove(0)).ok() }
+            }
+            if d.set.phone.otp && n.code != "" { d.set_clip(talk.Clip { text: n.code.clone(), secret: true }) }
+            if d.set.phone.notifications == "desktop" && !n.silent && !n.lasting && !d.set.phone.muted_apps.contains(n.app) {
+                let actions: Vec<str> = []
+                for i in 0..n.actions.len() { if n.reply != i + 1 {
+                    actions.push("${i + 1}")
+                    actions.push(n.actions[i].clone())
+                } }
+                d.notify(peer, n.key, 0, if n.title == "" { n.name.clone() } else { n.title.clone() }, if n.title == "" { n.text.clone() } else { "${n.text}\n${n.name}" }, actions, 1)
+            }
+        }
+        line.UNNOTE => {
+            let key = talk.words_of(m.body)
+            let i: u64 = 0
+            while i < d.about[peer].notes.len() { if d.about[peer].notes[i].key == key { let _ = (try d.about[peer].notes.remove(i)).ok() } else { i += 1 } }
+            d.unnotify(peer, key)
+        }
+        line.CALL => {
+            let c = talk.Call.of(m.body)
+            let who = if c.name == "" { c.number.clone() } else { c.name.clone() }
+            match c.state {
+                1 => d.notify(peer, "call", 0, "$who is calling", d.s.me.peers[peer].name.clone(), ["answer", "Answer", "decline", "Decline", "silence", "Silence"], 2)
+                3 => {
+                    d.unnotify(peer, "call")
+                    d.notify(peer, "missed", 0, "Missed call", who, [], 1)
+                }
+                _ => d.unnotify(peer, "call")
+            }
+            d.about[peer].call = .Some(move c)
+        }
+        line.MEDIA => d.about[peer].media = talk.get_media(m.body)
+        line.NOTIFY => {
+            let a = talk.Alert.of(m.body)
+            d.notify(peer, "", 0, a.title, a.text, [], 1)
+        }
+        line.OPEN => d.open(talk.words_of(m.body))
+        _ => {}
+    }
+}
+
+/// The phone asks something that isn't about files.
+priv fn Desk.question(mut d: Desk, peer: u64, m: line.Said) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process, ipc.Messages } {
+    match m.op {
+        line.CLIP => {
+            // With something in it: to be copied here. Without: what's copied here?
+            if m.body.len() > 0 {
+                d.set_clip(talk.Clip.of(m.body))
+                d.s.answer(peer, m.id, m.op, "")
+            } else {
+                let b = d.mine.body()
+                d.s.answer(peer, m.id, m.op, b)
+            }
+        }
+        line.STATUS => {
+            let b = own_status(d.places).body()
+            d.s.answer(peer, m.id, m.op, b)
+        }
+        line.MEDIA => {
+            let all = d.players()
+            d.s.answer(peer, m.id, m.op, talk.put_media(all))
+        }
+        line.MEDIA_DO => {
+            d.play(talk.MediaDo.of(m.body))
+            d.s.answer(peer, m.id, m.op, "")
+        }
+        line.OPEN => {
+            d.open(talk.words_of(m.body))
+            d.s.answer(peer, m.id, m.op, "")
+        }
+        line.RING => {
+            d.notify(peer, "ring", 0, "Here I am", "${d.s.me.peers[peer].name} is looking for this computer", [], 2)
+            d.s.answer(peer, m.id, m.op, "")
+        }
+        line.COMMANDS => {
+            let out: Vec<talk.Order> = []
+            let all = d.orders()
+            for i in 0..all.len() { out.push(talk.Order { id: i, name: all[i].name.clone(), icon: all[i].icon.clone(), ask: all[i].ask }) }
+            d.s.answer(peer, m.id, m.op, talk.put_orders(out))
+        }
+        line.RUN => {
+            let r = vein.Slip.of(m.body)
+            let all = d.orders()
+            let n = r.n()
+            if n < all.len() {
+                d.launch(["sh", "-c", all[n].run.clone()])
+                d.s.answer(peer, m.id, m.op, "")
+            } else { d.s.sorry(peer, m.id, m.op, "there's no such command") }
+        }
+        _ => d.s.sorry(peer, m.id, m.op, "that isn't known here")
+    }
+}
+
+fn Desk.set_clip(mut d: Desk, c: talk.Clip) needs { ipc.Messages } {
+    d.mine = c.clone()
+    let kind = c.kind.clone()
+    if d.clip is .Some(_) {
+        let k = std.mem.replace(mut d.clip, .None)
+        if move k is .Some(k) {
+            let k = move k
+            if kind == "" { k.put("", std.bytes.of_str(c.text)) } else { k.put(kind, c.bytes) }
+            d.clip = .Some(move k)
+        }
+    }
+}
+
+/// What others copy here goes to the phones.
+fn Desk.hear_clip(mut d: Desk) needs { line.Net, std.os.Libc, ipc.Messages, kernel.Calls } {
+    let k = std.mem.replace(mut d.clip, .None)
+    let Some(k) = move k else { return }
+    let k = move k
+    let got = k.turn()
+    let gone = k.gone()
+    if gone { k.close() }
+    d.clip = if gone { .None } else { .Some(move k) }
+    let Some(c) = move got else { return }
+    let m = talk.Clip { kind: c.kind.clone(), secret: c.secret }
+    if c.kind == "" { m.text = std.text.from_utf8_lossy(c.bytes) } else { m.bytes = c.bytes.clone() }
+    if c.secret || c.bytes.len() > 16 << 20 { return }
+    let b = m.body()
+    d.mine = move m
+    if d.set.phone.clipboard { for i in 0..d.s.me.peers.len() { let _ = d.s.say(i, line.CLIP, b) } }
+}
+
+/// Starts a program that goes on without us.
+fn Desk.launch(d: Desk, words: Vec<str>) needs { std.sys.Process } {
+    let all: Vec<std.bytes.Bytes> = []
+    for w in ["setsid", "-f"] { all.push(owned(w)) }
+    for w in words { all.push(owned(w)) }
+    let c = std.sys.RawCommand.new(move all)
+    std.sys.RawCommand.in_dir(mut c, std.text.from_utf8_lossy(d.places.home))
+    let _ = try std.sys.run_raw_inherit(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })
+}
+
+priv fn owned(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(std.bytes.of_str(s))
+    move b
+}
+
+/// Opens a web address or a file with the program for it.
+fn Desk.open(d: Desk, what: str) needs { std.sys.Process } { if what.starts_with("http://") || what.starts_with("https://") || what.starts_with("/") || what.starts_with("mailto:") { d.launch(["xdg-open", what.clone()]) } }
+
+struct Order { name: str, icon: str, run: str, ask: bool }
+
+/// The commands the phone may run: one per line in `commands`, as `Name | icon | what to run`.
+/// A `?` before the name has the phone ask first.
+fn Desk.orders(d: Desk) -> Vec<Order> needs { std.os.Libc } {
+    let text = disk.read(disk.join(d.places.config, "blood_file/commands"))
+    let t = match text { .Some(b) => std.text.from_utf8_lossy(b), .None => "Lock | lock | loginctl lock-session\nSleep | moon | systemctl suspend\n?Shut down | power | systemctl poweroff\n" }
+    let out: Vec<Order> = []
+    for l in t.lines() {
+        let p: Vec<str> = []
+        for x in l.split("|") { p.push(x.trim().clone()) }
+        if p.len() < 3 || l.trim().starts_with("#") { continue }
+        // The command itself may have bars in it.
+        let run = p[2].clone()
+        for i in 3..p.len() { run = "$run | ${p[i]}" }
+        let ask = p[0].starts_with("?")
+        out.push(Order { name: if ask { "${p[0][1..p[0].len()]}" } else { p[0].clone() }, icon: p[1].clone(), run, ask })
+    }
+    move out
+}
