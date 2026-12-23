@@ -1,0 +1,306 @@
+/// The loop that keeps the phone's lines to its laptops.
+///
+/// Three take part: the screen, which says what it wants and hears what happened; the crew, which
+/// answers what's asked about files; and the senses, on a thread of Java's, which answer all that
+/// only Android knows. None of them ever waits for another.
+namespace pocket
+
+/// What the screen wants.
+pub enum To {
+    /// Pairs with what a code said; with one that's near.
+    Meet { card: vein.Card }, MeetAt { place: line.Place, name: str }, Look { on: bool }, Agree { yes: bool }
+    Forget { peer: u64 }
+    /// `tag` comes back with the answer. No tag, no answer.
+    Ask { peer: u64, tag: u64, op: u64, body: Vec<u8> }
+    /// To every laptop.
+    Tell { op: u64, body: Vec<u8> }
+    /// To the senses.
+    Sense { op: u64, body: Vec<u8> }
+    Send { peer: u64, paths: Vec<Vec<u8>> }, Get { peer: u64, path: str }
+    Accept { load: u64 }, Stop { load: u64 }
+    /// Whether files are let in without asking, and whether the laptop may look at ours.
+    Rules { take: bool, files: bool, dest: Vec<u8> }
+    /// It may be back: look now. The network changed, or someone looks at the screen.
+    Hurry
+    End
+}
+
+pub struct Peer { pub name: str, pub up: bool, pub place: str }
+
+pub enum From {
+    Peers { all: Vec<Peer> }
+    Meet { number: u32 }, Parted, Paired { peer: u64 }, Forgotten { peer: u64 }
+    Near { name: str, place: line.Place }
+    /// Something a laptop told. Questions aren't among them.
+    News { peer: u64, op: u64, body: Vec<u8> }
+    Answer { tag: u64, ok: bool, op: u64, body: Vec<u8> }
+    Loads { all: Vec<Load> }
+    /// A load came to its end: the first thing that came, as it's named here.
+    Ended { load: u64, ok: bool, coming: bool, title: str, count: u64, first: Vec<u8> }
+}
+
+pub struct Load { pub id: u64, pub peer: u64, pub coming: bool, pub title: str, pub count: u64, pub bytes: u64, pub moved: u64, pub state: u64, pub ended: bool }
+
+pub struct Wire {
+    to: std.sync.Channel<To>, pub from: std.sync.Channel<From>
+    /// Rings for the loop; rings for the screen.
+    wake: kernel.Bell, pub bell: kernel.Bell
+    pub crew: share.Crew
+}
+
+pub fn Wire.new(move shelf: share.Shelf) -> Option<Wire> needs { kernel.Calls } {
+    let (a, b) = (kernel.Bell.new()?, kernel.Bell.new()?)
+    let crew = share.Crew.new(move shelf)
+    let Some(crew) = move crew else { return .None }
+    .Some(Wire { to: std.sync.Channel.unbounded<To>(), from: std.sync.Channel.unbounded<From>(), wake: a, bell: b, crew: move crew })
+}
+
+pub fn Wire.say(w: Wire, move x: To) needs { std.os.Libc } {
+    let _ = std.sync.Channel.send(w.to, move x)
+    w.wake.ring()
+}
+
+/// The next thing that happened.
+pub fn Wire.hear(w: Wire) -> Option<From> { w.from.try_recv().ok() }
+
+pub fn Wire.release(move w: Wire) {
+    let Wire { to, from, crew, .. } = move w
+    std.sync.Channel.release(move to)
+    std.sync.Channel.release(move from)
+    crew.release()
+}
+
+/// Something said on the socket to the senses: its length, and then as on a line.
+pub fn frame(kind: u64, id: u64, op: u64, body: [u8]) -> Vec<u8> {
+    let m = line.wrap(kind, id, op, body)
+    let out = std.Vec.zeroed_u8(4)
+    std.bytes.store_u32_le_slice(mut out, 0, m.len().to_u32())
+    out.push_bytes(m)
+    move out
+}
+
+/// Takes the whole messages off the front of `have`.
+pub fn unframe(mut have: Vec<u8>) -> Vec<line.Said> {
+    let out: Vec<line.Said> = []
+    let at: u64 = 0
+    while have.len() >= at + 4 {
+        let n = std.bytes.load_u32_le(have, at).to_u64()
+        if have.len() < at + 4 + n { break }
+        if line.unwrap(have.view_range(at + 4, at + 4 + n)) is .Some(m) { out.push(m.clone()) }
+        at += 4 + n
+    }
+    if at > 0 { have = have.view_range(at, have.len()).to_vec() }
+    move out
+}
+
+struct Asked { id: u64, tag: u64 }
+
+struct Pocket {
+    s: line.Station
+    senses: i32, have: Vec<u8>, owed: Vec<u8>
+    asked: Vec<Asked>
+    /// What we asked files with.
+    pulls: Vec<u64>
+    /// The one that shows a number right now.
+    meeting: u64
+    take: bool, files: bool, dest: Vec<u8>
+    moved: u64, told: u64, count: u64
+    on: bool
+}
+
+/// The whole life of it, in a fork of its own. `file` is where it keeps its key and who it knows;
+/// `senses` a socket to the thread that asks Android.
+pub fn Wire.live(w: Wire, file: [u8], name: str, senses: i32) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let p = Pocket { s: line.Station.new(file, name, 0), senses, have: [], owed: [], asked: [], pulls: [], meeting: 0, take: true, files: true, dest: [], moved: 0, told: 0, count: 0, on: true }
+    p.tell_peers(w)
+    while p.on {
+        let going = false
+        for l in p.s.loads { if l.state == .Going { going = true } }
+        let extra = [w.wake.hears, w.crew.bell.hears, senses]
+        for e in p.s.turn(extra, if p.owed.len() > 0 { 10 } else if going { 150 } else { 30_000 }) { p.happened(w, e) }
+        w.crew.deliver(mut p.s)
+        w.wake.hush()
+        while w.to.try_recv() is .Ok(x) { p.wanted(w, x) }
+        p.hear_senses()
+        p.flush()
+        p.progress(w)
+    }
+    w.crew.close()
+}
+
+priv fn Wire.tell(w: Wire, move x: From) needs { std.os.Libc } {
+    let _ = std.sync.Channel.send(w.from, move x)
+    w.bell.ring()
+}
+
+priv fn Pocket.tell_peers(p: Pocket, w: Wire) needs { std.os.Libc } {
+    let all: Vec<Peer> = []
+    for i in 0..p.s.me.peers.len() { all.push(Peer { name: p.s.me.peers[i].name.clone(), up: p.s.is_up(i), place: match p.s.where(i) { .Some(x) => x.text(), .None => "" } }) }
+    w.tell(.Peers { all })
+}
+
+priv fn Pocket.progress(mut p: Pocket, w: Wire) needs { std.os.Libc, std.sys.Clock } {
+    let sum: u64 = 0
+    let over: u64 = 0
+    for l in p.s.loads {
+        sum += l.moved
+        if l.is_over() { over += 1 }
+    }
+    let now = std.sys.Clock.now() / 1_000_000
+    let shape = p.s.loads.len() * 1000 + over
+    if shape == p.count && (sum == p.moved || now < p.told + 150) { return }
+    p.moved = sum
+    p.told = now
+    p.count = shape
+    let all: Vec<Load> = []
+    for l in p.s.loads {
+        let state: u64 = match l.state { .Asked => if l.ours { 0 } else { 3 }, .Going | .Broken => 0, .Done => 1, _ => 2 }
+        all.push(Load { id: l.id, peer: l.peer, coming: !l.ours, title: l.title.clone(), count: l.count, bytes: l.bytes, moved: l.moved, state, ended: l.is_over() })
+    }
+    w.tell(.Loads { all })
+}
+
+/// Says something to the senses.
+priv fn Pocket.sense(mut p: Pocket, kind: u64, id: u64, op: u64, body: [u8]) { p.owed.push_bytes(frame(kind, id, op, body)) }
+
+priv fn Pocket.flush(mut p: Pocket) needs { line.Net } {
+    let at: u64 = 0
+    while at < p.owed.len() {
+        // At once or not at all, and no signal if it's gone.
+        let n = (try line.Net.send(p.senses, p.owed.view_range(at, p.owed.len()), 0x4040)).ok() ?? 0
+        if n <= 0 { break }
+        at += n.to_u64()
+    }
+    if at > 0 { p.owed = p.owed.view_range(at, p.owed.len()).to_vec() }
+}
+
+/// Answers and news from Android.
+priv fn Pocket.hear_senses(mut p: Pocket) needs { line.Net, std.os.Libc, std.sys.Clock, kernel.Calls } {
+    let b = std.Vec.zeroed_u8(65536)
+    loop {
+        let n = (try line.Net.recv(p.senses, mut b, 0x40)).ok() ?? 0
+        if n <= 0 { break }
+        p.have.push_bytes(b.view_range(0, n.to_u64()))
+    }
+    for m in unframe(mut p.have) {
+        // The question's number and who asked, in one.
+        let (id, peer) = (m.id >> 6, m.id & 63)
+        match m.kind {
+            .News => for i in 0..p.s.me.peers.len() { let _ = p.s.say(i, m.op, m.body) }
+            .Answer => if m.op == line.CAPTURE { let _ = p.s.send(peer, [m.body.clone()], id) } else { p.s.answer(peer, id, m.op, m.body) }
+            .Sorry => p.s.sorry(peer, id, m.op, talk.words_of(m.body))
+            .Ask => {}
+        }
+    }
+}
+
+priv fn Pocket.accept(mut p: Pocket, load: u64) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let to = p.dest.clone()
+    let _ = try std.os.mkdir_all(std.text.from_utf8_lossy(to))
+    p.s.accept(load, to)
+}
+
+priv fn Pocket.happened(mut p: Pocket, w: Wire, e: line.Event) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    match e {
+        .Up { peer } => {
+            p.sense(0, 0, UP, [peer.to_u8()])
+            p.tell_peers(w)
+        }
+        .Down { .. } => p.tell_peers(w)
+        .Paired { peer } => {
+            p.meeting = 0
+            p.tell_peers(w)
+            w.tell(.Paired { peer })
+        }
+        .Forgotten { peer } => {
+            p.tell_peers(w)
+            w.tell(.Forgotten { peer })
+        }
+        .Meet { conn, number } => {
+            p.meeting = conn
+            w.tell(.Meet { number })
+        }
+        .Parted { conn } => if conn == p.meeting {
+            p.meeting = 0
+            w.tell(.Parted)
+        }
+        .Nearby { name, place } => w.tell(.Near { name: name.clone(), place })
+        .Offered { load, pull, .. } => if p.take || pull != 0 { p.accept(load) }
+        .Ended { load, ok, .. } => for l in p.s.loads { if l.id == load {
+            let first = if l.tops.len() > 0 { disk.join(l.dest, std.bytes.of_str(l.tops[0].1)) } else { [] }
+            w.tell(.Ended { load, ok, coming: !l.ours, title: l.title.clone(), count: l.count, first })
+        } }
+        .Heard { peer, said } => match said.kind {
+            .News => {
+                // The senses may have to do something about it, such as quiet the phone.
+                w.tell(.News { peer, op: said.op, body: said.body.clone() })
+            }
+            .Ask => {
+                if share.is_ours(said.op) && !p.files {
+                    p.s.sorry(peer, said.id, said.op, "the phone doesn't share its files")
+                    return
+                }
+                if !w.crew.take(peer, said) { p.sense(1, said.id << 6 | peer, said.op, said.body) }
+            }
+            _ => {
+                let i: u64 = 0
+                while i < p.asked.len() {
+                    if p.asked[i].id != said.id {
+                        i += 1
+                        continue
+                    }
+                    w.tell(.Answer { tag: p.asked[i].tag, ok: said.kind is .Answer, op: said.op, body: said.body.clone() })
+                    let _ = (try p.asked.swap_remove(i)).ok()
+                }
+            }
+        }
+    }
+}
+
+/// To the senses: a laptop is there now, and wants to know how things are.
+pub const UP: u64 = 1000
+/// An object from Android's thread, and which kind.
+pub const THING: u64 = 1001
+/// What may be used, as `CAN_` bits.
+pub const MAY: u64 = 1002
+
+priv fn Pocket.wanted(mut p: Pocket, w: Wire, x: To) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    match x {
+        .Meet { card } => p.s.meet(card)
+        .MeetAt { place, name } => p.s.meet_at(place, name)
+        .Look { on } => if on { p.s.look_around(120_000) }
+        .Agree { yes } => {
+            if p.meeting != 0 { p.s.agree(p.meeting, yes) }
+            p.meeting = 0
+        }
+        .Forget { peer } => if peer < p.s.me.peers.len() { p.s.forget(peer) }
+        .Ask { peer, tag, op, body } => {
+            if peer >= p.s.me.peers.len() || !p.s.is_up(peer) {
+                p.s.hurry()
+                if tag != 0 { w.tell(.Answer { tag, ok: false, op, body: talk.words("The laptop isn't there") }) }
+                return
+            }
+            let id = p.s.ask(peer, op, body)
+            if tag != 0 { p.asked.push(Asked { id, tag }) }
+        }
+        .Tell { op, body } => for i in 0..p.s.me.peers.len() { let _ = p.s.say(i, op, body) }
+        .Sense { op, body } => p.sense(0, 0, op, body)
+        .Send { peer, paths } => if peer < p.s.me.peers.len() { let _ = p.s.send(peer, paths, 0) }
+        .Get { peer, path } => if peer < p.s.me.peers.len() { let _ = p.s.ask(peer, line.PULL, talk.Pull { paths: [path.clone()] }.body()) }
+        .Accept { load } => p.accept(load)
+        .Stop { load } => {
+            for l in p.s.loads { if l.id == load && l.state == .Asked && !l.ours {
+                p.s.refuse(load)
+                return
+            } }
+            p.s.stop(load)
+        }
+        .Rules { take, files, dest } => {
+            p.take = take
+            p.files = files
+            p.dest = dest.clone()
+        }
+        .Hurry => p.s.hurry()
+        .End => p.on = false
+    }
+}
