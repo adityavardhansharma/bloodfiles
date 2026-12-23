@@ -94,6 +94,10 @@ fn Desk.asked(mut d: Desk, crew: share.Crew, i: u64, m: line.Said) needs { line.
             if m.op == GET { d.waiters.push(Waiter { ask, load: 0, client: who, id: m.id, dest: move dest }) }
             d.relays.push(Relay { ask, client: who, id: m.id, op })
         }
+        AGAIN => {
+            d.settings_again()
+            d.tell(who, true, m.id, m.op, "")
+        }
         QUIT => {
             d.tell(who, true, m.id, m.op, "")
             d.done = true
@@ -131,10 +135,16 @@ fn Desk.happened(mut d: Desk, crew: share.Crew, e: line.Event) needs { line.Net,
             let _ = d.s.say(peer, line.STATUS, b)
             d.media = []
             d.tell_media()
+            d.left = 0
             d.peers_new()
             d.ask_list(peer, 600_000)
         }
-        .Down { .. } => d.peers_new()
+        .Down { .. } => {
+            let some = false
+            for i in 0..d.s.me.peers.len() { if d.s.is_up(i) { some = true } }
+            if !some { d.left = ms() }
+            d.peers_new()
+        }
         .Paired { peer } => {
             while d.about.len() < d.s.me.peers.len() { d.about.push(About {}) }
             d.spread(PAIRED, talk.words(d.s.me.peers[peer].name))
@@ -203,7 +213,8 @@ fn Desk.happened(mut d: Desk, crew: share.Crew, e: line.Event) needs { line.Net,
             if !ours && !waited && ok { d.arrived(peer, load) }
         }
         .Heard { peer, said } => if said.kind is .News { d.news(peer, said) } else if said.kind is .Ask {
-            if !crew.take(peer, said) { d.question(peer, said) }
+            if !d.set.phone.files && share.is_ours(said.op) { d.s.sorry(peer, said.id, said.op, "this computer doesn't show its files; its settings can change that") }
+            else if !crew.take(peer, said) { d.question(peer, said) }
         } else {
             if said.op == line.INDEX && said.kind is .Answer { d.keep_list(peer, said.body) }
             // An answer: to a program here, if it's still waiting.
@@ -238,8 +249,9 @@ priv fn Desk.news(mut d: Desk, peer: u64, m: line.Said) needs { line.Net, kernel
     match m.op {
         line.DICTATE => d.dictated(peer, talk.Voice.of(m.body))
         line.STATUS => {
-            let was = d.about[peer].status.battery
+            let (was, still) = (d.about[peer].status.battery, d.about[peer].status.quiet)
             d.about[peer].status = talk.Status.of(m.body)
+            if d.set.phone.dnd_sync && d.about[peer].status.quiet != still { d.keep_quiet(d.about[peer].status.quiet) }
             let now = d.about[peer].status.battery
             if d.set.phone.battery_warning && !d.about[peer].status.charging && now <= 15 && was > 15 && was <= 100 { d.notify(peer, "battery", 0, "${d.s.me.peers[peer].name} needs charging", "$now% left", [], 1) }
             d.peers_new()
@@ -377,6 +389,31 @@ fn Desk.hear_clip(mut d: Desk) needs { line.Net, std.os.Libc, ipc.Messages, kern
     let b = m.body()
     d.mine = move m
     if d.set.phone.clipboard { for i in 0..d.s.me.peers.len() { let _ = d.s.say(i, line.CLIP, b) } }
+}
+
+/// Turns this computer's own "do not disturb" on or off: Omarchy's, or that of mako.
+priv fn Desk.keep_quiet(mut d: Desk, on: bool) needs { std.sys.Process } {
+    if d.quiet == .Some(on) { return }
+    d.quiet = .Some(on)
+    d.launch(["sh", "-c", "omarchy-shell notifications setDnd ${if on { "on" } else { "off" }} || makoctl mode ${if on { "-a" } else { "-r" }} do-not-disturb"])
+}
+
+/// The other way: what was turned on here goes on on the phones. Nobody tells when it changes, so
+/// it's written down now and then, and read the next time.
+fn Desk.quiet_together(mut d: Desk) needs { line.Net, std.os.Libc, std.sys.Process, std.sys.Clock, kernel.Calls } {
+    if !d.set.phone.dnd_sync { return }
+    let file = "${std.text.from_utf8_lossy(d.places.state)}/blood_file/quiet"
+    let said = file_text(file)
+    d.launch(["sh", "-c", "{ omarchy-shell notifications isDnd || { makoctl mode | grep -q do-not-disturb && echo on || echo off; }; } > '$file' 2>/dev/null"])
+    if said != "on" && said != "off" { return }
+    let on = said == "on"
+    let before = d.quiet
+    d.quiet = .Some(on)
+    if before is .Some(b) && b != on {
+        let p = vein.Pen.new()
+        p.flag(on)
+        for i in 0..d.s.me.peers.len() { if d.s.is_up(i) { let _ = d.s.ask(i, line.QUIET, p.b) } }
+    }
 }
 
 /// Starts a program that goes on without us.
