@@ -1,0 +1,106 @@
+/// A phone's screen: one window that fills it, drawn into the same shared pictures. Whoever owns
+/// the screen takes each finished picture, shows it, and gives it back.
+namespace host
+
+struct Glass { on: bool, w: u32, h: u32, scale: f32
+    /// Written to when a picture is ready, and when one was shown; the other end of the second.
+    bell: i32, nudge: i32, nudged: i32
+    /// The canvas that waits to be shown, plus one, and the first and last row of tiles that changed.
+    next: u64, from: u64, to: u64 }
+
+fn Glass.none() -> Glass { Glass { on: false, w: 0, h: 0, scale: 1.0, bell: -1, nudge: -1, nudged: -1, next: 0, from: 0, to: 0 } }
+
+/// There's a phone's screen instead of a compositor. What comes back is a file that has a byte for
+/// every picture that's ready.
+pub fn on_glass(state: std.sync.Shared<std.sync.Mutex<Host>>) -> i32 needs { Raw } {
+    let (a, b): ([i32; 2], [i32; 2]) = ([-1, -1], [-1, -1])
+    let _ = Raw.pipe(mut a)
+    let _ = Raw.pipe(mut b)
+    let (hears, bell, nudged, nudge) = (a[0], a[1], b[0], b[1])
+    std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| {
+        s.glass = Glass { on: true, w: 1080, h: 2340, scale: 3.0, bell, nudge, nudged, next: 0, from: 0, to: 0 }
+        s.tables.swap = true
+    })
+    hears
+}
+
+/// The screen is `w` by `h` pixels, `scale` of them to a point.
+pub fn glass_size(state: std.sync.Shared<std.sync.Mutex<Host>>, w: u32, h: u32, scale: f32) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| {
+        s.glass.w = w
+        s.glass.h = h
+        s.glass.scale = scale
+        for i in 0..s.wins.len() {
+            s.wins[i].w = w.to_f32() / scale
+            s.wins[i].h = h.to_f32() / scale
+            s.wins[i].scale = scale
+            s.wins[i].waiting = false
+            s.wins[i].push_size(now)
+        }
+    })
+}
+
+/// Opens the one window.
+fn Host.open_glass(mut h: Host, title: [u8], now: u64) -> u64 {
+    let id = h.next
+    h.next += 1
+    let (w, t, k) = (h.glass.w.to_f32() / h.glass.scale, h.glass.h.to_f32() / h.glass.scale, h.glass.scale)
+    let win = Win { id, hidden: false, headless: true, w, h: t, scale: k, zoom: 1.0, canvases: [], last: 0, events: [], moving: false, title: title.to_vec(), surface: 0, shell: 0, top: 0, view: 0, scaler: 0, placed: true, full: true, waiting: false, frame: 0, want: (w, t) }
+    win.push_size(now)
+    h.wins.push(move win)
+    id
+}
+
+/// A picture is ready. An older one that nobody took is dropped, but what changed in it counts.
+fn Host.hang(mut h: Host, i: u64, c: u64, changed: [u32]) needs { Raw } {
+    let (from, to) = (std.u64.MAX, 0u64)
+    let across = std.num.max(h.scene.across, 1)
+    for n in changed {
+        from = std.num.min(from, n.to_u64() / across)
+        to = std.num.max(to, n.to_u64() / across + 1)
+    }
+    if h.glass.next != 0 {
+        h.wins[i].canvases[h.glass.next - 1].busy = false
+        from = std.num.min(from, h.glass.from)
+        to = std.num.max(to, h.glass.to)
+    }
+    h.wins[i].canvases[c].busy = true
+    h.glass.next = c + 1
+    h.glass.from = from
+    h.glass.to = to
+    h.wins[i].waiting = true
+    let _ = Raw.write(h.glass.bell, b"!")
+}
+
+/// A picture to show: where it lies in memory, its size, and which rows differ from the last one.
+@derive(Copy)
+pub struct Picture { pub at: u64, pub w: u32, pub h: u32, pub from: u32, pub to: u32, canvas: u64 }
+
+pub fn next_picture(state: std.sync.Shared<std.sync.Mutex<Host>>) -> Option<Picture> {
+    std.sync.Shared.with_mutex<Host, Option<Picture>>(state, |mut s: Host| {
+        if s.glass.next == 0 || s.wins.len() == 0 { return .None }
+        let c = s.glass.next - 1
+        s.glass.next = 0
+        let (at, w, h) = (s.wins[0].canvases[c].mem.at, s.wins[0].canvases[c].w, s.wins[0].canvases[c].h)
+        .Some(Picture { at, w, h, from: std.num.min(s.glass.from * TILE, h.to_u64()).to_u32(), to: std.num.min(s.glass.to * TILE, h.to_u64()).to_u32(), canvas: c })
+    })
+}
+
+/// It's on the screen: the next one may come, and what moves goes on.
+pub fn shown(state: std.sync.Shared<std.sync.Mutex<Host>>, p: Picture) needs { std.sys.Clock, Raw } {
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| {
+        if s.wins.len() == 0 || p.canvas >= s.wins[0].canvases.len() { return }
+        s.wins[0].canvases[p.canvas].busy = false
+        s.wins[0].waiting = false
+        if s.wins[0].moving { s.wins[0].push(ui.engine.EV_TICK, 0, 0, 0, now) }
+        let _ = Raw.write(s.glass.nudge, b"!")
+    })
+}
+
+/// Something a finger or the keyboard did.
+pub fn happen(state: std.sync.Shared<std.sync.Mutex<Host>>, kind: u32, mods: u32, a: i32, b: i32) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| { if s.wins.len() > 0 { s.wins[0].push(kind, mods, a, b, now) } })
+}

@@ -1,0 +1,169 @@
+/// What a finger means: a tap, a drag sideways, a long press, or pulling what's under it up and
+/// down, which goes on by itself when the finger lets go in motion.
+namespace host
+
+@derive(Copy, Eq, Show)
+enum Doing { Nothing, Pressed, Dragging, Pulling, Gliding, Held }
+
+struct Finger { doing: Doing, x: f32, y: f32
+    /// Where it came down and when; where and when it was last.
+    x0: f32, y0: f32, since: u64, at: u64
+    /// Points in a second, downwards.
+    speed: f32
+    /// Parts of a sixteenth of a point that weren't told yet.
+    owed: f32 }
+
+fn Finger.new() -> Finger { Finger { doing: .Nothing, x: 0.0, y: 0.0, x0: 0.0, y0: 0.0, since: 0, at: 0, speed: 0.0, owed: 0.0 } }
+
+/// A finger may shake this many points and still be tapping.
+const SLOP: f32 = 9.0
+const LONG: u64 = 420_000_000
+/// How much speed is left after a second, as a power of e.
+const DRAG: f32 = 2.6
+const AWAY: i32 = -16000
+
+priv fn at16(p: f32) -> i32 { (p * 16.0).to_i32() }
+
+priv fn pulled(mut f: Finger, mut out: Vec<ui.engine.HostEvent>, dy: f32, phase: u32, glide: bool, now: u64) {
+    let all = dy * 16.0 + f.owed
+    let whole = all.to_i32()
+    f.owed = all - whole.to_f32()
+    let mods = ui.engine.WHEEL_PRECISE | (if glide { phase << ui.engine.WHEEL_MOMENTUM_SHIFT } else { phase << ui.engine.WHEEL_PHASE_SHIFT })
+    if whole != 0 || phase != ui.engine.WHEEL_PHASE_CHANGED { out.push(ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods, a: 0, b: whole, t_ns: now }) }
+}
+
+priv fn said(mut out: Vec<ui.engine.HostEvent>, kind: u32, mods: u32, x: i32, y: i32, now: u64) { out.push(ui.engine.HostEvent { kind, mods, a: x, b: y, t_ns: now }) }
+
+/// `action`: 0 down, 1 up, 2 moved, 3 taken away. Places in points, time in nanoseconds.
+fn Finger.touch(mut f: Finger, action: u32, x: f32, y: f32, now: u64) -> Vec<ui.engine.HostEvent> {
+    let out: Vec<ui.engine.HostEvent> = []
+    let (hx, hy) = (at16(x), at16(y))
+    match action {
+        0 => {
+            // A touch on something that glides only stops it.
+            let caught = f.doing == .Gliding && f.speed.abs() > 60.0
+            if f.doing == .Gliding { pulled(mut f, mut out, 0.0, ui.engine.WHEEL_PHASE_ENDED, true, now) }
+            f = Finger { doing: if caught { .Pulling } else { .Pressed }, x, y, x0: x, y0: y, since: now, at: now, speed: 0.0, owed: 0.0 }
+            said(mut out, ui.engine.EV_MOVE, 0, hx, hy, now)
+            if !caught { said(mut out, ui.engine.EV_DOWN, 0, hx, hy, now) }
+        }
+        2 => {
+            let (dx, dy) = ((x - f.x0).abs(), (y - f.y0).abs())
+            if f.doing == .Pressed && std.num.max(dx, dy) > SLOP {
+                if dy >= dx {
+                    // It wasn't a tap: what was pressed is let go of from afar.
+                    said(mut out, ui.engine.EV_MOVE, 0, AWAY, AWAY, now)
+                    said(mut out, ui.engine.EV_UP, 0, AWAY, AWAY, now)
+                    said(mut out, ui.engine.EV_MOVE, 0, at16(f.x0), at16(f.y0), now)
+                    f.doing = .Pulling
+                    pulled(mut f, mut out, 0.0, ui.engine.WHEEL_PHASE_BEGAN, false, now)
+                    // From here on, so that it doesn't jump by what it took to be sure.
+                    f.y = y
+                } else { f.doing = .Dragging }
+            }
+            let past = (now - std.num.min(f.at, now)).to_f32() / 1_000_000_000.0
+            match f.doing {
+                .Pulling => {
+                    let step = y - f.y
+                    if past > 0.0005 {
+                        let v = step / past
+                        // The newest moves count most.
+                        f.speed += (v - f.speed) * std.num.min(past / 0.028, 1.0)
+                    }
+                    pulled(mut f, mut out, step, ui.engine.WHEEL_PHASE_CHANGED, false, now)
+                }
+                .Dragging | .Pressed => said(mut out, ui.engine.EV_MOVE, 0, hx, hy, now)
+                _ => {}
+            }
+            f.x = x
+            f.y = y
+            f.at = now
+        }
+        _ => {
+            match f.doing {
+                .Pressed | .Dragging => {
+                    if action == 1 { said(mut out, ui.engine.EV_UP, 0, hx, hy, now) } else {
+                        said(mut out, ui.engine.EV_MOVE, 0, AWAY, AWAY, now)
+                        said(mut out, ui.engine.EV_UP, 0, AWAY, AWAY, now)
+                    }
+                    // Nothing stays lit where no finger is.
+                    said(mut out, ui.engine.EV_MOVE, 0, AWAY, AWAY, now)
+                    f.doing = .Nothing
+                }
+                .Pulling => {
+                    pulled(mut f, mut out, 0.0, ui.engine.WHEEL_PHASE_ENDED, false, now)
+                    // One that rested before it left doesn't throw.
+                    let rested = now - std.num.min(f.at, now) > 60_000_000
+                    f.at = now
+                    f.doing = if action == 1 && !rested && f.speed.abs() > 80.0 { .Gliding } else { .Nothing }
+                    if f.doing == .Nothing { said(mut out, ui.engine.EV_MOVE, 0, AWAY, AWAY, now) }
+                }
+                _ => f.doing = .Nothing
+            }
+        }
+    }
+    move out
+}
+
+/// What goes on without the finger: gliding, and a press that turns into a long one.
+fn Finger.go(mut f: Finger, now: u64) -> Vec<ui.engine.HostEvent> {
+    let out: Vec<ui.engine.HostEvent> = []
+    if f.doing == .Pressed && now > f.since + LONG {
+        let right = 1u32 << ui.engine.BUTTON_SHIFT
+        said(mut out, ui.engine.EV_MOVE, 0, AWAY, AWAY, now)
+        said(mut out, ui.engine.EV_UP, 0, AWAY, AWAY, now)
+        said(mut out, ui.engine.EV_MOVE, 0, at16(f.x), at16(f.y), now)
+        said(mut out, ui.engine.EV_DOWN, right, at16(f.x), at16(f.y), now)
+        said(mut out, ui.engine.EV_UP, right, at16(f.x), at16(f.y), now)
+        f.doing = .Held
+    }
+    if f.doing != .Gliding || now < f.at + 2_000_000 { return move out }
+    let past = std.num.min((now - f.at).to_f32() / 1_000_000_000.0, 0.05)
+    f.at = now
+    let left = (0.0 - DRAG * past).exp()
+    // How far something slows down goes in that time.
+    let step = f.speed * (1.0 - left) / DRAG
+    f.speed *= left
+    if f.speed.abs() < 14.0 {
+        f.doing = .Nothing
+        pulled(mut f, mut out, step, ui.engine.WHEEL_PHASE_ENDED, true, now)
+        said(mut out, ui.engine.EV_MOVE, 0, AWAY, AWAY, now)
+    } else { pulled(mut f, mut out, step, ui.engine.WHEEL_PHASE_CHANGED, true, now) }
+    move out
+}
+
+/// Whether time alone will change something.
+fn Finger.busy(f: Finger) -> bool { f.doing == .Gliding || f.doing == .Pressed }
+
+/// A finger on the screen, its place in pixels.
+pub fn touch(state: std.sync.Shared<std.sync.Mutex<Host>>, action: u32, x: f32, y: f32, at: u64) {
+    std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| {
+        if s.wins.len() == 0 { return }
+        let k = s.wins[0].scale * s.wins[0].zoom
+        for e in s.finger.touch(action, x / k, y / k, at) { s.wins[0].push(e.kind, e.mods, e.a, e.b, e.t_ns) }
+    })
+}
+
+test "a tap, a pull that glides, and a long press" {
+    let f = Finger.new()
+    let ms: u64 = 1_000_000
+    let a = f.touch(0, 100.0, 100.0, 1000 * ms)
+    let b = f.touch(1, 102.0, 101.0, 1080 * ms)
+    assert a.len() == 2 && a[1].kind == ui.engine.EV_DOWN && b[0].kind == ui.engine.EV_UP && b[0].a == 1632
+    let _ = f.touch(0, 100.0, 500.0, 2000 * ms)
+    let sum: i32 = 0
+    for i in 1..11u64 { for e in f.touch(2, 100.0, 500.0 - i.to_f32() * 12.0, (2000 + i * 8) * ms) { if e.kind == ui.engine.EV_SCROLL { sum += e.b } } }
+    assert sum == -108 * 16
+    let _ = f.touch(1, 100.0, 380.0, 2084 * ms)
+    assert f.doing == .Gliding
+    let t: u64 = 2084
+    while f.doing == .Gliding && t < 9000 {
+        t += 8
+        for e in f.go(t * ms) { if e.kind == ui.engine.EV_SCROLL { sum += e.b } }
+    }
+    assert f.doing == .Nothing && sum < -500 * 16 && t < 5000
+    let _ = f.touch(0, 50.0, 50.0, 10000 * ms)
+    assert f.go(10100 * ms).len() == 0
+    let l = f.go(10500 * ms)
+    assert l.len() == 5 && l[3].mods == 1 << 16
+}

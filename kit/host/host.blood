@@ -62,6 +62,8 @@ pub struct Host {
     shot: Vec<u8>
     /// The connection to the compositor, once there is one.
     display: Vec<Display>
+    glass: Glass
+    finger: Finger
     /// What was copied while there is none.
     kept: Copied
     /// Its socket.
@@ -73,7 +75,7 @@ pub struct Host {
 }
 
 fn Host.new(width: u64, home: [u8], socket: [u8], shot: [u8]) -> Host {
-    Host { text: Text.new(home), scene: Scene.new(), tables: Tables.new(), images: [], watches: [], made: 0, wins: [], next: 1, width, shot: shot.to_vec(), display: [], kept: Copied { kinds: [], bytes: [] }, socket: socket.to_vec(), asked: 0, done: [], play: Play.new(""), counted: Counted { draws: [], turns: [], began: 0 } }
+    Host { text: Text.new(home), scene: Scene.new(), tables: Tables.new(), images: [], watches: [], made: 0, wins: [], next: 1, width, shot: shot.to_vec(), display: [], glass: Glass.none(), finger: Finger.new(), kept: Copied { kinds: [], bytes: [] }, socket: socket.to_vec(), asked: 0, done: [], play: Play.new(""), counted: Counted { draws: [], turns: [], began: 0 } }
 }
 
 fn Host.at(h: Host, id: u64) -> Option<u64> {
@@ -154,6 +156,8 @@ fn Host.post(mut h: Host, id: u64, kind: u64, mods: u64, a: i64, b: i64, now: u6
 fn Host.take(mut h: Host, id: u64, now: u64, most: u64) -> Vec<ui.engine.HostEvent> needs { Raw } {
     if h.shot.len() > 0 { h.shoot(id, now) }
     let Some(i) = h.at(id) else { return [] }
+    // While a picture waits to be shown, more news would only be thrown away.
+    if h.finger.busy() && !h.wins[i].waiting { for e in h.finger.go(now) { h.wins[i].push(e.kind, e.mods, e.a, e.b, e.t_ns) } }
     let all = std.mem.take(mut h.wins[i].events)
     if all.len() <= most { return move all }
     let out: Vec<ui.engine.HostEvent> = []
@@ -182,7 +186,7 @@ fn Host.present(mut h: Host, id: u64, quads: [ui.engine.QuadInst], tris: [ui.eng
     for k in 0..h.scene.looks.len() { if shown.len() != h.scene.looks.len() || shown[k] != h.scene.looks[k] { changed.push(k.to_u32()) } }
     let _ = h.scene.render(h.text, h.images, h.tables, mut h.wins[i].canvases[c], h.width)
     h.wins[i].last = c
-    if h.wins[i].surface != 0 { h.show(i, c, changed) }
+    if h.wins[i].surface != 0 { h.show(i, c, changed) } else if h.glass.on { h.hang(i, c, changed) }
 }
 
 /// The newest picture: its size, the width in the upper half, and its bytes.
@@ -298,15 +302,24 @@ fn Host.wait_for(mut h: Host, id: u64, now: u64, ms: u64) -> (std.os.PollBatch, 
     }
     if h.shot.len() > 0 { left = 0 }
     for w in h.wins { if w.events.len() > 0 { left = 0 } }
+    if h.glass.on {
+        p.items[1] = std.os.poll_batch(h.glass.nudged, std.os.POLLIN).items[0]
+        n = 2
+    }
     for w in h.watches { if w.armed && n < 16 {
         p.items[n] = std.os.poll_batch(w.fd, std.os.POLLIN).items[0]
         n += 1
     } }
     let _ = id
+    if h.finger.busy() { left = std.num.min(left, 6) }
     (p, n, left.to_i32())
 }
 
 fn Host.woke(mut h: Host, p: std.os.PollBatch, n: u64, now: u64) needs { ipc.Messages, std.os.Libc, Raw } {
+    if h.glass.on && p.items[1].revents != 0 {
+        let spent = std.Vec.zeroed_u8(64)
+        let _ = try std.sys.read_raw(h.glass.nudged, mut spent)
+    }
     h.pump(now)
     for k in 1..n {
         if p.items[k].revents == 0 { continue }
