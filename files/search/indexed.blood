@@ -36,7 +36,7 @@ struct Climb {
 
 /// What one indexed search looks at.
 /// `skip`: what the index leaves out isn't wanted either.
-struct Scope { p: Plan, id: u32, end: u32, left_out: LeaveOut, literal: Vec<u8>, skip: bool }
+struct Scope { p: Plan, id: u32, end: u32, left_out: LeaveOut, literal: Vec<u8>, skip: bool, ruled: [u32] }
 
 /// The entries `from..to` worth looking at: folders, and names with the literal in them.
 struct Candidates { at: u32, to: u32, folder: u64, scan: u64, found: u32 }
@@ -140,6 +140,17 @@ priv fn judge(s: Search, v: View, x: Climb, id: u32, depth: u32) -> Option<Passe
     s.filters.rest_ok(kind_of_flags(v.flags(id)), mut probe, x.abs)
 }
 
+/// Where `x` is in the ascending `all`.
+priv fn place_in(all: [u32], x: u32) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = all.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if all[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < all.len() && all[lo] == x { .Some(lo.to_u32()) } else { .None }
+}
+
 /// Goes into folder `id`, whose path is in `x.abs`. `owner`: this worker is the one that sends
 /// what the index doesn't know about it to be read from disk.
 priv fn enter(r: Rules, v: View, sc: Scope, mut x: Climb, id: u32, k: u64, depth: u32, open: bool, owner: bool) needs { std.os.Libc } {
@@ -165,11 +176,15 @@ priv fn look(r: Rules, v: View, sc: Scope, mut x: Climb, mut step: Step, k: u64,
     let present = Present {}
     if same {
         if v.flags(id) & HAS_RULES == 0 || !r.opts.any() { return }
-        let c = id + 1
-        while c < step.end {
-            present.note(v.name(c))
-            c = v.end(c)
+        if v.rules_vouched(k) && r.opts.vcs && r.opts.dot {
+            if place_in(sc.ruled, k.to_u32()) is .Some(i) {
+                step.link = x.batch.known.add_kept(r, step.link, i)
+                step.force = x.forces.len().to_u32()
+                x.forces.push(r.in_force(x.batch.known.links, step.link))
+            }
+            return
         }
+        present = v.present_in(id)
     } else {
         let got = try disk.list_path_into(x.abs, id == sc.id, mut x.dents, mut x.listing)
         match got {
@@ -369,13 +384,13 @@ priv fn set_out(r: Rules, v: View, sc: Scope, root: [u8], at: u32, owner: bool) 
 pub fn Search.fits_index(s: Search) -> bool { !s.filters.follow && !s.filters.one_fs }
 
 /// Searches the folder that is entry `id` of the index `v` and is walked as `root`.
-pub fn search_indexed(s: Search, v: View, id: u32, root: [u8], root_no: u16, homes: Homes, found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks, Taker } {
+pub fn search_indexed(s: Search, v: View, id: u32, root: [u8], root_no: u16, homes: Homes, ruled: [u32], kept: [DirRules], found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks, Taker } {
     let f = s.filters
     if f.max_depth == 0 { return }
     let probe: Vec<u8> = []
     for i in 0..f.ignore_contain.len() { if holds(root, f.ignore_contain[i], mut probe) { return } }
-    let (r, at) = Rules.new(s.ignore, root, s.excludes, s.ignore_files, homes)
-    let sc = Scope { p: Plan { root: root_no, root_dev: 0, fold: f.needs_fold(), ignoring: r.active(), follow: false, hidden: f.hidden }, id, end: v.end(id), left_out: v.left_out(), literal: [], skip: s.skip_names.len() > 0 || s.skip_cache_tagged }
+    let (r, at) = Rules.new(s.ignore, root, s.excludes, s.ignore_files, homes, kept)
+    let sc = Scope { p: Plan { root: root_no, root_dev: 0, fold: f.needs_fold(), ignoring: r.active(), follow: false, hidden: f.hidden }, id, end: v.end(id), left_out: v.left_out(), literal: [], skip: s.skip_names.len() > 0 || s.skip_cache_tagged, ruled }
     for p in f.patterns { if p.literal.len() > sc.literal.len() { sc.literal = p.literal.clone() } }
     if f.exts.len() == 1 && f.exts[0].len() + 1 > sc.literal.len() && std.bytes.find_non_ascii(f.exts[0], 0, f.exts[0].len()) == f.exts[0].len() {
         sc.literal = std.bytes.of_str(".")
@@ -433,7 +448,9 @@ priv fn nearest_index(cache: [u8], real: [u8]) -> Option<std.ReadMap> needs { st
 const FEW: u32 = 2000
 
 /// An index held in memory by a program that watches its folders.
-pub struct Kept { pub root: Vec<u8>, pub image: Vec<u8>, pub fresh: Vec<u8> }
+///
+/// `rules[i]` are those of the folder at place `ruled[i]`, for folders that are `2` in `fresh`.
+pub struct Kept { pub root: Vec<u8>, pub image: Vec<u8>, pub fresh: Vec<u8>, pub ruled: Vec<u32>, pub rules: Vec<DirRules> }
 
 /// Searches the folder `walk` from an index if one covers it, else on disk. `real` is the same
 /// folder with links resolved. Whether an index answered.
@@ -445,15 +462,17 @@ pub fn search_folder(s: Search, shelf: [Kept], cache: [u8], walk: [u8], real: [u
         for i in 0..shelf.len() { if disk.is_under(real, shelf[i].root) && (match best { .Some(b) => shelf[b].root.len() < shelf[i].root.len(), .None => true }) { best = .Some(i) } }
         if best is .Some(i) && View.watched(shelf[i].image, shelf[i].fresh) is .Some(v) {
             if v.find(real) is .Some(id) && v.is_dir(id) {
-                search_indexed(s, v, id, walk, root_no, homes, found, mut out)
+                search_indexed(s, v, id, walk, root_no, homes, shelf[i].ruled, shelf[i].rules, found, mut out)
                 return true
             }
         }
+        let ruled: Vec<u32> = []
+        let rules: Vec<DirRules> = []
         let map = nearest_index(cache, real)
         match move map {
             .Some(m) => {
                 if View.of(m.view_of()) is .Some(v) && v.find(real) is .Some(id) && v.is_dir(id) && v.end(id) - id > FEW {
-                    search_indexed(s, v, id, walk, root_no, homes, found, mut out)
+                    search_indexed(s, v, id, walk, root_no, homes, ruled, rules, found, mut out)
                     done = true
                 }
                 let _ = try m.close()

@@ -82,8 +82,10 @@ pub fn DirRules.load(dir: [u8], p: Present, o: IgnoreOptions) -> Option<DirRules
         if p.gitignore { r.git = rule_file(dir, ".gitignore") }
         if p.git { r.exclude = rule_file(dir, ".git/info/exclude") }
     }
-    if r.has_git || r.custom.len() + r.dot.len() + r.git.len() + r.exclude.len() > 0 { .Some(move r) } else { .None }
+    if r.any() { .Some(move r) } else { .None }
 }
+
+pub fn DirRules.any(r: DirRules) -> bool { r.has_git || r.custom.len() + r.dot.len() + r.git.len() + r.exclude.len() > 0 }
 
 /// The same, looking on disk for each file.
 pub fn DirRules.find(dir: [u8], o: IgnoreOptions) -> Option<DirRules> needs { std.os.Libc } {
@@ -141,6 +143,8 @@ priv fn global_git_excludes(h: Homes) -> Vec<u8> needs { std.os.Libc } {
 /// Chains share their upper part, so each folder *with* rule files adds one link.
 struct Link {
     rules: DirRules
+    /// Or its place in `Rules.kept`; else `NO_LINK`.
+    kept: u32
     /// The next link up (`NO_LINK` for none).
     up: u32
     any_git: bool
@@ -167,6 +171,8 @@ pub struct Rules {
     /// `--ignore-file`s and global ignore files, weakest first.
     explicit: Vec<RuleSet>
     links: Vec<Link>
+    /// Folders' rules a watcher has at hand.
+    kept: [DirRules]
 }
 
 /// What the rules say about an entry.
@@ -186,8 +192,8 @@ priv fn file_beside(path: [u8]) -> Vec<RuleSet> needs { std.os.Libc } {
 }
 
 /// The rules for a search of `root`, and the link in force in the folder above it.
-pub fn Rules.new(o: IgnoreOptions, root: [u8], excludes: Vec<Vec<u8>>, ignore_files: Vec<Vec<u8>>, homes: Homes) -> (Rules, u32) needs { std.os.Libc } {
-    let r = Rules { opts: o, root: root.to_vec(), overrides: [], git_global: [], explicit: [], links: [] }
+pub fn Rules.new(o: IgnoreOptions, root: [u8], excludes: Vec<Vec<u8>>, ignore_files: Vec<Vec<u8>>, homes: Homes, kept: [DirRules]) -> (Rules, u32) from { kept } needs { std.os.Libc } {
+    let r = Rules { opts: o, root: root.to_vec(), overrides: [], git_global: [], explicit: [], links: [], kept }
     if excludes.len() > 0 {
         r.overrides.push(RuleSet.from_list(root, "--exclude", excludes))
     }
@@ -227,7 +233,7 @@ pub fn Rules.new(o: IgnoreOptions, root: [u8], excludes: Vec<Vec<u8>>, ignore_fi
 /// Adds a folder's rules below link `up`; returns its link.
 pub fn Rules.link(mut r: Rules, up: u32, move d: DirRules, above_root: bool) -> u32 {
     let any_git = d.has_git || (up != NO_LINK && r.links[up.to_u64()].any_git)
-    r.links.push(Link { rules: move d, up, any_git, above_root })
+    r.links.push(Link { rules: move d, kept: NO_LINK, up, any_git, above_root })
     r.links.len().to_u32() - 1
 }
 
@@ -239,8 +245,22 @@ priv fn link_at(r: Rules, own: Links, at: u32) -> view Link from { r, own } {
 /// The same, into a worker's own links.
 pub fn Rules.link_own(r: Rules, mut own: Links, up: u32, move d: DirRules) -> u32 {
     let any_git = d.has_git || (up != NO_LINK && link_at(r, own, up).any_git)
-    own.all.push(Link { rules: move d, up, any_git, above_root: false })
+    own.all.push(Link { rules: move d, kept: NO_LINK, up, any_git, above_root: false })
     (own.all.len().to_u32() - 1) | OWN
+}
+
+/// The rules of a link.
+@inline
+priv fn rules_of(r: Rules, l: view Link) -> view DirRules from { r, l } {
+    if l.kept != NO_LINK { r.kept[l.kept.to_u64()] } else { l.rules }
+}
+
+/// Adds the rules at place `i` in `Rules.kept` below `up`, for this worker alone.
+pub fn Known.add_kept(mut k: Known, r: Rules, up: u32, i: u32) -> u32 {
+    k.posted.push(NO_LINK)
+    let any_git = r.kept[i.to_u64()].has_git || (up != NO_LINK && link_at(r, k.links, up).any_git)
+    k.links.all.push(Link { rules: DirRules {}, kept: i, up, any_git, above_root: false })
+    (k.links.all.len().to_u32() - 1) | OWN
 }
 
 /// Set in the number of a link on the shared board.
@@ -313,9 +333,9 @@ priv fn decide(r: Rules, own: Links, at: u32, abs: [u8], is_dir: bool, mut why: 
         while next != NO_LINK {
             let l = link_at(r, own, next)
             if !l.above_root || r.opts.parents {
-                for s in kind_sets(l.rules, kind) { if s.matched(abs, is_dir) is .Some(i) { return verdict(s, i, mut why, want_why) } }
+                for s in kind_sets(rules_of(r, l), kind) { if s.matched(abs, is_dir) is .Some(i) { return verdict(s, i, mut why, want_why) } }
             }
-            if kind >= 2 && l.rules.has_git { break }
+            if kind >= 2 && rules_of(r, l).has_git { break }
             next = l.up
         }
     }
@@ -367,7 +387,8 @@ priv fn act_set(r: Rules, own: Links, a: Act) -> view RuleSet from { r, own } {
     if a.kind == GLOBAL { return r.git_global[i] }
     if a.kind == EXPLICIT { return r.explicit[i] }
     let l = link_at(r, own, a.link)
-    match a.kind { 0 => l.rules.custom[i], 1 => l.rules.dot[i], 2 => l.rules.git[i], _ => l.rules.exclude[i] }
+    let d = rules_of(r, l)
+    match a.kind { 0 => d.custom[i], 1 => d.dot[i], 2 => d.git[i], _ => d.exclude[i] }
 }
 
 /// Every rule set that counts for the entries of a folder, strongest first, so that each entry
@@ -395,8 +416,8 @@ pub fn Rules.in_force(r: Rules, own: Links, at: u32) -> InForce {
         let next = at
         while next != NO_LINK {
             let l = link_at(r, own, next)
-            if !l.above_root || r.opts.parents { act_on(kind_sets(l.rules, kind), kind.to_u8(), next, r.root, mut out) }
-            if kind >= 2 && l.rules.has_git { break }
+            if !l.above_root || r.opts.parents { act_on(kind_sets(rules_of(r, l), kind), kind.to_u8(), next, r.root, mut out) }
+            if kind >= 2 && rules_of(r, l).has_git { break }
             next = l.up
         }
     }
