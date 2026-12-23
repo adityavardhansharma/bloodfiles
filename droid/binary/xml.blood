@@ -1,0 +1,132 @@
+/// Binary XML: the manifest, layouts and drawables.
+namespace binary
+
+pub enum Val {
+    Text { s: str }
+    /// `@type/name`, by number.
+    Ref { id: u32 }
+    Int { n: i32 }
+    Hex { n: u32 }
+    Bool { on: bool }
+    /// `#aarrggbb`.
+    Color { argb: u32 }
+    Dp { n: f32 }
+    Sp { n: f32 }
+    Float { n: f32 }
+}
+
+/// `id`: the attribute's number in Android's own resources; 0 for one without a namespace.
+pub struct Attr { pub name: str, pub id: u32, pub val: Val }
+
+pub struct Node { pub name: str, pub attrs: Vec<Attr>, pub kids: Vec<Node> }
+
+pub fn node(name: str, move attrs: Vec<Attr>, move kids: Vec<Node>) -> Node { Node { name: name.clone(), attrs: move attrs, kids: move kids } }
+
+const NONE: u64 = 0xffffffff
+const ANDROID: str = "http://schemas.android.com/apk/res/android"
+
+/// A number with a fraction, the way lengths are kept.
+priv fn complex(n: f32, unit: u64) -> u64 {
+    // Whole numbers up to 2^23 and three fractions of 8 bits: whole ones and quarters are exact.
+    let whole = (n * 256.0).to_i64()
+    if whole % 256 == 0 { (((whole / 256) & 0xffffff).to_u64() << 8 | unit) & 0xffffffff } else { ((whole / 2 & 0xffffff).to_u64() << 8 | 1 << 4 | unit) & 0xffffffff }
+}
+
+priv fn Val.write(v: Val, mut p: Pool, mut b: Vec<u8>) {
+    let (raw, kind, data): (u64, u64, u64) = match v {
+        .Text { s } => {
+            let i = p.of(s)
+            (i, 3, i)
+        }
+        .Ref { id } => (NONE, 1, id.to_u64())
+        .Int { n } => (NONE, 16, (n.to_i64() & 0xffffffff).to_u64())
+        .Hex { n } => (NONE, 17, n.to_u64())
+        .Bool { on } => (NONE, 18, if on { NONE } else { 0 })
+        .Color { argb } => (NONE, 28, argb.to_u64())
+        .Dp { n } => (NONE, 5, complex(n, 1))
+        .Sp { n } => (NONE, 5, complex(n, 2))
+        .Float { n } => (NONE, 4, n.to_bits().to_u64())
+    }
+    u32(mut b, raw)
+    u16(mut b, 8)
+    b.push(0)
+    b.push(kind.to_u8())
+    u32(mut b, data)
+}
+
+/// Numbered names come first in the pool, in the order of `ids`.
+priv fn gather(n: Node, mut ids: Vec<(u32, str)>) {
+    for a in n.attrs { if a.id != 0 {
+        let had = false
+        for i in ids { if i.0 == a.id { had = true } }
+        if !had { ids.push((a.id, a.name.clone())) }
+    } }
+    for k in n.kids { gather(k, mut ids) }
+}
+
+priv fn head(mut b: Vec<u8>, kind: u64, size: u64) {
+    u16(mut b, kind)
+    u16(mut b, 16)
+    u32(mut b, size)
+    u32(mut b, 1)
+    u32(mut b, NONE)
+}
+
+priv fn Node.write(n: Node, mut p: Pool, mut b: Vec<u8>) {
+    let name = p.of(n.name)
+    head(mut b, 0x102, 36 + 20 * n.attrs.len())
+    u32(mut b, NONE)
+    u32(mut b, name)
+    u16(mut b, 20)
+    u16(mut b, 20)
+    u16(mut b, n.attrs.len())
+    for _ in 0..3u64 { u16(mut b, 0) }
+    // Android looks attributes up in the order of their numbers.
+    let order: Vec<u64> = []
+    for i in 0..n.attrs.len() { order.push(i) }
+    let nums: Vec<u32> = []
+    for a in n.attrs { nums.push(if a.id == 0 { std.u32.MAX } else { a.id }) }
+    order.sort_by(|x: u64, y: u64| -> std.Ordering { if nums[x] < nums[y] || nums[x] == nums[y] && x < y { .Less } else { .Greater } })
+    for i in order {
+        let a: view Attr = n.attrs[i]
+        let space = if a.id == 0 { NONE } else { p.of(ANDROID) }
+        u32(mut b, space)
+        let called = p.of(a.name)
+        u32(mut b, called)
+        a.val.write(mut p, mut b)
+    }
+    for k in n.kids { k.write(mut p, mut b) }
+    head(mut b, 0x103, 24)
+    u32(mut b, NONE)
+    u32(mut b, name)
+}
+
+/// The whole file.
+pub fn xml(root: Node) -> Vec<u8> {
+    let ids: Vec<(u32, str)> = []
+    gather(root, mut ids)
+    let p = Pool.new()
+    for i in ids { let _ = p.of(i.1) }
+    let (prefix, space) = (p.of("android"), p.of(ANDROID))
+    let body: Vec<u8> = []
+    head(mut body, 0x100, 24)
+    u32(mut body, prefix)
+    u32(mut body, space)
+    root.write(mut p, mut body)
+    head(mut body, 0x101, 24)
+    u32(mut body, prefix)
+    u32(mut body, space)
+    let b: Vec<u8> = []
+    u16(mut b, 3)
+    u16(mut b, 8)
+    u32(mut b, 0)
+    p.write(mut b)
+    u16(mut b, 0x180)
+    u16(mut b, 8)
+    u32(mut b, 8 + 4 * ids.len())
+    for i in ids { u32(mut b, i.0.to_u64()) }
+    b.push_bytes(body)
+    let n = b.len()
+    put(mut b, 4, n)
+    move b
+}
