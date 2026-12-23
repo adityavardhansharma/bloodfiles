@@ -1,0 +1,410 @@
+/// The saved index: every name below a folder, in one file that is searched where it lies.
+///
+/// ```text
+/// header (64 B): magic, entries n, folded, original, root and left-out lengths, whether tagged
+///                caches are left out, folders f                                   - all u64
+/// root path, what was left out (NUL between), zeros to a multiple of 4
+/// parent [u32; n], end [u32; n], folded offset [u32; n + 1], original offset [u32; n]
+/// flags [u8; n], folded names, original names, zeros to a multiple of 8
+/// trigram signatures [[u64; 4]; ceil(n / 4096)]
+/// time of the crawl i64, folder change times [i64; f], folder entries [u32; f]
+/// ```
+///
+/// Entries are in depth-first order, so all of a folder's content is one range `id..end[id]`,
+/// and the names in that range are one piece of memory to scan. Every name ends with a NUL. A
+/// name that is its own folded form is stored once: its original offset is `NONE`.
+///
+/// The change times are what makes an answer exact without a program watching the disk: a folder
+/// whose time is still the saved one holds the same entries.
+namespace search
+
+const MAGIC: [u8; 8] = b"BLOODIX1"
+const HEADER: u64 = 64
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// Entry flags: the kind in two bits, then these.
+const HIDDEN: u8 = 4
+/// It or a folder above it (below the root) starts with a dot.
+const HIDDEN_ABOVE: u8 = 8
+/// A folder with `.git` or an ignore file in it.
+const HAS_RULES: u8 = 16
+/// On the root: the two flags above are filled in.
+const RICH: u8 = 128
+
+/// Entries one trigram signature covers.
+const BLOCK: u64 = 4096
+/// A folder changed this shortly before its listing was read may change again within the same
+/// clock tick, so its time proves nothing (ns).
+const TICK: i64 = 20_000_000
+
+/// What an index leaves out.
+pub struct LeaveOut {
+    /// Folders with these names are listed, but not what's in them.
+    pub names: Vec<Vec<u8>> = []
+    /// These absolute paths aren't listed at all.
+    pub paths: Vec<Vec<u8>> = []
+    /// Nor is what's in folders with a `CACHEDIR.TAG`.
+    pub cache_tagged: bool = false
+}
+
+pub fn LeaveOut.recommended() -> LeaveOut {
+    let names: Vec<Vec<u8>> = []
+    for n in ["node_modules", ".git", ".hg", ".svn", "__pycache__", ".cache", ".npm", ".pnpm-store", ".yarn", ".gradle", ".m2", ".cargo", ".rustup", ".venv", ".tox", ".mypy_cache", ".pytest_cache", ".next", ".nuxt"] { names.push(std.bytes.of_str(n)) }
+    LeaveOut { names: move names, cache_tagged: true }
+}
+
+priv fn kind_bits(k: disk.Kind) -> u8 { match k { .File => 0, .Dir => 1, .Symlink => 2, _ => 3 } }
+
+/// Sockets, pipes and devices come back as `Unknown`: the index doesn't tell them apart.
+pub fn kind_of_flags(f: u8) -> disk.Kind { match f & 3 { 0 => .File, 1 => .Dir, 2 => .Symlink, _ => .Unknown } }
+
+/// One folder's entries in a worker's [`Haul`].
+@derive(Copy)
+struct Folder { id: u32, first: u32, count: u32, changed: i64 }
+
+/// What one worker read: entries of many folders, one after another.
+struct Haul {
+    folders: Vec<Folder> = []
+    flags: Vec<u8> = []
+    /// Where each folded name (with its NUL) ends.
+    ends: Vec<u32> = []
+    folded: Vec<u8> = []
+    /// Where the original name starts, or `NONE`.
+    origs: Vec<u32> = []
+    orig: Vec<u8> = []
+    /// The number of a folder that was read, `NONE` for everything else.
+    subs: Vec<u32> = []
+    unreadable: u64 = 0
+}
+
+/// A folder to read.
+struct Nook { path: std.bytes.Bytes, leaf: u64, pin: Option<std.os.DirPin>, id: u32 }
+
+priv fn nook(path: [u8], leaf: u64, id: u32) -> Nook {
+    let p = std.bytes.Bytes.with_capacity(path.len() + 1)
+    p.push_bytes(path)
+    p.push_byte(0)
+    Nook { path: move p, leaf, pin: .None, id }
+}
+
+linear struct Reader {
+    pins: std.os.DirPinPool
+    dents: std.bytes.Bytes = std.bytes.Bytes.new()
+    listing: disk.Listing = disk.Listing.new()
+    abs: Vec<u8> = []
+    left: std.VecDeque<Nook> = std.VecDeque.new()
+    kids: Vec<Nook> = []
+    haul: Haul = Haul {}
+}
+
+linear struct Crew {
+    given: std.sync.Channel<Nook>
+    unread: std.sync.Atomic<u64>
+    idle: std.sync.Atomic<u32>
+    next: std.sync.Atomic<u32>
+}
+
+/// Reads one folder into the haul. Returns how many folders were found in it.
+priv fn read_nook(lo: LeaveOut, start: i64, job: Nook, mut w: Reader, next: std.sync.Atomic<u32>) -> u64 needs { std.os.Libc } {
+    let here = job.path.view_range(0, job.path.len() - 1)
+    let opened = if job.pin is .Some(pin) {
+        let o = try w.pins.open_dir_at_nofollow_in(pin, job.path, job.leaf, here.len() - job.leaf)
+        w.pins.release(pin)
+        o
+    } else {
+        try std.os.DirFd.open_path_bytes(here, job.id == 0)
+    }
+    match move opened {
+        .Err(_) => {
+            w.haul.unreadable += 1
+            0
+        }
+        .Ok(dir) => {
+            // Before the listing: a change while it is read then shows up as a newer time.
+            let changed = disk.changed_at(dir)
+            if changed >= start - TICK { changed = 0 }
+            if (try disk.list(dir, mut w.dents, mut w.listing)) is .Err(_) { w.haul.unreadable += 1 }
+            if lo.cache_tagged && job.id != 0 && w.listing.has("CACHEDIR.TAG") {
+                dir.close_quiet()
+                return 0
+            }
+            w.abs.clear()
+            w.abs.push_bytes(here)
+            if w.abs[w.abs.len() - 1] != '/' { w.abs.push('/') }
+            let stem = w.abs.len()
+            let first = w.haul.flags.len()
+            for e in w.listing.entries {
+                let name = w.listing.name(e)
+                w.abs.truncate(stem)
+                w.abs.push_bytes(name)
+                if lo.paths.len() > 0 && listed_in(lo.paths, w.abs) { continue }
+                let kind = e.kind
+                if kind == .Unknown && disk.stat_at(dir, name, false) is .Some(m) { kind = m.kind }
+                let sub = NONE
+                if kind == .Dir && !listed_in(lo.names, name) {
+                    sub = next.fetch_add(1, .Relaxed)
+                    w.kids.push(nook(w.abs, stem, sub))
+                }
+                w.haul.flags.push(kind_bits(kind) | (if name[0] == '.' { HIDDEN } else { 0 }))
+                w.haul.subs.push(sub)
+                let from = w.haul.folded.len()
+                fold.fold_into(name, mut w.haul.folded)
+                if w.haul.folded.view_range(from, w.haul.folded.len()) == name {
+                    w.haul.origs.push(NONE)
+                } else {
+                    w.haul.origs.push(w.haul.orig.len().to_u32())
+                    w.haul.orig.push_bytes(name)
+                    w.haul.orig.push(0)
+                }
+                w.haul.folded.push(0)
+                w.haul.ends.push(w.haul.folded.len().to_u32())
+            }
+            w.haul.folders.push(Folder { id: job.id, first: first.to_u32(), count: (w.haul.flags.len() - first).to_u32(), changed })
+            let found = w.kids.len()
+            let pin = w.pins.pin_or_close(move dir, found.to_u32())
+            while true {
+                let kid = (try w.kids.pop()).ok()
+                match move kid {
+                    .Some(k) => {
+                        k.pin = pin
+                        w.left.push_back(move k)
+                    }
+                    .None => { break }
+                }
+            }
+            found
+        }
+    }
+}
+
+priv fn crew_work(lo: LeaveOut, start: i64, budget: u32, c: Crew) -> Haul needs { std.os.Libc } {
+    let w = Reader { pins: std.os.DirPinPool.new(budget) }
+    while true {
+        let job = w.left.pop_back()
+        if job is .None {
+            c.idle.fetch_add(1, .Relaxed)
+            job = (try c.given.recv()).ok()
+            c.idle.fetch_sub(1, .Relaxed)
+        }
+        match move job {
+            .None => { break }
+            .Some(j) => {
+                let more = read_nook(lo, start, j, mut w, c.next)
+                if more > 0 { c.unread.fetch_add(more - 1, .AcqRel) } else if c.unread.fetch_sub(1, .AcqRel) == 1 { c.given.close() }
+            }
+        }
+        if w.left.len() > 1 && c.idle.load(.Relaxed) > 0 {
+            for _i in 0..(w.left.len() / 2) {
+                let j = w.left.pop_front()
+                match move j {
+                    .Some(j) => {
+                        if j.pin is .Some(pin) { w.pins.release(pin) }
+                        j.pin = .None
+                        let _ = c.given.send(move j)
+                    }
+                    .None => { break }
+                }
+            }
+        }
+    }
+    let Reader { pins, haul, .. } = move w
+    pins.close()
+    haul
+}
+
+@inline
+priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+/// Where each part of an index file of these sizes lies.
+@derive(Copy)
+pub struct Layout {
+    pub n: u64
+    root: u64
+    left_out: u64
+    parent: u64
+    end: u64
+    foff: u64
+    ooff: u64
+    flags: u64
+    folded: u64
+    folded_len: u64
+    orig: u64
+    orig_len: u64
+    signs: u64
+    built: u64
+    pub folders: u64
+    changed: u64
+    ids: u64
+    total: u64
+}
+
+fn Layout.of(n: u64, folded: u64, orig: u64, root: u64, left_out: u64, folders: u64) -> Layout {
+    let parent = HEADER + round_up(root + left_out, 4)
+    let end = parent + 4 * n
+    let foff = end + 4 * n
+    let ooff = foff + 4 * (n + 1)
+    let flags = ooff + 4 * n
+    let names = flags + n
+    let origs = names + folded
+    let signs = round_up(origs + orig, 8)
+    let built = signs + 32 * ((n + BLOCK - 1) / BLOCK)
+    let changed = built + 8
+    let ids = changed + 8 * folders
+    Layout {
+        n, root: HEADER, left_out: HEADER + root, parent, end, foff, ooff, flags, folded: names, folded_len: folded,
+        orig: origs, orig_len: orig, signs, built, folders, changed, ids, total: ids + 4 * folders
+    }
+}
+
+/// Two bits of a 256-bit signature per three letters.
+@overflow(wrap) @inline
+priv fn sign(mut s: [u64; 4], a: u8, b: u8, c: u8) {
+    let h = ((a.to_u32() | (b.to_u32() << 8) | (c.to_u32() << 16)) * 0x9E37_79B1) >> 16
+    let x = (h & 255).to_u64()
+    let y = (h >> 8 & 255).to_u64()
+    s[x >> 6] |= 1 << (x & 63)
+    s[y >> 6] |= 1 << (y & 63)
+}
+
+priv fn sign_names(names: [u8]) -> [u64; 4] {
+    let s: [u64; 4] = [0, 0, 0, 0]
+    let n = names.len()
+    if n < 3 { return s }
+    let a = names[0]
+    let b = names[1]
+    for i in 2..n {
+        let c = names[i]
+        if a != 0 && b != 0 && c != 0 { sign(mut s, a, b, c) }
+        a = b
+        b = c
+    }
+    s
+}
+
+/// Reads everything below `root` and lays it out as an index file.
+pub fn build_index(root: [u8], lo: LeaveOut) -> Vec<u8> needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock } {
+    let start = std.sys.Clock.wall().ns
+    let width = std.tasks.Tasks.width()
+    let limit = std.os.nofile_soft_limit()
+    let budget = std.num.min(if limit > 64 { (limit - 64) / (width * 2) } else { 0 }, 32).to_u32()
+    let c = Crew { given: std.sync.Channel.unbounded<Nook>(), unread: std.sync.Atomic.new<u64>(1), idle: std.sync.Atomic.new<u32>(0), next: std.sync.Atomic.new<u32>(1) }
+    let _ = c.given.send(nook(root, 0, 0))
+    let hauls = std.tasks.run_workers<Haul>(width, |_i: u64| -> Haul { crew_work(lo, start, budget, c) })
+    let Crew { given, unread, idle, next } = move c
+    std.sync.Channel.release(move given)
+    let _ = std.sync.Atomic.into_inner(move unread)
+    let _ = std.sync.Atomic.into_inner(move idle)
+    lay_out(root, lo, start, hauls, std.sync.Atomic.into_inner(move next).to_u64())
+}
+
+/// A folder being laid out: which one, and the next of its entries.
+@derive(Copy)
+struct Open { haul: u32, at: u32, stop: u32, id: u32 }
+
+priv fn lay_out(root: [u8], lo: LeaveOut, start: i64, hauls: Vec<Haul>, numbers: u64) -> Vec<u8> {
+    let left_out: Vec<u8> = []
+    for i in 0..(lo.names.len() + lo.paths.len()) {
+        if i > 0 { left_out.push(0) }
+        left_out.push_bytes(if i < lo.names.len() { lo.names[i] } else { lo.paths[i - lo.names.len()] })
+    }
+    // Folder number to haul and place in it.
+    let places: Vec<(u32, u32)> = Vec.with_capacity(numbers)
+    for _i in 0..numbers { places.push((NONE, 0)) }
+    let n: u64 = 1
+    let folded: u64 = 1
+    let orig: u64 = 0
+    let folders: u64 = 0
+    for h in 0..hauls.len() {
+        let haul: view Haul = hauls[h]
+        n += haul.flags.len()
+        folded += haul.folded.len()
+        orig += haul.orig.len()
+        folders += haul.folders.len()
+        for k in 0..haul.folders.len() { places[haul.folders[k].id.to_u64()] = (h.to_u32(), k.to_u32()) }
+    }
+    let l = Layout.of(n, folded, orig, root.len(), left_out.len(), folders)
+    let d: Vec<u8> = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(l.total))
+    put(mut d, 0, MAGIC)
+    let sizes: [u64; 7] = [n, folded, orig, root.len(), left_out.len(), if lo.cache_tagged { 1 } else { 0 }, folders]
+    for i in 0..7u64 { d.put_u64_le(8 + 8 * i, sizes[i]) }
+    put(mut d, l.root, root)
+    put(mut d, l.left_out, left_out)
+
+    d.put_u32_le(l.parent, NONE)
+    d.put_u32_le(l.ooff, NONE)
+    d[l.flags] = 1 | RICH
+    let id: u64 = 1
+    let f: u64 = 1
+    let o: u64 = 0
+    let k: u64 = 0
+    let stack: Vec<Open> = []
+    let open_up = places[0]
+    if open_up.0 != NONE {
+        let x = hauls[open_up.0.to_u64()].folders[open_up.1.to_u64()]
+        stack.push(Open { haul: open_up.0, at: x.first, stop: x.first + x.count, id: 0 })
+        d.put_u64_le(l.changed, x.changed.to_u64())
+        k = 1
+    }
+    while stack.len() > 0 {
+        let top = stack[stack.len() - 1]
+        if top.at == top.stop {
+            d.put_u32_le(l.end + 4 * top.id.to_u64(), id.to_u32())
+            stack.truncate(stack.len() - 1)
+            continue
+        }
+        let h: view Haul = hauls[top.haul.to_u64()]
+        let i = top.at.to_u64()
+        stack[stack.len() - 1].at += 1
+        let up = l.flags + top.id.to_u64()
+        let flags = h.flags[i]
+        let from: u64 = if i == 0 { 0 } else { h.ends[i - 1].to_u64() }
+        let to = h.ends[i].to_u64()
+        if flags & HIDDEN != 0 {
+            flags |= HIDDEN_ABOVE
+            let name = h.folded.view_range(from, to - 1)
+            if name == b".git" || name.ends_with(b"ignore") { d[up] = d[up] | HAS_RULES }
+        } else {
+            flags |= d[up] & HIDDEN_ABOVE
+        }
+        d.put_u32_le(l.parent + 4 * id, top.id)
+        d.put_u32_le(l.end + 4 * id, id.to_u32() + 1)
+        d.put_u32_le(l.foff + 4 * id, f.to_u32())
+        d[l.flags + id] = flags
+        d.copy_from_slice(l.folded + f, h.folded, from, to - from)
+        f += to - from
+        if h.origs[i] == NONE {
+            d.put_u32_le(l.ooff + 4 * id, NONE)
+        } else {
+            let a = h.origs[i].to_u64()
+            let b = h.orig.view_of().find_byte(a, h.orig.len(), 0) + 1
+            d.put_u32_le(l.ooff + 4 * id, o.to_u32())
+            d.copy_from_slice(l.orig + o, h.orig, a, b - a)
+            o += b - a
+        }
+        if h.subs[i] != NONE {
+            let p = places[h.subs[i].to_u64()]
+            if p.0 != NONE {
+                let x = hauls[p.0.to_u64()].folders[p.1.to_u64()]
+                stack.push(Open { haul: p.0, at: x.first, stop: x.first + x.count, id: id.to_u32() })
+                d.put_u64_le(l.changed + 8 * k, x.changed.to_u64())
+                d.put_u32_le(l.ids + 4 * k, id.to_u32())
+                k += 1
+            }
+        }
+        id += 1
+    }
+    d.put_u32_le(l.end, n.to_u32())
+    d.put_u32_le(l.foff + 4 * n, f.to_u32())
+    d.put_u64_le(l.built, start.to_u64())
+    let b: u64 = 0
+    while b * BLOCK < n {
+        let from = std.bytes.load_u32_le(d, l.foff + 4 * b * BLOCK).to_u64()
+        let to = std.bytes.load_u32_le(d, l.foff + 4 * std.num.min((b + 1) * BLOCK, n)).to_u64()
+        let s = sign_names(d.view_range(l.folded + from, l.folded + to))
+        for i in 0..4u64 { d.put_u64_le(l.signs + 32 * b + 8 * i, s[i]) }
+        b += 1
+    }
+    d
+}
+
+priv fn put(mut d: Vec<u8>, at: u64, x: [u8]) { d.copy_from_slice(at, x, 0, x.len()) }
