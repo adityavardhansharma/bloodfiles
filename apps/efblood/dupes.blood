@@ -1,0 +1,143 @@
+/// `efblood dupes`: files with the same contents, those that waste most first.
+namespace efblood
+
+/// This much of each file is compared before any is read whole.
+const HEAD: u64 = 64 * 1024
+
+struct Twin { row: u32, size: u64, ino: u64, dev: u64, sum: [u8; 32] }
+
+priv fn sum_of(path: [u8], most: u64, mut buf: Vec<u8>) -> Option<[u8; 32]> needs { std.os.Libc } {
+    let opened = try std.os.open_bytes(path, std.os.O_RDONLY, 0)
+    match move opened {
+        .Err(_) => .None
+        .Ok(fd) => {
+            let h = std.hash.Blake3.new()
+            let left = most
+            let ok = true
+            while left > 0 {
+                buf.clear()
+                let got = try buf.read_from_fd_upto(fd, std.num.min(left, 256 * 1024))
+                match got {
+                    .Ok(n) => {
+                        if n == 0 { break }
+                        h.update(buf)
+                        left -= n
+                    }
+                    .Err(_) => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            std.os.close_quiet(move fd)
+            if ok { .Some(h.finish()) } else { .None }
+        }
+    }
+}
+
+priv fn order(a: Twin, b: Twin) -> std.Ordering {
+    if a.size != b.size { return b.size.cmp(a.size) }
+    std.bytes.cmp(a.sum, b.sum)
+}
+
+/// Fills in the sums over the first `most` bytes and keeps only files that share size and sum.
+priv fn sift(h: search.Hits, move list: Vec<Twin>, most: u64) -> Vec<Twin> needs { std.os.Libc, std.tasks.Tasks } {
+    let next = std.sync.Atomic.new<u64>(0)
+    let all: Vec<Twin> = []
+    for part in move std.tasks.run_workers<Vec<Twin>>(if list.len() < 4 { 1 } else { search.crew_size() }, |_w: u64| -> Vec<Twin> {
+        let mine: Vec<Twin> = []
+        let buf: Vec<u8> = []
+        while true {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= list.len() { break }
+            let c = list[i].clone()
+            if sum_of(h.path(h.rows[c.row.to_u64()]), most, mut buf) is .Some(s) {
+                c.sum = s
+                mine.push(move c)
+            }
+        }
+        mine
+    }) { all.append_move(move part) }
+    let _ = std.sync.Atomic.into_inner(move next)
+    shared(move all)
+}
+
+/// Those that have a twin, twins side by side.
+priv fn shared(move all: Vec<Twin>) -> Vec<Twin> {
+    all.sort_unstable_by(|a: Twin, b: Twin| -> std.Ordering { order(a, b) })
+    let out: Vec<Twin> = []
+    for i in 0..all.len() {
+        let twin = (i > 0 && order(all[i - 1], all[i]) == .Equal) || (i + 1 < all.len() && order(all[i], all[i + 1]) == .Equal)
+        if twin { out.push(all[i].clone()) }
+    }
+    out
+}
+
+struct Same { size: u64, paths: Vec<Vec<u8>> }
+
+pub fn dupes_main(argv: [Vec<u8>], at: Place) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let least: u64 = 1
+    if value(argv, "--min-size") is .Some(v) {
+        match search.parse_size("+${shown(v)}") { .Some(.AtLeast(n)) => { least = std.num.max(n, 1) }, _ => { return failed("--min-size: can't read '${shown(v)}' (try 1k or 10MB)") } }
+    }
+    let a = Args { flavor: .Ef, json: true, sort: .Some(.None) }
+    a.types.file = true
+    look_wider(mut a, argv)
+    a.paths.push(folder_of(plain(argv, ["--min-size"]), at))
+    let got = try ask(a, at)
+    match got {
+        .Err(e) => failed(e.why)
+        .Ok(x) => {
+            let list: Vec<Twin> = []
+            for i in 0..x.hits.len() {
+                if x.hits.meta(x.hits.rows[i]) is .Some(m) && m.size >= least { list.push(Twin { row: i.to_u32(), size: m.size, ino: m.ino, dev: m.dev, sum: [0; 32] }) }
+            }
+            // One size, then one start, then one content: each step reads only what's still in doubt.
+            list = sift(x.hits, shared(move list), HEAD)
+            let small: Vec<Twin> = []
+            let large: Vec<Twin> = []
+            for c in list { if c.size > HEAD { large.push(c.clone()) } else { small.push(c.clone()) } }
+            small.append_move(sift(x.hits, move large, std.u64.MAX))
+            let sets: Vec<Same> = []
+            let i: u64 = 0
+            while i < small.len() {
+                let j = i
+                let set = Same { size: small[i].size, paths: [] }
+                let seen: Vec<(u64, u64)> = []
+                while j < small.len() && order(small[i], small[j]) == .Equal {
+                    // Two names of one file take no extra room.
+                    let id = (small[j].dev, small[j].ino)
+                    if !seen.contains(id) {
+                        seen.push(id)
+                        set.paths.push(x.hits.path(x.hits.rows[small[j].row.to_u64()]).to_vec())
+                    }
+                    j += 1
+                }
+                if set.paths.len() > 1 {
+                    set.paths.sort_by(|a: Vec<u8>, b: Vec<u8>| -> std.Ordering { std.bytes.cmp(a, b) })
+                    sets.push(move set)
+                }
+                i = j
+            }
+            sets.sort_by(|a: Same, b: Same| -> std.Ordering {
+                let p = a.size * (a.paths.len() - 1)
+                let q = b.size * (b.paths.len() - 1)
+                if p != q { q.cmp(p) } else { std.bytes.cmp(a.paths[0], b.paths[0]) }
+            })
+            let waste: u64 = 0
+            let out: Vec<u8> = []
+            for s in sets {
+                waste += s.size * (s.paths.len() - 1)
+                out.push_bytes("${s.paths.len()} × ${search.human_size(s.size)}:\n")
+                for p in s.paths {
+                    out.push_bytes("  ")
+                    out.push_bytes(p)
+                    out.push('\n')
+                }
+            }
+            let _ = try std.sys.Stdio.write_out(out)
+            say("${sets.len()} sets of duplicates, ${search.human_size(waste)} reclaimable")
+            0
+        }
+    }
+}
