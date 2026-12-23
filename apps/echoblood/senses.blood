@@ -1,0 +1,686 @@
+/// What only Android knows and can do: the battery, notifications, messages, people, calls, music,
+/// photos. All of it on a thread of its own, asked over a socket, so that neither the screen nor
+/// the link ever waits for Android.
+namespace echoblood
+
+const RESOLVER: str = "()Landroid/content/ContentResolver;"
+const FINDS: str = "(Ljava/lang/String;)Ljava/lang/Object;"
+const STR: str = "Ljava/lang/String;"
+const CHARS: str = "Ljava/lang/CharSequence;"
+
+/// A notification that's there: the object, to act on it later.
+struct Held { key: str, note: jni.JObject }
+
+struct Senses {
+    j: bridge.Java, app: jni.JObject, fd: i32
+    /// What the user lets laptops use, as `CAN_` bits.
+    may: u64
+    ear: jni.JObject, held: Vec<Held>, icons: Vec<str>
+    /// The ring tone that plays, if one does.
+    tone: jni.JObject
+    was: Vec<u8>, media: Vec<u8>, call: u64, number: str
+    out: Vec<u8>
+}
+
+/// The whole life of the thread.
+fn sense(j: bridge.Java, fd: i32) needs { std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc, kernel.Calls } {
+    let app = j.keep(j.from("android/app/ActivityThread", "currentApplication", "()Landroid/app/Application;", []))
+    let s = Senses { j, app, fd, may: 0, ear: jni.JObject.null(), held: [], icons: [], tone: jni.JObject.null(), was: [], media: [], call: 0, number: "", out: [] }
+    let have: Vec<u8> = []
+    let b = std.Vec.zeroed_u8(65536)
+    loop {
+        let n = (try kernel.Calls.read(fd, mut b)).ok() ?? 0
+        if n <= 0 { return }
+        have.push_bytes(b.view_range(0, n.to_u64()))
+        for m in pocket.unframe(mut have) {
+            j.begin()
+            s.asked(m)
+            j.end()
+            s.flush()
+        }
+    }
+}
+
+priv fn Senses.flush(mut s: Senses) needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < s.out.len() {
+        let n = (try std.os.Libc.write(s.fd, s.out.view_range(at, s.out.len()))).ok() ?? 0
+        if n <= 0 { break }
+        at += n.to_u64()
+    }
+    s.out.clear()
+}
+
+priv fn Senses.tell(mut s: Senses, op: u64, body: [u8]) { s.out.push_bytes(pocket.frame(0, 0, op, body)) }
+priv fn Senses.answer(mut s: Senses, m: line.Said, body: [u8]) { s.out.push_bytes(pocket.frame(2, m.id, m.op, body)) }
+priv fn Senses.sorry(mut s: Senses, m: line.Said, why: str) { s.out.push_bytes(pocket.frame(3, m.id, m.op, talk.words(why))) }
+
+/// One of Android's services.
+fn service(j: bridge.Java, app: jni.JObject, name: str) -> jni.JObject needs { std.Unsafe, jni.JniCall } { j.get(app, "getSystemService", FINDS, [j.tx(name)]) }
+
+fn allowed(j: bridge.Java, app: jni.JObject, what: str) -> bool needs { std.Unsafe, jni.JniCall } { j.int(app, "checkSelfPermission", "(Ljava/lang/String;)I", [j.tx("android.permission.$what")]) == 0 }
+
+fn all_files(j: bridge.Java) -> bool needs { std.Unsafe, jni.JniCall } { j.is_from("android/os/Environment", "isExternalStorageManager", "()Z", []) }
+
+fn hears_notes(j: bridge.Java, app: jni.JObject) -> bool needs { std.Unsafe, jni.JniCall } {
+    j.said(j.from("android/provider/Settings$$Secure", "getString", "(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;", [bridge.ob(j.get(app, "getContentResolver", RESOLVER, [])), j.tx("enabled_notification_listeners")])).contains("app.echoblood")
+}
+
+/// What Android lets us do, as `CAN_` bits.
+fn abilities(j: bridge.Java, app: jni.JObject) -> u64 needs { std.Unsafe, jni.JniCall } {
+    let n = talk.CAN_CLIP
+    if all_files(j) { n |= talk.CAN_FILES | talk.CAN_PHOTOS }
+    if allowed(j, app, "READ_MEDIA_IMAGES") { n |= talk.CAN_PHOTOS }
+    if hears_notes(j, app) { n |= talk.CAN_NOTES | talk.CAN_MEDIA }
+    if allowed(j, app, "READ_SMS") { n |= talk.CAN_TEXTS }
+    if allowed(j, app, "READ_CONTACTS") { n |= talk.CAN_PEOPLE }
+    if allowed(j, app, "READ_PHONE_STATE") { n |= talk.CAN_CALLS }
+    if allowed(j, app, "CAMERA") { n |= talk.CAN_CAMERA }
+    if allowed(j, app, "RECORD_AUDIO") { n |= talk.CAN_MIC }
+    if j.is(service(j, app, "notification"), "isNotificationPolicyAccessGranted", "()Z", []) { n |= talk.CAN_QUIET }
+    n
+}
+
+priv fn Senses.can(s: Senses) -> u64 needs { std.Unsafe, jni.JniCall } { s.may & abilities(s.j, s.app) }
+
+priv fn Senses.status(s: Senses) -> talk.Status needs { std.Unsafe, jni.JniCall } {
+    let (j, app) = (s.j, s.app)
+    let power = service(j, app, "batterymanager")
+    let nets = service(j, app, "connectivity")
+    let caps = j.get(nets, "getNetworkCapabilities", "(Landroid/net/Network;)Landroid/net/NetworkCapabilities;", [bridge.ob(j.get(nets, "getActiveNetwork", "()Landroid/net/Network;", []))])
+    let phone = service(j, app, "phone")
+    let net = ""
+    if !caps.is_null() {
+        if j.is(caps, "hasTransport", "(I)Z", [bridge.nr(1)]) { net = "Wi-Fi" } else if j.is(caps, "hasTransport", "(I)Z", [bridge.nr(3)]) { net = "Cable" } else if j.is(caps, "hasTransport", "(I)Z", [bridge.nr(0)]) {
+            net = "Mobile"
+            if allowed(j, app, "READ_PHONE_STATE") { net = match j.int(phone, "getDataNetworkType", "()I", []) { 20 => "5G", 13 | 19 => "4G", 3 | 8 | 9 | 10 | 15 => "3G", _ => "Mobile" } }
+        }
+    }
+    let strength = j.get(phone, "getSignalStrength", "()Landroid/telephony/SignalStrength;", [])
+    let disk = j.new("android/os/StatFs", "(Ljava/lang/String;)V", [j.tx("/storage/emulated/0")])
+    let notes = service(j, app, "notification")
+    let name = j.said(j.from("android/provider/Settings$$Global", "getString", "(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;", [bridge.ob(j.get(app, "getContentResolver", RESOLVER, [])), j.tx("device_name")]))
+    talk.Status {
+        battery: std.num.max(j.int(power, "getIntProperty", "(I)I", [bridge.nr(4)]), 0).to_u64()
+        charging: j.is(power, "isCharging", "()Z", [])
+        signal: if strength.is_null() { 255 } else { std.num.max(j.int(strength, "getLevel", "()I", []), 0).to_u64() }
+        net
+        free: std.num.max(j.long(disk, "getAvailableBytes", "()J", []), 0).to_u64(), total: std.num.max(j.long(disk, "getTotalBytes", "()J", []), 0).to_u64()
+        model: if name != "" { name.clone() } else { j.said(j.fixed("android.os.Build", "MODEL")) }
+        system: "Android ${j.said(j.fixed("android.os.Build$$VERSION", "RELEASE"))}"
+        quiet: j.int(notes, "getCurrentInterruptionFilter", "()I", []) > 1
+        ringer: std.num.max(j.int(service(j, app, "audio"), "getRingerMode", "()I", []), 0).to_u64()
+        can: s.can()
+    }
+}
+
+priv fn Senses.tell_status(mut s: Senses, anyway: bool) needs { std.Unsafe, jni.JniCall } {
+    let b = s.status().body()
+    if b == s.was && !anyway { return }
+    s.was = b.clone()
+    s.tell(line.STATUS, b)
+}
+
+const NOT_ALLOWED: str = "the phone doesn't allow that yet: see Settings in echoblood"
+
+priv fn Senses.asked(mut s: Senses, m: line.Said) needs { std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc } {
+    let (j, app) = (s.j, s.app)
+    let need = match m.op {
+        line.NOTES | line.NOTE_DO => talk.CAN_NOTES, line.THREADS | line.TEXTS | line.TEXT_SEND => talk.CAN_TEXTS, line.PEOPLE => talk.CAN_PEOPLE, line.CALL_DO => talk.CAN_CALLS
+        line.MEDIA | line.MEDIA_DO => talk.CAN_MEDIA, line.PHOTOS => talk.CAN_PHOTOS, line.QUIET => talk.CAN_QUIET, line.CLIP => talk.CAN_CLIP, _ => 0
+    }
+    if need != 0 && s.can() & need == 0 { return s.sorry(m, NOT_ALLOWED) }
+    match m.op {
+        pocket.MAY => {
+            let r = vein.Slip.of(m.body)
+            s.may = r.n()
+            s.tell_status(false)
+        }
+        pocket.UP => {
+            s.tell_status(true)
+            s.media = []
+            s.tell_media()
+            s.icons.clear()
+            if s.can() & talk.CAN_NOTES != 0 { for i in 0..s.held.len() { s.tell_note(s.held[i].note) } }
+        }
+        pocket.THING => s.thing(m.body)
+        line.STATUS => {
+            let b = s.status().body()
+            s.answer(m, b)
+        }
+        line.CLIP => if m.body.len() > 0 {
+            let c = talk.Clip.of(m.body)
+            set_clip(j, app, c)
+            s.answer(m, "")
+        } else {
+            let t = clip_text(j, app)
+            if t == "" { s.sorry(m, "Android only shows the clipboard to the app in front: open echoblood once") } else { s.answer(m, talk.Clip { text: t }.body()) }
+        }
+        line.NOTIFY => {
+            let a = talk.Alert.of(m.body)
+            post(j, app, 40, a.title, a.text, a.link, "")
+            s.answer(m, "")
+        }
+        line.OPEN => {
+            let to = talk.words_of(m.body)
+            open_link(j, app, to)
+            s.answer(m, "")
+        }
+        line.RING => {
+            if talk.words_of(m.body) == "stop" { s.hush() } else { s.ring() }
+            s.answer(m, "")
+        }
+        line.QUIET => {
+            let r = vein.Slip.of(m.body)
+            let on = r.flag()
+            // 2: only what matters; 1: everything.
+            j.do(service(j, app, "notification"), "setInterruptionFilter", "(I)V", [bridge.nr(if on { 2 } else { 1 })])
+            s.answer(m, "")
+            s.tell_status(false)
+        }
+        line.NOTES => {
+            let all: Vec<talk.Note> = []
+            for h in s.held { if note_of(j, app, h.note) is .Some(n) { all.push(move n) } }
+            s.answer(m, talk.put_notes(all))
+        }
+        line.NOTE_DO => {
+            let why = s.act(talk.NoteDo.of(m.body))
+            if why == "" { s.answer(m, "") } else { s.sorry(m, why) }
+        }
+        line.THREADS => s.answer(m, talk.put_threads(threads(j, app)))
+        line.TEXTS => {
+            let r = vein.Slip.of(m.body)
+            s.answer(m, talk.put_letters(letters(j, app, r.i(), r.n())))
+        }
+        line.TEXT_SEND => {
+            let l = talk.Letter.of(m.body)
+            if !allowed(j, app, "SEND_SMS") { return s.sorry(m, NOT_ALLOWED) }
+            let by = j.from("android/telephony/SmsManager", "getDefault", "()Landroid/telephony/SmsManager;", [])
+            let parts = j.get(by, "divideMessage", "(Ljava/lang/String;)Ljava/util/ArrayList;", [j.tx(l.text)])
+            j.do(by, "sendMultipartTextMessage", "(Ljava/lang/String;Ljava/lang/String;Ljava/util/ArrayList;Ljava/util/ArrayList;Ljava/util/ArrayList;)V", [j.tx(l.address), bridge.none(), bridge.ob(parts), bridge.none(), bridge.none()])
+            s.answer(m, "")
+        }
+        line.PEOPLE => s.answer(m, talk.put_people(people(j, app, talk.words_of(m.body))))
+        line.CALL_DO => {
+            let x = talk.CallDo.of(m.body)
+            let t = service(j, app, "telecom")
+            match x.what {
+                0 => { let _ = j.is(t, "endCall", "()Z", []) }
+                1 => j.do(t, "acceptRingingCall", "()V", [])
+                // The ringing alone: 2 is its stream, -100 mutes.
+                2 => j.do(service(j, app, "audio"), "adjustStreamVolume", "(III)V", [bridge.nr(2), bridge.nr(-100), bridge.nr(0)])
+                _ => {
+                    let i = view_of(j, if allowed(j, app, "CALL_PHONE") { "android.intent.action.CALL" } else { "android.intent.action.DIAL" }, "tel:${x.number}")
+                    j.do(app, "startActivity", "(Landroid/content/Intent;)V", [bridge.ob(i)])
+                }
+            }
+            s.answer(m, "")
+        }
+        line.MEDIA => s.answer(m, talk.put_media(players(j, app)))
+        line.MEDIA_DO => {
+            s.play(talk.MediaDo.of(m.body))
+            s.answer(m, "")
+        }
+        line.PHOTOS => s.answer(m, talk.put_photos(photos(j, app, talk.Shots.of(m.body))))
+        _ => if m.kind is .Ask { s.sorry(m, "this phone can't do that yet") }
+    }
+}
+
+// Things from Android's thread
+
+priv fn Senses.thing(mut s: Senses, body: [u8]) needs { std.Unsafe, jni.JniCall, bridge.Os } {
+    let r = vein.Slip.of(body)
+    let (what, raw) = (r.n().to_u32(), r.i())
+    let (j, app) = (s.j, s.app)
+    let o = bridge.object(raw)
+    match what {
+        EAR => {
+            for h in s.held { j.forget(h.note) }
+            s.held.clear()
+            s.ear = o
+            if o.is_null() { return }
+            let all = j.get(o, "getActiveNotifications", "()[Landroid/service/notification/StatusBarNotification;", [])
+            for i in 0..j.many(all) { s.noted(j.keep(j.item(all, i))) }
+            s.tell_status(false)
+            s.tell_media()
+            return
+        }
+        NOTED => {
+            s.noted(o)
+            return
+        }
+        UNNOTED => {
+            let key = j.said(j.get(o, "getKey", "()Ljava/lang/String;", []))
+            let i: u64 = 0
+            while i < s.held.len() { if s.held[i].key == key {
+                j.forget(s.held[i].note)
+                let _ = (try s.held.swap_remove(i)).ok()
+            } else { i += 1 } }
+            if s.can() & talk.CAN_NOTES != 0 { s.tell(line.UNNOTE, talk.words(key)) }
+        }
+        NEWS => {
+            let action = j.said(j.get(o, "getAction", "()Ljava/lang/String;", []))
+            if action == "android.intent.action.PHONE_STATE" { s.ringing(o) } else if action == "android.provider.Telephony.SMS_RECEIVED" { s.text_came(o) } else { s.tell_status(false) }
+        }
+        _ => {}
+    }
+    if !o.is_null() { j.forget(o) }
+}
+
+// Notifications
+
+priv fn Senses.noted(mut s: Senses, o: jni.JObject) needs { std.Unsafe, jni.JniCall, bridge.Os } {
+    let j = s.j
+    let key = j.said(j.get(o, "getKey", "()Ljava/lang/String;", []))
+    let pack = j.said(j.get(o, "getPackageName", "()Ljava/lang/String;", []))
+    if pack == "app.echoblood" {
+        j.forget(o)
+        return
+    }
+    let at = s.held.len()
+    for i in 0..s.held.len() { if s.held[i].key == key { at = i } }
+    if at < s.held.len() {
+        j.forget(s.held[at].note)
+        s.held[at].note = o
+    } else { s.held.push(Held { key: move key, note: o }) }
+    if s.can() & talk.CAN_NOTES == 0 { return }
+    s.tell_note(o)
+    // What plays always has a notification, which changes when it does.
+    s.tell_media()
+}
+
+priv fn Senses.tell_note(mut s: Senses, o: jni.JObject) needs { std.Unsafe, jni.JniCall } {
+    let j = s.j
+    let got = note_of(j, s.app, o)
+    let Some(n) = move got else { return }
+    if !s.icons.contains(n.app) {
+        s.icons.push(n.app.clone())
+        n.icon = app_icon(j, s.app, n.app)
+    }
+    if !s.ear.is_null() {
+        // Below 3 it makes no sound there either.
+        let rank = j.new("android/service/notification/NotificationListenerService$$Ranking", "()V", [])
+        let all = j.get(s.ear, "getCurrentRanking", "()Landroid/service/notification/NotificationListenerService$$RankingMap;", [])
+        if j.is(all, "getRanking", "(Ljava/lang/String;Landroid/service/notification/NotificationListenerService$$Ranking;)Z", [j.tx(n.key), bridge.ob(rank)]) { n.silent = j.int(rank, "getImportance", "()I", []) < 3 }
+    }
+    s.tell(line.NOTE, n.body())
+}
+
+/// What a notification says. None for those that only hold others together.
+priv fn note_of(j: bridge.Java, app: jni.JObject, o: jni.JObject) -> Option<talk.Note> needs { std.Unsafe, jni.JniCall } {
+    let x = j.get(o, "getNotification", "()Landroid/app/Notification;", [])
+    if x.is_null() || j.field(x, "flags") & 0x200 != 0 { return .None }
+    let more = j.part(x, "extras")
+    let word = "(Ljava/lang/String;)Ljava/lang/CharSequence;"
+    let title = j.said(j.get(more, "getCharSequence", word, [j.tx("android.title")]))
+    let long = j.said(j.get(more, "getCharSequence", word, [j.tx("android.bigText")]))
+    let text = if long != "" { long.clone() } else { j.said(j.get(more, "getCharSequence", word, [j.tx("android.text")])) }
+    if title == "" && text == "" { return .None }
+    let pack = j.said(j.get(o, "getPackageName", "()Ljava/lang/String;", []))
+    let n = talk.Note { key: j.said(j.get(o, "getKey", "()Ljava/lang/String;", [])), name: app_name(j, app, pack), title, text, when: j.long(o, "getPostTime", "()J", []), lasting: !j.is(o, "isClearable", "()Z", []), app: pack.clone() }
+    let actions = j.part(x, "actions")
+    for i in 0..j.many(actions) {
+        let a = j.item(actions, i)
+        n.actions.push(j.said(j.part(a, "title")))
+        if n.reply == 0 && j.many(j.get(a, "getRemoteInputs", "()[Landroid/app/RemoteInput;", [])) > 0 { n.reply = i.to_u64() + 1 }
+    }
+    n.code = pocket.one_time(n.title, n.text)
+    .Some(move n)
+}
+
+priv fn app_name(j: bridge.Java, app: jni.JObject, pack: str) -> str needs { std.Unsafe, jni.JniCall } {
+    let m = j.get(app, "getPackageManager", "()Landroid/content/pm/PackageManager;", [])
+    let i = j.get(m, "getApplicationInfo", "(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;", [j.tx(pack), bridge.nr(0)])
+    if i.is_null() { return pack.clone() }
+    j.said(j.get(m, "getApplicationLabel", "(Landroid/content/pm/ApplicationInfo;)Ljava/lang/CharSequence;", [bridge.ob(i)]))
+}
+
+/// An app's icon as a small PNG.
+priv fn app_icon(j: bridge.Java, app: jni.JObject, pack: str) -> Vec<u8> needs { std.Unsafe, jni.JniCall } {
+    let m = j.get(app, "getPackageManager", "()Landroid/content/pm/PackageManager;", [])
+    let d = j.get(m, "getApplicationIcon", "(Ljava/lang/String;)Landroid/graphics/drawable/Drawable;", [j.tx(pack)])
+    if d.is_null() { return [] }
+    let b = j.from("android/graphics/Bitmap", "createBitmap", "(IILandroid/graphics/Bitmap$$Config;)Landroid/graphics/Bitmap;", [bridge.nr(96), bridge.nr(96), bridge.ob(j.fixed("android.graphics.Bitmap$$Config", "ARGB_8888"))])
+    let c = j.new("android/graphics/Canvas", "(Landroid/graphics/Bitmap;)V", [bridge.ob(b)])
+    j.do(d, "setBounds", "(IIII)V", [bridge.nr(0), bridge.nr(0), bridge.nr(96), bridge.nr(96)])
+    j.do(d, "draw", "(Landroid/graphics/Canvas;)V", [bridge.ob(c)])
+    let o = j.new("java/io/ByteArrayOutputStream", "()V", [])
+    let _ = j.is(b, "compress", "(Landroid/graphics/Bitmap$$CompressFormat;ILjava/io/OutputStream;)Z", [bridge.ob(j.fixed("android.graphics.Bitmap$$CompressFormat", "PNG")), bridge.nr(100), bridge.ob(o)])
+    j.bytes(j.get(o, "toByteArray", "()[B", []))
+}
+
+/// Presses a button of a notification, answers it, or takes it away. What went wrong, or nothing.
+priv fn Senses.act(s: Senses, x: talk.NoteDo) -> str needs { std.Unsafe, jni.JniCall } {
+    let j = s.j
+    let note = jni.JObject.null()
+    for h in s.held { if h.key == x.key { note = h.note } }
+    if note.is_null() { return "that notification is gone" }
+    if x.action == 0 {
+        j.do(s.ear, "cancelNotification", "(Ljava/lang/String;)V", [j.tx(x.key)])
+        return ""
+    }
+    let a = j.item(j.part(j.get(note, "getNotification", "()Landroid/app/Notification;", []), "actions"), x.action.to_i32() - 1)
+    let to = j.part(a, "actionIntent")
+    if to.is_null() { return "that button is gone" }
+    if x.text == "" {
+        j.do(to, "send", "()V", [])
+        return ""
+    }
+    let fields = j.get(a, "getRemoteInputs", "()[Landroid/app/RemoteInput;", [])
+    if j.many(fields) == 0 { return "that can't be answered" }
+    let b = j.new("android/os/Bundle", "()V", [])
+    for i in 0..j.many(fields) { j.do(b, "putCharSequence", "(Ljava/lang/String;Ljava/lang/CharSequence;)V", [bridge.ob(j.get(j.item(fields, i), "getResultKey", "()Ljava/lang/String;", [])), j.tx(x.text)]) }
+    let i = j.new("android/content/Intent", "()V", [])
+    j.do_from("android/app/RemoteInput", "addResultsToIntent", "([Landroid/app/RemoteInput;Landroid/content/Intent;Landroid/os/Bundle;)V", [bridge.ob(fields), bridge.ob(i), bridge.ob(b)])
+    j.do(to, "send", "(Landroid/content/Context;ILandroid/content/Intent;)V", [bridge.ob(s.app), bridge.nr(0), bridge.ob(i)])
+    ""
+}
+
+/// Posts a notification of our own. A touch opens `link`, or the app.
+fn post(j: bridge.Java, app: jni.JObject, id: i32, title: str, text: str, link: str, kind: str) needs { std.Unsafe, jni.JniCall } {
+    let m = service(j, app, "notification")
+    let c = j.new("android/app/NotificationChannel", "(Ljava/lang/String;${CHARS}I)V", [j.tx("laptop"), j.tx("From your laptop"), bridge.nr(4)])
+    j.do(m, "createNotificationChannel", "(Landroid/app/NotificationChannel;)V", [bridge.ob(c)])
+    let b = j.new("android/app/Notification$$Builder", "(Landroid/content/Context;Ljava/lang/String;)V", [bridge.ob(app), j.tx("laptop")])
+    let builder = "Landroid/app/Notification$$Builder;"
+    let _ = j.get(b, "setContentTitle", "($CHARS)$builder", [j.tx(title)])
+    if text != "" { let _ = j.get(b, "setContentText", "($CHARS)$builder", [j.tx(text)]) }
+    let r = j.get(app, "getResources", "()Landroid/content/res/Resources;", [])
+    let _ = j.get(b, "setSmallIcon", "(I)$builder", [bridge.nr(j.int(r, "getIdentifier", "(${STR}${STR}${STR})I", [j.tx("tile"), j.tx("drawable"), j.tx("app.echoblood")]))])
+    let _ = j.get(b, "setAutoCancel", "(Z)$builder", [bridge.yes(true)])
+    let i = if link == "" { intent_for(j, app, "Main") } else { view_of(j, "android.intent.action.VIEW", link) }
+    if kind != "" {
+        let _ = j.get(i, "setDataAndType", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;", [bridge.ob(j.from("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", [j.tx(link)])), j.tx(kind)])
+        // The app it opens in may read it.
+        let _ = j.get(i, "addFlags", "(I)Landroid/content/Intent;", [bridge.nr(1)])
+    }
+    let p = j.from("android/app/PendingIntent", "getActivity", "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;", [bridge.ob(app), bridge.nr(id), bridge.ob(i), bridge.nr(0x0C00_0000)])
+    let _ = j.get(b, "setContentIntent", "(Landroid/app/PendingIntent;)$builder", [bridge.ob(p)])
+    j.do(m, "notify", "(ILandroid/app/Notification;)V", [bridge.nr(id), bridge.ob(j.get(b, "build", "()Landroid/app/Notification;", []))])
+}
+
+fn view_of(j: bridge.Java, action: str, link: str) -> jni.JObject needs { std.Unsafe, jni.JniCall } {
+    let u = j.from("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", [j.tx(link)])
+    let i = j.new("android/content/Intent", "(Ljava/lang/String;Landroid/net/Uri;)V", [j.tx(action), bridge.ob(u)])
+    let _ = j.get(i, "addFlags", "(I)Landroid/content/Intent;", [bridge.nr(0x1000_0000)])
+    i
+}
+
+/// Opens an address. Android drops this without a word when we aren't in front, so there's a
+/// notification to touch as well.
+priv fn open_link(j: bridge.Java, app: jni.JObject, to: str) needs { std.Unsafe, jni.JniCall } {
+    if !to.starts_with("https://") && !to.starts_with("http://") { return }
+    post(j, app, 41, "Open on this phone", to, to, "")
+    j.do(app, "startActivity", "(Landroid/content/Intent;)V", [bridge.ob(view_of(j, "android.intent.action.VIEW", to))])
+}
+
+// The clipboard
+
+fn set_clip(j: bridge.Java, app: jni.JObject, c: talk.Clip) needs { std.Unsafe, jni.JniCall } {
+    if c.kind != "" { return }
+    let d = j.from("android/content/ClipData", "newPlainText", "($CHARS$CHARS)Landroid/content/ClipData;", [j.tx("laptop"), j.tx(c.text)])
+    if c.secret {
+        // Android shows dots for it.
+        let b = j.new("android/os/PersistableBundle", "()V", [])
+        j.do(b, "putBoolean", "(Ljava/lang/String;Z)V", [j.tx("android.content.extra.IS_SENSITIVE"), bridge.yes(true)])
+        j.do(j.get(d, "getDescription", "()Landroid/content/ClipDescription;", []), "setExtras", "(Landroid/os/PersistableBundle;)V", [bridge.ob(b)])
+    }
+    j.do(service(j, app, "clipboard"), "setPrimaryClip", "(Landroid/content/ClipData;)V", [bridge.ob(d)])
+}
+
+/// What's copied, as text. Nothing unless our screen is in front.
+fn clip_text(j: bridge.Java, app: jni.JObject) -> str needs { std.Unsafe, jni.JniCall } {
+    let d = j.get(service(j, app, "clipboard"), "getPrimaryClip", "()Landroid/content/ClipData;", [])
+    if d.is_null() || j.int(d, "getItemCount", "()I", []) == 0 { return "" }
+    let it = j.get(d, "getItemAt", "(I)Landroid/content/ClipData$$Item;", [bridge.nr(0)])
+    j.said(j.get(it, "coerceToText", "(Landroid/content/Context;)$CHARS", [bridge.ob(app)]))
+}
+
+// Ringing, so that it's found
+
+priv fn Senses.ring(mut s: Senses) needs { std.Unsafe, jni.JniCall } {
+    let (j, app) = (s.j, s.app)
+    s.hush()
+    let a = service(j, app, "audio")
+    // As an alarm: it's heard on silent, too.
+    j.do(a, "setStreamVolume", "(III)V", [bridge.nr(4), bridge.nr(j.int(a, "getStreamMaxVolume", "(I)I", [bridge.nr(4)])), bridge.nr(0)])
+    let u = j.from("android/media/RingtoneManager", "getDefaultUri", "(I)Landroid/net/Uri;", [bridge.nr(4)])
+    let r = j.from("android/media/RingtoneManager", "getRingtone", "(Landroid/content/Context;Landroid/net/Uri;)Landroid/media/Ringtone;", [bridge.ob(app), bridge.ob(u)])
+    if r.is_null() { return }
+    let b = j.new("android/media/AudioAttributes$$Builder", "()V", [])
+    let _ = j.get(b, "setUsage", "(I)Landroid/media/AudioAttributes$$Builder;", [bridge.nr(4)])
+    j.do(r, "setAudioAttributes", "(Landroid/media/AudioAttributes;)V", [bridge.ob(j.get(b, "build", "()Landroid/media/AudioAttributes;", []))])
+    j.do(r, "setLooping", "(Z)V", [bridge.yes(true)])
+    j.do(r, "play", "()V", [])
+    s.tone = j.keep(r)
+    post(j, app, 42, "Your laptop is looking for this phone", "Touch to stop ringing", "", "")
+}
+
+priv fn Senses.hush(mut s: Senses) needs { std.Unsafe, jni.JniCall } {
+    if s.tone.is_null() { return }
+    s.j.do(s.tone, "stop", "()V", [])
+    s.j.forget(s.tone)
+    s.tone = jni.JObject.null()
+    s.j.do(service(s.j, s.app, "notification"), "cancel", "(I)V", [bridge.nr(42)])
+}
+
+// Tables of Android's: messages, people, photos
+
+/// Asks for rows. Null when it's not allowed.
+priv fn rows(j: bridge.Java, app: jni.JObject, from: str, which: str, order: str) -> jni.JObject needs { std.Unsafe, jni.JniCall } {
+    let u = j.from("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", [j.tx(from)])
+    j.get(j.get(app, "getContentResolver", RESOLVER, []), "query", "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;", [bridge.ob(u), bridge.none(), if which == "" { bridge.none() } else { j.tx(which) }, bridge.none(), if order == "" { bridge.none() } else { j.tx(order) }])
+}
+
+/// Which column has that name; less than nothing if none has.
+priv fn col(j: bridge.Java, c: jni.JObject, name: str) -> i32 needs { std.Unsafe, jni.JniCall } { j.int(c, "getColumnIndex", "(Ljava/lang/String;)I", [j.tx(name)]) }
+
+priv fn next(j: bridge.Java, c: jni.JObject) -> bool needs { std.Unsafe, jni.JniCall } { !c.is_null() && j.is(c, "moveToNext", "()Z", []) }
+priv fn word(j: bridge.Java, c: jni.JObject, at: i32) -> str needs { std.Unsafe, jni.JniCall } { if at < 0 { "" } else { j.said(j.get(c, "getString", "(I)Ljava/lang/String;", [bridge.nr(at)])) } }
+priv fn big(j: bridge.Java, c: jni.JObject, at: i32) -> i64 needs { std.Unsafe, jni.JniCall } { if at < 0 { 0 } else { j.long(c, "getLong", "(I)J", [bridge.nr(at)]) } }
+priv fn shut(j: bridge.Java, c: jni.JObject) needs { std.Unsafe, jni.JniCall } { if !c.is_null() { j.do(c, "close", "()V", []) } }
+
+/// The name in the address book for a number.
+priv fn who(j: bridge.Java, app: jni.JObject, number: str) -> str needs { std.Unsafe, jni.JniCall } {
+    if number == "" || !allowed(j, app, "READ_CONTACTS") { return "" }
+    let enc = j.said(j.from("android/net/Uri", "encode", "(Ljava/lang/String;)Ljava/lang/String;", [j.tx(number)]))
+    let c = rows(j, app, "content://com.android.contacts/phone_lookup/$enc", "", "")
+    let name = if next(j, c) { word(j, c, col(j, c, "display_name")) } else { "" }
+    shut(j, c)
+    name
+}
+
+/// The conversations, newest first.
+priv fn threads(j: bridge.Java, app: jni.JObject) -> Vec<talk.Thread> needs { std.Unsafe, jni.JniCall } {
+    let out: Vec<talk.Thread> = []
+    let c = rows(j, app, "content://sms", "", "date DESC")
+    if c.is_null() { return move out }
+    let (t, a, b, d, r, k) = (col(j, c, "thread_id"), col(j, c, "address"), col(j, c, "body"), col(j, c, "date"), col(j, c, "read"), col(j, c, "type"))
+    let known: std.Map<i64, u64> = std.Map.new<i64, u64>()
+    let n: u64 = 0
+    while n < 5000 && next(j, c) {
+        n += 1
+        // Each row's leftovers go at once: there are thousands.
+        j.begin()
+        let id = big(j, c, t)
+        let unread = big(j, c, r) == 0 && big(j, c, k) == 1
+        let at = known.lookup(id)
+        if at is .Some(i) { if unread { out[i].unread += 1 } } else if out.len() < 200 {
+            let address = word(j, c, a)
+            let _ = known.insert(id, out.len())
+            out.push(talk.Thread { id, name: who(j, app, address), last: word(j, c, b), when: big(j, c, d), unread: if unread { 1 } else { 0 }, address })
+        }
+        j.end()
+    }
+    shut(j, c)
+    move out
+}
+
+/// The newest `most` of a conversation, oldest first.
+priv fn letters(j: bridge.Java, app: jni.JObject, thread: i64, most: u64) -> Vec<talk.Letter> needs { std.Unsafe, jni.JniCall } {
+    let out: Vec<talk.Letter> = []
+    let c = rows(j, app, "content://sms", "thread_id=$thread", "date DESC")
+    if c.is_null() { return move out }
+    let (i, a, b, d, k) = (col(j, c, "_id"), col(j, c, "address"), col(j, c, "body"), col(j, c, "date"), col(j, c, "type"))
+    while out.len() < std.num.max(most, 1) && next(j, c) {
+        j.begin()
+        out.push(talk.Letter { id: big(j, c, i), thread, address: word(j, c, a), ours: big(j, c, k) != 1, when: big(j, c, d), text: word(j, c, b) })
+        j.end()
+    }
+    shut(j, c)
+    out.reverse()
+    move out
+}
+
+/// Whose names or numbers have `what` in them.
+priv fn people(j: bridge.Java, app: jni.JObject, what: str) -> Vec<talk.Person> needs { std.Unsafe, jni.JniCall } {
+    let out: Vec<talk.Person> = []
+    let known: std.Map<i64, u64> = std.Map.new<i64, u64>()
+    let low = what.lower()
+    for mail in [false, true] {
+        let c = rows(j, app, if mail { "content://com.android.contacts/data/emails" } else { "content://com.android.contacts/data/phones" }, "", "display_name")
+        if c.is_null() { continue }
+        let (i, n, d, f) = (col(j, c, "contact_id"), col(j, c, "display_name"), col(j, c, "data1"), col(j, c, "starred"))
+        while next(j, c) {
+            j.begin()
+            let (id, name, data) = (big(j, c, i), word(j, c, n), word(j, c, d))
+            let star = big(j, c, f) == 1
+            j.end()
+            if known.lookup(id) is .Some(at) {
+                let list = if mail { out[at].mails.clone() } else { out[at].numbers.clone() }
+                if !list.contains(data) { if mail { out[at].mails.push(move data) } else { out[at].numbers.push(move data) } }
+                continue
+            }
+            if low != "" && !name.lower().contains(low) && !data.contains(low) { continue }
+            let _ = known.insert(id, out.len())
+            out.push(talk.Person { id, name, numbers: if mail { [] } else { [data.clone()] }, mails: if mail { [data.clone()] } else { [] }, starred: star })
+        }
+        shut(j, c)
+    }
+    move out
+}
+
+priv fn photos(j: bridge.Java, app: jni.JObject, q: talk.Shots) -> Vec<talk.Photo> needs { std.Unsafe, jni.JniCall } {
+    let out: Vec<talk.Photo> = []
+    let kind = if q.photos && !q.videos { "media_type=1" } else if q.videos && !q.photos { "media_type=3" } else { "media_type IN (1,3)" }
+    let c = rows(j, app, "content://media/external/file", kind, "date_added DESC")
+    if c.is_null() { return move out }
+    let (p, z, t, m, w, h, l, b) = (col(j, c, "_data"), col(j, c, "_size"), col(j, c, "datetaken"), col(j, c, "date_modified"), col(j, c, "width"), col(j, c, "height"), col(j, c, "duration"), col(j, c, "bucket_display_name"))
+    while (q.most == 0 || out.len() < q.most) && next(j, c) {
+        j.begin()
+        let taken = big(j, c, t)
+        let when = if taken > 0 { taken } else { big(j, c, m) * 1000 }
+        if when >= q.since && (q.until == 0 || when < q.until) {
+            let path = word(j, c, p)
+            let low = path.lower()
+            let kind: u64 = if low.contains("/dcim/camera") { 0 } else if low.contains("screenshot") { 1 } else if low.contains("whatsapp") || low.contains("telegram") || low.contains("signal") { 2 } else { 3 }
+            if q.kinds == 0 || q.kinds >> kind & 1 == 1 {
+                out.push(talk.Photo { path, size: big(j, c, z).to_u64(), when, wide: std.num.max(big(j, c, w), 0).to_u64(), high: std.num.max(big(j, c, h), 0).to_u64(), lasts: std.num.max(big(j, c, l), 0).to_u64(), album: word(j, c, b), kind })
+            }
+        }
+        j.end()
+    }
+    shut(j, c)
+    move out
+}
+
+// Calls
+
+priv fn Senses.ringing(mut s: Senses, i: jni.JObject) needs { std.Unsafe, jni.JniCall } {
+    let j = s.j
+    let extra = "(Ljava/lang/String;)Ljava/lang/String;"
+    let state = j.said(j.get(i, "getStringExtra", extra, [j.tx("state")]))
+    let number = j.said(j.get(i, "getStringExtra", extra, [j.tx("incoming_number")]))
+    if number != "" { s.number = number.clone() }
+    let now: u64 = match state { "RINGING" => 1, "OFFHOOK" => 2, _ => 0 }
+    // Told twice: without the number first.
+    if now == s.call && number == "" { return }
+    let missed = now == 0 && s.call == 1
+    s.call = now
+    if s.can() & talk.CAN_CALLS == 0 { return }
+    let name = who(j, s.app, s.number)
+    s.tell(line.CALL, talk.Call { state: if missed { 3 } else { now }, number: s.number.clone(), name, when: 0 }.body())
+    if now == 0 { s.number = "" }
+}
+
+priv fn Senses.text_came(mut s: Senses, i: jni.JObject) needs { std.Unsafe, jni.JniCall } {
+    let j = s.j
+    if s.can() & talk.CAN_TEXTS == 0 { return }
+    let all = j.from("android/provider/Telephony$$Sms$$Intents", "getMessagesFromIntent", "(Landroid/content/Intent;)[Landroid/telephony/SmsMessage;", [bridge.ob(i)])
+    let l = talk.Letter {}
+    for k in 0..j.many(all) {
+        let x = j.item(all, k)
+        l.address = j.said(j.get(x, "getOriginatingAddress", "()Ljava/lang/String;", []))
+        l.when = j.long(x, "getTimestampMillis", "()J", [])
+        l.text = "${l.text}${j.said(j.get(x, "getMessageBody", "()Ljava/lang/String;", []))}"
+    }
+    l.name = who(j, s.app, l.address)
+    s.tell(line.TEXT_NEW, l.body())
+}
+
+// Music
+
+priv fn sessions(j: bridge.Java, app: jni.JObject) -> jni.JObject needs { std.Unsafe, jni.JniCall } {
+    let ear = j.new("android/content/ComponentName", "(Ljava/lang/String;Ljava/lang/String;)V", [j.tx("app.echoblood"), j.tx("app.echoblood.Ear")])
+    j.get(service(j, app, "media_session"), "getActiveSessions", "(Landroid/content/ComponentName;)Ljava/util/List;", [bridge.ob(ear)])
+}
+
+priv fn players(j: bridge.Java, app: jni.JObject) -> Vec<talk.Media> needs { std.Unsafe, jni.JniCall } {
+    let out: Vec<talk.Media> = []
+    let all = sessions(j, app)
+    if all.is_null() { return move out }
+    let a = service(j, app, "audio")
+    let top = std.num.max(j.int(a, "getStreamMaxVolume", "(I)I", [bridge.nr(3)]), 1)
+    let volume = (j.int(a, "getStreamVolume", "(I)I", [bridge.nr(3)]) * 100 / top).to_u64()
+    for i in 0..std.num.min(j.int(all, "size", "()I", []), 6) {
+        let c = j.get(all, "get", "(I)Ljava/lang/Object;", [bridge.nr(i)])
+        let d = j.get(c, "getMetadata", "()Landroid/media/MediaMetadata;", [])
+        if d.is_null() { continue }
+        let text = "(Ljava/lang/String;)Ljava/lang/String;"
+        let p = j.get(c, "getPlaybackState", "()Landroid/media/session/PlaybackState;", [])
+        let title = j.said(j.get(d, "getString", text, [j.tx("android.media.metadata.TITLE")]))
+        if title == "" { continue }
+        out.push(talk.Media {
+            app: app_name(j, app, j.said(j.get(c, "getPackageName", "()Ljava/lang/String;", []))), title
+            artist: j.said(j.get(d, "getString", text, [j.tx("android.media.metadata.ARTIST")])), album: j.said(j.get(d, "getString", text, [j.tx("android.media.metadata.ALBUM")]))
+            playing: !p.is_null() && j.int(p, "getState", "()I", []) == 3, at: if p.is_null() { 0 } else { std.num.max(j.long(p, "getPosition", "()J", []), 0).to_u64() }
+            length: std.num.max(j.long(d, "getLong", "(Ljava/lang/String;)J", [j.tx("android.media.metadata.DURATION")]), 0).to_u64(), volume
+        })
+    }
+    move out
+}
+
+priv fn Senses.tell_media(mut s: Senses) needs { std.Unsafe, jni.JniCall } {
+    if s.can() & talk.CAN_MEDIA == 0 { return }
+    let b = talk.put_media(players(s.j, s.app))
+    if b == s.media { return }
+    s.media = b.clone()
+    s.tell(line.MEDIA, b)
+}
+
+priv fn Senses.play(s: Senses, x: talk.MediaDo) needs { std.Unsafe, jni.JniCall } {
+    let (j, app) = (s.j, s.app)
+    let a = service(j, app, "audio")
+    if x.what == 4 {
+        let top = j.int(a, "getStreamMaxVolume", "(I)I", [bridge.nr(3)])
+        j.do(a, "setStreamVolume", "(III)V", [bridge.nr(3), bridge.nr((std.num.min(x.value, 100).to_i32() * top + 50) / 100), bridge.nr(0)])
+        return
+    }
+    let all = sessions(j, app)
+    if all.is_null() { return }
+    for i in 0..j.int(all, "size", "()I", []) {
+        let c = j.get(all, "get", "(I)Ljava/lang/Object;", [bridge.nr(i)])
+        if x.app != "" && app_name(j, app, j.said(j.get(c, "getPackageName", "()Ljava/lang/String;", []))) != x.app { continue }
+        let t = j.get(c, "getTransportControls", "()Landroid/media/session/MediaController$$TransportControls;", [])
+        let p = j.get(c, "getPlaybackState", "()Landroid/media/session/PlaybackState;", [])
+        let on = !p.is_null() && j.int(p, "getState", "()I", []) == 3
+        match x.what {
+            0 => j.do(t, if on { "pause" } else { "play" }, "()V", [])
+            1 => j.do(t, "skipToNext", "()V", [])
+            2 => j.do(t, "skipToPrevious", "()V", [])
+            3 => j.do(t, "seekTo", "(J)V", [bridge.far(x.value.to_i64())])
+            _ => j.do(t, "stop", "()V", [])
+        }
+        return
+    }
+}
