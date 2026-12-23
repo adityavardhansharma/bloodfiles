@@ -1,28 +1,28 @@
 /// The microphone, on a thread of its own, for dictation.
 namespace echoblood
 
-/// The microphone is on: the object that records.
+/// The microphone is on: the object that records, and for which session.
 const MIC: u32 = 30
-/// A tenth of a second of sound, and how loud it was, of 100. None and -1: it can't be used.
+/// A tenth of a second of sound: how loud it was, of 100, and its session. None and -1: it can't be used.
 const HEARD: u32 = 31
 
 /// 16,000 samples a second.
 const RATE: i32 = 16000
 
-/// Records until the recording is stopped from outside.
-fn hearken(j: bridge.Java) needs { std.Unsafe, jni.JniCall, bridge.Os } {
+/// Records until the recording is stopped from outside. This thread and whoever stops it each hold
+/// the recorder on their own, so neither can lose it to the other.
+fn hearken(j: bridge.Java, session: i64) needs { std.Unsafe, jni.JniCall, bridge.Os } {
     // For recognising speech; one channel; 16 bits.
     let r = j.new("android/media/AudioRecord", "(IIIII)V", [bridge.nr(6), bridge.nr(RATE), bridge.nr(16), bridge.nr(2), bridge.nr(32000)])
-    if r.is_null() || j.int(r, "getState", "()I", []) != 1 { return tell(HEARD, [-1], "") }
-    let r = j.keep(r)
+    if r.is_null() || j.int(r, "getState", "()I", []) != 1 { return tell(HEARD, [-1, session], "") }
     j.do(r, "startRecording", "()V", [])
-    tell(MIC, [bridge.number(r)], "")
+    tell(MIC, [bridge.number(j.keep(r)), session], "")
     let b = j.blank(3200)
     loop {
         let n = j.int(r, "read", "([BII)I", [bridge.ob(b), bridge.nr(0), bridge.nr(3200)])
         if n <= 0 || j.int(r, "getRecordingState", "()I", []) != 3 { break }
         let s = j.some(b, n.to_u64())
-        tell(HEARD, [loudness(s)], s)
+        tell(HEARD, [loudness(s), session], s)
     }
     j.do(r, "release", "()V", [])
 }
@@ -56,7 +56,7 @@ fn Limbs.listen_on(mut l: Limbs, mut a: face.App, w: pocket.Wire, session: u64) 
     a.loud.clear()
     if session == 0 { l.voice(a, w, talk.Voice { what: talk.START, session: l.ears.session }) }
     let none = jni.JValue.null()
-    let t = l.j.new("app/echoblood/Heart", "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;J)V", [none, none, l.j.tx("ears"), bridge.far(16 << 20)])
+    let t = l.j.new("app/echoblood/Heart", "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;J)V", [none, none, l.j.tx("ears ${l.ears.session}"), bridge.far(16 << 20)])
     l.j.do(t, "start", "()V", [])
 }
 
@@ -70,20 +70,24 @@ fn Limbs.listen_off(mut l: Limbs, mut a: face.App, w: pocket.Wire, what: u64) ne
 }
 
 priv fn Limbs.quiet_mic(mut l: Limbs) needs { std.Unsafe, jni.JniCall } {
-    if l.ears.rec == 0 { return }
-    l.j.do(bridge.object(l.ears.rec), "stop", "()V", [])
-    l.j.forget(bridge.object(l.ears.rec))
+    if l.ears.rec != 0 { l.hush(l.ears.rec) }
     l.ears.rec = 0
+}
+
+priv fn Limbs.hush(l: Limbs, rec: i64) needs { std.Unsafe, jni.JniCall } {
+    l.j.do(bridge.object(rec), "stop", "()V", [])
+    l.j.forget(bridge.object(rec))
 }
 
 /// What the microphone's thread says.
 fn Limbs.hark(mut l: Limbs, mut a: face.App, w: pocket.Wire, n: bridge.Note, mut cmds: ui.Cmds<face.Msg>) needs { std.Unsafe, jni.JniCall, std.os.Libc } {
     if n.what == MIC {
-        l.ears.rec = n.n[0]
-        // Let go before it was even open.
-        if !l.ears.on { l.quiet_mic() }
+        // Let go before it was even open, or that and pressed again.
+        let late = !l.ears.on || n.n[1].to_u64() != l.ears.session
+        if late { l.hush(n.n[0]) } else { l.ears.rec = n.n[0] }
         return
     }
+    if n.n[1].to_u64() != l.ears.session { return }
     if n.n[0] < 0 {
         l.listen_off(mut a, w, talk.CANCEL)
         return a.tell("The microphone is busy", mut cmds)
