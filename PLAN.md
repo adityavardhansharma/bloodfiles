@@ -332,6 +332,12 @@ Order: TCP with TLS first, then EchoProto over it, then QUIC. The app must work 
 | `libopus` | Opus codec: decoder first, for messages from today's app |
 | `iroh` | Our own relay design. It won't be compatible with iroh, and stays off by default |
 
+### Archives and thumbnails, everywhere
+
+- Making and extracting archives (zip, tar, gz, xz, zst, lz4, bz2, 7z) is our own code, on Blood's packages where they are pure Blood, on several threads.
+- Thumbnails come from decoders written in Blood. No program is started for them.
+- Whatever the window can do, `efblood` can do too, with the same code underneath.
+
 ### Media, in order
 
 1. PNG, JPEG, GIF, WebP and BMP from Blood's `image`, plus a port of our fast 1/8-scale JPEG thumbnailer.
