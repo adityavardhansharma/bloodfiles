@@ -1,0 +1,346 @@
+/// Windows' cabinets: files one after another in folders, each folder pressed as one in blocks
+/// of 32 KB. LZX, its best way of pressing, is here too.
+namespace packs
+
+const BLOCK: u64 = 32768
+
+struct Shelf { at: u64, blocks: u64, how: u64 }
+
+struct Placed { thing: Thing, shelf: u64, at: u64 }
+
+fn feed_cab(d: [u8], mut to: Sink, lines: Lines, meter: ops.Meter) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    // Programs that unpack themselves have one behind them.
+    if d.len() < 36 || d[0..4] != b"MSCF" { return BROKEN }
+    let flags = half16(d, 30)
+    let at: u64 = 36
+    let (spare, room) = (0u64, 0u64)
+    if flags & 4 != 0 {
+        if d.len() < 40 { return BROKEN }
+        spare = d[38].to_u64()
+        room = d[39].to_u64()
+        at = 40 + half16(d, 36)
+    }
+    for bit in [1u64, 2] { if flags & bit != 0 { for _ in 0..2 {
+        while at < d.len() && d[at] != 0 { at += 1 }
+        at += 1
+    } } }
+    let shelves: Vec<Shelf> = []
+    for _ in 0..half16(d, 26) {
+        if at + 8 > d.len() { return BROKEN }
+        shelves.push(Shelf { at: std.bytes.load_u32_le(d, at).to_u64(), blocks: half16(d, at + 4), how: half16(d, at + 6) })
+        at += 8 + spare
+    }
+    let files: Vec<Placed> = []
+    at = std.bytes.load_u32_le(d, 16).to_u64()
+    for _ in 0..half16(d, 28) {
+        if at + 17 > d.len() { return BROKEN }
+        let end = at + 16
+        while end < d.len() && d[end] != 0 { end += 1 }
+        let raw = d[(at + 16)..end]
+        // Without the mark for UTF-8 it's in whatever Windows used there; most often plain.
+        let name = std.bytes.of_str(std.text.from_utf8_lossy(raw))
+        for c in mut name { if c == '\\' { c = '/' } }
+        let shelf = half16(d, at + 8)
+        let _ = meter.all.fetch_add(std.bytes.load_u32_le(d, at).to_u64(), .Relaxed)
+        files.push(Placed { thing: Thing { name: move name, size: std.bytes.load_u32_le(d, at).to_u64(), mode: if d[at + 14] & 1 != 0 { 0o444 } else { 0o644 }, time: dos_time(half16(d, at + 10), half16(d, at + 12)) }, shelf, at: std.bytes.load_u32_le(d, at + 4).to_u64() })
+        at = end + 1
+    }
+    let _ = meter.all_things.fetch_add(files.len(), .Relaxed)
+    if to.lists() {
+        for f in files { to.empty(f.thing, lines, meter) }
+        return 0
+    }
+    for k in 0..shelves.len() {
+        let mine: Vec<u64> = []
+        for i in 0..files.len() { if files[i].shelf == k && to.wants(files[i].thing.name) { mine.push(i) } }
+        if mine.len() == 0 { continue }
+        let s = Unshelve { shelf: Shelf { at: shelves[k].at, blocks: shelves[k].blocks, how: shelves[k].how }, room, buf: [], base: 0, lzx: .None }
+        for i in mine {
+            if !meter.goes() { return 0 }
+            lines.wait()
+            let f: view Placed = files[i]
+            let code: i32 = if f.at < s.base { BROKEN } else { 0 }
+            if code == 0 {
+                to.begin(f.thing, lines)
+                let (pos, end) = (f.at, f.at + f.thing.size)
+                while pos < end && code == 0 && meter.goes() {
+                    if s.base + s.buf.len() <= pos {
+                        code = s.more(d, pos)
+                        continue
+                    }
+                    let n = std.num.min(end, s.base + s.buf.len()) - pos
+                    let wrote = to.data(s.buf.view_range(pos - s.base, pos - s.base + n))
+                    if wrote != 0 { return wrote }
+                    pos += n
+                    let _ = meter.bytes.fetch_add(n, .Relaxed)
+                }
+                to.end(lines, meter)
+            }
+            if code != 0 {
+                lines.blame(f.thing.name, code)
+                break
+            }
+        }
+    }
+    // Those that began in the cabinet before, or go on in the next.
+    for f in files { if f.shelf >= shelves.len() && to.wants(f.thing.name) { lines.blame(f.thing.name, UNKNOWN) } }
+    0
+}
+
+fn half16(d: [u8], at: u64) -> u64 { d[at].to_u64() | d[at + 1].to_u64() << 8 }
+
+/// A folder on its way out. `buf` begins at `base` in it.
+priv struct Unshelve { shelf: Shelf, room: u64, buf: Vec<u8>, base: u64, lzx: Option<Lzx> }
+
+priv fn check_sum(b: [u8], seed: u32) -> u32 {
+    let v = seed
+    let i: u64 = 0
+    while i + 4 <= b.len() {
+        v = v ^ std.bytes.load_u32_le(b, i)
+        i += 4
+    }
+    let last: u32 = 0
+    while i < b.len() {
+        last = last << 8 | b[i].to_u32()
+        i += 1
+    }
+    v ^ last
+}
+
+/// One more block. What lies before `keep` isn't needed any more.
+priv fn Unshelve.more(mut s: Unshelve, d: [u8], keep: u64) -> i32 {
+    let at = s.shelf.at
+    if s.shelf.blocks == 0 || at + 8 + s.room > d.len() { return BROKEN }
+    s.shelf.blocks -= 1
+    let (size, plain) = (half16(d, at + 4), half16(d, at + 6))
+    let first = at + 8 + s.room
+    if size > d.len() - first || plain > BLOCK { return BROKEN }
+    let b = d[first..(first + size)]
+    s.shelf.at = first + size
+    let sum = std.bytes.load_u32_le(d, at)
+    if sum != 0 && check_sum(d[(at + 4)..first], check_sum(b, 0)) != sum { return BROKEN }
+    // Matches reach 32 KB back.
+    let have = s.buf.len()
+    if have > 32 * BLOCK {
+        let cut = std.num.min(have - BLOCK, if keep > s.base { keep - s.base } else { 0 })
+        let rest = s.buf.view_range(cut, have).to_vec()
+        s.buf = move rest
+        s.base += cut
+    }
+    let from = s.buf.len()
+    match s.shelf.how & 15 {
+        0 => s.buf.push_bytes(b)
+        1 => {
+            if size < 2 || b[0] != 'C' || b[1] != 'K' { return BROKEN }
+            // Each block is a stream of its own that knows the one before: that goes first, plain.
+            let back = std.num.min(from, BLOCK)
+            let src: Vec<u8> = Vec.with_capacity(size + back + 5)
+            if back > 0 {
+                src.push(0)
+                put(mut src, back, 2)
+                put(mut src, 0xffff - back, 2)
+                src.push_bytes(s.buf.view_range(from - back, from))
+            }
+            src.push_bytes(b[2..size])
+            let out: Vec<u8> = Vec.with_capacity(2 * BLOCK + 400)
+            if (try std.compress.deflate.inflate_consumed_into(src, std.compress.deflate.Options { max_out: 2 * BLOCK, max_blocks: std.u64.MAX, size_hint: 0 }, 1 << 15, mut out)) is .Err(_) { return BROKEN }
+            s.buf.push_bytes(out.view_range(back, out.len()))
+        }
+        3 => {
+            if s.lzx is .None { s.lzx = Lzx.new(s.shelf.how >> 8 & 31) }
+            let held = std.mem.replace(mut s.lzx, .None)
+            let Some(x) = move held else { return BROKEN }
+            let good = x.block(b, plain, mut s.buf)
+            s.lzx = .Some(move x)
+            if !good { return BROKEN }
+        }
+        _ => { return UNKNOWN }
+    }
+    if s.buf.len() - from == plain { 0 } else { BROKEN }
+}
+
+/// LZX: matches with codes that change per block, in a stream of little words.
+struct Lzx {
+    /// What came out, before jumps were set right.
+    past: Vec<u8>
+    window: u64
+    slots: u64
+    main: Codes
+    long: Codes
+    fine: Codes
+    main_lens: [u8; 656]
+    long_lens: [u8; 249]
+    kind: u64
+    left: u64
+    /// A block without codes of odd length has a byte after it.
+    odd: bool
+    last: [u64; 3]
+    /// The size jumps were counted with, when there are any; how much has come.
+    jumps: Option<i32>
+    begun: bool
+    done: u64
+}
+
+fn Lzx.new(bits: u64) -> Option<Lzx> {
+    if bits < 15 || bits > 21 { return .None }
+    let slots = [30u64, 32, 34, 36, 38, 42, 50]
+    .Some(Lzx { past: [], window: 1 << bits, slots: slots[bits - 15], main: NO_CODES, long: NO_CODES, fine: NO_CODES, main_lens: [0; 656], long_lens: [0; 249], kind: 0, left: 0, odd: false, last: [1, 1, 1], jumps: .None, begun: false, done: 0 })
+}
+
+/// Lengths of codes, as differences to those of the block before.
+@overflow(wrap)
+priv fn lens(mut t: Tap, b: [u8], mut to: [u8]) -> bool {
+    let small: [u8; 20] = [0; 20]
+    for i in 0..20u64 { small[i] = t.take(b, 4).to_u8() }
+    let c = NO_CODES
+    c.make(small)
+    let i: u64 = 0
+    while i < to.len() {
+        if t.bit > 8 * b.len() + 64 { return false }
+        let x = c.next(mut t, b)
+        let (n, v) = if x < 17 { (1u64, (to[i].to_u64() + 17 - x) % 17) } else if x == 17 { (t.take(b, 4) + 4, 0u64) } else if x == 18 { (t.take(b, 5) + 20, 0u64) } else {
+            let n = t.take(b, 1) + 4
+            let y = c.next(mut t, b)
+            if y > 16 { return false }
+            (n, (to[i].to_u64() + 17 - y) % 17)
+        }
+        for _ in 0..n { if i < to.len() {
+            to[i] = v.to_u8()
+            i += 1
+        } }
+    }
+    true
+}
+
+/// Unpacks a block of a cabinet into `out`: `plain` bytes.
+@overflow(wrap)
+fn Lzx.block(mut x: Lzx, src: [u8], plain: u64, mut out: Vec<u8>) -> bool {
+    // The stream is in words, low byte first; with those turned round it's plain bits.
+    let b: Vec<u8> = Vec.with_capacity(src.len() + 1)
+    let i: u64 = 0
+    while i < src.len() {
+        b.push(if i + 1 < src.len() { src[i + 1] } else { 0 })
+        b.push(src[i])
+        i += 2
+    }
+    let t = Tap { bit: 0 }
+    if !x.begun {
+        x.begun = true
+        if t.take(b, 1) == 1 { x.jumps = .Some((t.take(b, 16) << 16 | t.take(b, 16)).to_u32().to_i32()) }
+    }
+    if x.past.len() > 2 * x.window + (1 << 20) {
+        let rest = x.past.view_range(x.past.len() - x.window, x.past.len()).to_vec()
+        x.past = move rest
+    }
+    let from = x.past.len()
+    let stop = from + plain
+    while x.past.len() < stop {
+        if x.left == 0 {
+            if x.kind == 3 && x.odd { t.bit += 8 }
+            if !x.head(mut t, b, src) { return false }
+        }
+        let most = std.num.min(stop, x.past.len() + x.left)
+        let before = x.past.len()
+        if x.kind == 3 {
+            let at = t.bit / 8
+            let n = most - before
+            if at + n > src.len() { return false }
+            x.past.push_bytes(src[at..(at + n)])
+            t.bit += 8 * n
+        } else if !x.run(mut t, b, most, stop) { return false }
+        let got = x.past.len() - before
+        if got > x.left { return false }
+        x.left -= got
+    }
+    let at = out.len()
+    out.push_bytes(x.past.view_range(from, stop))
+    if x.jumps is .Some(size) {
+        if x.done < BLOCK * BLOCK && plain > 10 && size != 0 {
+            let i = at
+            while i < at + plain - 10 {
+                if out[i] != 0xe8 {
+                    i += 1
+                    continue
+                }
+                let here = (x.done + i - at).to_i32()
+                let v = std.bytes.load_u32_le(out, i + 1).to_i32()
+                if v >= -here && v < size { std.bytes.store_u32_le_slice(mut out, i + 1, (if v >= 0 { v - here } else { v + size }).to_u32()) }
+                i += 5
+            }
+        }
+    }
+    x.done += plain
+    true
+}
+
+priv fn Lzx.head(mut x: Lzx, mut t: Tap, b: [u8], src: [u8]) -> bool {
+    x.kind = t.take(b, 3)
+    x.left = t.take(b, 24)
+    x.odd = x.left % 2 == 1
+    if x.left == 0 || t.bit > 8 * b.len() { return false }
+    if x.kind == 3 {
+        // At least a bit, up to the next word.
+        t.bit = (t.bit / 16 + 1) * 16
+        let at = t.bit / 8
+        if at + 12 > src.len() { return false }
+        for i in 0..3u64 { x.last[i] = std.bytes.load_u32_le(src, at + 4 * i).to_u64() }
+        t.bit += 96
+        return true
+    }
+    if x.kind != 1 && x.kind != 2 { return false }
+    if x.kind == 2 {
+        let small: [u8; 8] = [0; 8]
+        for i in 0..8u64 { small[i] = t.take(b, 3).to_u8() }
+        x.fine.make(small)
+    }
+    let n = 256 + 8 * x.slots
+    let main = x.main_lens
+    if !lens(mut t, b, mut main[0..256]) || !lens(mut t, b, mut main[256..n]) { return false }
+    x.main_lens = main
+    let long = x.long_lens
+    if !lens(mut t, b, mut long) { return false }
+    x.long_lens = long
+    x.main.make(main[0..n])
+    x.long.make(long)
+    true
+}
+
+@overflow(wrap)
+priv fn Lzx.run(mut x: Lzx, mut t: Tap, b: [u8], most: u64, stop: u64) -> bool {
+    let end = 8 * b.len() + 64
+    while x.past.len() < most {
+        if t.bit > end { return false }
+        let v = x.main.next(mut t, b)
+        if v < 256 {
+            x.past.push(v.to_u8())
+            continue
+        }
+        v -= 256
+        let len = v & 7
+        if len == 7 { len += x.long.next(mut t, b) }
+        len += 2
+        let slot = v >> 3
+        let d: u64 = 0
+        if slot < 3 {
+            d = x.last[slot]
+            x.last[slot] = x.last[0]
+            x.last[0] = d
+        } else {
+            let bits = if slot < 4 { 0 } else if slot < 36 { slot / 2 - 1 } else { 17 }
+            let base = if slot < 4 { slot } else if slot < 36 { (2 | slot & 1) << bits } else { (slot - 34) << 17 }
+            if x.kind == 2 && bits >= 3 {
+                d = base + (t.take(b, bits - 3) << 3)
+                d += x.fine.next(mut t, b)
+            } else { d = base + t.take(b, bits) }
+            d -= 2
+            x.last = [d, x.last[0], x.last[1]]
+        }
+        let at = x.past.len()
+        if d == 0 || d > at || d > x.window || at + len > stop { return false }
+        if d >= len { push_within(mut x.past, at - d, at - d + len) } else { for i in 0..len {
+            let c = x.past[at - d + i]
+            x.past.push(c)
+        } }
+    }
+    true
+}

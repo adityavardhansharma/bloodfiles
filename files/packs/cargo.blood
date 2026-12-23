@@ -1,0 +1,235 @@
+/// Packages of other systems: cpio, and rpm around it; ar, and deb around that.
+namespace packs
+
+/// By its first bytes, how something was pressed.
+fn sniff(d: [u8]) -> Pressed {
+    if d.len() < 6 { return .Copy }
+    if d[0] == 0x1f && d[1] == 0x8b { return .Gzip }
+    if d[0] == 0xfd && d[1] == '7' && d[2] == 'z' && d[3] == 'X' { return .Xz }
+    if d[0] == 0x28 && d[1] == 0xb5 && d[2] == 0x2f && d[3] == 0xfd { return .Zstd }
+    if d[0] == 'B' && d[1] == 'Z' && d[2] == 'h' { return .Bz2 }
+    if d[0] == 0x5d && d[1] == 0 && d[2] == 0 { return .Lzma }
+    .Copy
+}
+
+/// The way to what `d` holds.
+fn flow_of(d: [u8], how: Pressed) -> Option<Flow> {
+    match how {
+        .Xz => Flow.xz(d)
+        .Bz2 => Flow.bz2(d, 0, d.len())
+        .Lzma => Flow.alone(d)
+        _ => .Some(Flow.new(how, 0, d.len()))
+    }
+}
+
+/// Bytes of a flow, as many at once as are asked for.
+struct Pump { flow: Flow, buf: Vec<u8>, at: u64 }
+
+/// Has `n` bytes ready; false when there aren't as many any more, or they're damaged.
+fn Pump.need(mut p: Pump, d: [u8], n: u64, width: u64) -> bool needs { std.tasks.Tasks } {
+    if p.buf.len() - p.at >= n { return true }
+    if p.at > 0 {
+        let rest = p.buf.view_range(p.at, p.buf.len()).to_vec()
+        p.buf.clear()
+        p.buf.push_bytes(rest)
+        p.at = 0
+    }
+    while p.buf.len() < n {
+        if p.flow.over || p.flow.next(d, width, mut p.buf) != 0 { return false }
+    }
+    true
+}
+
+fn Pump.see(p: Pump, n: u64) -> [u8] { p.buf.view_range(p.at, p.at + n) }
+
+priv fn digits(b: [u8], base: u64) -> Option<u64> {
+    let v: u64 = 0
+    for c in b {
+        let x: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else if c == ' ' { continue } else { return .None }
+        if x >= base || v > 1 << 58 { return .None }
+        v = v * base + x
+    }
+    .Some(v)
+}
+
+/// What a header of cpio tells. `pad`: names and contents end at a multiple of it.
+struct Note { head: u64, name: u64, size: u64, mode: u32, time: i64, id: (u64, u64), names: u64, pad: u64 }
+
+/// The head of the next thing; how long heads are depends on the kind.
+priv fn note(b: [u8]) -> Option<Note> {
+    if b.len() >= 26 && (b[0] == 0xc7 && b[1] == 0x71 || b[0] == 0x71 && b[1] == 0xc7) {
+        let v: [u64; 13] = [0; 13]
+        for i in 0..13u64 { v[i] = if b[0] == 0xc7 { b[2 * i].to_u64() | b[2 * i + 1].to_u64() << 8 } else { b[2 * i].to_u64() << 8 | b[2 * i + 1].to_u64() } }
+        return .Some(Note { head: 26, name: v[10], size: v[11] << 16 | v[12], mode: v[3].to_u32(), time: (v[8] << 16 | v[9]).to_i64(), id: (v[1], v[2]), names: v[6], pad: 2 })
+    }
+    if b.len() >= 76 && b[0..6] == b"070707" {
+        let Some(name) = digits(b[59..65], 8) else { return .None }
+        let Some(size) = digits(b[65..76], 8) else { return .None }
+        let Some(mode) = digits(b[18..24], 8) else { return .None }
+        return .Some(Note { head: 76, name, size, mode: mode.to_u32(), time: (digits(b[48..59], 8) ?? 0).to_i64(), id: (digits(b[6..12], 8) ?? 0, digits(b[12..18], 8) ?? 0), names: digits(b[36..42], 8) ?? 1, pad: 1 })
+    }
+    if b.len() >= 110 && (b[0..6] == b"070701" || b[0..6] == b"070702") {
+        let v: [u64; 13] = [0; 13]
+        for i in 0..13u64 {
+            let Some(x) = digits(b[(6 + 8 * i)..(14 + 8 * i)], 16) else { return .None }
+            v[i] = x
+        }
+        return .Some(Note { head: 110, name: v[11], size: v[6], mode: v[1].to_u32(), time: v[5].to_i64(), id: (v[7] << 32 | v[8], v[0]), names: v[4], pad: 4 })
+    }
+    .None
+}
+
+/// Goes through a cpio, pressed or not.
+fn feed_cpio(d: [u8], mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let Some(flow) = flow_of(d, sniff(d)) else { return BROKEN }
+    let _ = meter.all.fetch_add(d.len(), .Relaxed)
+    let p = Pump { flow: move flow, buf: [], at: 0 }
+    // Names of the same file come one by one, its contents only with the last.
+    let same: Map<(u64, u64), Vec<Thing>> = Map.new()
+    // Or with the first.
+    let known: Map<(u64, u64), Vec<u8>> = Map.new()
+    let first = true
+    while meter.goes() {
+        lines.wait()
+        meter.bytes.store(p.flow.come(), .Relaxed)
+        let _ = p.need(d, 110, width)
+        let Some(n) = note(p.see(std.num.min(p.buf.len() - p.at, 110))) else { return if first { UNKNOWN } else { BROKEN } }
+        first = false
+        let head = (n.head + n.name + n.pad - 1) / n.pad * n.pad
+        if n.name == 0 || n.name > 1 << 16 || !p.need(d, head, width) { return BROKEN }
+        let name = p.see(head)[n.head..(n.head + n.name - 1)].to_vec()
+        p.at += head
+        if name.view_of() == b"TRAILER!!!" { break }
+        let kind = n.mode & 0o170000
+        let whole = (n.size + n.pad - 1) / n.pad * n.pad
+        let t = Thing { name: move name, size: n.size, mode: n.mode & 0o7777, time: n.time }
+        if kind == 0o040000 { t.kind = .Dir } else if kind == 0o120000 {
+            if n.size > 1 << 16 || !p.need(d, whole, width) { return BROKEN }
+            t.kind = .Link
+            t.link = p.see(whole)[0..n.size].to_vec()
+            p.at += whole
+            if t.link.len() > 0 { to.empty(t, lines, meter) }
+            continue
+        } else if kind != 0o100000 && kind != 0 {
+            // Devices and the like can't be made here.
+            continue
+        }
+        if t.kind == .File && n.names > 1 && n.size == 0 {
+            if (try known.get(n.id)).ok() is .Some(k) {
+                to.empty(Thing { name: t.name.clone(), kind: .Same, link: k.clone() }, lines, meter)
+                continue
+            }
+            let all = same.remove(n.id) ?? []
+            all.push(move t)
+            let _ = same.insert(n.id, move all)
+            continue
+        }
+        to.begin(t, lines)
+        let left = n.size
+        while left > 0 {
+            if !p.need(d, 1, width) { return BROKEN }
+            let k = std.num.min(left, p.buf.len() - p.at)
+            let code = to.data(p.see(k))
+            if code != 0 { return code }
+            p.at += k
+            left -= k
+            meter.bytes.store(p.flow.come(), .Relaxed)
+        }
+        to.end(lines, meter)
+        if whole > n.size {
+            if !p.need(d, whole - n.size, width) { return BROKEN }
+            p.at += whole - n.size
+        }
+        if t.kind == .File && n.names > 1 {
+            let _ = known.insert(n.id, t.name.clone())
+            for s in same.remove(n.id) ?? [] { to.empty(Thing { name: s.name.clone(), kind: .Same, link: t.name.clone() }, lines, meter) }
+        }
+    }
+    // Several names of an empty file.
+    for (_, all) in same.into_entries() { for i in 0..all.len() {
+        if i == 0 { to.empty(all[0], lines, meter) } else { to.empty(Thing { name: all[i].name.clone(), kind: .Same, link: all[0].name.clone() }, lines, meter) }
+    } }
+    0
+}
+
+/// Where the cpio in an rpm begins: behind a lead and two tables.
+fn rpm_load(d: [u8]) -> Option<u64> {
+    if d.len() < 112 || std.bytes.load_u32_be(d, 0) != 0xedabeedb { return .None }
+    let at: u64 = 96
+    for k in 0..2u64 {
+        if at + 16 > d.len() || std.bytes.load_u32_be(d, at) >> 8 != 0x8eade8 { return .None }
+        at += 16 + 16 * std.bytes.load_u32_be(d, at + 8).to_u64() + std.bytes.load_u32_be(d, at + 12).to_u64()
+        if k == 0 { at = (at + 7) / 8 * 8 }
+    }
+    if at < d.len() { .Some(at) } else { .None }
+}
+
+/// A member of an ar.
+struct Member { name: Vec<u8>, at: u64, size: u64, mode: u32, time: i64 }
+
+priv fn members(d: [u8]) -> Option<Vec<Member>> {
+    if d.len() < 8 || d[0..8] != b"!<arch>\n" { return .None }
+    let out: Vec<Member> = []
+    let long: [u8] = []
+    let at: u64 = 8
+    while at + 60 <= d.len() {
+        let h = d[at..(at + 60)]
+        let Some(size) = digits(h[48..58], 10) else { return .None }
+        at += 60
+        if h[58] != '`' || size > d.len() - at { return .None }
+        let from = at
+        at += size + size % 2
+        let end: u64 = 16
+        while end > 0 && h[end - 1] == ' ' { end -= 1 }
+        let name = h[0..end].to_vec()
+        let skip: u64 = 0
+        if end == 2 && h[0..2] == b"//" {
+            long = d[from..(from + size)]
+            continue
+        }
+        // A table of what's in libraries.
+        if end == 1 && h[0] == '/' || end == 7 && h[0..7] == b"/SYM64/" { continue }
+        if h[0] == '/' {
+            let k = digits(h[1..16], 10) ?? std.u64.MAX
+            if k >= long.len() { return .None }
+            let e = k
+            while e < long.len() && long[e] != '\n' && long[e] != '/' { e += 1 }
+            name = long[k..e].to_vec()
+        } else if h[0..3] == b"#1/" {
+            skip = digits(h[3..16], 10) ?? std.u64.MAX
+            if skip > size { return .None }
+            let b = d[from..(from + skip)]
+            name = b[0..std.num.min(b.find_byte(0, b.len(), 0), b.len())].to_vec()
+        } else if end > 0 && h[end - 1] == '/' { name.truncate(end - 1) }
+        out.push(Member { name: move name, at: from + skip, size: size - skip, mode: (digits(h[40..48], 8) ?? 0).to_u32() & 0o777, time: (digits(h[16..28], 10) ?? 0).to_i64() })
+    }
+    .Some(move out)
+}
+
+fn feed_ar(d: [u8], mut to: Sink, lines: Lines, meter: ops.Meter) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let Some(all) = members(d) else { return BROKEN }
+    let _ = meter.all.fetch_add(d.len(), .Relaxed)
+    for m in all {
+        if !meter.goes() { break }
+        lines.wait()
+        let code = to.all(Thing { name: m.name.clone(), size: m.size, mode: m.mode, time: m.time }, d[m.at..(m.at + m.size)], lines, meter)
+        if code != 0 { return code }
+    }
+    0
+}
+
+/// A Debian package, laid out the way its own tools do: what it installs, and beside that what
+/// it says about itself, in `DEBIAN`.
+fn feed_deb(d: [u8], mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let Some(all) = members(d) else { return BROKEN }
+    let found = false
+    for m in all {
+        let within = if m.name.view_of().starts_with(b"control.tar") { "DEBIAN/" } else if m.name.view_of().starts_with(b"data.tar") { "" } else { continue }
+        found = true
+        let part = d[m.at..(m.at + m.size)]
+        let Some(flow) = flow_of(part, sniff(part)) else { return BROKEN }
+        let code = feed_tar(part, move flow, within, mut to, lines, meter, width)
+        if code != 0 { return code }
+    }
+    if found { 0 } else { UNKNOWN }
+}

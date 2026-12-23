@@ -39,47 +39,18 @@ priv fn reader() -> tar.Reader {
     tar.Reader.with_options(tar.Options { validate_paths: false, fold_ascii_case: false, skip_root_entry: false, max_tracked_paths: std.u64.MAX, max_tracked_path_bytes: std.u64.MAX })
 }
 
-fn tar_items(path: [u8], form: Form, width: u64) -> std.Result<Vec<Item>, i32> needs { std.os.Libc, std.tasks.Tasks } {
-    let s = match Stream.open(path, form) { .Ok(s) => move s, .Err(c) => { return .Err(c) } }
-    let out: Vec<Item> = []
+/// Takes a tar apart into the sink; everything in it gets `within` before its name.
+fn feed_tar(d: [u8], move flow: Flow, within: str, mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let done = meter.all.load(.Relaxed)
+    let _ = meter.all.fetch_add(flow.end, .Relaxed)
     let r = reader()
     let buf: Vec<u8> = []
     let code: i32 = 0
-    while !s.over() && code == 0 {
-        buf.clear()
-        code = s.next(width, mut buf)
-        if code == 0 { r.push(buf) }
-        while code == 0 {
-            let step = try r.next()
-            match move step {
-                .Err(_) => { code = BROKEN }
-                .Ok(x) => match move x {
-                    .Entry { header: h } => {
-                        let link = h.kind == .Symlink || h.kind == .Hardlink
-                        out.push(Item { name: std.bytes.of_str(h.path), size: h.size, packed: h.size, dir: h.kind == .Directory, link: if link { std.bytes.of_str(h.link) } else { [] }, mode: h.mode, time: h.mtime })
-                    }
-                    .Data { .. } | .EntryEnd => {}
-                    .End | .NeedMore => break
-                }
-            }
-        }
-    }
-    s.close()
-    if code != 0 { .Err(code) } else { .Ok(move out) }
-}
-
-/// Takes a tar apart into the sink.
-fn feed_tar(path: [u8], form: Form, mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
-    let s = match Stream.open(path, form) { .Ok(s) => move s, .Err(c) => { return c } }
-    meter.all.store(s.flow.end, .Relaxed)
-    let r = reader()
-    let buf: Vec<u8> = []
-    let code: i32 = 0
-    while !s.over() && code == 0 && meter.goes() {
+    while !flow.over && code == 0 && meter.goes() {
         lines.wait()
         buf.clear()
-        code = s.next(width, mut buf)
-        meter.bytes.store(s.flow.come(), .Relaxed)
+        code = flow.next(d, width, mut buf)
+        meter.bytes.store(done + flow.come(), .Relaxed)
         if code == 0 { r.push(buf) }
         while code == 0 {
             let step = try r.next()
@@ -93,7 +64,9 @@ fn feed_tar(path: [u8], form: Form, mut to: Sink, lines: Lines, meter: ops.Meter
             match move x {
                 .Entry { header: h } => {
                     let kind: Sort = match h.kind { .Directory => .Dir, .Symlink => .Link, .Hardlink => .Same, .Regular => .File }
-                    to.begin(Thing { name: std.bytes.of_str(h.path), kind, size: h.size, mode: h.mode, time: h.mtime, link: if kind == .Link || kind == .Same { std.bytes.of_str(h.link) } else { [] } }, lines)
+                    let name = std.bytes.of_str(within)
+                    name.push_bytes(std.bytes.of_str(h.path))
+                    to.begin(Thing { name: move name, kind, size: h.size, mode: h.mode, time: h.mtime, link: if kind == .Link || kind == .Same { std.bytes.of_str(h.link) } else { [] } }, lines)
                 }
                 .Data { at, len } => code = to.data(r.buffer()[at..(at + len)])
                 .EntryEnd => to.end(lines, meter)
@@ -101,7 +74,6 @@ fn feed_tar(path: [u8], form: Form, mut to: Sink, lines: Lines, meter: ops.Meter
             }
         }
     }
-    s.close()
     code
 }
 

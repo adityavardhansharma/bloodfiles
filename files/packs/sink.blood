@@ -47,9 +47,12 @@ struct Sink {
     link: Option<Vec<u8>>
     /// A password was needed: what's broken then may only have been opened with a wrong one.
     locked: bool
+    /// Only what's there is wanted, nothing written.
+    listing: bool
+    items: Vec<Item>
 }
 
-fn Sink.new(inner: [u8], root: [u8]) -> Sink { Sink { inner: inner.to_vec(), root: root.to_vec(), dirs: Dirs.new(root), links: [], hard: [], later: [], now: Ready {}, big: -1, sum: 0, link: .None, locked: false } }
+fn Sink.new(inner: [u8], root: [u8]) -> Sink { Sink { inner: inner.to_vec(), root: root.to_vec(), dirs: Dirs.new(root), links: [], hard: [], later: [], now: Ready {}, big: -1, sum: 0, link: .None, locked: false, listing: false, items: [] } }
 
 /// Whether anyone asked for it.
 fn Sink.wants(s: Sink, name: [u8]) -> bool {
@@ -59,6 +62,10 @@ fn Sink.wants(s: Sink, name: [u8]) -> bool {
 
 fn Sink.begin(mut s: Sink, t: Thing, lines: Lines) needs { kernel.Calls } {
     s.now = Ready {}
+    if s.lists() {
+        s.items.push(Item { name: t.name.clone(), size: if t.kind == .File { t.size } else { 0 }, packed: t.size, dir: t.kind == .Dir, link: t.link.clone(), mode: t.mode, time: t.time })
+        return
+    }
     let name = safe(t.name)
     if name.len() == 0 || !wanted(name, s.inner) { return }
     let path = disk.join(s.root, name)
@@ -114,6 +121,14 @@ fn Sink.end(mut s: Sink, lines: Lines, meter: ops.Meter) needs { kernel.Calls } 
     let _ = meter.things.fetch_add(1, .Relaxed)
 }
 
+fn Sink.lists(s: Sink) -> bool { s.listing }
+
+/// Something without contents.
+fn Sink.empty(mut s: Sink, t: Thing, lines: Lines, meter: ops.Meter) needs { kernel.Calls } {
+    s.begin(t, lines)
+    s.end(lines, meter)
+}
+
 /// Something whose contents are all here.
 fn Sink.all(mut s: Sink, t: Thing, b: [u8], lines: Lines, meter: ops.Meter) -> i32 needs { kernel.Calls, std.os.Libc } {
     s.begin(t, lines)
@@ -155,6 +170,48 @@ priv fn write_ready(lines: Lines, meter: ops.Meter) needs { kernel.Calls, std.os
     }
 }
 
+/// Reads an archive from front to back into the sink.
+priv fn feed(path: [u8], form: Form, pass: [u8], mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    match form {
+        .Seven => { return feed_seven(path, pass, mut to, lines, meter, width) }
+        .Rar => { return feed_rar(path, pass, mut to, lines, meter, width) }
+        _ => {}
+    }
+    let m = try std.os.mmap_ro_bytes(path)
+    let map = match move m { .Ok(m) => move m, .Err(e) => { return e.code } }
+    let code = {
+        let d = map.view_of()
+        match form {
+            .Cpio => feed_cpio(d, mut to, lines, meter, width)
+            .Rpm => match rpm_load(d) { .Some(at) => feed_cpio(d[at..d.len()], mut to, lines, meter, width), .None => BROKEN }
+            .Ar => feed_ar(d, mut to, lines, meter)
+            .Deb => feed_deb(d, mut to, lines, meter, width)
+            .Iso => feed_iso(d, mut to, lines, meter)
+            .Cab => feed_cab(d, mut to, lines, meter)
+            .Xar => feed_xar(d, mut to, lines, meter, width)
+            // Its name can be wrong about how it's pressed; its first bytes aren't.
+            _ => match flow_of(d, sniff(d)) { .Some(f) => feed_tar(d, move f, "", mut to, lines, meter, width), .None => BROKEN }
+        }
+    }
+    let _ = try map.close()
+    code
+}
+
+/// What's in such an archive.
+fn listed(path: [u8], form: Form, pass: [u8], width: u64) -> std.Result<Vec<Item>, i32> needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let lines = Lines { ready: std.sync.Channel.unbounded<Ready>(), bad: std.sync.Channel.unbounded<ops.Trouble>(), waiting: std.sync.Atomic.new<u64>(0) }
+    let to = Sink.new("", "")
+    to.listing = true
+    let code = feed(path, form, pass, mut to, lines, ops.Meter.new(), width)
+    let Lines { ready, bad, waiting } = move lines
+    std.sync.Channel.release(move ready)
+    std.sync.Channel.release(move bad)
+    let _ = std.sync.Atomic.into_inner(move waiting)
+    if code != 0 { return .Err(code) }
+    let Sink { items, .. } = move to
+    .Ok(move items)
+}
+
 /// Unpacks what's read from front to back.
 fn pour(path: [u8], form: Form, inner: [u8], root: [u8], pass: [u8], meter: ops.Meter, width: u64, mut r: ops.Report) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let lines = Lines { ready: std.sync.Channel.unbounded<Ready>(), bad: std.sync.Channel.unbounded<ops.Trouble>(), waiting: std.sync.Atomic.new<u64>(0) }
@@ -163,11 +220,7 @@ fn pour(path: [u8], form: Form, inner: [u8], root: [u8], pass: [u8], meter: ops.
     scope {
         let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0..std.num.max(std.num.min(width, 6), 1) { hands.push(fork { write_ready(lines, meter) }) }
-        code = match form {
-            .Seven => feed_seven(path, pass, mut to, lines, meter, width)
-            .Rar => feed_rar(path, pass, mut to, lines, meter, width)
-            _ => feed_tar(path, form, mut to, lines, meter, width)
-        }
+        code = feed(path, form, pass, mut to, lines, meter, width)
         std.sync.Channel.close(lines.ready)
         for h in move hands { std.tasks.Task.join_ok(move h) }
     }

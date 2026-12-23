@@ -1,0 +1,519 @@
+/// Images of discs: ISO 9660, with the names and rights that Unix (Rock Ridge) and Windows
+/// (Joliet) put beside its own, and UDF, which Windows' own images use.
+namespace packs
+
+const SECTOR: u64 = 2048
+/// A stretch of zeros that isn't on the disc.
+const NOWHERE: u64 = std.u64.MAX
+
+/// Something on a disc. `parts`: where its contents are. `pressed`: in blocks of 2 to the power
+/// of this.
+struct Node { thing: Thing, parts: Vec<(u64, u64)> = [], pressed: u64 = 0 }
+
+fn feed_iso(d: [u8], mut to: Sink, lines: Lines, meter: ops.Meter) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let Some(all) = nodes_of(d) else { return BROKEN }
+    let _ = meter.all_things.fetch_add(all.len(), .Relaxed)
+    for n in all { if to.wants(n.thing.name) { let _ = meter.all.fetch_add(n.thing.size, .Relaxed) } }
+    for n in all {
+        if !meter.goes() { break }
+        if n.thing.kind != .File || to.lists() || !to.wants(n.thing.name) {
+            to.empty(n.thing, lines, meter)
+            continue
+        }
+        lines.wait()
+        to.begin(n.thing, lines)
+        let left = n.thing.size
+        if n.pressed > 0 {
+            let code = to.blocks(d, n, meter)
+            if code == BROKEN { lines.blame(n.thing.name, BROKEN) } else if code != 0 { return code }
+            left = 0
+        }
+        for p in n.parts {
+            let done: u64 = 0
+            let len = std.num.min(p.1, left)
+            while done < len && meter.goes() {
+                let k = std.num.min(len - done, 1 << 20)
+                let code = if p.0 == NOWHERE { to.data(std.Vec.zeroed_u8(k)) } else { to.data(d[(p.0 + done)..(p.0 + done + k)]) }
+                if code != 0 { return code }
+                done += k
+                let _ = meter.bytes.fetch_add(k, .Relaxed)
+            }
+            left -= len
+        }
+        to.end(lines, meter)
+        if left > 0 && meter.goes() { lines.blame(n.thing.name, BROKEN) }
+    }
+    0
+}
+
+/// Files that were pressed block by block.
+priv fn Sink.blocks(mut to: Sink, d: [u8], n: Node, meter: ops.Meter) -> i32 needs { std.os.Libc } {
+    let src: Vec<u8> = []
+    for p in n.parts { if p.0 != NOWHERE { src.push_bytes(d[p.0..(p.0 + p.1)]) } }
+    if src.len() < 16 || std.bytes.load_u32_le(src, 0) != 0x9653e437 { return BROKEN }
+    let head = src[12].to_u64() * 4
+    let size: u64 = 1 << std.num.min(src[13].to_u64(), 20)
+    let left = n.thing.size
+    if std.bytes.load_u32_le(src, 8).to_u64() != left { return BROKEN }
+    let k = head
+    while left > 0 {
+        if k + 8 > src.len() { return BROKEN }
+        let (from, end) = (std.bytes.load_u32_le(src, k).to_u64(), std.bytes.load_u32_le(src, k + 4).to_u64())
+        if from > end || end > src.len() { return BROKEN }
+        let want = std.num.min(size, left)
+        let out: Vec<u8> = []
+        if from == end { out.resize_u8(want, 0) } else {
+            let Some(b) = unzlib(src.view_range(from, end), want) else { return BROKEN }
+            out = move b
+        }
+        if out.len() != want { return BROKEN }
+        let code = to.data(out)
+        if code != 0 { return code }
+        let _ = meter.bytes.fetch_add(want, .Relaxed)
+        left -= want
+        k += 4
+    }
+    0
+}
+
+/// Zlib's own wrapping: two bytes before.
+fn unzlib(b: [u8], most: u64) -> Option<Vec<u8>> {
+    if b.len() < 6 { return .None }
+    let out: Vec<u8> = []
+    if (try std.compress.deflate.inflate_consumed_into(b[2..b.len()], std.compress.deflate.Options { max_out: most, max_blocks: std.u64.MAX, size_hint: 0 }, 1 << 15, mut out)) is .Err(_) { return .None }
+    .Some(move out)
+}
+
+/// Everything on the disc, from the best description it has of itself.
+priv fn nodes_of(d: [u8]) -> Option<Vec<Node>> {
+    let plain: Option<u64> = .None
+    let wide: Option<u64> = .None
+    let udf = false
+    for s in 16..64u64 {
+        let at = s * SECTOR
+        if at + SECTOR > d.len() { break }
+        let id = d[(at + 1)..(at + 6)]
+        if id == b"NSR02" || id == b"NSR03" { udf = true }
+        if id != b"CD001" { continue }
+        let escape = d[(at + 88)..(at + 91)]
+        match d[at] {
+            1 => if plain is .None { plain = .Some(at + 156) }
+            2 => if escape[0] == '%' && escape[1] == '/' && (escape[2] == '@' || escape[2] == 'C' || escape[2] == 'E') { wide = .Some(at + 156) }
+            _ => {}
+        }
+    }
+    if plain is .Some(root) {
+        let skip = rock_of(d, root)
+        if skip is .Some(k) { return walk_iso(d, root, .Rock, k) }
+    }
+    if udf { if walk_udf(d) is .Some(all) { return .Some(all.clone()) } }
+    if wide is .Some(root) { return walk_iso(d, root, .Wide, 0) }
+    if plain is .Some(root) { return walk_iso(d, root, .Plain, 0) }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum Names { Plain, Wide, Rock }
+
+/// Whether Unix' additions are there, and how far into the spare room they begin.
+priv fn rock_of(d: [u8], root: u64) -> Option<u64> {
+    let at = std.bytes.load_u32_le(d, root + 2).to_u64() * SECTOR
+    if at + SECTOR > d.len() { return .None }
+    let len = d[at].to_u64()
+    if len < 34 + 7 { return .None }
+    let e = d[(at + 34)..(at + len)]
+    if e[0] == 'S' && e[1] == 'P' && e[4] == 0xbe && e[5] == 0xef { return .Some(e[6].to_u64()) }
+    if e[0] == 'P' && e[1] == 'X' || e[0] == 'R' && e[1] == 'R' { return .Some(0) }
+    .None
+}
+
+/// What the additions say about something.
+priv struct Rock { name: Vec<u8>, named: bool, mode: u32, time: i64, link: Vec<u8>, linked: bool, child: u64, moved: bool, pressed: u64, size: u64 }
+
+priv fn rock(d: [u8], first: u64, end: u64) -> Rock {
+    let r = Rock { name: [], named: false, mode: 0, time: 0, link: [], linked: false, child: 0, moved: false, pressed: 0, size: 0 }
+    let (at, end) = (first, end)
+    let joined = true
+    // Each area can lead to one more; a chain that's too long is a circle.
+    for _ in 0..64 {
+        let next: (u64, u64) = (0, 0)
+        while at + 4 <= end {
+            let len = d[at + 2].to_u64()
+            if len < 4 || at + len > end { break }
+            let b = d[at..(at + len)]
+            at += len
+            match (b[0], b[1]) {
+                ('N', 'M') => if len > 5 && b[4] & 6 == 0 {
+                    r.name.push_bytes(b[5..len])
+                    r.named = true
+                }
+                ('P', 'X') => if len >= 12 { r.mode = std.bytes.load_u32_le(b, 4) }
+                ('S', 'L') => {
+                    r.linked = true
+                    let k: u64 = 5
+                    while k + 2 <= len {
+                        let (flags, n) = (b[k], b[k + 1].to_u64())
+                        if k + 2 + n > len { break }
+                        if !joined && flags & 8 == 0 && !(r.link.len() == 1 && r.link[0] == '/') { r.link.push('/') }
+                        if flags & 2 != 0 { r.link.push('.') } else if flags & 4 != 0 { r.link.push_bytes("..") } else if flags & 8 != 0 { r.link.push('/') } else { r.link.push_bytes(b[(k + 2)..(k + 2 + n)]) }
+                        joined = flags & 1 != 0
+                        k += 2 + n
+                    }
+                }
+                ('T', 'F') => if len > 5 && b[4] & 2 != 0 {
+                    // The time of a change comes after that of its making.
+                    let size: u64 = if b[4] & 128 != 0 { 17 } else { 7 }
+                    let k = 5 + (if b[4] & 1 != 0 { size } else { 0 })
+                    if k + size <= len { r.time = if size == 7 { short_time(b[k..(k + 7)]) } else { long_time(b[k..(k + 17)]) } }
+                }
+                ('C', 'E') => if len >= 28 { next = (std.bytes.load_u32_le(b, 4).to_u64() * SECTOR + std.bytes.load_u32_le(b, 12).to_u64(), std.bytes.load_u32_le(b, 20).to_u64()) }
+                ('C', 'L') => if len >= 12 { r.child = std.bytes.load_u32_le(b, 4).to_u64() }
+                ('R', 'E') => r.moved = true
+                ('Z', 'F') => if len >= 16 && b[4] == 'p' && b[5] == 'z' {
+                    r.pressed = b[7].to_u64()
+                    r.size = std.bytes.load_u32_le(b, 8).to_u64()
+                }
+                ('S', 'T') => { at = end }
+                _ => {}
+            }
+        }
+        if next.1 == 0 || next.0 + next.1 > d.len() { break }
+        at = next.0
+        end = next.0 + next.1
+    }
+    move r
+}
+
+fn moment(y: i64, m: u8, dd: u8, h: u8, mi: u8, s: u8, off: i64) -> i64 {
+    if m == 0 || m > 12 || dd == 0 || dd > 31 { return 0 }
+    days_of(y, m.to_i64(), dd.to_i64()) * 86400 + h.to_i64() * 3600 + mi.to_i64() * 60 + s.to_i64() - off
+}
+
+priv fn zone(b: u8) -> i64 { (if b >= 128 { b.to_i64() - 256 } else { b.to_i64() }) * 900 }
+
+priv fn short_time(b: [u8]) -> i64 { moment(1900 + b[0].to_i64(), b[1], b[2], b[3], b[4], b[5], zone(b[6])) }
+
+priv fn long_time(b: [u8]) -> i64 {
+    let two = [0u8, 0, 0, 0, 0, 0, 0]
+    for i in 0..7u64 {
+        let (x, y) = (b[2 * i], b[2 * i + 1])
+        if x < '0' || x > '9' || y < '0' || y > '9' { return 0 }
+        two[i] = (x - '0') * 10 + y - '0'
+    }
+    moment(two[0].to_i64() * 100 + two[1].to_i64(), two[2], two[3], two[4], two[5], two[6], zone(b[16]))
+}
+
+/// Text in two bytes a letter, the high one first.
+priv fn wide_name(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let v = b[i].to_u32() << 8 | b[i + 1].to_u32()
+        i += 2
+        if v >= 0xd800 && v < 0xdc00 && i + 1 < b.len() {
+            let w = b[i].to_u32() << 8 | b[i + 1].to_u32()
+            if w >= 0xdc00 && w < 0xe000 {
+                v = 0x10000 + ((v & 0x3ff) << 10) + (w & 0x3ff)
+                i += 2
+            }
+        }
+        utf8(mut out, v)
+    }
+    move out
+}
+
+priv fn walk_iso(d: [u8], root: u64, names: Names, skip: u64) -> Option<Vec<Node>> {
+    let out: Vec<Node> = []
+    // Folders still to be read: where, how long, and their name.
+    let todo: Vec<(u64, u64, Vec<u8>)> = [(std.bytes.load_u32_le(d, root + 2).to_u64(), std.bytes.load_u32_le(d, root + 10).to_u64(), [])]
+    let seen: Map<u64, bool> = Map.new()
+    let k: u64 = 0
+    while k < todo.len() {
+        let (sector, size, path) = todo[k].clone()
+        k += 1
+        if seen.contains(sector) { continue }
+        let _ = seen.insert(sector, true)
+        let at = sector * SECTOR
+        if at >= d.len() { continue }
+        let end = at + std.num.min(size, d.len() - at)
+        let more = false
+        while at + 34 <= end {
+            let len = d[at].to_u64()
+            if len == 0 {
+                at = (at / SECTOR + 1) * SECTOR
+                continue
+            }
+            let n = d[at + 32].to_u64()
+            if len < 34 || at + len > end || 33 + n > len { break }
+            let b = d[at..(at + len)]
+            at += len
+            if n == 1 && b[33] <= 1 { continue }
+            let from = std.bytes.load_u32_le(b, 2).to_u64() * SECTOR + b[1].to_u64() * SECTOR
+            let bytes = std.bytes.load_u32_le(b, 10).to_u64()
+            let flags = b[25]
+            if more && out.len() > 0 {
+                // A file too large for one entry goes on.
+                let last = out.len() - 1
+                out[last].parts.push((from, bytes))
+                out[last].thing.size += bytes
+                more = flags & 128 != 0
+                continue
+            }
+            let name = if names == .Wide { wide_name(b[33..(33 + n)]) } else { b[33..(33 + n)].to_vec() }
+            // Its version, and the dot of a name without an ending.
+            let l = name.len()
+            if l > 2 && name[l - 2] == ';' { name.truncate(l - 2) }
+            if names == .Plain && name.len() > 1 && name[name.len() - 1] == '.' { name.truncate(name.len() - 1) }
+            let node = Node { thing: Thing { name: [], size: bytes, mode: if flags & 2 != 0 { 0o755 } else { 0o644 }, time: short_time(b[18..25]) } }
+            let dir = flags & 2 != 0
+            let (go, long) = (from / SECTOR, bytes)
+            if names == .Rock {
+                let first = at - len + 33 + n + (1 - n % 2) + skip
+                let r = rock(d, first, at)
+                if r.moved { continue }
+                if r.named { name = r.name.clone() }
+                if r.mode != 0 { node.thing.mode = r.mode & 0o7777 }
+                if r.time != 0 { node.thing.time = r.time }
+                if r.linked {
+                    node.thing.kind = .Link
+                    node.thing.link = r.link.clone()
+                    if r.link.len() == 0 { continue }
+                } else if r.mode & 0o170000 != 0 && !(r.mode & 0o170000 == 0o100000 || r.mode & 0o170000 == 0o040000) { continue }
+                if r.pressed > 0 {
+                    node.pressed = r.pressed
+                    node.thing.size = r.size
+                }
+                if r.child != 0 {
+                    // A folder that lies too deep stands elsewhere.
+                    let c = r.child * SECTOR
+                    if c + 34 > d.len() { continue }
+                    dir = true
+                    go = r.child
+                    long = std.bytes.load_u32_le(d, c + 10).to_u64()
+                }
+            }
+            if name.len() == 0 { continue }
+            let whole = path.clone()
+            if path.len() > 0 { whole.push('/') }
+            whole.push_bytes(name)
+            node.thing.name = whole.clone()
+            if dir {
+                node.thing.kind = .Dir
+                node.thing.size = 0
+                if whole.len() < 4096 { todo.push((go, long, move whole)) }
+            } else if node.thing.kind == .File {
+                node.parts.push((from, bytes))
+                more = flags & 128 != 0
+            } else { node.thing.size = 0 }
+            out.push(move node)
+        }
+    }
+    // What lies beyond the end isn't there.
+    for n in mut out { for p in mut n.parts { if p.0 > d.len() || p.1 > d.len() - p.0 { p.1 = 0 } } }
+    .Some(move out)
+}
+
+// ── UDF ───────────────────────────────────────────────────────────────────────────────────────
+
+/// A part of the disc: from where it counts, or in which stretches its blocks are.
+struct Land { from: u64, parts: Vec<(u64, u64)> }
+
+struct Udf { block: u64, lands: Vec<Land> }
+
+/// Where a block of a part lies on the disc.
+priv fn Udf.place(u: Udf, block: u64, land: u64) -> Option<u64> {
+    if land >= u.lands.len() { return .None }
+    let l: view Land = u.lands[land]
+    if l.parts.len() == 0 { return .Some((l.from + block) * u.block) }
+    let left = block * u.block
+    for p in l.parts {
+        if left < p.1 { return if p.0 == NOWHERE { .None } else { .Some(p.0 + left) } }
+        left -= p.1
+    }
+    .None
+}
+
+priv fn half(d: [u8], at: u64) -> u64 { d[at].to_u64() | d[at + 1].to_u64() << 8 }
+
+/// A file's entry: what it is, and the stretches it's in. What's small lies in the entry itself.
+priv fn Udf.entry(u: Udf, d: [u8], at: u64, land: u64) -> Option<(u8, Node)> {
+    if at + u.block > d.len() { return .None }
+    let e = d[at..(at + u.block)]
+    let tag = half(e, 0)
+    if tag != 261 && tag != 266 { return .None }
+    let later: u64 = if tag == 266 { 40 } else { 0 }
+    let kind = e[27]
+    let size = std.bytes.load_u64_le(e, 56)
+    let (extra, len) = (std.bytes.load_u32_le(e, 168 + later).to_u64(), std.bytes.load_u32_le(e, 172 + later).to_u64())
+    let first = 176 + later + extra
+    if extra > u.block || len > u.block || first + len > u.block { return .None }
+    let t = if tag == 266 { 92u64 } else { 84 }
+    let off = half(e, t) & 0xfff
+    let off: i64 = if off == 0x801 { 0 } else if off >= 0x800 { off.to_i64() - 0x1000 } else { off.to_i64() }
+    let p = std.bytes.load_u32_le(e, 44)
+    let n = Node { thing: Thing { name: [], size, mode: ((p >> 10 & 7) << 6 | (p >> 5 & 7) << 3 | p & 7), time: moment(half(e, t + 2).to_i64(), e[t + 4], e[t + 5], e[t + 6], e[t + 7], e[t + 8], off * 60) } }
+    let how = e[34] & 7
+    if how == 3 {
+        n.parts.push((at + first, len))
+        return .Some((kind, move n))
+    }
+    if how > 1 { return .None }
+    let step: u64 = if how == 0 { 8 } else { 16 }
+    let (k, end) = (at + first, at + first + len)
+    let sum: u64 = 0
+    let hops: u64 = 0
+    while k + step <= end && sum < size {
+        let v = std.bytes.load_u32_le(d, k)
+        let (kind, bytes) = (v >> 30, (v & 0x3fff_ffff).to_u64())
+        let block = std.bytes.load_u32_le(d, k + 4).to_u64()
+        let on = if how == 1 { half(d, k + 8) } else { land }
+        k += step
+        if bytes == 0 { break }
+        if kind == 3 {
+            // More of them elsewhere.
+            hops += 1
+            let Some(at) = u.place(block, on) else { return .None }
+            if hops > 100000 || at + 24 > d.len() || half(d, at) != 258 { return .None }
+            k = at + 24
+            end = std.num.min(k + std.bytes.load_u32_le(d, at + 20).to_u64(), d.len())
+            continue
+        }
+        if kind != 0 { n.parts.push((NOWHERE, bytes)) } else {
+            // A stretch in a part that's itself in pieces may not hang together.
+            let left = bytes
+            let b = block
+            while left > 0 {
+                let Some(at) = u.place(b, on) else { return .None }
+                let run = if u.lands[on].parts.len() == 0 { left } else { std.num.min(left, u.block) }
+                if at > d.len() || run > d.len() - at { return .None }
+                let l = n.parts.len()
+                if l > 0 && n.parts[l - 1].0 != NOWHERE && n.parts[l - 1].0 + n.parts[l - 1].1 == at { n.parts[l - 1].1 += run } else { n.parts.push((at, run)) }
+                left -= run
+                b += 1
+            }
+        }
+        sum += bytes
+    }
+    .Some((kind, move n))
+}
+
+priv fn gathered(d: [u8], n: Node, most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in n.parts { if p.0 != NOWHERE && out.len() < most { out.push_bytes(d[p.0..(p.0 + p.1)]) } }
+    out.truncate(std.num.min(out.len(), n.thing.size))
+    move out
+}
+
+priv fn udf_name(b: [u8]) -> Vec<u8> {
+    if b.len() < 2 { return [] }
+    if b[0] == 16 { return wide_name(b[1..b.len()]) }
+    let out: Vec<u8> = []
+    for c in b[1..b.len()] { utf8(mut out, c.to_u32()) }
+    move out
+}
+
+priv fn walk_udf(d: [u8]) -> Option<Vec<Node>> {
+    let anchor = 256 * SECTOR
+    if anchor + SECTOR > d.len() || half(d, anchor) != 2 { return .None }
+    let (len, from) = (std.bytes.load_u32_le(d, anchor + 16).to_u64(), std.bytes.load_u32_le(d, anchor + 20).to_u64() * SECTOR)
+    let lands: Vec<(u64, u64)> = []
+    let volume: Option<u64> = .None
+    let at = from
+    while at < from + len && at + SECTOR <= d.len() {
+        match half(d, at) {
+            5 => lands.push((half(d, at + 22), std.bytes.load_u32_le(d, at + 188).to_u64()))
+            6 => volume = .Some(at)
+            8 => break
+            _ => {}
+        }
+        at += SECTOR
+    }
+    let Some(v) = volume else { return .None }
+    let u = Udf { block: std.bytes.load_u32_le(d, v + 212).to_u64(), lands: [] }
+    if u.block != 2048 && u.block != 512 && u.block != 4096 { return .None }
+    let (k, metas) = (v + 440, std.bytes.load_u32_le(d, v + 268).to_u64())
+    let split: Vec<(u64, u64, u64)> = []
+    for i in 0..std.num.min(metas, 16) {
+        if k + 64 > v + SECTOR { return .None }
+        let number = if d[k] == 1 { half(d, k + 4) } else { half(d, k + 38) }
+        let from: Option<u64> = .None
+        for l in lands { if l.0 == number { from = .Some(l.1) } }
+        let Some(from) = from else { return .None }
+        if d[k] == 2 {
+            let id = d[(k + 5)..(k + 28)]
+            if id.starts_with(b"*UDF Metadata") { split.push((i, from, std.bytes.load_u32_le(d, k + 40).to_u64())) } else if !id.starts_with(b"*UDF Sparable") { return .None }
+        }
+        u.lands.push(Land { from, parts: [] })
+        if d[k + 1] < 6 { return .None }
+        k += d[k + 1].to_u64()
+    }
+    // Everything about files can lie in a file of its own.
+    for (i, from, block) in split {
+        let Some(got) = u.entry(d, (from + block) * u.block, i) else { return .None }
+        let parts = got.1.parts.clone()
+        u.lands[i].parts = move parts
+    }
+    let Some(set) = u.place(std.bytes.load_u32_le(d, v + 252).to_u64(), half(d, v + 256)) else { return .None }
+    if set + 512 > d.len() || half(d, set) != 256 { return .None }
+    let todo: Vec<(u64, u64, Vec<u8>)> = [(std.bytes.load_u32_le(d, set + 404).to_u64(), half(d, set + 408), [])]
+    let out: Vec<Node> = []
+    let seen: Map<u64, bool> = Map.new()
+    let k: u64 = 0
+    while k < todo.len() {
+        let (block, land, path) = todo[k].clone()
+        k += 1
+        let Some(at) = u.place(block, land) else { return .None }
+        if seen.contains(at) { continue }
+        let _ = seen.insert(at, true)
+        let Some(got) = u.entry(d, at, land) else { return .None }
+        let b = gathered(d, got.1, 1 << 28)
+        let i: u64 = 0
+        while i + 38 <= b.len() {
+            if half(b, i) != 257 { break }
+            let marks = b[i + 18]
+            let n = b[i + 19].to_u64()
+            let first = i + 38 + half(b, i + 36)
+            let (go, on) = (std.bytes.load_u32_le(b, i + 24).to_u64(), half(b, i + 28))
+            i = (first + n + 3) / 4 * 4
+            if first + n > b.len() { break }
+            if marks & 12 != 0 { continue }
+            let name = udf_name(b.view_range(first, first + n))
+            if name.len() == 0 { continue }
+            for c in mut name { if c == '/' { c = '_' } }
+            let whole = path.clone()
+            if path.len() > 0 { whole.push('/') }
+            whole.push_bytes(name)
+            let Some(at) = u.place(go, on) else { return .None }
+            let Some(got) = u.entry(d, at, on) else { return .None }
+            let (kind, node) = move got
+            node.thing.name = whole.clone()
+            if kind == 4 {
+                node.thing.kind = .Dir
+                node.thing.size = 0
+                node.parts = []
+                if whole.len() < 4096 { todo.push((go, on, move whole)) }
+            } else if kind == 12 {
+                node.thing.kind = .Link
+                let c = gathered(d, node, 1 << 16)
+                let j: u64 = 0
+                while j + 4 <= c.len() {
+                    let n = c[j + 1].to_u64()
+                    if j + 4 + n > c.len() { break }
+                    let l = node.thing.link.len()
+                    if l > 0 && node.thing.link[l - 1] != '/' { node.thing.link.push('/') }
+                    match c[j] {
+                        1 | 2 => node.thing.link = ['/']
+                        3 => node.thing.link.push_bytes("..")
+                        4 => node.thing.link.push('.')
+                        _ => node.thing.link.push_bytes(udf_name(c.view_range(j + 4, j + 4 + n)))
+                    }
+                    j += 4 + n
+                }
+                if node.thing.link.len() == 0 { continue }
+                node.thing.size = 0
+            } else if kind != 5 && kind != 0 && kind != 249 { continue }
+            out.push(move node)
+        }
+    }
+    .Some(move out)
+}
