@@ -31,6 +31,15 @@ enum Msg {
     Down { at: (f32, f32), side: u64, x: f32, y: f32, w: f32, button: ui.Button, clicks: u32, mods: ui.Mods }
     Drag { at: (f32, f32), mods: ui.Mods }
     Drop { at: (f32, f32), mods: ui.Mods }
+    /// The pointer rests or moves over a list; and it has been there for a while.
+    Hover { at: (f32, f32), side: u64, x: f32, y: f32 }
+    Rested { n: u64 }
+    /// The edge of the sidebar is pulled to here.
+    Edge { x: f32, done: bool }
+    /// The pointer is on that edge.
+    Near { on: bool }
+    Fold { name: str }
+    Heavy { on: bool }
     Wheel { side: u64, dy: f32, exact: bool, mods: ui.Mods }
     Do { act: Act }
     Reader { do: Deed }
@@ -62,7 +71,11 @@ const CELLS: [f32; 7] = [40.0, 56.0, 72.0, 96.0, 128.0, 176.0, 240.0]
 const AROUND: f32 = 52.0
 /// The sidebar and the preview; the head of the window, its tabs, and a pane's own name when there
 /// are two; the names of the columns; the space around both parts of the window.
+/// As wide as the sidebar is unless it was pulled, and the widest and narrowest.
 const SIDE: f32 = 208.0
+const SIDES: (f32, f32) = (168.0, 380.0)
+/// The line of keys at the bottom.
+const FOOT: f32 = 30.0
 const INFO: f32 = 300.0
 const MAST: f32 = 80.0
 const TABS: f32 = 40.0
@@ -75,7 +88,12 @@ const GAP: f32 = 8.0
 fn App.main_w(a: App) -> f32 { a.beside_w() - (if a.info_on() { INFO + GAP } else { 0.0 }) }
 
 /// How wide everything beside the sidebar is.
-priv fn App.beside_w(a: App) -> f32 { a.w - 2.0 * GAP - (if a.side { SIDE + GAP } else { 0.0 }) }
+priv fn App.beside_w(a: App) -> f32 { a.w - 2.0 * GAP - (if a.side { a.side_w() + GAP } else { 0.0 }) }
+
+fn App.side_w(a: App) -> f32 { std.num.max(std.num.min(a.set.sidebar.width.to_f32(), SIDES.1), SIDES.0) }
+
+/// Whether the line of keys has room.
+fn App.foot_on(a: App) -> bool { a.set.appearance.footer && a.h > 420.0 }
 
 /// The preview shows when there's room for it. Columns have their own.
 fn App.info_on(a: App) -> bool { a.info && a.tabs[a.at].panes.len() == 1 && a.pane().look != .Columns && a.beside_w() > INFO + GAP + 400.0 }
@@ -86,6 +104,7 @@ fn App.high_of(a: App, p: Pane) -> f32 {
     if a.has_strip() { rest -= STRIP_H }
     if a.tabs[a.at].panes.len() > 1 { rest -= NAMED }
     if a.tabs.len() > 1 { rest -= TABS }
+    if a.foot_on() { rest -= FOOT }
     if p.look == .List { rest -= HEAD }
     std.num.max(rest, ROW)
 }
@@ -274,6 +293,7 @@ fn App.look_inside(mut a: App) {
 fn App.done(mut a: App, move d: Done, mut cmds: ui.Cmds<Msg>) {
     match move d {
         .Peeked { peek } => a.peek = move peek
+        .Hefted { ticket, path, bytes } => a.hefted(ticket, path, bytes)
         .Beside { room } => {
             a.asked.retain(|x: Vec<u8>| x.view_of() != room.path.view_of())
             if a.rooms.len() >= 24 { let _ = (try a.rooms.remove(0)).ok() }
@@ -349,7 +369,10 @@ fn App.done(mut a: App, move d: Done, mut cmds: ui.Cmds<Msg>) {
             // Enter opens the first thing found.
             if a.typing == .Filter && t == a.at && a.tabs[t].panes[s].picks == 0 && a.tabs[t].panes[s].len() > 0 && !real(a.tabs[t].panes[s].path) { a.tabs[t].panes[s].go(0, false) }
             if sought && t == a.at && s == a.tabs[t].at { a.reveal() }
-            if whole { a.found(mut cmds) }
+            if whole {
+                a.found(mut cmds)
+                if a.heavies { a.heavy(true) }
+            }
         }
     }
 }
@@ -455,6 +478,16 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
             a.struck(at, side, .Some(k), button, clicks, mods, mut cmds)
         }
         .GoTo { path, seek } => a.open(path, true, seek)
+        .Edge { x, done } => {
+            let w = std.num.max(std.num.min(x - GAP, SIDES.1), SIDES.0).to_u32()
+            a.pulled = !done
+            if done { a.set_to("sidebar.width", .Number { n: w }) } else { a.set.sidebar.width = w }
+        }
+        .Near { on } => a.near = on
+        .Fold { name } => a.set_it(.Flip { name }, mut cmds)
+        .Heavy { on } => a.heavy(on)
+        .Hover { at, side, x, y } => a.hover(at, side, x, y, mut cmds)
+        .Rested { n } => a.rested(n)
         .Hush { said } => if said == a.said { a.note = "" }
         .Wheel { side, dy, exact, mods } => {
             let t = a.at
@@ -900,6 +933,25 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
         .BySize => a.sort_by(.Size)
         .ByTime => a.sort_by(.Time)
         .ByKind => a.sort_by(.Kind)
+        .CopyName | .CopyAddress => {
+            let p: view Pane = a.tabs[t].panes[s]
+            let paths: Vec<Vec<u8>> = if p.picks == 0 { [p.path.clone()] } else { p.chosen() }
+            let text: Vec<u8> = []
+            for x in paths {
+                if text.len() > 0 { text.push(10) }
+                if act == .CopyName { text.push_bytes(disk.name_of(x)) } else {
+                    text.push_bytes(std.bytes.of_str(if real(x) { "file://" } else { "" }))
+                    text.push_bytes(ops.escape(x))
+                }
+            }
+            a.clip = Clip { paths: [], cut: false, plain: true, text: move text }
+            a.share = true
+            a.said_so(if act == .CopyName { if paths.len() == 1 { "Copied the name" } else { "Copied ${paths.len()} names" } } else { if paths.len() == 1 { "Copied the address" } else { "Copied ${paths.len()} addresses" } }, false, mut cmds)
+        }
+        .Weights => {
+            let on = !a.heavies
+            a.heavy(on)
+        }
         .Copy | .Cut | .CopyPath => {
             let p: view Pane = a.tabs[t].panes[s]
             if where_of(p.path) is .Pack { .. } && act != .CopyPath { return if act == .Copy { a.fetch(.Clip) } else { a.only_copy() } }
@@ -989,8 +1041,8 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
             let (w, h) = (a.list_w(), a.list_h())
             let p: view Pane = a.tabs[t].panes[s]
             let (across, tall) = p.grid_of(w)
-            let y = (p.cursor / across).to_f32() * tall - p.top.to_f32() + a.h - GAP - h + tall
-            let x = (if a.side { SIDE + GAP } else { 0.0 }) + s.to_f32() * w + 60.0
+            let y = (p.cursor / across).to_f32() * tall - p.top.to_f32() + a.h - GAP - (if a.foot_on() { FOOT } else { 0.0 }) - h + tall
+            let x = (if a.side { a.side_w() + GAP } else { 0.0 }) + s.to_f32() * w + 60.0
             let some = p.len() > 0
             a.open_menu(x, y, some)
         }
