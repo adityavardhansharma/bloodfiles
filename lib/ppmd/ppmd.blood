@@ -1,0 +1,742 @@
+/// The model is a tree of contexts in one block of memory. Both sides grow it the same way, down
+/// to where each piece lies, since it starts anew when the memory is full.
+///
+/// A context has twelve bytes: how many bytes were seen after it (u16), the sum of their counts
+/// (u16), where they're listed (u32), and the context one byte shorter (u32). One that has seen
+/// only one byte holds that itself, from its third byte on. A state has six: the byte, its
+/// count, and the context that follows, in two halves.
+namespace ppmd
+
+priv const UNIT: u64 = 12
+priv const INDEXES: u64 = 38
+priv const MAX_FREQ: u32 = 124
+
+/// How the numbers come out of the bytes: 7z's way, or RAR's.
+@derive(Copy, Eq)
+pub enum Coder { Seven, Rar }
+
+pub struct Model {
+    mem: Vec<u8>
+    size: u64
+    order: u32
+    shift: u64
+    // The rest is what the model knows at the moment.
+    text: u64
+    hi: u64
+    lo: u64
+    units: u64
+    glue: u32
+    free: [u32; 38]
+    min: u64
+    max: u64
+    found: u64
+    fall: u32
+    init_esc: u32
+    success: u32
+    high: u32
+    run: i32
+    init_run: i32
+    bins: [u16; 8192]
+    see_sum: [u16; 400]
+    see_shift: [u8; 400]
+    see_count: [u8; 400]
+    masked: [u8; 256]
+    // Tables that never change.
+    to_units: [u8; 38]
+    to_index: [u8; 128]
+    by_count: [u8; 256]
+    bin_ix: [u8; 256]
+    // The numbers on their way in.
+    coder: Coder
+    low: u32
+    code: u32
+    range: u32
+    at: u64
+}
+
+/// A model that remembers with `size` bytes and looks back `order` of them.
+pub fn Model.new(order: u64, size: u64, coder: Coder) -> Option<Model> {
+    if order < 2 || order > 64 || size < 2048 || size > 0xffff_ffff - 12 * UNIT { return .None }
+    let shift = 4 - size % 4
+    let m = Model {
+        mem: std.Vec.zeroed_u8(shift + size + UNIT), size, order: order.to_u32(), shift, text: 0, hi: 0, lo: 0, units: 0, glue: 0, free: [0; 38], min: 0, max: 0, found: 0, fall: 0
+        init_esc: 0, success: 0, high: 0, run: 0, init_run: 0, bins: [0; 8192], see_sum: [0; 400], see_shift: [0; 400], see_count: [0; 400], masked: [0; 256]
+        to_units: [0; 38], to_index: [0; 128], by_count: [0; 256], bin_ix: [0; 256], coder, low: 0, code: 0, range: 0, at: 0
+    }
+    let k: u64 = 0
+    for i in 0..INDEXES {
+        for _ in 0..(if i >= 12 { 4 } else { i / 4 + 1 }) {
+            m.to_index[k] = i.to_u8()
+            k += 1
+        }
+        m.to_units[i] = k.to_u8()
+    }
+    for i in 0..256u64 { m.bin_ix[i] = if i == 0 { 0 } else if i == 1 { 2 } else if i < 11 { 4 } else { 6 } }
+    for i in 0..3u64 { m.by_count[i] = i.to_u8() }
+    let (v, k) = (3u64, 1u64)
+    for i in 3..256u64 {
+        m.by_count[i] = v.to_u8()
+        k -= 1
+        if k == 0 {
+            v += 1
+            k = v - 2
+        }
+    }
+    m.restart()
+    .Some(move m)
+}
+
+@inline
+priv fn Model.u16(m: Model, at: u64) -> u32 { std.bytes.load_u16_le(m.mem, at).to_u32() }
+@inline
+priv fn Model.u32(m: Model, at: u64) -> u64 { std.bytes.load_u32_le(m.mem, at).to_u64() }
+@inline
+priv fn Model.set16(mut m: Model, at: u64, v: u32) {
+    m.mem[at] = (v & 255).to_u8()
+    m.mem[at + 1] = (v >> 8 & 255).to_u8()
+}
+@inline
+priv fn Model.set32(mut m: Model, at: u64, v: u64) { std.bytes.store_u32_le_slice(mut m.mem, at, v.to_u32()) }
+
+/// Of a context.
+@inline
+priv fn Model.count(m: Model, c: u64) -> u32 { m.u16(c) }
+@inline
+priv fn Model.sum(m: Model, c: u64) -> u32 { m.u16(c + 2) }
+@inline
+priv fn Model.stats(m: Model, c: u64) -> u64 { m.u32(c + 4) }
+@inline
+priv fn Model.suffix(m: Model, c: u64) -> u64 { m.u32(c + 8) }
+
+/// Of a state.
+@inline
+priv fn Model.sym(m: Model, s: u64) -> u8 { m.mem[s] }
+@inline
+priv fn Model.freq(m: Model, s: u64) -> u32 { m.mem[s + 1].to_u32() }
+@inline
+priv fn Model.next(m: Model, s: u64) -> u64 { m.u32(s + 2) }
+
+priv fn Model.copy6(mut m: Model, to: u64, from: u64) { for i in 0..6u64 { m.mem[to + i] = m.mem[from + i] } }
+
+priv fn Model.swap(mut m: Model, a: u64, b: u64) {
+    for i in 0..6u64 {
+        let x = m.mem[a + i]
+        m.mem[a + i] = m.mem[b + i]
+        m.mem[b + i] = x
+    }
+}
+
+priv const BIN_ESC: [u32; 8] = [0x3CDD, 0x1F3F, 0x59BF, 0x48F3, 0x64A1, 0x5ABC, 0x6632, 0x6051]
+priv const EXP_ESC: [u8; 16] = [25, 14, 9, 7, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2]
+
+pub fn Model.restart(mut m: Model) {
+    for i in 0..INDEXES { m.free[i] = 0 }
+    m.text = m.shift
+    m.hi = m.text + m.size
+    m.units = m.hi - m.size / 8 / UNIT * 7 * UNIT
+    m.lo = m.units
+    m.glue = 0
+    m.fall = m.order
+    m.init_run = -(std.num.min<u32>(m.order, 12).to_i32()) - 1
+    m.run = m.init_run
+    m.success = 0
+    m.hi -= UNIT
+    m.min = m.hi
+    m.max = m.hi
+    m.found = m.lo
+    m.lo += 128 * UNIT
+    let c = m.min
+    let s = m.found
+    m.set32(c + 8, 0)
+    m.set16(c, 256)
+    m.set16(c + 2, 257)
+    m.set32(c + 4, s)
+    for i in 0..256u64 {
+        m.mem[s + 6 * i] = i.to_u8()
+        m.mem[s + 6 * i + 1] = 1
+        m.set32(s + 6 * i + 2, 0)
+    }
+    for i in 0..128u64 { for k in 0..8u64 {
+        let v = (16384 - BIN_ESC[k] / (i.to_u32() + 2)).to_u16()
+        for j in 0..8u64 { m.bins[64 * i + 8 * j + k] = v }
+    } }
+    for i in 0..25u64 { for k in 0..16u64 {
+        m.see_shift[16 * i + k] = 3
+        m.see_sum[16 * i + k] = ((5 * i + 10) << 3).to_u16()
+        m.see_count[16 * i + k] = 4
+    } }
+}
+
+priv fn Model.put_free(mut m: Model, node: u64, ix: u64) {
+    m.set32(node, m.free[ix].to_u64())
+    m.free[ix] = node.to_u32()
+}
+
+priv fn Model.take_free(mut m: Model, ix: u64) -> u64 {
+    let node = m.free[ix].to_u64()
+    m.free[ix] = m.u32(node).to_u32()
+    node
+}
+
+priv fn Model.index(m: Model, units: u64) -> u64 { m.to_index[units - 1].to_u64() }
+
+/// Gives `units` that are left over back, in one piece or two.
+priv fn Model.spare(mut m: Model, at: u64, units: u64) {
+    let i = m.index(units)
+    let have = m.to_units[i].to_u64()
+    if have != units {
+        i -= 1
+        let k = m.to_units[i].to_u64()
+        m.put_free(at + k * UNIT, units - k - 1)
+    }
+    m.put_free(at, i)
+}
+
+priv fn Model.split(mut m: Model, at: u64, old: u64, new: u64) {
+    let keep = m.to_units[new].to_u64()
+    m.spare(at + keep * UNIT, m.to_units[old].to_u64() - keep)
+}
+
+/// Joins free pieces that lie next to each other. While it runs they are nodes of a ring: a mark
+/// (u16) that is 0, their units (u16), the next one and the one before (u32 each).
+priv fn Model.join(mut m: Model) {
+    let head = m.shift + m.size
+    let n = head
+    m.glue = 255
+    for i in 0..INDEXES {
+        let units = m.to_units[i].to_u32()
+        let next = m.free[i].to_u64()
+        m.free[i] = 0
+        while next != 0 {
+            let node = next
+            m.set32(node + 4, n)
+            m.set32(n + 8, node)
+            n = node
+            next = m.u32(node)
+            m.set16(node, 0)
+            m.set16(node + 2, units)
+        }
+    }
+    m.set16(head, 1)
+    m.set32(head + 4, n)
+    m.set32(n + 8, head)
+    if m.lo != m.hi { m.set16(m.lo, 1) }
+    while n != head {
+        let units = m.u16(n + 2)
+        loop {
+            let other = n + units.to_u64() * UNIT
+            units += m.u16(other + 2)
+            if m.u16(other) != 0 || units >= 0x10000 { break }
+            let (after, before) = (m.u32(other + 4), m.u32(other + 8))
+            m.set32(before + 4, after)
+            m.set32(after + 8, before)
+            m.set16(n + 2, units)
+        }
+        n = m.u32(n + 4)
+    }
+    n = m.u32(head + 4)
+    while n != head {
+        let next = m.u32(n + 4)
+        let units = m.u16(n + 2).to_u64()
+        let at = n
+        while units > 128 {
+            m.put_free(at, INDEXES - 1)
+            units -= 128
+            at += 128 * UNIT
+        }
+        m.spare(at, units)
+        n = next
+    }
+}
+
+/// 0 when there's no room.
+priv fn Model.find_room(mut m: Model, ix: u64) -> u64 {
+    if m.glue == 0 {
+        m.join()
+        if m.free[ix] != 0 { return m.take_free(ix) }
+    }
+    let i = ix
+    loop {
+        i += 1
+        if i == INDEXES {
+            let bytes = m.to_units[ix].to_u64() * UNIT
+            m.glue -= 1
+            if m.units - m.text > bytes {
+                m.units -= bytes
+                return m.units
+            }
+            return 0
+        }
+        if m.free[i] != 0 { break }
+    }
+    let got = m.take_free(i)
+    m.split(got, i, ix)
+    got
+}
+
+priv fn Model.room(mut m: Model, ix: u64) -> u64 {
+    if m.free[ix] != 0 { return m.take_free(ix) }
+    let bytes = m.to_units[ix].to_u64() * UNIT
+    if bytes <= m.hi - m.lo {
+        m.lo += bytes
+        return m.lo - bytes
+    }
+    m.find_room(ix)
+}
+
+priv fn Model.copy_units(mut m: Model, to: u64, from: u64, units: u64) { std.slice.copy_within(mut m.mem.items.slice_u8_mut(0, m.mem.len()), to, from, units * UNIT) }
+
+priv fn Model.shrink(mut m: Model, at: u64, old: u64, new: u64) -> u64 {
+    let (a, b) = (m.index(old), m.index(new))
+    if a == b { return at }
+    if m.free[b] != 0 {
+        let to = m.take_free(b)
+        m.copy_units(to, at, new)
+        m.put_free(at, a)
+        return to
+    }
+    m.split(at, a, b)
+    at
+}
+
+/// The state of the byte `x` in a context; damaged data can't make it run on.
+priv fn Model.seek(m: Model, c: u64, x: u8) -> u64 {
+    if m.count(c) == 1 { return c + 2 }
+    let s = m.stats(c)
+    let left = m.count(c)
+    while left > 1 && m.sym(s) != x {
+        s += 6
+        left -= 1
+    }
+    s
+}
+
+/// Makes the contexts that follow the byte just found, from the longest to one that's there. 0
+/// when the memory is full.
+priv fn Model.grow(mut m: Model, skip: bool) -> u64 {
+    let c = m.min
+    let branch = m.next(m.found)
+    let x = m.sym(m.found)
+    let list: [u64; 65] = [0; 65]
+    let n: u64 = 0
+    if !skip {
+        list[0] = m.found
+        n = 1
+    }
+    while m.suffix(c) != 0 && n < 65 {
+        c = m.suffix(c)
+        let s = m.seek(c, x)
+        let to = m.next(s)
+        if to != branch {
+            c = to
+            if n == 0 { return c }
+            break
+        }
+        list[n] = s
+        n += 1
+    }
+    let sym = m.mem[branch]
+    let s = m.seek(c, sym)
+    let freq = m.freq(s)
+    if m.count(c) != 1 {
+        let cf = freq - 1
+        let rest = std.num.max<i64>(m.sum(c).to_i64() - m.count(c).to_i64() - cf.to_i64(), 1).to_u32()
+        freq = 1 + (if 2 * cf <= rest { if 5 * cf > rest { 1 } else { 0 } } else { (2 * cf + 3 * rest - 1) / (2 * rest) })
+    }
+    while n > 0 {
+        let new: u64 = 0
+        if m.hi != m.lo {
+            m.hi -= UNIT
+            new = m.hi
+        } else if m.free[0] != 0 { new = m.take_free(0) } else {
+            new = m.find_room(0)
+            if new == 0 { return 0 }
+        }
+        m.set16(new, 1)
+        m.mem[new + 2] = sym
+        m.mem[new + 3] = (freq & 255).to_u8()
+        m.set32(new + 4, branch + 1)
+        m.set32(new + 8, c)
+        n -= 1
+        m.set32(list[n] + 2, new)
+        c = new
+    }
+    c
+}
+
+@overflow(wrap)
+priv fn Model.learn(mut m: Model) {
+    let found = m.found
+    let (x, freq) = (m.sym(found), m.freq(found))
+    let follows = m.next(found)
+    if freq < MAX_FREQ / 4 && m.suffix(m.min) != 0 {
+        let c = m.suffix(m.min)
+        let s = m.seek(c, x)
+        if m.count(c) == 1 { if m.freq(s) < 32 { m.mem[s + 1] += 1 } } else {
+            if s != m.stats(c) && m.freq(s) >= m.freq(s - 6) {
+                m.swap(s, s - 6)
+                s -= 6
+            }
+            if m.freq(s) < MAX_FREQ - 9 {
+                m.mem[s + 1] += 2
+                m.set16(c + 2, m.sum(c) + 2)
+            }
+        }
+    }
+    if m.fall == 0 {
+        let c = m.grow(true)
+        if c == 0 { return m.restart() }
+        m.min = c
+        m.max = c
+        m.set32(m.found + 2, c)
+        return
+    }
+    m.mem[m.text] = x
+    m.text += 1
+    let after = m.text
+    if m.text >= m.units { return m.restart() }
+    if follows != 0 {
+        if follows < m.units {
+            follows = m.grow(false)
+            if follows == 0 { return m.restart() }
+        }
+        m.fall -= 1
+        if m.fall == 0 {
+            after = follows
+            if m.max != m.min { m.text -= 1 }
+        }
+    } else {
+        m.set32(m.found + 2, after)
+        follows = m.min
+    }
+    let ns = m.count(m.min)
+    freq = m.freq(m.found)
+    let s0 = m.sum(m.min) - ns - (freq - 1)
+    let c = m.max
+    while c != m.min {
+        let n = m.count(c)
+        if n != 1 {
+            if n & 1 == 0 {
+                // The list needs one more unit.
+                let old = n.to_u64() / 2
+                let i = m.index(old)
+                if i != m.index(old + 1) {
+                    let to = m.room(i + 1)
+                    if to == 0 { return m.restart() }
+                    let from = m.stats(c)
+                    m.copy_units(to, from, old)
+                    m.put_free(from, i)
+                    m.set32(c + 4, to)
+                }
+            }
+            let sum = m.sum(c)
+            m.set16(c + 2, sum + (if 2 * n < ns { 1 } else { 0 }) + (if 4 * n <= ns && sum <= 8 * n { 2 } else { 0 }))
+        } else {
+            let s = m.room(0)
+            if s == 0 { return m.restart() }
+            m.copy6(s, c + 2)
+            m.set32(c + 4, s)
+            let f = m.freq(s)
+            f = if f < MAX_FREQ / 4 - 1 { f << 1 } else { MAX_FREQ - 4 }
+            m.mem[s + 1] = f.to_u8()
+            m.set16(c + 2, f + m.init_esc + (if ns > 3 { 1 } else { 0 }))
+        }
+        let sum = m.sum(c)
+        let cf = 2 * freq * (sum + 6)
+        let sf = s0 + sum
+        if cf < 6 * sf {
+            cf = 1 + (if cf > sf { 1 } else { 0 }) + (if cf >= 4 * sf { 1 } else { 0 })
+            m.set16(c + 2, sum + 3)
+        } else {
+            cf = 4 + (if cf >= 9 * sf { 1 } else { 0 }) + (if cf >= 12 * sf { 1 } else { 0 }) + (if cf >= 15 * sf { 1 } else { 0 })
+            m.set16(c + 2, sum + cf)
+        }
+        let s = m.stats(c) + 6 * n.to_u64()
+        m.set32(s + 2, after)
+        m.mem[s] = x
+        m.mem[s + 1] = cf.to_u8()
+        m.set16(c, n + 1)
+        c = m.suffix(c)
+    }
+    m.max = follows
+    m.min = follows
+}
+
+/// Halves the counts, and sorts by them.
+@overflow(wrap)
+priv fn Model.rescale(mut m: Model) {
+    let c = m.min
+    let first = m.stats(c)
+    let s = m.found
+    while s != first {
+        m.swap(s, s - 6)
+        s -= 6
+    }
+    let adder: u32 = if m.fall != 0 { 1 } else { 0 }
+    let esc = m.sum(c) - m.freq(s)
+    let f = m.freq(s) + 4 + adder >> 1
+    m.mem[s + 1] = f.to_u8()
+    let sum = f
+    let n = m.count(c)
+    for _ in 1..n {
+        s += 6
+        esc -= m.freq(s)
+        let f = m.freq(s) + adder >> 1
+        m.mem[s + 1] = f.to_u8()
+        sum += f
+        let t = s
+        while t != first && f > m.freq(t - 6) {
+            m.swap(t, t - 6)
+            t -= 6
+        }
+    }
+    if m.freq(s) == 0 {
+        let gone: u32 = 0
+        while m.freq(s) == 0 && gone < n - 1 {
+            gone += 1
+            s -= 6
+        }
+        esc += gone
+        let left = n - gone
+        m.set16(c, left)
+        if left == 1 {
+            let (x, f, to) = (m.sym(first), m.freq(first), m.next(first))
+            loop {
+                f -= f >> 1
+                esc = esc >> 1
+                if esc <= 1 { break }
+            }
+            m.put_free(first, m.index((n.to_u64() + 1) / 2))
+            m.mem[c + 2] = x
+            m.mem[c + 3] = f.to_u8()
+            m.set32(c + 4, to)
+            m.found = c + 2
+            return
+        }
+        let (old, new) = ((n.to_u64() + 1) / 2, (left.to_u64() + 1) / 2)
+        if old != new {
+            let at = m.shrink(first, old, new)
+            m.set32(c + 4, at)
+        }
+    }
+    m.set16(c + 2, sum + esc - (esc >> 1))
+    m.found = m.stats(c)
+}
+
+priv fn Model.go_on(mut m: Model) {
+    let c = m.next(m.found)
+    if m.fall == 0 && c > m.text {
+        m.min = c
+        m.max = c
+    } else { m.learn() }
+}
+
+/// Reads on at `at`, and starts taking numbers there. False when there's too little.
+pub fn Model.start(mut m: Model, src: [u8], at: u64) -> bool {
+    m.low = 0
+    m.range = 0xffff_ffff
+    m.code = 0
+    m.at = at
+    if m.coder == .Seven {
+        if at >= src.len() || src[at] != 0 { return false }
+        m.at += 1
+    }
+    for _ in 0..4 { m.pull(src) }
+    m.range = 0xffff_ffff
+    m.low = 0
+    m.at <= src.len()
+}
+
+/// How far it has read.
+pub fn Model.where_at(m: Model) -> u64 { m.at }
+
+@inline
+@overflow(wrap)
+priv fn Model.pull(mut m: Model, src: [u8]) {
+    m.code = m.code << 8 | (if m.at < src.len() { src[m.at].to_u32() } else { 0 })
+    m.at += 1
+    m.range = m.range << 8
+    m.low = m.low << 8
+}
+
+@inline
+@overflow(wrap)
+priv fn Model.level(mut m: Model, total: u32) -> u32 {
+    m.range = m.range / total
+    if m.range == 0 { return total }
+    (m.code - m.low) / m.range
+}
+
+@inline
+@overflow(wrap)
+priv fn Model.took(mut m: Model, src: [u8], start: u32, size: u32) {
+    if m.coder == .Seven {
+        m.code -= start * m.range
+        m.range *= size
+        while m.range < 0x0100_0000 && m.range != 0 { m.pull(src) }
+        return
+    }
+    m.low += start * m.range
+    m.range *= size
+    loop {
+        if (m.low ^ m.low + m.range) >= 0x0100_0000 {
+            if m.range >= 0x8000 { break }
+            m.range = 0 - m.low & 0x7fff
+        }
+        m.pull(src)
+        if m.at > src.len() + 16 { break }
+    }
+}
+
+/// The next byte; `None` at the end mark or when the data is damaged.
+@overflow(wrap)
+pub fn Model.byte(mut m: Model, src: [u8]) -> Option<u8> {
+    if m.at > src.len() + 8 { return .None }
+    let c = m.min
+    let n = m.count(c)
+    if n != 1 {
+        let s = m.stats(c)
+        let sum = m.sum(c)
+        let level = m.level(sum)
+        let upto = m.freq(s)
+        if level < upto {
+            m.took(src, 0, upto)
+            m.found = s
+            let x = m.sym(s)
+            m.success = if 2 * upto > sum { 1 } else { 0 }
+            m.run += m.success.to_i32()
+            m.set16(c + 2, sum + 4)
+            m.mem[s + 1] = (upto + 4).to_u8()
+            if upto + 4 > MAX_FREQ { m.rescale() }
+            m.go_on()
+            return .Some(x)
+        }
+        m.success = 0
+        for _ in 1..n {
+            s += 6
+            let f = m.freq(s)
+            upto += f
+            if upto > level {
+                m.took(src, upto - f, f)
+                let x = m.sym(s)
+                m.mem[s + 1] = (f + 4).to_u8()
+                m.set16(c + 2, sum + 4)
+                m.found = s
+                if f + 4 > m.freq(s - 6) {
+                    m.swap(s, s - 6)
+                    m.found = s - 6
+                    if f + 4 > MAX_FREQ { m.rescale() }
+                }
+                m.go_on()
+                return .Some(x)
+            }
+        }
+        if level >= sum { return .None }
+        m.high = if m.sym(m.found) >= 0x40 { 8 } else { 0 }
+        m.took(src, upto, sum - upto)
+        m.masked = [255; 256]
+        for _ in 0..n {
+            m.masked[m.sym(s).to_u64()] = 0
+            s -= 6
+        }
+    } else {
+        let s = c + 2
+        let x = m.sym(s)
+        let f = m.freq(s)
+        if m.suffix(c) == 0 { return .None }
+        m.high = if m.sym(m.found) >= 0x40 { 8 } else { 0 }
+        let ix = (f - 1 & 127).to_u64() * 64 + m.success.to_u64() + m.bin_ix[(m.count(m.suffix(c)) - 1 & 255).to_u64()].to_u64() + m.high.to_u64() + (if x >= 0x40 { 16 } else { 0 }) + (if m.run < 0 { 32 } else { 0 })
+        let p = m.bins[ix].to_u32()
+        let mean = p + 32 >> 7
+        let zero = if m.coder == .Seven {
+            let bound = (m.range >> 14) * p
+            let zero = m.code < bound
+            if zero { m.range = bound } else {
+                m.code -= bound
+                m.range -= bound
+            }
+            while m.range < 0x0100_0000 && m.range != 0 { m.pull(src) }
+            zero
+        } else {
+            let zero = m.level(16384) < p
+            if zero { m.took(src, 0, p) } else { m.took(src, p, 16384 - p) }
+            zero
+        }
+        if zero {
+            m.bins[ix] = (p + 128 - mean).to_u16()
+            m.found = s
+            if f < 128 { m.mem[s + 1] = (f + 1).to_u8() }
+            m.success = 1
+            m.run += 1
+            m.go_on()
+            return .Some(x)
+        }
+        p -= mean
+        m.bins[ix] = p.to_u16()
+        m.init_esc = EXP_ESC[(p >> 10 & 15).to_u64()].to_u32()
+        m.masked = [255; 256]
+        m.masked[x.to_u64()] = 0
+        m.success = 0
+    }
+    loop {
+        let seen = m.count(m.min)
+        loop {
+            m.fall += 1
+            let up = m.suffix(m.min)
+            if up == 0 { return .None }
+            m.min = up
+            if m.count(up) != seen { break }
+        }
+        let c = m.min
+        let n = m.count(c)
+        if n <= seen { return .None }
+        let first = m.stats(c)
+        let high: u32 = 0
+        for i in 0..n.to_u64() { high += m.freq(first + 6 * i) & m.masked[m.sym(first + 6 * i).to_u64()].to_u32() }
+        // How likely it is that it's none of these either.
+        let more = n - seen
+        let see: u64 = 400
+        let total: u32 = 1
+        if n != 256 {
+            let up = m.suffix(c)
+            see = m.by_count[(more - 1).to_u64()].to_u64() * 16 + (if up != 0 && more < m.count(up) - n { 1 } else { 0 }) + (if m.sum(c) < 11 * n { 2 } else { 0 }) + (if seen > more { 4 } else { 0 }) + m.high.to_u64()
+            let v = m.see_sum[see].to_u32()
+            let r = v >> m.see_shift[see].to_u32()
+            m.see_sum[see] = (v - r & 0xffff).to_u16()
+            total = if r == 0 { 1 } else { r }
+        }
+        total += high
+        let level = m.level(total)
+        if level < high {
+            let s = first
+            let upto: u32 = 0
+            loop {
+                upto += m.freq(s) & m.masked[m.sym(s).to_u64()].to_u32()
+                if upto > level { break }
+                s += 6
+            }
+            let f = m.freq(s)
+            m.took(src, upto - f, f)
+            if see < 400 && m.see_shift[see] < 7 {
+                m.see_count[see] -= 1
+                if m.see_count[see] == 0 {
+                    m.see_sum[see] = (m.see_sum[see].to_u32() << 1 & 0xffff).to_u16()
+                    m.see_count[see] = (3u32 << m.see_shift[see].to_u32() & 255).to_u8()
+                    m.see_shift[see] += 1
+                }
+            }
+            m.found = s
+            let x = m.sym(s)
+            m.set16(c + 2, m.sum(c) + 4)
+            m.mem[s + 1] = (f + 4).to_u8()
+            if f + 4 > MAX_FREQ { m.rescale() }
+            m.run = m.init_run
+            m.learn()
+            return .Some(x)
+        }
+        if level >= total { return .None }
+        m.took(src, high, total - high)
+        if see < 400 { m.see_sum[see] = (m.see_sum[see].to_u32() + total & 0xffff).to_u16() }
+        for i in 0..n.to_u64() { m.masked[m.sym(first + 6 * i).to_u64()] = 0 }
+    }
+}

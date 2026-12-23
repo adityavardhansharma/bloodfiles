@@ -4,11 +4,11 @@ namespace packs
 
 /// How bytes were pressed.
 @derive(Copy, Eq, Show)
-enum Pressed { Copy, Lzma, Lzma2, Xz, Bz2, Gzip, Zstd, Deflate }
+enum Pressed { Copy, Lzma, Lzma2, Xz, Bz2, Gzip, Zstd, Deflate, Ppmd }
 
 /// What was done to them before that, so that they press better.
 @derive(Copy, Eq)
-enum Turned { X86, Arm, Arm64, Delta }
+enum Turned { X86, Arm, Arm64, Thumb, Power, Sparc, Delta }
 
 /// Such a change, and how far undoing it has come. `by`: how far apart the bytes are whose
 /// difference was kept; `last`: those.
@@ -32,6 +32,7 @@ struct Flow {
     gz: std.compress.gzip.Decoder
     zst: std.compress.zstd.Decoder
     turns: Vec<Turn>
+    model: Option<ppmd.Model>
     over: bool
 }
 
@@ -41,7 +42,7 @@ const SIDE: u64 = 64 << 20
 
 fn Flow.new(how: Pressed, at: u64, end: u64) -> Flow {
     Flow {
-        how, at, end, prop: 0, window: .None, units: [], unit: 0, marks: [], looked: at, bit: 0, turns: [], over: false
+        how, at, end, prop: 0, window: .None, units: [], unit: 0, marks: [], looked: at, bit: 0, turns: [], model: .None, over: false
         gz: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
         zst: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: 1 << 31 })
     }
@@ -79,6 +80,15 @@ fn Flow.bz2(data: [u8], at: u64, end: u64) -> Option<Flow> {
     .Some(move f)
 }
 
+fn Flow.ppmd(data: [u8], at: u64, end: u64, props: [u8]) -> Option<Flow> {
+    if props.len() < 5 { return .None }
+    let Some(m) = ppmd.Model.new(props[0].to_u64(), std.bytes.load_u32_le(props, 1).to_u64(), .Seven) else { return .None }
+    if !m.start(data[at..end], 0) { return .None }
+    let f = Flow.new(.Ppmd, at, end)
+    f.model = .Some(move m)
+    .Some(move f)
+}
+
 /// A `.lzma` file: five bytes of properties and the size come first.
 fn Flow.alone(data: [u8]) -> Option<Flow> {
     if data.len() < 18 { return .None }
@@ -92,6 +102,7 @@ fn Flow.next(mut f: Flow, data: [u8], width: u64, mut out: Vec<u8>) -> i32 needs
     let code = match f.how {
         .Lzma2 | .Xz if f.window is .None => f.side_by_side(data, width, mut out)
         .Lzma | .Lzma2 | .Xz => f.stretch(data, mut out)
+        .Ppmd => f.guess(data[f.at..f.end], mut out)
         .Bz2 => f.blocks(data[f.at..f.end], width, mut out)
         _ => f.stream(data, mut out)
     }
@@ -161,6 +172,23 @@ priv fn Flow.side_by_side(mut f: Flow, data: [u8], width: u64, mut out: Vec<u8>)
     }
     f.unit += n
     f.over = f.unit >= f.units.len()
+    0
+}
+
+/// PPMd has no end of its own: whoever reads knows how much there is.
+priv fn Flow.guess(mut f: Flow, src: [u8], mut out: Vec<u8>) -> i32 {
+    let held = std.mem.replace(mut f.model, .None)
+    let Some(m) = move held else { return BROKEN }
+    for _ in 0..GIVE {
+        match m.byte(src) {
+            .Some(b) => out.push(b)
+            .None => {
+                f.over = true
+                break
+            }
+        }
+    }
+    f.model = .Some(move m)
     0
 }
 
@@ -249,6 +277,8 @@ priv fn Turn.turn(mut t: Turn, mut out: Vec<u8>, from: u64, over: bool) {
         .X86 => x86(mut d, mut t.at, mut t.before)
         .Arm => arm(mut d, mut t.at)
         .Arm64 => arm64(mut d, mut t.at)
+        .Thumb => thumb(mut d, mut t.at)
+        .Power | .Sparc => wide(mut d, mut t.at, t.how == .Sparc)
         .Delta => {
             for i in 0..len {
                 let x = (d[i].to_u32() + t.last[t.ix & 255].to_u32() & 255).to_u8()
@@ -352,6 +382,45 @@ priv fn arm64(mut d: [u8], mut at: u32) -> u64 {
                 std.bytes.store_u32_le_slice(mut d, i, w)
             }
         }
+        i += 4
+    }
+    at += i.to_u32()
+    i
+}
+
+@overflow(wrap)
+priv fn thumb(mut d: [u8], mut at: u32) -> u64 {
+    let i: u64 = 0
+    while i + 4 <= d.len() {
+        if d[i + 1] & 0xf8 == 0xf0 && d[i + 3] & 0xf8 == 0xf8 {
+            let v = (d[i + 1].to_u32() & 7) << 19 | d[i].to_u32() << 11 | (d[i + 3].to_u32() & 7) << 8 | d[i + 2].to_u32()
+            v = (v << 1) - (at + i.to_u32() + 4) >> 1
+            d[i + 1] = (0xf0 | v >> 19 & 7).to_u8()
+            d[i] = (v >> 11 & 255).to_u8()
+            d[i + 3] = (0xf8 | v >> 8 & 7).to_u8()
+            d[i + 2] = (v & 255).to_u8()
+            i += 2
+        }
+        i += 2
+    }
+    at += i.to_u32()
+    i
+}
+
+/// PowerPC and SPARC, whose numbers have their highest byte first.
+@overflow(wrap)
+priv fn wide(mut d: [u8], mut at: u32, sparc: bool) -> u64 {
+    let i: u64 = 0
+    while i + 4 <= d.len() {
+        let v = std.bytes.load_u32_be(d, i)
+        let here = at + i.to_u32()
+        if sparc {
+            if v >> 22 == 0x100 || v >> 22 == 0x1ff {
+                v = (v << 2) - here >> 2
+                v = (0 - (v >> 22 & 1)) << 22 & 0x3fff_ffff | v & 0x3f_ffff | 0x4000_0000
+                std.bytes.store_u32_be_slice(mut d, i, v)
+            }
+        } else if v & 0xfc00_0003 == 0x4800_0001 { std.bytes.store_u32_be_slice(mut d, i, 0x4800_0001 | (v & 0x03ff_fffc) - here & 0x03ff_fffc) }
         i += 4
     }
     at += i.to_u32()
