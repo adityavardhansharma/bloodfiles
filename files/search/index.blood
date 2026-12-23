@@ -7,7 +7,8 @@
 /// parent [u32; n], end [u32; n], folded offset [u32; n + 1], original offset [u32; n]
 /// flags [u8; n], folded names, original names, zeros to a multiple of 8
 /// trigram signatures [[u64; 4]; ceil(n / 4096)]
-/// time of the crawl i64, folder change times [i64; f], folder entries [u32; f]
+/// time of the crawl i64, folder change times [i64; f], folder entries [u32; f]: every folder
+/// in the index, `UNREAD` for those whose contents aren't in it
 /// ```
 ///
 /// Entries are in depth-first order, so all of a folder's content is one range `id..end[id]`,
@@ -36,6 +37,8 @@ const BLOCK: u64 = 4096
 /// A folder changed this shortly before its listing was read may change again within the same
 /// clock tick, so its time proves nothing (ns).
 const TICK: i64 = 20_000_000
+/// The change time of a folder whose contents were left out or couldn't be read.
+const UNREAD: i64 = 0x7FFF_FFFF_FFFF_FFFF
 
 /// What an index leaves out.
 pub struct LeaveOut {
@@ -75,6 +78,8 @@ struct Haul {
     /// The number of a folder that was read, `NONE` for everything else.
     subs: Vec<u32> = []
     unreadable: u64 = 0
+    /// How many of the entries are folders.
+    dirs: u64 = 0
 }
 
 /// A folder to read.
@@ -123,7 +128,10 @@ priv fn read_nook(lo: LeaveOut, start: i64, job: Nook, mut w: Reader, next: std.
             // Before the listing: a change while it is read then shows up as a newer time.
             let changed = disk.changed_at(dir)
             if changed >= start - TICK { changed = 0 }
-            if (try disk.list(dir, mut w.dents, mut w.listing)) is .Err(_) { w.haul.unreadable += 1 }
+            if (try disk.list(dir, mut w.dents, mut w.listing)) is .Err(_) {
+                w.haul.unreadable += 1
+                changed = 0
+            }
             if lo.cache_tagged && job.id != 0 && w.listing.has("CACHEDIR.TAG") {
                 dir.close_quiet()
                 return 0
@@ -147,6 +155,7 @@ priv fn read_nook(lo: LeaveOut, start: i64, job: Nook, mut w: Reader, next: std.
                 }
                 w.haul.flags.push(kind_bits(kind) | (if name[0] == '.' { HIDDEN } else { 0 }))
                 w.haul.subs.push(sub)
+                if kind == .Dir { w.haul.dirs += 1 }
                 let from = w.haul.folded.len()
                 fold.fold_into(name, mut w.haul.folded)
                 if w.haul.folded.view_range(from, w.haul.folded.len()) == name {
@@ -313,13 +322,13 @@ priv fn lay_out(root: [u8], lo: LeaveOut, start: i64, hauls: Vec<Haul>, numbers:
     let n: u64 = 1
     let folded: u64 = 1
     let orig: u64 = 0
-    let folders: u64 = 0
+    let folders: u64 = 1
     for h in 0..hauls.len() {
         let haul: view Haul = hauls[h]
         n += haul.flags.len()
         folded += haul.folded.len()
         orig += haul.orig.len()
-        folders += haul.folders.len()
+        folders += haul.dirs
         for k in 0..haul.folders.len() { places[haul.folders[k].id.to_u64()] = (h.to_u32(), k.to_u32()) }
     }
     let l = Layout.of(n, folded, orig, root.len(), left_out.len(), folders)
@@ -336,15 +345,16 @@ priv fn lay_out(root: [u8], lo: LeaveOut, start: i64, hauls: Vec<Haul>, numbers:
     let id: u64 = 1
     let f: u64 = 1
     let o: u64 = 0
-    let k: u64 = 0
+    let k: u64 = 1
+    let root_changed = UNREAD
     let stack: Vec<Open> = []
     let open_up = places[0]
     if open_up.0 != NONE {
         let x = hauls[open_up.0.to_u64()].folders[open_up.1.to_u64()]
         stack.push(Open { haul: open_up.0, at: x.first, stop: x.first + x.count, id: 0 })
-        d.put_u64_le(l.changed, x.changed.to_u64())
-        k = 1
+        root_changed = x.changed
     }
+    d.put_u64_le(l.changed, root_changed.to_u64())
     while stack.len() > 0 {
         let top = stack[stack.len() - 1]
         if top.at == top.stop {
@@ -381,15 +391,17 @@ priv fn lay_out(root: [u8], lo: LeaveOut, start: i64, hauls: Vec<Haul>, numbers:
             d.copy_from_slice(l.orig + o, h.orig, a, b - a)
             o += b - a
         }
-        if h.subs[i] != NONE {
-            let p = places[h.subs[i].to_u64()]
+        if flags & 3 == 1 {
+            let p: (u32, u32) = if h.subs[i] == NONE { (NONE, 0) } else { places[h.subs[i].to_u64()] }
+            let changed = UNREAD
             if p.0 != NONE {
                 let x = hauls[p.0.to_u64()].folders[p.1.to_u64()]
                 stack.push(Open { haul: p.0, at: x.first, stop: x.first + x.count, id: id.to_u32() })
-                d.put_u64_le(l.changed + 8 * k, x.changed.to_u64())
-                d.put_u32_le(l.ids + 4 * k, id.to_u32())
-                k += 1
+                changed = x.changed
             }
+            d.put_u64_le(l.changed + 8 * k, changed.to_u64())
+            d.put_u32_le(l.ids + 4 * k, id.to_u32())
+            k += 1
         }
         id += 1
     }
