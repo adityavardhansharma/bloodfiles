@@ -1,0 +1,293 @@
+/// The commands for what's written in files: PDFs, documents, tables, web pages, code.
+namespace efblood
+
+const WITH_VALUE: [str; 5] = ["--pages", "--page", "--password", "--size", "--width"]
+
+/// Whether `argv` is one of these commands, with a file that is there. Otherwise the word is
+/// something to search for.
+pub fn is_pages(first: str, rest: [Vec<u8>], at: Place) -> bool needs { std.os.Libc } {
+    let p = plain(rest, WITH_VALUE)
+    match first {
+        "read" | "contents" => p.len() >= 1 && disk.stat(at.path(p[0])) is .Some(_)
+        "picture" => p.len() == 2 && disk.stat(at.path(p[0])) is .Some(_)
+        "look" => p.len() >= 2 && disk.stat(at.path(p[1])) is .Some(_)
+        _ => false
+    }
+}
+
+/// read, contents, picture, look.
+pub fn pages_main(first: str, argv: [Vec<u8>], at: Place) -> u8 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let p = plain(argv, WITH_VALUE)
+    let secret = value(argv, "--password") ?? []
+    if first == "look" { return look(argv, p, secret, at) }
+    if first == "picture" { return picture(argv, at.path(p[0]), at.path(p[1]), secret) }
+    let code: u8 = 0
+    for x in p {
+        let path = at.path(x)
+        let got = try book.open(path, secret)
+        let Ok(b) = move got else {
+            say("${shown(path)}: ${refusal(path, secret)}")
+            code = 1
+            continue
+        }
+        let b = move b
+        if first == "read" && b.is != .Pages {
+            let _ = try std.sys.Stdio.write_out(b.whole())
+            continue
+        }
+        // About as wide as a page, at a size that draws nothing.
+        b.fit(800.0, 1.0)
+        let out: Vec<u8> = []
+        if first == "contents" {
+            for m in b.places() {
+                for _ in 1..m.level { out.push_bytes(b"  ") }
+                out.push_bytes(std.bytes.of_str(m.name))
+                if b.is == .Pages { out.push_bytes(std.bytes.of_str("\t${m.sheet + 1}")) }
+                out.push(10)
+            }
+        } else {
+            let (from, to) = if b.is == .Pages { range(value(argv, "--pages") ?? [], b.sheets.len()) } else { (0u64, b.sheets.len()) }
+            for n in from..to {
+                b.text(n, 0, 1 << 40, mut out)
+                // As other programs do it: a page ends with a form feed.
+                if b.is == .Pages && n + 1 < to { out.push(12) }
+                if out.len() > 1 << 20 {
+                    let _ = try std.sys.Stdio.write_out(out)
+                    out.clear()
+                }
+            }
+            if out.len() > 0 && out[out.len() - 1] != 10 { out.push(10) }
+        }
+        let _ = try std.sys.Stdio.write_out(out)
+    }
+    code
+}
+
+priv fn refusal(path: [u8], secret: [u8]) -> str needs { kernel.Calls, std.os.Libc } {
+    let got = try book.open(path, secret)
+    match got { .Err(book.No.Locked) => if secret.len() > 0 { "that password doesn't open it" } else { "it's locked; give --password" }, .Err(book.No.Strange) => "there's no text in it that can be read", _ => "it can't be read" }
+}
+
+/// `3`, `2-5`, `7-`: from the first page to after the last, counted from 0.
+fn range(b: [u8], all: u64) -> (u64, u64) {
+    if b.len() == 0 { return (0, all) }
+    let dash = b.find_byte(0, b.len(), '-')
+    let from = std.num.max(page_of(b[0..dash], 1), 1)
+    let to = if dash >= b.len() { from } else { page_of(b[(dash + 1)..b.len()], all) }
+    (std.num.min(from - 1, all), std.num.min(to, all))
+}
+
+priv fn page_of(s: [u8], usual: u64) -> u64 { (try std.num.parse_u64(std.text.from_utf8_lossy(s))).ok() ?? usual }
+
+/// Draws a page, or a picture, into a new picture: PNG, JPEG, BMP or QOI, by its ending.
+priv fn picture(argv: [Vec<u8>], from: [u8], to: [u8], secret: [u8]) -> u8 needs { kernel.Calls, std.os.Libc, std.sys.Stdio } {
+    let got = try book.open(from, secret)
+    let Ok(b) = move got else { return failed("${shown(from)}: ${refusal(from, secret)}") }
+    let b = move b
+    let page = std.num.max(number_after(argv, "--page", 1), 1)
+    let (w, h) = b.size()
+    // A page at 150 dots to an inch; a picture as it is.
+    let wide = number_after(argv, "--width", if b.is == .Picture { w.to_u64() } else { 1240 })
+    let size = number_after(argv, "--size", 0)
+    if size > 0 && b.is == .Picture { wide = if w >= h { size } else { std.num.max(size * w.to_u64() / std.num.max(h, 1).to_u64(), 1) } }
+    if wide == 0 || wide > 16384 { return failed("a picture can be 1 to 16384 pixels wide") }
+    b.fit(wide.to_f32(), wide.to_f32() / 620.0)
+    if size > 0 && b.is != .Picture && b.sheets.len() > 0 {
+        let (x, y) = b.sheets[std.num.min(page - 1, b.sheets.len() - 1)]
+        let by = size.to_f32() / std.num.max(x, y)
+        b.fit(std.num.max((wide.to_f32() * by).round(), 1.0), wide.to_f32() * by / 620.0)
+    }
+    if page > b.sheets.len() { return failed("it has ${b.sheets.len()} pages") }
+    let l = b.leaf(page - 1)
+    if l.w == 0 { return failed("${shown(from)}: it can't be drawn") }
+    let img = image.Image { w: l.w, h: l.h, pixels: std.mem.take(mut l.px) }
+    // Documents are made for the dark window: on their own they need what's behind them.
+    if b.is == .Flowing || b.is == .Lines { for i in 0..img.pixels.len() / 4 {
+        let a = img.pixels[4 * i + 3].to_u32()
+        for c in 0..3u64 { img.pixels[4 * i + c] = ((img.pixels[4 * i + c].to_u32() * a + 13 * (255 - a) + 127) / 255).to_u8() }
+        img.pixels[4 * i + 3] = 255
+    } }
+    let end = kind_of(to)
+    let made = match std.text.from_utf8_lossy(end) {
+        "png" => try image.png_encode(img)
+        "jpg" | "jpeg" => try image.jpeg_encode(img, 88)
+        "bmp" => try image.bmp_encode(img)
+        "qoi" => try image.qoi_encode(img)
+        _ => { return failed("pictures can be png, jpg, bmp or qoi") }
+    }
+    let Ok(bytes) = move made else { return failed("the picture can't be made") }
+    let done = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(to), bytes)
+    if done is .Err(_) { return failed("${shown(to)}: it can't be written") }
+    let _ = try kernel.Calls.fchmodat(kernel.HERE, kernel.z(to), 0o644, 0)
+    0
+}
+
+priv fn kind_of(name: [u8]) -> Vec<u8> {
+    let i = name.len()
+    while i > 0 && name[i - 1] != '.' && name[i - 1] != '/' { i -= 1 }
+    let out: Vec<u8> = []
+    if i > 0 && name[i - 1] == '.' { for c in name[i..name.len()] { out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) } }
+    move out
+}
+
+/// Larger text files than this aren't looked through.
+const HEAVY: u64 = 256 << 20
+
+/// What the hands that look have in common: folders and files still to go through, and how many
+/// aren't done.
+struct Hunt { todo: std.sync.Channel<(Vec<u8>, bool)>, left: std.sync.Atomic<u64>, found: std.sync.Atomic<u64>, what: str, secret: Vec<u8>, names: bool, hidden: bool }
+
+/// Finds words in what files say, whatever kind they are.
+priv fn look(argv: [Vec<u8>], p: Vec<Vec<u8>>, secret: [u8], at: Place) -> u8 needs { kernel.Calls, std.os.Libc, std.sys.Stdio, std.tasks.Tasks } {
+    let h = Hunt { todo: std.sync.Channel.unbounded<(Vec<u8>, bool)>(), left: std.sync.Atomic.new<u64>(p.len() - 1), found: std.sync.Atomic.new<u64>(0), what: shown(p[0]), secret: secret.to_vec(), names: flag(argv, "--names"), hidden: flag(argv, "--hidden") }
+    for i in 1..p.len() {
+        let path = at.path(p[i])
+        let dir = disk.is_dir(path)
+        let _ = h.todo.try_send((move path, dir))
+    }
+    scope {
+        let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..std.num.max(std.tasks.Tasks.width(), 1) { hands.push(fork { h.search() }) }
+        for x in move hands { std.tasks.Task.join_ok(move x) }
+    }
+    let Hunt { todo, left, found, .. } = move h
+    std.sync.Channel.release(move todo)
+    let _ = std.sync.Atomic.into_inner(move left)
+    if std.sync.Atomic.into_inner(move found) > 0 { 0 } else { 1 }
+}
+
+/// One pair of hands: looks through files where it finds them, and leaves folders for whoever is
+/// free next.
+priv fn Hunt.search(h: Hunt) needs { kernel.Calls, std.os.Libc, std.sys.Stdio } {
+    let buf: Vec<u8> = []
+    let out: Vec<u8> = []
+    loop {
+        let got = try h.todo.recv()
+        let Ok(x) = move got else { break }
+        let (path, dir) = move x
+        if dir {
+            let read = try disk.list_path(path, false)
+            if read is .Ok(l) {
+                let full = path.clone()
+                if full[full.len() - 1] != '/' { full.push('/') }
+                let base = full.len()
+                for e in l.entries {
+                    let name = l.name(e)
+                    if !h.hidden && name[0] == '.' || e.kind != .File && e.kind != .Dir { continue }
+                    full.truncate(base)
+                    full.push_bytes(name)
+                    if e.kind == .File { h.one(full, mut buf, mut out) } else {
+                        let _ = h.left.fetch_add(1, .Relaxed)
+                        let _ = h.todo.try_send((full.clone(), true))
+                    }
+                }
+            }
+        } else { h.one(path, mut buf, mut out) }
+        // Whoever does the last one sends everyone home.
+        if h.left.fetch_sub(1, .AcqRel) == 1 { std.sync.Channel.close(h.todo) }
+    }
+    let _ = try std.sys.Stdio.write_out(out)
+}
+
+priv fn Hunt.one(h: Hunt, path: [u8], mut buf: Vec<u8>, mut out: Vec<u8>) needs { kernel.Calls, std.os.Libc, std.sys.Stdio } {
+    let was = out.len()
+    let name = disk.name_of(path)
+    let n = if flow.kind_of(name) == .Office || kind_of(name).view_of() == b"pdf" { in_book(path, h.what, h.secret, mut out) } else {
+        buf.clear()
+        if disk.read_text(path, HEAVY, mut buf) { in_text(buf, path, h.what, mut out) } else { 0 }
+    }
+    if n == 0 { return }
+    let _ = h.found.fetch_add(n, .Relaxed)
+    if h.names {
+        out.truncate(was)
+        out.push_bytes(path)
+        out.push(10)
+    }
+    if out.len() > 1 << 16 {
+        let _ = try std.sys.Stdio.write_out(out)
+        out.clear()
+    }
+}
+
+/// `path:page: the words around it`.
+priv fn in_book(path: [u8], what: str, secret: [u8], mut out: Vec<u8>) -> u64 needs { kernel.Calls, std.os.Libc } {
+    let got = try book.open(path, secret)
+    let Ok(b) = move got else { return 0 }
+    let b = move b
+    if b.is != .Pages { return in_text(b.whole(), path, what, mut out) }
+    b.fit(800.0, 1.0)
+    let n: u64 = 0
+    for s in 0..b.sheets.len() {
+        for h in b.find(what, s) {
+            n += 1
+            out.push_bytes(path)
+            out.push_bytes(std.bytes.of_str(":${s + 1}: "))
+            let around: Vec<u8> = []
+            b.text(s, if h.from > 40 { h.from.to_u64() - 40 } else { 0 }, h.to.to_u64() + 40, mut around)
+            let blank = true
+            for c in around {
+                let c = if c < 33 { ' ' } else { c }
+                if c == ' ' && blank { continue }
+                blank = c == ' '
+                out.push(c)
+            }
+            out.push(10)
+        }
+    }
+    n
+}
+
+@inline
+priv fn low_of(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// How often a letter comes up in what people write, 0 seldom to 9 all the time.
+priv fn common(c: u8) -> u32 {
+    match c { ' ' | 'e' | 't' => 9, 'a' | 'o' | 'i' | 'n' | 's' | 'r' => 8, 'l' | 'd' | 'c' | 'u' | 'h' => 7, 'p' | 'm' | 'f' | 'g' => 6, 'b' | 'y' | 'w' | '.' | ',' | '_' => 5, 'v' | 'k' | '-' | '/' | '0' | '1' => 4, _ => if c >= 0x80 { 6 } else { 2 } }
+}
+
+/// `path:line: the line`. Letters are the same large or small.
+priv fn in_text(d: [u8], path: [u8], what: str, mut out: Vec<u8>) -> u64 {
+    let head = std.num.min(d.len(), 8192)
+    if d.len() == 0 || d.find_byte(0, head, 0) < head { return 0 }
+    let q: Vec<u8> = []
+    for c in std.bytes.of_str(what) { q.push(low_of(c)) }
+    if q.len() == 0 || d.len() < q.len() { return 0 }
+    // Looks for the letter that is met least, wherever it is in the word.
+    let k: u64 = 0
+    for i in 1..q.len() { if common(q[i]) < common(q[k]) { k = i } }
+    let (a, b) = (q[k], if q[k] >= 'a' && q[k] <= 'z' { q[k] - 32 } else { q[k] })
+    let last = d.len() - q.len() + k + 1
+    let n: u64 = 0
+    // Lines are only counted up to where something was found.
+    let (line, counted): (u64, u64) = (1, 0)
+    let i = k
+    let (na, nb) = (d.find_byte(i, last, a), if a == b { last } else { d.find_byte(i, last, b) })
+    while i < last {
+        if na < i { na = d.find_byte(i, last, a) }
+        if nb < i { nb = d.find_byte(i, last, b) }
+        i = std.num.min(na, nb)
+        if i >= last { break }
+        let from = i - k
+        let j: u64 = 0
+        while j < q.len() && low_of(d[from + j]) == q[j] { j += 1 }
+        if j < q.len() {
+            i += 1
+            continue
+        }
+        loop {
+            let e = d.find_byte(counted, from, 10)
+            if e >= from { break }
+            line += 1
+            counted = e + 1
+        }
+        let end = d.find_byte(from, d.len(), 10)
+        n += 1
+        out.push_bytes(path)
+        out.push_bytes(std.bytes.of_str(":$line: "))
+        out.push_bytes(d[counted..std.num.min(end, counted + 400)])
+        out.push(10)
+        i = end + 1 + k
+        if i >= last { break }
+    }
+    n
+}
