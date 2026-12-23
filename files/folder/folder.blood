@@ -1,0 +1,113 @@
+/// A folder's entries as columns: nothing is allocated for a single file.
+namespace folder
+
+pub const HIDDEN: u8 = 1
+/// The disk was asked about it, and didn't fail to answer.
+pub const KNOWN: u8 = 2
+/// A link that leads to a folder, or to nothing.
+pub const TO_DIR: u8 = 4
+pub const BROKEN: u8 = 8
+
+pub struct Folder {
+    pub path: Vec<u8>
+    names: Vec<u8>
+    /// Name `i` is `names[ends[i]..ends[i + 1]]`.
+    ends: Vec<u32>
+    pub kinds: Vec<disk.Kind>
+    pub sizes: Vec<u64>
+    /// Seconds since 1970.
+    pub times: Vec<i64>
+    pub modes: Vec<u32>
+    pub flags: Vec<u8>
+    /// When the folder last changed, by its own clock.
+    pub changed: i64
+}
+
+pub fn Folder.new() -> Folder { Folder { path: [], names: [], ends: [0], kinds: [], sizes: [], times: [], modes: [], flags: [], changed: 0 } }
+@inline
+pub fn Folder.len(f: Folder) -> u64 { f.kinds.len() }
+@inline
+pub fn Folder.name(f: Folder, i: u64) -> [u8] { f.names.view_range(f.ends[i].to_u64(), f.ends[i + 1].to_u64()) }
+pub fn Folder.path_of(f: Folder, i: u64) -> Vec<u8> { disk.join(f.path, f.name(i)) }
+/// A folder, or a link to one.
+@inline
+pub fn Folder.is_dir(f: Folder, i: u64) -> bool { f.kinds[i] == .Dir || f.flags[i] & TO_DIR != 0 }
+@inline
+pub fn Folder.hidden(f: Folder, i: u64) -> bool { f.flags[i] & HIDDEN != 0 }
+pub fn Folder.find(f: Folder, name: [u8]) -> Option<u64> {
+    for i in 0..f.len() { if f.name(i) == name { return .Some(i) } }
+    .None
+}
+
+/// The names and kinds in the folder at `path`. Sizes and times are still to be asked for.
+pub fn read_names(path: [u8]) -> Folder needs { std.os.Libc } fails { std.os.Errno } {
+    let changed = disk.changed_at_path(path, true)
+    let l = disk.list_path(path, true)?
+    let n = l.entries.len()
+    let f = Folder { path: path.to_vec(), names: [], ends: Vec.with_capacity(n + 1), kinds: Vec.with_capacity(n), sizes: std.Vec.filled<u64>(n, 0), times: std.Vec.filled<i64>(n, 0), modes: std.Vec.filled<u32>(n, 0), flags: Vec.with_capacity(n), changed }
+    f.ends.push(0)
+    for e in l.entries {
+        let name = l.name(e)
+        f.names.push_bytes(name)
+        f.ends.push(f.names.len().to_u32())
+        f.kinds.push(e.kind)
+        f.flags.push(if name[0] == '.' { HIDDEN } else { 0 })
+    }
+    move f
+}
+
+/// What the disk says about one entry.
+@derive(Copy)
+struct Fact { size: u64, time: i64, mode: u32, kind: disk.Kind, flags: u8 }
+
+priv fn fact(dir: std.os.DirFd, name: [u8]) -> Fact needs { std.os.Libc } {
+    let Some(m) = disk.stat_at(dir, name, false) else { return Fact { size: 0, time: 0, mode: 0, kind: .Unknown, flags: 0 } }
+    let flags = KNOWN
+    if m.kind == .Symlink {
+        flags = flags | (match disk.stat_at(dir, name, true) { .Some(t) => if t.kind == .Dir { TO_DIR } else { 0 }, .None => BROKEN })
+    }
+    Fact { size: m.size, time: m.mtime, mode: m.mode, kind: m.kind, flags }
+}
+
+/// How many entries one thread asks about before it looks for more.
+const SPAN: u64 = 512
+
+/// Asks for size, time and mode of every entry, with up to `width` threads.
+pub fn Folder.ask(mut f: Folder, width: u64) needs { std.os.Libc, std.tasks.Tasks } {
+    let n = f.len()
+    if n == 0 { return }
+    let opened = try std.os.DirFd.open_path_bytes(f.path, true)
+    let Ok(dir) = move opened else { return }
+    if n <= SPAN || width < 2 {
+        for i in 0..n {
+            let x = fact(dir, f.name(i))
+            f.keep(i, x)
+        }
+    } else {
+        let next = std.sync.Atomic.new<u64>(0)
+        let seen: view Folder = f
+        let parts = std.tasks.run_workers<Vec<(u64, Vec<Fact>)>>(std.num.min(width, (n + SPAN - 1) / SPAN), |_i: u64| -> Vec<(u64, Vec<Fact>)> {
+            let out: Vec<(u64, Vec<Fact>)> = []
+            loop {
+                let from = next.fetch_add(SPAN, .Relaxed)
+                if from >= n { break }
+                let facts: Vec<Fact> = Vec.with_capacity(SPAN)
+                for i in from..std.num.min(from + SPAN, n) { facts.push(fact(dir, seen.name(i))) }
+                out.push((from, move facts))
+            }
+            move out
+        })
+        let _ = std.sync.Atomic.into_inner(move next)
+        for p in parts { for (from, facts) in p { for k in 0..facts.len() { f.keep(from + k, facts[k]) } } }
+    }
+    dir.close_quiet()
+}
+
+@inline
+priv fn Folder.keep(mut f: Folder, i: u64, x: Fact) {
+    f.sizes[i] = x.size
+    f.times[i] = x.time
+    f.modes[i] = x.mode
+    if x.kind != .Unknown { f.kinds[i] = x.kind }
+    f.flags[i] = f.flags[i] & HIDDEN | x.flags
+}

@@ -1,0 +1,164 @@
+/// The order entries are shown in: a list of their numbers, so nothing has to move.
+namespace folder
+
+@derive(Copy, Eq)
+pub enum By { Name, Size, Time, Kind }
+
+@derive(Copy, Eq)
+pub struct Sort { pub by: By = .Name, pub down: bool = false, pub folders_first: bool = true }
+
+/// What names are compared by: letters without case, and numbers by their value, so that
+/// `file2` comes before `file10`.
+pub struct Keys { bytes: Vec<u8>, ends: Vec<u32> }
+
+@inline
+fn Keys.of(k: Keys, i: u64) -> [u8] { k.bytes.view_range(k.ends[i].to_u64(), k.ends[i + 1].to_u64()) }
+
+@inline
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// A number becomes a `0`, how many digits it has, and the digits.
+pub fn push_key(name: [u8], mut folded: Vec<u8>, mut out: Vec<u8>) {
+    folded.clear()
+    fold.fold_into(name, mut folded)
+    let i: u64 = 0
+    while i < folded.len() {
+        if !digit(folded[i]) {
+            out.push(folded[i])
+            i += 1
+            continue
+        }
+        while i + 1 < folded.len() && folded[i] == '0' && digit(folded[i + 1]) { i += 1 }
+        let from = i
+        while i < folded.len() && digit(folded[i]) { i += 1 }
+        out.push('0')
+        out.push(std.num.min(i - from, 255).to_u8())
+        for k in from..i { out.push(folded[k]) }
+    }
+}
+
+pub fn Folder.keys(f: Folder) -> Keys {
+    let k = Keys { bytes: Vec.with_capacity(f.names.len() + 2 * f.len()), ends: Vec.with_capacity(f.len() + 1) }
+    k.ends.push(0)
+    let folded: Vec<u8> = []
+    for i in 0..f.len() {
+        push_key(f.name(i), mut folded, mut k.bytes)
+        k.ends.push(k.bytes.len().to_u32())
+    }
+    move k
+}
+
+/// How many first bytes all of these keys share.
+priv fn shared(k: Keys, of: [u32]) -> u64 {
+    let first = k.of(of[0].to_u64())
+    let n = first.len()
+    for i in of {
+        let x = k.of(i.to_u64())
+        n = std.num.min(n, x.len())
+        let c: u64 = 0
+        while c < n && x[c] == first[c] { c += 1 }
+        n = c
+        if n == 0 { break }
+    }
+    n
+}
+
+/// Five bytes of the key after `skip`, then the entry's number: these sort as plain numbers do.
+priv fn by_name(f: Folder, k: Keys, mut of: Vec<u32>) {
+    if of.len() < 2 { return }
+    let skip = shared(k, of)
+    let words: Vec<u64> = Vec.with_capacity(of.len())
+    for i in of {
+        let x = k.of(i.to_u64())
+        let w: u64 = 0
+        for c in 0..5u64 { w = w << 8 | (if skip + c < x.len() { x[skip + c].to_u64() } else { 0 }) }
+        words.push(w << 24 | i.to_u64())
+    }
+    words.sort_u64()
+    of.clear()
+    let at: u64 = 0
+    let n = words.len()
+    while at < n {
+        let end = at + 1
+        while end < n && words[end] >> 24 == words[at] >> 24 { end += 1 }
+        if end - at == 1 { of.push((words[at] & 0xFF_FFFF).to_u32()) } else {
+            // The same so far: the rest of the key decides, then the name as it is.
+            let same: Vec<u32> = Vec.with_capacity(end - at)
+            for i in at..end { same.push((words[i] & 0xFF_FFFF).to_u32()) }
+            if end - at > 32 && end - at < n { by_name(f, k, mut same) } else {
+                same.sort_unstable_by(|a: u32, b: u32| -> std.Ordering {
+                    let o = std.bytes.cmp(k.of(a.to_u64()), k.of(b.to_u64()))
+                    if o == .Equal { std.bytes.cmp(f.name(a.to_u64()), f.name(b.to_u64())) } else { o }
+                })
+            }
+            for i in same { of.push(i) }
+        }
+        at = end
+    }
+}
+
+/// The part after the last dot; empty without one, and for names that start with their only dot.
+pub fn ending(name: [u8]) -> [u8] {
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        if name[i] == '.' { return name[(i + 1)..name.len()] }
+    }
+    name[name.len()..name.len()]
+}
+
+/// The entries of `f` to show, in order. `keep`: those whose name matches; empty keeps all.
+pub fn Folder.order(f: Folder, k: Keys, s: Sort, hidden: bool, wanted: [u8]) -> Vec<u32> {
+    let dirs: Vec<u32> = []
+    let files: Vec<u32> = []
+    let small = fold.fold(wanted)
+    let folded: Vec<u8> = []
+    for i in 0..f.len() {
+        if !hidden && f.hidden(i) { continue }
+        if small.len() > 0 {
+            folded.clear()
+            fold.fold_into(f.name(i), mut folded)
+            if !holds(folded, small) { continue }
+        }
+        if s.folders_first && f.is_dir(i) { dirs.push(i.to_u32()) } else { files.push(i.to_u32()) }
+    }
+    by_name(f, k, mut dirs)
+    by_name(f, k, mut files)
+    match s.by {
+        .Name => {}
+        .Size => {
+            // The size of a folder's own list of names tells nobody anything.
+            by_number(mut files, |i: u32| f.sizes[i.to_u64()])
+        }
+        .Time => {
+            by_number(mut dirs, |i: u32| std.num.max(f.times[i.to_u64()], 0).to_u64())
+            by_number(mut files, |i: u32| std.num.max(f.times[i.to_u64()], 0).to_u64())
+        }
+        .Kind => {
+            files.sort_by(|a: u32, b: u32| -> std.Ordering { std.bytes.cmp(ending(f.name(a.to_u64())), ending(f.name(b.to_u64()))) })
+        }
+    }
+    if s.down {
+        dirs.reverse()
+        files.reverse()
+    }
+    dirs.append_move(move files)
+    move dirs
+}
+
+/// Sorts by a number; those with the same stay as they were. Numbers above 2^40 count as that:
+/// no time gets there, and of files that large the order hardly matters.
+priv fn by_number(mut of: Vec<u32>, number: |u32| -> u64) {
+    if of.len() < 2 { return }
+    let words: Vec<u64> = Vec.with_capacity(of.len())
+    for at in 0..of.len() { words.push(std.num.min(number(of[at]), 0xFF_FFFF_FFFF) << 24 | at) }
+    words.sort_u64()
+    let was = of.clone()
+    for i in 0..words.len() { of[i] = was[words[i] & 0xFF_FFFF] }
+}
+
+priv fn holds(s: [u8], part: [u8]) -> bool {
+    if part.len() > s.len() { return false }
+    for i in 0..(s.len() - part.len() + 1) { if s[i] == part[0] && s[i..(i + part.len())] == part { return true } }
+    false
+}
