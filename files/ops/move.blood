@@ -41,7 +41,7 @@ pub fn move_all(tasks: Vec<Task>, meter: Meter, width: u64, home: [u8]) -> Repor
         }
         let code = rename(t.from, to)
         if code == 0 { out.deeds.push(.Moved { from: t.from.clone(), to: move to }) }
-        else if code == 18 { far.push(Task { from: t.from.clone(), to: move to, clash: .Skip }) }
+        else if code == 18 { far.push(Task { from: t.from.clone(), to: move to, clash: t.clash }) }
         else { out.blame(t.from, code) }
     }
     if far.len() > 0 { out.add(across(far, meter, width, home)) }
@@ -49,23 +49,69 @@ pub fn move_all(tasks: Vec<Task>, meter: Meter, width: u64, home: [u8]) -> Repor
     move out
 }
 
-/// To another disk: copies each, and deletes the original only when all of it arrived.
+/// How much goes to another disk before the originals of it are deleted.
+const LOAD: u64 = 1 << 30
+const LOAD_THINGS: u64 = 2048
+
+/// To another disk: copies a load, makes sure that it's really there, and deletes the originals of
+/// what arrived whole.
 priv fn across(tasks: Vec<Task>, meter: Meter, width: u64, home: [u8]) -> Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let out = Report.new()
-    for t in tasks {
-        let one: Vec<Task> = [t.clone()]
-        let r = copy(one, meter, width, home)
-        let whole = r.troubles.len() == 0 && !r.stopped
-        out.troubles.append_move(move r.troubles)
-        if whole {
-            let gone = delete([t.from.clone()], meter, width)
-            out.troubles.append_move(move gone.troubles)
-            out.deeds.push(.Moved { from: t.from.clone(), to: t.to.clone() })
-        } else {
-            // What came over so far goes again: the original is all there.
-            let _ = delete([t.to.clone()], Meter.new(), width)
-            if r.stopped { break }
+    let from: u64 = 0
+    while from < tasks.len() && !out.stopped {
+        let load: Vec<Task> = []
+        let bytes: u64 = 0
+        let taken: std.Map<str, u64> = std.Map.new<str, u64>()
+        while from < tasks.len() && bytes < LOAD && load.len() < LOAD_THINGS {
+            // Nobody knows how much is in a folder: it goes on its own.
+            let size = match disk.lstat(tasks[from].from) { .Some(m) => if m.kind == .Dir { LOAD } else { m.size }, .None => 0 }
+            if load.len() > 0 && bytes + size > LOAD { break }
+            let t = tasks[from].clone()
+            // Two things with one name, from different folders.
+            let twice = is_taken(t.to, taken)
+            // The second replaces the first once that's there.
+            if twice && t.clash == .Replace { break }
+            from += 1
+            if twice || disk.exists(t.to) { match t.clash {
+                .Skip => { continue }
+                .Both => { t.to = free_beside(t.to, mut taken) }
+                .Replace => match trash_one(t.to, home) {
+                    .Ok(d) => out.deeds.push(move d)
+                    .Err(c) => {
+                        out.blame(t.to, c)
+                        continue
+                    }
+                }
+            } }
+            t.clash = .Skip
+            taken.insert(std.text.from_utf8_lossy(t.to), 1)
+            load.push(move t)
+            bytes += size
         }
+        if load.len() == 0 { continue }
+        let r = copy(load, meter, width, home)
+        kernel.settle(disk.parent(load[0].to))
+        // Only what the copy says it made has arrived.
+        let made: std.Map<str, u64> = std.Map.new<str, u64>()
+        for d in r.deeds { if d is .Made { path } { made.insert(std.text.from_utf8_lossy(path), 1) } }
+        let gone: Vec<Vec<u8>> = []
+        let half: Vec<Vec<u8>> = []
+        for t in load {
+            let whole = !r.stopped && is_taken(t.to, made)
+            for x in r.troubles { if x.path.view_of() == t.from.view_of() || disk.is_under(x.path, t.from) { whole = false } }
+            if whole {
+                gone.push(t.from.clone())
+                out.deeds.push(.Moved { from: t.from.clone(), to: t.to.clone() })
+            } else if is_taken(t.to, made) && disk.exists(t.to) { half.push(t.to.clone()) }
+        }
+        out.troubles.append_move(move r.troubles)
+        if gone.len() > 0 {
+            let left = delete(gone, meter, width)
+            out.troubles.append_move(move left.troubles)
+        }
+        // What only came over in part goes again: the original is all there.
+        if half.len() > 0 { let _ = delete(half, Meter.new(), width) }
+        out.stopped = r.stopped
     }
     move out
 }
@@ -185,15 +231,33 @@ priv fn unlink(path: [u8], meter: Meter, mut out: Report) needs { kernel.Calls }
     let _ = meter.things.fetch_add(1, .Relaxed)
 }
 
-/// Undoes what was done, the last first. What comes back undoes that again.
+/// Undoes what was done, the last first. What comes back undoes that again. Deeds of one kind
+/// that follow each other are undone together.
 pub fn undo(deeds: Vec<Deed>, meter: Meter, width: u64, home: [u8]) -> Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let out = Report.new()
-    for i in 0..deeds.len() {
-        match deeds[deeds.len() - 1 - i] {
-            .Moved { from, to } => out.add(move_all([Task { from: to.clone(), to: from.clone(), clash: .Both }], meter, width, home))
-            .Made { path } => match trash_one(path, home) { .Ok(d) => out.deeds.push(move d), .Err(c) => out.blame(path, c) }
-            .Mode { path, was } => out.add(set_mode([path.clone()], was, 0o7777))
-            .Trashed { from, kept } => match restore_one(kept, from) { .Ok(d) => out.deeds.push(move d), .Err(c) => out.blame(from, c) }
+    let left = deeds.len()
+    while left > 0 {
+        let moves: Vec<Task> = []
+        while left > 0 && deeds[left - 1] is .Moved { from, to } {
+            moves.push(Task { from: to.clone(), to: from.clone(), clash: .Both })
+            left -= 1
+        }
+        if moves.len() > 0 { out.add(move_all(moves, meter, width, home)) }
+        let made: Vec<Vec<u8>> = []
+        while left > 0 && deeds[left - 1] is .Made { path } {
+            made.push(path.clone())
+            left -= 1
+        }
+        if made.len() > 0 { out.add(trash(made, meter, home)) }
+        let trashed: Vec<(Vec<u8>, Vec<u8>)> = []
+        while left > 0 && deeds[left - 1] is .Trashed { from, kept } {
+            trashed.push((kept.clone(), from.clone()))
+            left -= 1
+        }
+        if trashed.len() > 0 { out.add(restore(trashed, meter)) }
+        while left > 0 && deeds[left - 1] is .Mode { path, was } {
+            out.add(set_mode([path.clone()], was, 0o7777))
+            left -= 1
         }
     }
     move out

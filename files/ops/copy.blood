@@ -134,25 +134,49 @@ pub fn free_name(path: [u8]) -> Vec<u8> needs { std.os.Libc } {
     if !disk.exists(path) { return path.to_vec() }
     let name = disk.name_of(path)
     let dir = disk.parent(path)
+    let dot = ending(name)
+    counted(dir, name, dot, free_number(1, .Copies { dir, name, dot }))
+}
+
+fn is_taken(path: [u8], taken: std.Map<str, u64>) -> bool { (try taken.get(std.text.from_utf8_lossy(path))) is .Ok(_) }
+
+/// A name that is free, and none of `taken` either, which remembers the last number a name got.
+fn free_beside(path: [u8], mut taken: std.Map<str, u64>) -> Vec<u8> needs { std.os.Libc } {
+    let (name, dir) = (disk.name_of(path), disk.parent(path))
+    let dot = ending(name)
+    let key = std.text.from_utf8_lossy(path)
+    let n = (try taken.get(key)).ok() ?? 1
+    loop {
+        n += 1
+        let next = counted(dir, name, dot, n)
+        if disk.exists(next) { n = free_number(n, .Copies { dir, name, dot }) - 1 } else if !is_taken(next, taken) {
+            taken.insert(key, n)
+            return move next
+        }
+    }
+}
+
+/// Where the ending of a name begins. "a.tar.gz" keeps both of its endings.
+priv fn ending(name: [u8]) -> u64 {
     let dot = name.len()
     for i in 1..name.len() { if name[i] == '.' { dot = i } }
-    // "a.tar.gz" keeps both of its endings.
     if dot < name.len() && dot > 4 && name[(dot - 4)..dot] == b".tar" { dot -= 4 }
-    let n: u64 = 2
-    loop {
-        let next = name[0..dot].to_vec()
-        next.push_bytes(std.bytes.of_str(" ($n)"))
-        next.push_bytes(name[dot..name.len()])
-        let whole = disk.join(dir, next)
-        if !disk.exists(whole) { return move whole }
-        n += 1
-    }
+    dot
+}
+
+fn counted(dir: [u8], name: [u8], dot: u64, n: u64) -> Vec<u8> {
+    let next = name[0..dot].to_vec()
+    next.push_bytes(std.bytes.of_str(" ($n)"))
+    next.push_bytes(name[dot..name.len()])
+    disk.join(dir, next)
 }
 
 /// Copies everything in `tasks`. Folders that are there already are filled up.
 pub fn copy(tasks: Vec<Task>, meter: Meter, width: u64, home: [u8]) -> Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let crew = Crew { steps: std.sync.Channel.unbounded<Step>(), left: std.sync.Atomic.new<u64>(0), plain: std.sync.Atomic.new<u32>(0) }
     let out = Report.new()
+    // Names that will be there once this is done.
+    let taken: std.Map<str, u64> = std.Map.new<str, u64>()
     for t in tasks {
         let to = t.to.clone()
         if disk.lstat(t.to) is .Some(there) {
@@ -180,6 +204,11 @@ pub fn copy(tasks: Vec<Task>, meter: Meter, width: u64, home: [u8]) -> Report ne
             out.blame(t.from, 22)
             continue
         }
+        if is_taken(to, taken) {
+            if t.clash == .Skip { continue }
+            to = free_beside(to, mut taken)
+        }
+        taken.insert(std.text.from_utf8_lossy(to), 1)
         if !disk.exists(to) { out.deeds.push(.Made { path: to.clone() }) }
         let _ = crew.left.fetch_add(1, .Relaxed)
         let _ = crew.steps.try_send(Step { from: t.from.clone(), to: move to })

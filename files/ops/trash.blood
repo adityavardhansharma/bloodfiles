@@ -76,54 +76,187 @@ pub fn unescape(s: [u8]) -> Vec<u8> {
     move out
 }
 
-/// Moves one thing to the Trash.
-pub fn trash_one(path: [u8], home: [u8]) -> std.Result<Deed, i32> needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
-    if !disk.exists(path) { return .Err(2) }
-    let Some((base, top)) = trash_for(path, home) else { return .Err(13) }
-    // Its own Trash can't go in itself.
-    if disk.is_under(base, path) || base.view_of() == path { return .Err(22) }
-    let said = if top.len() > 0 { escape(disk.below(path, top)) } else { escape(path) }
-    let now = std.time.Timestamp { ns: std.time.wall_ns() }
-    let local = (try std.time.local(now)).ok() ?? std.time.utc(now)
-    let text = std.bytes.of_str("[Trash Info]\nPath=${std.text.from_utf8_lossy(said)}\nDeletionDate=${std.time.format_civil(local, "%FT%T")}\n")
-    let name = disk.name_of(path).to_vec()
-    let n: u64 = 1
+/// The `n`th thing called `plain`.
+priv fn nth(plain: [u8], n: u64) -> Vec<u8> {
+    let out = plain.to_vec()
+    if n > 1 { out.push_bytes(std.bytes.of_str(".$n")) }
+    move out
+}
+
+priv fn note_at(base: [u8], name: [u8]) -> Vec<u8> {
+    let out = disk.join(base, b"info/")
+    out.push_bytes(name)
+    out.push_bytes(".trashinfo")
+    move out
+}
+
+priv fn kept_at(base: [u8], name: [u8]) -> Vec<u8> {
+    let out = disk.join(base, b"files/")
+    out.push_bytes(name)
+    move out
+}
+
+/// Writes the note for something called `plain`: whoever makes it has the name. Tries `first`, and
+/// then finds a free number without asking for each. Which number it was, or what went wrong.
+priv fn claim(base: [u8], plain: [u8], text: [u8], first: u64) -> std.Result<u64, i32> needs { kernel.Calls, std.os.Libc } {
+    let n = first
     loop {
-        let info = disk.join(base, std.bytes.of_str("info/${std.text.from_utf8_lossy(name)}.trashinfo"))
-        // Whoever makes the info file has the name.
-        let made = try kernel.Calls.openat(kernel.HERE, kernel.z(info), FRESH, 0o600)
+        let made = try kernel.Calls.openat(kernel.HERE, kernel.z(note_at(base, nth(plain, n))), FRESH, 0o600)
         match made {
             .Ok(fd) => {
                 let _ = try std.os.Libc.write(fd, text)
                 let _ = kernel.Calls.close(fd)
-                let kept = disk.join(disk.join(base, "files"), name)
-                // 1: never over something.
-                let moved = try kernel.rename(path, kept, 1)
-                match moved {
-                    .Ok(_) => { return .Ok(.Trashed { from: path.to_vec(), kept: move kept }) }
-                    .Err(e) => {
-                        let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(info), 0)
-                        if e.code != 17 { return .Err(e.code) }
-                    }
-                }
+                return .Ok(n)
             }
             .Err(e) => { if e.code != 17 { return .Err(e.code) } }
         }
-        n += 1
-        name = disk.name_of(path).to_vec()
-        name.push_bytes(std.bytes.of_str(".$n"))
+        n = free_number(n, .Notes { base, plain })
     }
 }
 
-pub fn trash(paths: Vec<Vec<u8>>, meter: Meter, home: [u8]) -> Report needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+/// Names that only differ in a number: notes in a Trash, or copies in a folder.
+enum Names { Notes { base: [u8], plain: [u8] }, Copies { dir: [u8], name: [u8], dot: u64 } }
+
+fn Names.at(x: Names, n: u64) -> Vec<u8> { match x { .Notes { base, plain } => note_at(base, nth(plain, n)), .Copies { dir, name, dot } => counted(dir, name, dot, n) } }
+
+/// A number above `taken` that isn't taken while the one before it is: by doubling the distance,
+/// and then halving it.
+fn free_number(taken: u64, names: Names) -> u64 needs { std.os.Libc } {
+    let low = taken
+    let far: u64 = 1
+    while disk.exists(names.at(low + far)) {
+        low += far
+        far *= 2
+    }
+    let high = low + far
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if disk.exists(names.at(mid)) { low = mid } else { high = mid }
+    }
+    high
+}
+
+priv fn note(path: [u8], top: [u8], when: str) -> Vec<u8> {
+    let out = std.bytes.of_str("[Trash Info]\nPath=")
+    out.push_bytes(if top.len() > 0 { escape(disk.below(path, top)) } else { escape(path) })
+    out.push_bytes(std.bytes.of_str("\nDeletionDate=$when\n"))
+    move out
+}
+
+priv fn now_there() -> str needs { std.sys.Clock } {
+    let now = std.time.Timestamp { ns: std.time.wall_ns() }
+    std.time.format_civil((try std.time.local(now)).ok() ?? std.time.utc(now), "%FT%T")
+}
+
+/// Moves one thing to the Trash.
+pub fn trash_one(path: [u8], home: [u8]) -> std.Result<Deed, i32> needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if !disk.exists(path) { return .Err(2) }
+    let Some((base, top)) = trash_for(path, home) else { return .Err(13) }
+    into(path, base, top, now_there(), 1)
+}
+
+priv fn into(path: [u8], base: [u8], top: [u8], when: str, first: u64) -> std.Result<Deed, i32> needs { kernel.Calls, std.os.Libc } {
+    // Its own Trash can't go in itself.
+    if disk.is_under(base, path) || base == path { return .Err(22) }
+    let text = note(path, top, when)
+    let plain = disk.name_of(path)
+    let from = first
+    loop {
+        let n = match claim(base, plain, text, from) { .Ok(n) => n, .Err(c) => { return .Err(c) } }
+        let name = nth(plain, n)
+        let kept = kept_at(base, name)
+        let code = rename(path, kept)
+        if code == 0 { return .Ok(.Trashed { from: path.to_vec(), kept: move kept }) }
+        let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(note_at(base, name)), 0)
+        // Something lies there that nobody wrote down.
+        if code != 17 { return .Err(code) }
+        from = n + 1
+    }
+}
+
+/// From this many things on it's worth a second thread.
+const MANY: u64 = 24
+
+/// Something with a note, about to be moved; or whose note can go.
+priv struct Fall { from: Vec<u8>, base: Vec<u8>, top: Vec<u8>, n: u64 }
+
+/// Moves things to the Trash. One thread writes the notes and another moves what has one: they
+/// work in different folders, so neither has to wait for the other.
+pub fn trash(paths: Vec<Vec<u8>>, meter: Meter, home: [u8]) -> Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let out = Report.new()
     meter.all_things.store(paths.len(), .Relaxed)
+    if paths.len() < MANY {
+        for p in paths {
+            if meter.stopped() { break }
+            match trash_one(p, home) { .Ok(d) => out.deeds.push(move d), .Err(c) => out.blame(p, c) }
+            let _ = meter.things.fetch_add(1, .Relaxed)
+        }
+        out.stopped = meter.stopped()
+        return move out
+    }
+    let when = now_there()
+    let falls = std.sync.Channel.unbounded<Fall>()
+    for part in move std.tasks.run_workers<Report>(2, |i: u64| -> Report { if i == 0 { write_notes(paths, home, when, falls, meter) } else { drop_in(falls, when, meter) } }) { out.add(move part) }
+    std.sync.Channel.release(move falls)
+    out.stopped = meter.stopped()
+    move out
+}
+
+priv fn write_notes(paths: Vec<Vec<u8>>, home: [u8], when: str, falls: std.sync.Channel<Fall>, meter: Meter) -> Report needs { kernel.Calls, std.os.Libc } {
+    let out = Report.new()
+    let dir: Vec<u8> = []
+    let there: Option<(Vec<u8>, Vec<u8>)> = .None
+    // The last number of a name that came again.
+    let last: std.Map<str, u64> = std.Map.new<str, u64>()
     for p in paths {
         if meter.stopped() { break }
-        match trash_one(p, home) { .Ok(d) => out.deeds.push(move d), .Err(c) => out.blame(p, c) }
+        if dir.len() == 0 || disk.parent(p) != dir.view_of() {
+            dir = disk.parent(p).to_vec()
+            there = trash_for(p, home)
+        }
+        if !disk.exists(p) {
+            out.blame(p, 2)
+            continue
+        }
+        let Some((base, top)) = there.clone() else {
+            out.blame(p, 13)
+            continue
+        }
+        if disk.is_under(base, p) || base.view_of() == p.view_of() {
+            out.blame(p, 22)
+            continue
+        }
+        let plain = disk.name_of(p)
+        let key = std.text.from_utf8_lossy(plain)
+        let first = ((try last.get(key)).ok() ?? 0) + 1
+        match claim(base, plain, note(p, top, when), first) {
+            .Ok(n) => {
+                last.insert(key, n)
+                let _ = falls.try_send(Fall { from: p.clone(), base: move base, top: move top, n })
+            }
+            .Err(c) => out.blame(p, c)
+        }
+    }
+    std.sync.Channel.close(falls)
+    move out
+}
+
+priv fn drop_in(falls: std.sync.Channel<Fall>, when: str, meter: Meter) -> Report needs { kernel.Calls, std.os.Libc } {
+    let out = Report.new()
+    loop {
+        let next = try falls.recv()
+        let Ok(f) = move next else { break }
+        let name = nth(disk.name_of(f.from), f.n)
+        let kept = kept_at(f.base, name)
+        let code = rename(f.from, kept)
+        if code == 0 { out.deeds.push(.Trashed { from: f.from.clone(), kept: move kept }) } else {
+            let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(note_at(f.base, name)), 0)
+            if code == 17 {
+                match into(f.from, f.base, f.top, when, f.n + 1) { .Ok(d) => out.deeds.push(move d), .Err(c) => out.blame(f.from, c) }
+            } else { out.blame(f.from, code) }
+        }
         let _ = meter.things.fetch_add(1, .Relaxed)
     }
-    out.stopped = meter.stopped()
     move out
 }
 
@@ -166,16 +299,56 @@ pub fn origin(kept: [u8]) -> Option<Trashed> needs { std.os.Libc } {
 
 /// Puts something from the Trash back. Under a new name if its own is taken.
 pub fn restore_one(kept: [u8], to: [u8]) -> std.Result<Deed, i32> needs { kernel.Calls, std.os.Libc } {
-    make_folders(disk.parent(to))
-    let place = free_name(to)
-    let moved = try kernel.rename(kept, place, 1)
-    match moved {
-        .Ok(_) => {
-            let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(info_of(kept)), 0)
-            .Ok(.Made { path: move place })
-        }
-        .Err(e) => .Err(e.code)
+    let got = back(kept, to)
+    if got is .Ok(_) { let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(info_of(kept)), 0) }
+    move got
+}
+
+priv fn back(kept: [u8], to: [u8]) -> std.Result<Deed, i32> needs { kernel.Calls, std.os.Libc } {
+    let place = to.to_vec()
+    let code = rename(kept, place)
+    // Its folder is gone, or there's something with its name.
+    if code == 2 {
+        make_folders(disk.parent(to))
+        code = rename(kept, place)
     }
+    if code == 17 {
+        place = free_name(to)
+        code = rename(kept, place)
+    }
+    if code == 0 { .Ok(.Made { path: move place }) } else { .Err(code) }
+}
+
+/// Puts many things back: (where each lies, where it goes). One thread moves them, another takes
+/// their notes away.
+fn restore(all: Vec<(Vec<u8>, Vec<u8>)>, meter: Meter) -> Report needs { kernel.Calls, std.os.Libc, std.tasks.Tasks } {
+    let out = Report.new()
+    let done = std.sync.Channel.unbounded<Vec<u8>>()
+    for part in move std.tasks.run_workers<Report>(if all.len() < MANY { 1 } else { 2 }, |i: u64| -> Report {
+        let r = Report.new()
+        if i == 0 {
+            for (kept, to) in all {
+                if meter.stopped() { break }
+                match back(kept, to) {
+                    .Ok(d) => {
+                        r.deeds.push(move d)
+                        let _ = done.try_send(info_of(kept))
+                    }
+                    .Err(c) => r.blame(to, c)
+                }
+                let _ = meter.things.fetch_add(1, .Relaxed)
+            }
+            std.sync.Channel.close(done)
+        }
+        if i == 1 || all.len() < MANY { loop {
+            let next = try done.recv()
+            let Ok(p) = move next else { break }
+            let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(p), 0)
+        } }
+        move r
+    }) { out.add(move part) }
+    std.sync.Channel.release(move done)
+    move out
 }
 
 /// Every Trash there is: at home, and at the top of each of `drives`.
