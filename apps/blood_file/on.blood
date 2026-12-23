@@ -29,8 +29,9 @@ enum Msg {
     /// In a list, `y` from its top.
     /// `at`: the same point in the window.
     Down { at: (f32, f32), side: u64, x: f32, y: f32, w: f32, button: ui.Button, clicks: u32, mods: ui.Mods }
-    Drag { side: u64, x: f32, y: f32 }
-    Wheel { side: u64, dy: f32, exact: bool }
+    Drag { at: (f32, f32), mods: ui.Mods }
+    Drop { at: (f32, f32), mods: ui.Mods }
+    Wheel { side: u64, dy: f32, exact: bool, mods: ui.Mods }
     Do { act: Act }
     Reader { do: Deed }
     Pack { do: PackIt }
@@ -49,8 +50,11 @@ enum Msg {
 
 /// How high a line of a list is, and how wide and high a cell of a grid.
 const ROW: f32 = 32.0
-const CELL_W: f32 = 124.0
-const CELL_H: f32 = 124.0
+/// The same, for each step of the zoom: a line, and the picture in a cell.
+const ROWS: [f32; 7] = [24.0, 28.0, 32.0, 40.0, 52.0, 64.0, 80.0]
+const CELLS: [f32; 7] = [40.0, 56.0, 72.0, 96.0, 128.0, 176.0, 240.0]
+/// What a cell has around its picture.
+const AROUND: f32 = 52.0
 /// The sidebar and the preview; the head of the window, its tabs, and a pane's own name when there
 /// are two; the names of the columns; the space around both parts of the window.
 const SIDE: f32 = 208.0
@@ -104,7 +108,8 @@ fn columns_of(w: f32) -> (f32, f32) {
 /// How many entries a line holds, and how high it is.
 fn Pane.grid_of(p: Pane, w: f32) -> (u64, f32) {
     match p.look {
-        .Grid => (std.num.max(((w - 2.0 * PAD) / CELL_W).to_u64(), 1), CELL_H)
+        .Grid => (std.num.max(((w - 2.0 * PAD) / (std.num.max(CELLS[p.zoom], 56.0) + AROUND)).to_u64(), 1), CELLS[p.zoom] + AROUND)
+        .List => (1, ROWS[p.zoom])
         _ => (1, ROW)
     }
 }
@@ -139,9 +144,10 @@ fn App.ticket(mut a: App) -> u64 {
 fn App.open(mut a: App, path: [u8], keep: bool, seek: [u8]) needs { kernel.Calls } {
     let ticket = a.ticket()
     let (hidden, eye, t) = (a.hidden, a.eye, a.at)
+    let as = a.view_of(path)
     if a.pane().path.view_of() != path { a.unwatch(t, a.tabs[t].at) }
     if where_of(path) is .Found { .. } { a.newest = ticket } else if where_of(a.pane().path) is .Found { .. } { a.newest = 0 }
-    let job = a.tabs[t].panes[a.tabs[t].at].leave(path, keep, seek, ticket, hidden, eye)
+    let job = a.tabs[t].panes[a.tabs[t].at].leave(path, keep, seek, ticket, hidden, eye, as)
     a.jobs.push(move job)
 }
 
@@ -162,24 +168,17 @@ fn Pane.here(p: Pane) -> Place {
 }
 
 /// Turns to another folder, and says what to read.
-priv fn Pane.leave(mut p: Pane, path: [u8], keep: bool, seek: [u8], ticket: u64, hidden: bool, eye: kernel.Eye) -> Job needs { kernel.Calls } {
+priv fn Pane.leave(mut p: Pane, path: [u8], keep: bool, seek: [u8], ticket: u64, hidden: bool, eye: kernel.Eye, as: View) -> Job needs { kernel.Calls } {
     let moved = p.path.view_of() != path
     if keep && moved && p.path.len() > 0 {
         let here = p.here()
         p.back.push(move here)
         p.ahead.clear()
     }
-    // Searches and such come in an order of their own, and in a list.
-    if moved && !real(path) && p.usual is .None {
-        p.usual = .Some((p.sort, p.look))
-        if p.look == .Columns { p.look = .List }
-    }
-    if moved && real(path) { if std.mem.replace(mut p.usual, .None) is .Some(u) {
-        p.sort = u.0
-        p.look = u.1
-    } }
-    if moved && !real(path) && !(where_of(path) is .Found { .. } && where_of(p.path) is .Found { .. }) {
-        p.sort = match where_of(path) { .Pack { .. } => folder.Sort {}, .Trash => folder.Sort { by: .Time, down: true, folders_first: false }, _ => folder.Sort { by: .Given, folders_first: false } }
+    if moved && !(where_of(path) is .Found { .. } && where_of(p.path) is .Found { .. }) {
+        p.look = if !real(path) && as.look == .Columns { .List } else { as.look }
+        p.sort = as.sort
+        p.zoom = as.zoom
     }
     p.path = path.to_vec()
     p.seek = seek.to_vec()
@@ -429,15 +428,24 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
             }
         }
         .Down { at, side, x, y, w, button, clicks, mods } => a.down(at, side, x, y, w, button, clicks, mods, mut cmds)
-        .Drag { side, x, y } => {}
+        .Drag { at, mods } => a.pull(at, mods)
+        .Drop { at, mods } => a.let_go(at, mods)
         .Strike { at, side, k, button, clicks, mods } => {
             a.note = ""
             a.struck(at, side, .Some(k), button, clicks, mods, mut cmds)
         }
         .GoTo { path, seek } => a.open(path, true, seek)
         .Hush { said } => if said == a.said { a.note = "" }
-        .Wheel { side, dy, exact } => {
+        .Wheel { side, dy, exact, mods } => {
             let t = a.at
+            if mods.cmd || mods.ctrl {
+                a.turned += dy
+                if a.turned.abs() > 20.0 {
+                    a.zoom_view(a.turned < 0.0)
+                    a.turned = 0.0
+                }
+                return
+            }
             let (w, h) = (a.wide_of(a.tabs[t].panes[side]), a.high_of(a.tabs[t].panes[side]))
             a.tabs[t].panes[side].scroll(dy, exact, w, h)
         }
@@ -548,7 +556,7 @@ fn Pane.filter(mut p: Pane, move wanted: str, hidden: bool) {
 }
 
 /// Scrolls by `dy` points. `exact`: a finger did it, and the list has to stay under it.
-priv fn Pane.scroll(mut p: Pane, dy: f32, exact: bool, w: f32, h: f32) {
+fn Pane.scroll(mut p: Pane, dy: f32, exact: bool, w: f32, h: f32) {
     let bottom = p.bottom(w, h)
     p.top = std.num.max(std.num.min(p.top + dy.to_f64(), bottom), 0.0)
     if exact { p.cut += 1 }
@@ -638,6 +646,10 @@ fn Pane.under(p: Pane, x: f32, y: f32, w: f32) -> Option<u64> {
         if x < PAD { return .None }
         col = ((x - PAD) / ((w - 2.0 * PAD) / across.to_f32())).to_u64()
         if col >= across { return .None }
+        // Between two cells is nothing.
+        let wide = (w - 2.0 * PAD) / across.to_f32()
+        let off = x - PAD - col.to_f32() * wide
+        if off < 6.0 || off > wide - 6.0 { return .None }
     }
     let k = line * across + col
     if k < p.len() { .Some(k) } else { .None }
@@ -650,6 +662,10 @@ priv fn App.down(mut a: App, at: (f32, f32), side: u64, x: f32, y: f32, w: f32, 
     let t = a.at
     a.tabs[t].at = side
     let hit = a.tabs[t].panes[side].under(x, y, w)
+    if button == .Left && clicks == 1 && a.seize(at, side, x, y, w, hit, mods) {
+        if hit is .Some(k) { a.tabs[t].panes[side].cursor = k }
+        return
+    }
     a.struck(at, side, hit, button, clicks, mods, mut cmds)
 }
 
@@ -756,14 +772,36 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
             a.tabs[t].panes[s].look = match act { .AsList => .List, .AsGrid => .Grid, .AsColumns => .Columns, _ => .Gallery }
             a.tabs[t].panes[s].cut += 1
             a.reveal()
+            a.keep_view()
+        }
+        .Bigger => a.zoom_view(true)
+        .Smaller => a.zoom_view(false)
+        .Usual => {
+            a.tabs[t].panes[s].zoom = 2
+            a.reveal()
+            a.keep_view()
+        }
+        .Pin => {
+            let p: view Pane = a.tabs[t].panes[s]
+            let paths: Vec<Vec<u8>> = []
+            if p.picks > 0 { for k in 0..p.len() { if p.is_picked(k) && p.folder.is_dir(p.entry(k)) { paths.push(p.folder.path_of(p.entry(k))) } } }
+            if paths.len() == 0 && real(p.path) { paths.push(p.path.clone()) }
+            a.pin(paths)
         }
         .Hidden => {
             a.hidden = !hidden
+            a.mem.fresh = true
             for i in 0..a.tabs.len() { for k in 0..a.tabs[i].panes.len() { a.tabs[i].panes[k].arrange(!hidden) } }
             a.reveal()
         }
-        .Sidebar => a.side = !a.side
-        .Info => a.info = !a.info
+        .Sidebar => {
+            a.side = !a.side
+            a.mem.fresh = true
+        }
+        .Info => {
+            a.info = !a.info
+            a.mem.fresh = true
+        }
         .TypePath => {
             let path = a.tabs[t].panes[s].path.clone()
             let text = if real(path) { std.text.from_utf8_lossy(path) } else { "" }
@@ -920,10 +958,22 @@ priv fn Pane.turn(mut p: Pane, back: bool) -> Option<Place> {
     .Some(move place)
 }
 
+/// One step larger or smaller, with the cursor in sight.
+priv fn App.zoom_view(mut a: App, up: bool) {
+    let t = a.at
+    let s = a.tabs[t].at
+    let z = a.tabs[t].panes[s].zoom
+    a.tabs[t].panes[s].zoom = if up { std.num.min(z + 1, ROWS.len() - 1) } else if z > 0 { z - 1 } else { 0 }
+    a.tabs[t].panes[s].cut += 1
+    a.reveal()
+    a.keep_view()
+}
+
 priv fn App.sort_by(mut a: App, by: folder.By) {
     let (t, hidden) = (a.at, a.hidden)
     a.tabs[t].panes[a.tabs[t].at].sort_by(by, hidden)
     a.reveal()
+    a.keep_view()
 }
 
 /// The same column again turns the order around. Sizes and times start with the largest and newest.
@@ -982,7 +1032,7 @@ priv fn App.press_over(mut a: App, key: ui.KeyIn, mut cmds: ui.Cmds<Msg>) needs 
 }
 
 /// The names of what's chosen, in the archive that's open.
-priv fn App.inner_names(a: App) -> Vec<Vec<u8>> {
+fn App.inner_names(a: App) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
     for p in a.pane().chosen() { if where_of(p) is .Pack { file: _, inner } { if inner.len() > 1 { out.push(inner.view_range(1, inner.len()).to_vec()) } } }
     move out
