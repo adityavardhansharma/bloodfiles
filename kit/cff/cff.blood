@@ -1,11 +1,48 @@
 /// Glyphs as Adobe writes them: little programs of the second kind, in a font of its own format.
-namespace paper
+namespace cff
+
+pub const TO: u8 = 0
+pub const LINE: u8 = 1
+pub const CURVE: u8 = 2
+pub const SHUT: u8 = 3
+
+/// A shape: steps, and the points they need: one, one, three, none.
+pub struct Curve { steps: Vec<u8>, pts: Vec<(f64, f64)> }
+
+fn Curve.new() -> Curve { Curve { steps: [], pts: [] } }
+
+fn Curve.to(mut p: Curve, x: f64, y: f64) {
+    p.steps.push(TO)
+    p.pts.push((x, y))
+}
+
+fn Curve.line(mut p: Curve, x: f64, y: f64) {
+    p.steps.push(if p.steps.len() == 0 { TO } else { LINE })
+    p.pts.push((x, y))
+}
+
+fn Curve.curve(mut p: Curve, a: (f64, f64), b: (f64, f64), c: (f64, f64)) {
+    if p.steps.len() == 0 { p.to(a.0, a.1) }
+    p.steps.push(CURVE)
+    p.pts.push(a)
+    p.pts.push(b)
+    p.pts.push(c)
+}
+
+fn Curve.shut(mut p: Curve) { if p.steps.len() > 0 { p.steps.push(SHUT) } }
+
+/// A number of `n` bytes, the largest first; bytes beyond the end count as 0.
+fn big(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v << 8 | (if at + i < d.len() { d[at + i].to_u64() } else { 0 }) }
+    v
+}
 
 /// A list of pieces: where its places are written, and where the pieces are.
 @derive(Copy)
 struct Index { n: u64, size: u64, at: u64, data: u64, end: u64 }
 
-struct Cff {
+pub struct Cff {
     d: Vec<u8>
     chars: Index
     global: Index
@@ -84,6 +121,36 @@ priv fn entry(d: [u8], from: u64, to: u64, op: u64) -> Vec<f64> {
     []
 }
 
+/// A decimal number.
+priv fn number(d: [u8], mut at: u64) -> f64 {
+    let minus = false
+    while at < d.len() && (d[at] == '-' || d[at] == '+') {
+        if d[at] == '-' { minus = true }
+        at += 1
+    }
+    let x: f64 = 0.0
+    while at < d.len() && d[at] >= '0' && d[at] <= '9' {
+        x = x * 10.0 + (d[at] - '0').to_f64()
+        at += 1
+    }
+    if at < d.len() && d[at] == '.' {
+        at += 1
+        let part: f64 = 0.0
+        let by: f64 = 1.0
+        while at < d.len() && d[at] >= '0' && d[at] <= '9' {
+            if by < 1.0e15 {
+                part = part * 10.0 + (d[at] - '0').to_f64()
+                by *= 10.0
+            }
+            at += 1
+        }
+        x += part / by
+    }
+    // "12-34" and the like: some programs write that. What follows is dropped.
+    while at < d.len() && (d[at] == '-' || d[at] == '.' || d[at] >= '0' && d[at] <= '9') { at += 1 }
+    if minus { -x } else { x }
+}
+
 /// A number that may have a power of ten behind it.
 fn real(s: [u8]) -> f64 {
     let at: u64 = 0
@@ -99,12 +166,13 @@ fn real(s: [u8]) -> f64 {
 
 priv fn first(v: Vec<f64>, or: u64) -> u64 { if v.len() > 0 && v[0] > 0.0 { v[0].to_u64() } else { or } }
 
-fn Cff.open(move data: Vec<u8>) -> Option<Cff> {
+pub fn Cff.open(move data: Vec<u8>) -> Option<Cff> {
     let d = data.view_of()
     let base: u64 = 0
     // Inside another kind of file.
-    if d.len() > 12 && d[0..4] == b"OTTO" {
-        for i in 0..big(d, 4, 2) { if big(d, 12 + 16 * i, 4) == 0x4346_4620 { base = big(d, 12 + 16 * i + 8, 4) } }
+    if d.len() > 12 && (d[0..4] == b"OTTO" || d[0..4] == b"ttcf") {
+        let start = if d[0] == 't' { big(d, 12, 4) } else { 0 }
+        for i in 0..big(d, start + 4, 2) { if big(d, start + 12 + 16 * i, 4) == 0x4346_4620 { base = big(d, start + 12 + 16 * i + 8, 4) } }
         if base == 0 || base >= d.len() { return .None }
         return Cff.open(d[base..d.len()].to_vec())
     }
@@ -189,19 +257,19 @@ priv fn local(d: [u8], v: Vec<f64>) -> Index {
     if s.len() == 0 || s[0] <= 0.0 { none } else { index_at(d, at + s[0].to_u64()) }
 }
 
-/// The name of a glyph.
-fn Cff.name(c: Cff, names: Names, g: u64) -> Vec<u8> {
+/// The name of a glyph. `common`: the 391 that every font of this kind knows by number.
+pub fn Cff.name(c: Cff, common: Vec<Vec<u8>>, g: u64) -> Vec<u8> {
     if g >= c.set.len() { return [] }
     let s = c.set[g].to_u64()
-    if s < names.common.len() { return names.common[s].clone() }
-    let (a, b) = c.strings.item(c.d, s - names.common.len())
+    if s < common.len() { return common[s].clone() }
+    let (a, b) = c.strings.item(c.d, s - common.len())
     c.d[a..b].to_vec()
 }
 
 /// A glyph being drawn by its program.
-struct Hand { out: Path, x: f64, y: f64, stack: Vec<f64>, hints: u64, open: bool, first: bool, done: bool, steps: u64, box: Vec<f64> }
+struct Hand { out: Curve, x: f64, y: f64, stack: Vec<f64>, hints: u64, open: bool, first: bool, done: bool, steps: u64, box: Vec<f64> }
 
-fn Hand.new() -> Hand { Hand { out: Path.new(), x: 0.0, y: 0.0, stack: [], hints: 0, open: false, first: true, done: false, steps: 0, box: [] } }
+fn Hand.new() -> Hand { Hand { out: Curve.new(), x: 0.0, y: 0.0, stack: [], hints: 0, open: false, first: true, done: false, steps: 0, box: [] } }
 
 fn Hand.go(mut h: Hand, dx: f64, dy: f64) {
     if h.open { h.out.shut() }
@@ -225,32 +293,19 @@ fn Hand.curve(mut h: Hand, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
     h.out.curve(p, q, (h.x, h.y))
 }
 
-priv fn deepless(b: Vec<f64>) -> bool { b[2] >= 0.0 && b[2] < 256.0 && b[3] >= 0.0 && b[3] < 256.0 }
-
-fn Cff.shape(c: Cff, g: u64, names: Names) -> Path {
+/// How glyph `g` is drawn. `box` has four numbers when it's an accent over a letter, both of them
+/// other glyphs: how far the accent moves, and the two codes.
+pub fn Cff.shape(c: Cff, g: u64) -> (Curve, Vec<f64>) {
     let h = Hand.new()
     let part = if g < c.parts.len() { c.parts[g].to_u64() } else { 0 }
     let local = if part < c.locals.len() { c.locals[part] } else { Index { n: 0, size: 1, at: 0, data: 0, end: 0 } }
     let (a, b) = c.chars.item(c.d, g)
     c.run(a, b, local, 0, mut h)
     if h.open { h.out.shut() }
-    if h.box.len() == 4 && deepless(h.box) {
-        // An accent over a letter, both by their place in the standard code.
-        for (code, dx, dy) in [(h.box[2], 0.0f64, 0.0f64), (h.box[3], h.box[0], h.box[1])] {
-            let u = STANDARD[code.to_u64()].to_u32()
-            for k in 0..c.chars.n { if k != g && names.letter(c.name(names, k)) == u {
-                let (x, y) = c.chars.item(c.d, k)
-                let o = Hand.new()
-                c.run(x, y, local, 0, mut o)
-                if o.open { o.out.shut() }
-                h.out.steps.push_bytes(o.out.steps)
-                for q in o.out.pts { h.out.pts.push((q.0 + dx, q.1 + dy)) }
-                break
-            } }
-        }
-    }
-    move h.out
+    (std.mem.replace(mut h.out, Curve.new()), std.mem.take(mut h.box))
 }
+
+pub fn Cff.count(c: Cff) -> u64 { c.chars.n }
 
 /// The first number is the width when there's one more than the operator takes.
 fn Hand.width(mut h: Hand, takes: u64) -> u64 {
