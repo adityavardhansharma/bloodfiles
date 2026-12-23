@@ -249,7 +249,7 @@ The apps are written against the official `ui` package. `kit` is only what goes 
 
 The UI is a new design, not a copy of EchoFiles. Parity means the same features, not the same look.
 
-It should look good enough to be a reason to use the app, and never cost a frame. The starting point is Blood's own style, as seen on blood-lang.org and in the `ui` package's themes: study both before drawing the first screen, then make it ours.
+It should look good enough to be a reason to use the app, and never cost a frame: beautiful and at least as fast to draw as EchoFiles, in every view. The starting point is Blood's own style, as seen on blood-lang.org and in the `ui` package's themes: study both before drawing the first screen, then make it ours.
 
 ### Window
 
@@ -289,6 +289,8 @@ Virtual list, grid, columns, tabs, split panes, sidebar, path bar, menus, dialog
 ---
 
 ## 8. Protocols and services, all written in Blood
+
+**Rule: every custom protocol is designed again, not ported.** EchoProto, EchoFS and the `echofiles.*` packets are the bar to beat, on speed, on round trips and on features. Between blood_file and echoblood we control both ends, so nothing has to stay as it was. The old protocols are only kept where today's phone app or KDE Connect must still be able to talk to us. Where nothing good enough exists, we make it.
 
 ### The phone link
 
