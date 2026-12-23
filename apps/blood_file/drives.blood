@@ -1,0 +1,251 @@
+/// The drives in the sidebar: mounted by a click, let go of by another, and unlocked with their
+/// password.
+namespace blood_file
+
+@derive(Copy, Eq, Show)
+enum DriveIt { Mount, Unmount, Eject, Write, Read }
+
+/// What a password is asked for.
+enum Locked { Nothing, Drive { device: str, name: str }, Pack { file: Vec<u8>, name: str } }
+
+/// The path of a drive that isn't mounted.
+priv fn unmounted(device: str) -> Vec<u8> { std.bytes.of_str("drive:$device") }
+
+/// The drive such a path means.
+fn drive_of(path: [u8]) -> Option<str> { if path.starts_with(b"drive:") { .Some(std.text.from_utf8_lossy(path[6..path.len()])) } else { .None } }
+
+/// Everything with files on it: this computer, what's mounted, and what could be.
+fn Desk.drives(d: Desk) needs { ipc.Messages, kernel.Calls, std.os.Libc } {
+    let vols: Vec<volumes.Volume> = match bus.Bus.join(d.system) {
+        .Some(b) => {
+            let b = move b
+            volumes.list(mut b) ?? []
+        }
+        .None => []
+    }
+    volumes.Letters.load(d.places.state).give(mut vols)
+    let spots: Vec<Spot> = [Spot { name: "This computer", icon: "drive", path: std.bytes.of_str("/"), room: kernel.room(b"/") }]
+    let seen: Vec<Vec<u8>> = []
+    for v in vols { if v.at.len() > 0 {
+        spots.push(Spot { name: v.name(), icon: "drive", path: v.at[0].clone(), room: kernel.room(v.at[0]), vol: v.device.clone() })
+        for m in v.at { seen.push(m.clone()) }
+    } }
+    // What nobody asked UDisks2 to mount.
+    for x in settings.drives_in(std.text.from_utf8_lossy(disk.read("/proc/self/mountinfo") ?? []), d.home) {
+        if !seen.contains(x.clone()) { spots.push(Spot { name: std.text.from_utf8_lossy(disk.name_of(x)), icon: "drive", path: x.clone(), room: kernel.room(x) }) }
+    }
+    for v in vols { if v.at.len() == 0 { spots.push(Spot { name: v.name(), icon: if v.locked { "lock" } else { "drive" }, path: unmounted(v.device), room: .None, vol: v.device.clone(), say: if v.locked { "${kinds.size(v.size)}, locked" } else { "${kinds.size(v.size)}, not mounted" } }) } }
+    d.tell(.Drives { spots: move spots, vols: move vols })
+}
+
+/// Does something with a drive. `word`: the password of a locked one.
+fn Desk.drive(d: Desk, do: DriveIt, device: str, word: str) needs { ipc.Messages, kernel.Calls, std.os.Libc } {
+    let out = volumes.Went { why: "The system's keeper of drives doesn't answer" }
+    let name = device.clone()
+    let state = d.places.state.clone()
+    if bus.Bus.join(d.system) is .Some(b) {
+        let b = move b
+        let all = volumes.list(mut b) ?? []
+        let letters = volumes.Letters.load(state)
+        letters.give(mut all)
+        out.why = "The drive is gone"
+        for v in all { if v.device == device {
+            name = v.name()
+            if do == .Write && v.guid != "" && !letters.may_write(v) || do == .Read && letters.may_write(v) {
+                if do == .Write { letters.write.push(v.guid.clone()) } else { letters.write.retain(|x: str| x != v.guid) }
+                letters.save(state)
+            }
+            out = match do {
+                .Mount => if v.locked { volumes.unlock(mut b, v, word) } else { volumes.mount(mut b, v, letters.may_write(v)) }
+                .Unmount => volumes.unmount(mut b, v)
+                .Eject => volumes.eject(mut b, v, all)
+                .Write => volumes.remount(mut b, v, true)
+                .Read => volumes.remount(mut b, v, false)
+            }
+            if out.why == "" && do == .Mount && letters.learn(v, out.at) { letters.save(state) }
+            break
+        } }
+    }
+    d.drives()
+    d.tell(.Driven { do, device: device.clone(), name, went: move out })
+}
+
+/// The drive that's meant: the one the menu was opened on, or the one that holds the open folder.
+priv fn App.drive_meant(a: App) -> Option<volumes.Volume> {
+    let best: u64 = 0
+    let out: Option<volumes.Volume> = .None
+    for v in a.vols {
+        if a.on_drive != "" { if v.device == a.on_drive { return .Some(v.clone()) } } else {
+            for m in v.at { if m.len() > best && disk.is_under(a.pane().path, m) {
+                best = m.len()
+                out = .Some(v.clone())
+            } }
+        }
+    }
+    out
+}
+
+/// Whether Windows' drive is only read from.
+priv fn reads_only(v: volumes.Volume) -> bool needs { kernel.Calls } { v.at.len() > 0 && kernel.only_read(v.at[0]) }
+
+/// A right click on a drive.
+fn App.drive_menu(mut a: App, device: str, x: f32, y: f32) needs { kernel.Calls } {
+    a.on_drive = device.clone()
+    let Some(v) = a.drive_meant() else { return }
+    let out: Vec<Option<Act>> = []
+    if v.at.len() == 0 { out.push(.Some(.Mount)) } else {
+        out.push(.Some(.Unmount))
+        if v.is_ntfs() { out.push(.Some(if reads_only(v) { .AllowWrite } else { .OnlyRead })) }
+    }
+    if v.loose { out.push(.Some(.Eject)) }
+    a.menu = move out
+    a.menu_x = x
+    a.menu_y = y
+    a.over = .Menu
+    a.over_at = std.u64.MAX
+}
+
+fn App.drive_act(mut a: App, act: Act) {
+    let meant = a.drive_meant()
+    a.on_drive = ""
+    let Some(v) = move meant else {
+        a.bad = true
+        a.undoable = false
+        a.note = if act == .Mount { "Click a drive in the sidebar to mount it" } else { "This folder isn't on a drive that can be let go of" }
+        return
+    }
+    match act {
+        .Mount => a.mount(v)
+        .AllowWrite => {
+            a.doubt = .Some(Doubt { title: "Write to ${v.name()}?", text: "Windows may be asleep on it. If it is, the drive stays as it is and is only read from. From now on it opens ready to write to.", yes: "Allow writing", name: "Opening ${v.name()}", work: .Drive { do: .Write, device: v.device.clone() } })
+            a.over = .Doubt
+        }
+        _ => a.drive(match act { .Unmount => .Unmount, .Eject => .Eject, _ => .Read }, v, "")
+    }
+}
+
+fn App.drive(mut a: App, do: DriveIt, v: volumes.Volume, word: str) {
+    // Nothing of ours should stand in the way.
+    a.said += 1
+    a.bad = false
+    a.undoable = false
+    a.note = match do { .Mount => "Opening ${v.name()}…", .Unmount | .Eject => "Letting go of ${v.name()}…", _ => "Opening ${v.name()} again…" }
+    a.views.push(.Drive { do, device: v.device.clone(), word: word.clone() })
+}
+
+/// Mounts a drive, or asks for its password first.
+fn App.mount(mut a: App, v: volumes.Volume) {
+    if !v.locked { return a.drive(.Mount, v, "") }
+    a.locked = .Drive { device: v.device.clone(), name: v.name() }
+    a.secret = ""
+    a.wrong = ""
+    a.over = .Secret
+}
+
+/// A click on a drive that isn't mounted.
+fn App.mount_device(mut a: App, device: str) {
+    for v in a.vols.clone() { if v.device == device { return a.mount(v) } }
+}
+
+/// What came of it.
+fn App.driven(mut a: App, do: DriveIt, device: str, name: str, went: volumes.Went) needs { kernel.Calls, std.os.Libc } {
+    a.said += 1
+    a.undoable = false
+    a.bad = went.why != ""
+    if went.why != "" {
+        a.note = "$name: ${went.why}"
+        // Another try.
+        if do == .Mount { for v in a.vols.clone() { if v.device == device && v.locked {
+            a.mount(v)
+            a.wrong = went.why.clone()
+            a.note = ""
+        } } }
+        return
+    }
+    a.note = match do {
+        .Mount => if went.only_read { "$name is only read from, as Windows may be asleep on it" } else { "" }
+        .Write => if went.only_read { "Windows is asleep on $name, so it's only read from" } else { "$name can be written to" }
+        .Read => "$name is only read from now"
+        .Unmount => "$name can be used elsewhere now"
+        .Eject => "$name can be pulled out"
+    }
+    if do == .Mount { return a.open(went.at, true, "") }
+    if do == .Unmount || do == .Eject {
+        let home = a.home.clone()
+        // A folder that's gone with it.
+        let (t, s) = (a.at, a.tabs[a.at].at)
+        for i in 0..a.tabs.len() { for j in 0..a.tabs[i].panes.len() {
+            if !real(a.tabs[i].panes[j].path) || disk.is_dir(a.tabs[i].panes[j].path) { continue }
+            a.at = i
+            a.tabs[i].at = j
+            a.open(home, false, "")
+        } }
+        a.at = t
+        a.tabs[t].at = s
+    }
+}
+
+/// Keys for the password.
+fn App.secret_key(mut a: App, key: ui.KeyIn, mut cmds: ui.Cmds<Msg>) {
+    match key {
+        .Backspace => {
+            let n = a.secret.len()
+            // A letter can be several bytes.
+            while n > 0 {
+                n -= 1
+                if a.secret.byte(n) & 0xC0 != 0x80 { break }
+            }
+            a.secret = "${a.secret[0..n]}"
+        }
+        .Char { ch } => if ch | 32 == 118 { a.paste = .Secret }
+        .Enter => a.secret_done(mut cmds)
+        _ => {}
+    }
+}
+
+fn App.secret_done(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    if a.secret == "" { return }
+    let word = std.mem.replace(mut a.secret, "")
+    let asked = std.mem.replace(mut a.locked, .Nothing)
+    a.close_over(mut cmds)
+    match move asked {
+        .Nothing => {}
+        .Drive { device, name: _ } => for v in a.vols.clone() { if v.device == device { a.drive(.Mount, v, word) } }
+        .Pack { .. } => {}
+    }
+}
+
+/// Asks for a password. It shows how long it is and nothing else.
+fn secret_sheet(a: App, k: Looks, mut v: ui.View<Msg>) {
+    let name = match a.locked { .Drive { name, .. } | .Pack { name, .. } => name.clone(), .Nothing => "" }
+    v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("ask", ui.Box { w: .Fixed(std.num.min(400.0, a.w - 24.0)), h: .Hug, gap: 8.0, pad: ui.Insets.all(20.0), style: k.panel }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(24.0), align: .Center, gap: 10.0 }) { mut v =>
+                v.system_symbol("i", "lock", 18.0, 18.0, 1, .Color(ink(RED)))
+                v.text_box("t", "$name is locked", .Fill, .Fixed(22.0), k.heading)
+            }
+            v.text("s", if a.wrong != "" { "${a.wrong}. Try again." } else { "Its password opens it." }, k.about)
+            v.spacer("g", .Fill, .Fixed(4.0))
+            v.row("word", ui.Box { h: .Fixed(36.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(12.0, 0.0), style: k.field }) { mut v =>
+                let n: u64 = 0
+                for _ in a.secret.chars() { n += 1 }
+                for i in 0..std.num.min(n, 32) { v.row_ix(i, ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: k.badge_dot }) { mut _v => {} } }
+                v.rect("caret", ui.Box { w: .Fixed(2.0), h: .Fixed(18.0), style: k.bar_full })
+            }
+            v.spacer("g2", .Fill, .Fixed(8.0))
+            v.row("b", ui.Box { h: .Fixed(30.0), gap: 8.0, justify: .End }) { mut v =>
+                press(mut v, 0, "Cancel", false, .Away, k)
+                press(mut v, 1, "Unlock", true, .Unlock, k)
+            }
+        }
+    }
+}
+
+/// Whether the bus said something about drives.
+fn App.drive_news(mut a: App) -> bool needs { std.os.Libc } {
+    let Some(b) = std.mem.replace(mut a.keeper, .None) else { return false }
+    let b = move b
+    let any = b.news().len() > 0
+    if b.fd >= 0 { a.keeper = .Some(move b) }
+    any
+}

@@ -39,6 +39,7 @@ enum Msg {
     /// The pointer is on that edge.
     Near { on: bool }
     Fold { name: str }
+    SideWheel { dy: f32 }
     Heavy { on: bool }
     Wheel { side: u64, dy: f32, exact: bool, mods: ui.Mods }
     Do { act: Act }
@@ -55,6 +56,12 @@ enum Msg {
     Set { do: SetIt }
     /// Yes to the question in `App.doubt`.
     Sure
+    /// The password that was asked for is typed.
+    Unlock
+    /// The bus has news of drives.
+    Drives
+    LetGo { device: str }
+    DriveMenu { device: str, at: (f32, f32) }
     ToTab { at: u64 }
     ShutTab { at: u64 }
     Line { change: ui.FieldChange }
@@ -290,8 +297,13 @@ fn App.look_inside(mut a: App) {
 }
 
 /// Takes what the workers brought.
-fn App.done(mut a: App, move d: Done, mut cmds: ui.Cmds<Msg>) {
+fn App.done(mut a: App, move d: Done, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc } {
     match move d {
+        .Drives { spots, vols } => {
+            a.drives = move spots
+            a.vols = move vols
+        }
+        .Driven { do, device, name, went } => a.driven(do, device, name, went)
         .Peeked { peek } => a.peek = move peek
         .Hefted { ticket, path, bytes } => a.hefted(ticket, path, bytes)
         .Beside { room } => {
@@ -431,10 +443,10 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
             } } }
         }
         // A space is part of a name while one is being typed.
-        .Press { key, mods } => if key == .Space && a.over == .Nothing {
+        .Press { key, mods } => if key == .Space && a.over == .Secret { a.secret = "${a.secret} " } else if key == .Space && a.over == .Nothing {
             if a.reading() { a.letters_reader(" ", mut cmds) } else if where_of(a.pane().path) is .Setup { page } { a.press_setup(page, key, mut cmds) } else if a.set.general.keys == "10xer" { a.letter_keys(" ", mut cmds) } else if a.jump_over() { a.act(.Read, mut cmds) } else { a.letters(" ", mut cmds) }
         } else { a.press(key, mods, mut cmds) }
-        .Letters { text } => if a.reading() { a.letters_reader(text, mut cmds) } else { a.letters(text, mut cmds) }
+        .Letters { text } => if a.over == .Secret { a.secret = "${a.secret}$text" } else if a.reading() { a.letters_reader(text, mut cmds) } else { a.letters(text, mut cmds) }
         .PageDown { x, y, button, clicks } => a.press_page(x, y, button, clicks, mut cmds)
         .PageDrag { x, y } => a.drag_page(x, y)
         .PageUp { x, y } => a.release_page(x, y, mut cmds)
@@ -444,6 +456,10 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
         .Phone { do } => a.phone_do(do, mut cmds)
         .Set { do } => a.set_it(do, mut cmds)
         .Sure => a.do_it(mut cmds)
+        .Unlock => a.secret_done(mut cmds)
+        .Drives => if a.drive_news() { a.views.push(.Drives) }
+        .LetGo { device } => for v in a.vols.clone() { if v.device == device { a.drive(if v.loose { .Eject } else { .Unmount }, v, "") } }
+        .DriveMenu { device, at } => a.drive_menu(device, at.0, at.1)
         .Reach { scope } => {
             a.scope = scope
             if a.typing != .Filter {
@@ -485,6 +501,7 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
         }
         .Near { on } => a.near = on
         .Fold { name } => a.set_it(.Flip { name }, mut cmds)
+        .SideWheel { dy } => a.side_scroll(dy)
         .Heavy { on } => a.heavy(on)
         .Hover { at, side, x, y } => a.hover(at, side, x, y, mut cmds)
         .Rested { n } => a.rested(n)
@@ -503,7 +520,7 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
             a.tabs[t].panes[side].scroll(dy, exact, w, h)
         }
         .Do { act } => a.act(act, mut cmds)
-        .Go { path } => {
+        .Go { path } => if drive_of(path) is .Some(device) { a.mount_device(device) } else {
             a.open(path, true, "")
             a.stop_typing(mut cmds)
         }
@@ -791,6 +808,7 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
     let hidden = a.hidden
     if act != .Empty { a.sure = false }
     match act {
+        .Mount | .Unmount | .Eject | .AllowWrite | .OnlyRead => a.drive_act(act)
         .Open => {
             let p: view Pane = a.tabs[t].panes[s]
             if p.cursor >= p.len() { return }
@@ -1098,6 +1116,8 @@ fn App.close_over(mut a: App, mut cmds: ui.Cmds<Msg>) {
     a.paper.ticket = 0
     a.over = .Nothing
     a.clash = .None
+    a.locked = .Nothing
+    a.secret = ""
     a.stop_typing(mut cmds)
 }
 
@@ -1111,6 +1131,7 @@ priv fn App.press_over(mut a: App, key: ui.KeyIn, mut cmds: ui.Cmds<Msg>) needs 
         .With => a.paper.programs.len()
         _ => 0
     }
+    if a.over == .Secret { return a.secret_key(key, mut cmds) }
     if a.over == .Doubt && key == .Enter { return a.do_it(mut cmds) }
     if a.over == .Facts && key == .Enter { return a.paper_do(.Go, mut cmds) }
     if a.over == .With && key == .Space { return a.paper_do(.Always, mut cmds) }
@@ -1193,6 +1214,10 @@ fn App.do_it(mut a: App, mut cmds: ui.Cmds<Msg>) {
     a.close_over(mut cmds)
     let Some(d) = move asked else { return }
     let Doubt { name, work, .. } = move d
+    if work is .Drive { do, device } {
+        for v in a.vols.clone() { if v.device == device { a.drive(do, v, "") } }
+        return
+    }
     a.work(name, move work)
 }
 
