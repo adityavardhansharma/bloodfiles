@@ -1,0 +1,187 @@
+/// Results as a report: where they are, JSON, and as much as fits in a budget.
+namespace efblood
+
+/// Results counted by folder and by kind, most first.
+pub struct Breakdown { pub folders: Vec<(str, u64)>, pub kinds: Vec<(str, u64)> }
+
+priv fn count(mut m: Map<Vec<u8>, u64>, move key: Vec<u8>) { m.insert(key.clone(), (m.lookup(key) ?? 0) + 1) }
+
+priv fn most_first(m: Map<Vec<u8>, u64>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let names = m.keys_view()
+    let counts = m.values_view()
+    for i in 0..names.len() { out.push((std.text.from_utf8_lossy(names[i]), counts[i])) }
+    out.sort_by(|a: (str, u64), b: (str, u64)| -> std.Ordering { if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } })
+    out
+}
+
+/// Groups results by the first two folders below where the search began.
+pub fn breakdown(h: search.Hits, roots: Vec<Root>) -> Breakdown {
+    let folders: Map<Vec<u8>, u64> = Map.new()
+    let kinds: Map<Vec<u8>, u64> = Map.new()
+    for r in h.rows {
+        let v: view RootView = roots[r.root.to_u64()].view
+        let rel = disk.below(h.path(r), v.walk)
+        let end: u64 = 0
+        let seen: u64 = 0
+        for i in 0..rel.len() {
+            if rel[i] == '/' {
+                end = i
+                seen += 1
+                if seen == 2 { break }
+            }
+        }
+        let key = v.shown.clone()
+        if end > 0 {
+            if key.len() > 0 && key[key.len() - 1] != '/' { key.push('/') }
+            key.push_bytes(rel[0..end])
+        } else if key.len() == 0 {
+            key.push('.')
+        }
+        count(mut folders, move key)
+        let name = h.name(r)
+        let kind: Vec<u8> = if r.kind == .Dir { std.bytes.of_str("(folders)") } else {
+            match name.rfind_byte('.') {
+                .Some(i) => if i > 0 { search.lower_bytes(name[i..name.len()]) } else { std.bytes.of_str("(no extension)") }
+                .None => std.bytes.of_str("(no extension)")
+            }
+        }
+        count(mut kinds, move kind)
+    }
+    Breakdown { folders: most_first(folders), kinds: most_first(kinds) }
+}
+
+/// `n` with spaces in front, up to `width`.
+pub fn right(n: str, width: u64) -> str {
+    let out = ""
+    for _ in n.len()..std.num.max(width, n.len()) { out.push(" ") }
+    out.push(n)
+    out
+}
+
+pub fn write_breakdown(b: Breakdown, total: u64, mut out: Vec<u8>) {
+    out.push_bytes("# $total results. By folder:\n")
+    for i in 0..std.num.min(b.folders.len(), 10) { out.push_bytes("#   ${right("${b.folders[i].1}", 7)}  ${b.folders[i].0}\n") }
+    if b.folders.len() > 10 { out.push_bytes("#   … ${b.folders.len() - 10} more folders\n") }
+    out.push_bytes("# By type:\n")
+    for i in 0..std.num.min(b.kinds.len(), 8) { out.push_bytes("#   ${right("${b.kinds[i].1}", 7)}  ${b.kinds[i].0}\n") }
+}
+
+/// `s` as a JSON string. Names that aren't UTF-8 are shown as closely as JSON allows.
+pub fn push_json(mut out: Vec<u8>, s: [u8]) {
+    let plain = true
+    for c in s { if c < 0x20 || c >= 0x7F || c == '"' || c == '\\' { plain = false } }
+    out.push('"')
+    if plain { out.push_bytes(s) } else {
+        let t = std.bytes.of_str(std.text.from_utf8_lossy(s))
+        for c in t {
+            if c == '"' || c == '\\' {
+                out.push('\\')
+                out.push(c)
+            } else if c == '\n' { out.push_bytes("\\n") } else if c == '\t' { out.push_bytes("\\t") } else if c == '\r' { out.push_bytes("\\r") } else if c < 0x20 {
+                out.push_bytes("\\u00")
+                out.push("0123456789abcdef".byte((c >> 4).to_u64()))
+                out.push("0123456789abcdef".byte((c & 15).to_u64()))
+            } else { out.push(c) }
+        }
+    }
+    out.push('"')
+}
+
+pub fn kind_name(k: disk.Kind) -> str {
+    match k {
+        .File => "file"
+        .Dir => "dir"
+        .Symlink => "symlink"
+        .Socket => "socket"
+        .Fifo => "pipe"
+        .Block => "block-device"
+        .Char => "char-device"
+        .Unknown => "other"
+    }
+}
+
+/// Facts are looked up for this many results at most.
+pub const DETAILED: u64 = 200
+
+/// `  [12 kB · 340 lines · lockfile · 3 h ago]`.
+pub fn push_details(h: search.Hits, r: search.Hit, now: search.Time, mut out: Vec<u8>) needs { std.os.Libc } {
+    let parts: Vec<str> = []
+    let m = h.meta(r)
+    if m is .Some(m) && r.kind != .Dir { parts.push(search.human_size(m.size)) }
+    if r.kind == .File && facts(h.path(r), match m { .Some(m) => m.size, .None => 0 }) is .Some(f) {
+        if f.lines is .Some(n) { parts.push("$n lines") }
+        for t in f.tags { parts.push(t.clone()) }
+    }
+    if m is .Some(m) { parts.push(search.ago(search.Time { s: m.mtime }, now)) }
+    if parts.len() > 0 { out.push_bytes("  [${std.text.join(parts, " · ")}]") }
+}
+
+priv fn push_counts(mut out: Vec<u8>, name: str, list: Vec<(str, u64)>) {
+    out.push_bytes(",\"$name\":[")
+    for i in 0..std.num.min(list.len(), 10) {
+        if i > 0 { out.push(',') }
+        out.push('{')
+        push_json(mut out, list[i].0)
+        out.push_bytes(":${list[i].1}}")
+    }
+    out.push(']')
+}
+
+/// How an answer came about, for JSON and for `-v`.
+pub struct Told { pub total: u64, pub running: bool }
+
+pub fn write_json(a: Args, x: Answer, b: Breakdown, t: Told, at: Place, mut out: Vec<u8>) needs { std.os.Libc, std.sys.Clock } {
+    out.push_bytes("{\"total\":${t.total},\"sources\":[")
+    let now = search.Time.now().s
+    for i in 0..x.scope.roots.len() {
+        if i > 0 { out.push(',') }
+        out.push_bytes("{\"root\":")
+        push_json(mut out, x.scope.roots[i].view.walk)
+        out.push_bytes(if x.indexed[i] { ",\"from\":\"index\",\"watched\":${t.running}" } else { ",\"from\":\"live\"" })
+        if x.indexed[i] && search.index_saved(at.cache, x.scope.roots[i].real) is .Some(s) { out.push_bytes(",\"saved_seconds_ago\":${std.num.max(now - s, 0)}") }
+        out.push('}')
+    }
+    out.push_bytes("],\"results\":[")
+    let start = out.len()
+    let most = match a.budget { .Some(n) => n * 3, .None => std.u64.MAX }
+    let shown: u64 = 0
+    for r in x.hits.rows {
+        let before = out.len()
+        if shown > 0 { out.push(',') }
+        out.push_bytes("{\"path\":")
+        let p: Vec<u8> = []
+        show(x.hits.path(r), x.scope.roots[r.root.to_u64()].view, false, mut p)
+        push_json(mut out, p)
+        out.push_bytes(",\"type\":\"${kind_name(r.kind)}\"")
+        let m = x.hits.meta(r)
+        if m is .Some(m) {
+            if r.kind != .Dir { out.push_bytes(",\"size\":${m.size}") }
+            out.push_bytes(",\"modified\":\"${search.format_utc(search.Time { s: m.mtime })}\"")
+        }
+        if a.details && shown < DETAILED && r.kind == .File && facts(x.hits.path(r), match m { .Some(m) => m.size, .None => 0 }) is .Some(f) {
+            if f.lines is .Some(n) { out.push_bytes(",\"lines\":$n") }
+            if f.tags.len() > 0 { out.push_bytes(",\"tags\":[\"${std.text.join(f.tags, "\",\"")}\"]") }
+        }
+        out.push('}')
+        if out.len() - start > most {
+            out.truncate(before)
+            break
+        }
+        shown += 1
+    }
+    out.push_bytes("],\"shown\":$shown")
+    if shown < t.total {
+        push_counts(mut out, "by_folder", b.folders)
+        push_counts(mut out, "by_type", b.kinds)
+    }
+    if x.errors.len() > 0 {
+        out.push_bytes(",\"errors\":[")
+        for i in 0..x.errors.len() {
+            if i > 0 { out.push(',') }
+            push_json(mut out, "${std.text.from_utf8_lossy(x.errors[i].path)}: ${x.errors[i].why}")
+        }
+        out.push(']')
+    }
+    out.push_bytes("}\n")
+}
