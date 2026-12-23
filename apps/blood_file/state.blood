@@ -1,0 +1,200 @@
+/// What the window shows: tabs, one or two panes in each, and in every pane an open folder.
+namespace blood_file
+
+@derive(Copy, Eq, Show)
+enum Look { List, Grid }
+
+/// A folder that was open, and how it was left.
+struct Place { path: Vec<u8>, on: Vec<u8>, top: f64 }
+
+struct Pane {
+    path: Vec<u8>
+    folder: folder.Folder
+    keys: folder.Keys
+    /// Entries of `folder`, in the order shown.
+    shown: Vec<u32>
+    /// By entry: 1 when it's selected.
+    picked: Vec<u8>
+    picks: u64
+    /// A place in `shown`.
+    cursor: u64
+    /// Where a selection with Shift starts.
+    anchor: u64
+    sort: folder.Sort
+    look: Look
+    /// Only names with this in them.
+    wanted: str
+    /// How far down the list is, in points. It glides there, unless `cut` changed.
+    top: f64
+    cut: u64
+    back: Vec<Place>
+    ahead: Vec<Place>
+    /// The name the cursor goes to once the folder is open.
+    seek: Vec<u8>
+    /// The number of the request the pane waits for; `waiting` until the answer is here.
+    ticket: u64
+    waiting: bool
+    /// Something changed in the folder, and it'll be read again in a moment.
+    stale: bool
+    why: str
+    /// The largest file.
+    most: u64
+    folders: u64
+    watch: i32
+}
+
+fn Pane.new() -> Pane {
+    Pane {
+        path: [], folder: folder.Folder.new(), keys: folder.Keys.new(), shown: [], picked: [], picks: 0, cursor: 0, anchor: 0, sort: folder.Sort {}
+        look: .List, wanted: "", top: 0.0, cut: 0, back: [], ahead: [], seek: [], ticket: 0, waiting: false, stale: false, why: "", most: 0, folders: 0, watch: -1
+    }
+}
+
+struct Tab { panes: Vec<Pane>, at: u64 }
+
+/// One line in the sidebar.
+struct Spot { name: str, icon: str, path: Vec<u8>, room: Option<kernel.Room> }
+
+/// What is being typed, if anything.
+@derive(Copy, Eq, Show)
+enum Typing { Nothing, Path, Filter }
+
+struct App {
+    home: Vec<u8>
+    tabs: Vec<Tab>
+    at: u64
+    spots: Vec<Spot>
+    drives: Vec<Spot>
+    hidden: bool
+    side: bool
+    /// The window, in points.
+    w: f32
+    h: f32
+    typing: Typing
+    line: ui.TextField
+    /// Letters typed to jump to a name, and until when more belong to them.
+    jump: Vec<u8>
+    jump_till: u64
+    tickets: u64
+    jobs: Vec<Job>
+    eye: kernel.Eye
+    bell: kernel.Bell
+    now: i64
+    zone: i64
+}
+
+fn App.pane(a: App) -> view Pane from { a } {
+    let t: view Tab = a.tabs[a.at]
+    t.panes[t.at]
+}
+
+fn Pane.len(p: Pane) -> u64 { p.shown.len() }
+
+/// The entry at a place in the list.
+fn Pane.entry(p: Pane, k: u64) -> u64 { p.shown[k].to_u64() }
+
+fn Pane.is_picked(p: Pane, k: u64) -> bool { p.picked[p.entry(k)] != 0 }
+
+fn Pane.pick(mut p: Pane, k: u64, on: bool) {
+    let i = p.entry(k)
+    let was = p.picked[i] != 0
+    if was == on { return }
+    p.picked[i] = if on { 1 } else { 0 }
+    if on { p.picks += 1 } else { p.picks -= 1 }
+}
+
+fn Pane.pick_none(mut p: Pane) {
+    if p.picks > 0 { for i in 0..p.picked.len() { p.picked[i] = 0 } }
+    p.picks = 0
+}
+
+/// Only what lies between the anchor and `k`.
+fn Pane.pick_to(mut p: Pane, k: u64) {
+    p.pick_none()
+    for i in std.num.min(p.anchor, k)..(std.num.max(p.anchor, k) + 1) { p.pick(i, true) }
+}
+
+/// Puts the cursor on `k`: alone, or with everything from the anchor on.
+fn Pane.go(mut p: Pane, k: u64, far: bool) {
+    if p.len() == 0 { return }
+    let k = std.num.min(k, p.len() - 1)
+    if far { p.pick_to(k) } else {
+        p.pick_none()
+        p.pick(k, true)
+        p.anchor = k
+    }
+    p.cursor = k
+}
+
+/// The order again, after what decides it changed. The cursor stays on its entry.
+fn Pane.arrange(mut p: Pane, hidden: bool) {
+    let on: Option<u64> = if p.cursor < p.len() { .Some(p.entry(p.cursor)) } else { .None }
+    p.shown = p.folder.order(p.keys, p.sort, hidden, std.bytes.of_str(p.wanted))
+    // What can't be seen isn't selected.
+    let seen = std.Vec.zeroed_u8(p.folder.len())
+    let picks: u64 = 0
+    p.folders = 0
+    p.most = 0
+    for s in p.shown {
+        let i = s.to_u64()
+        if p.picked[i] != 0 {
+            seen[i] = 1
+            picks += 1
+        }
+        if p.folder.is_dir(i) { p.folders += 1 } else { p.most = std.num.max(p.most, p.folder.sizes[i]) }
+    }
+    p.picked = move seen
+    p.picks = picks
+    p.cursor = 0
+    if on is .Some(i) { p.put_cursor_on(i) }
+    p.anchor = p.cursor
+}
+
+fn Pane.put_cursor_on(mut p: Pane, entry: u64) {
+    for k in 0..p.shown.len() { if p.shown[k].to_u64() == entry {
+        p.cursor = k
+        return
+    } }
+}
+
+/// The names that are selected, in order.
+fn Pane.picked_names(p: Pane) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for k in 0..p.len() { if p.is_picked(k) { out.push(p.folder.name(p.entry(k)).to_vec()) } }
+    move out
+}
+
+/// Puts an opened folder in the pane. When it's the one already there, selection and cursor stay.
+fn Pane.take(mut p: Pane, move f: folder.Folder, move k: folder.Keys, move shown: Vec<u32>) {
+    let same = f.path.view_of() == p.folder.path.view_of()
+    let names = if same { p.picked_names() } else { [] }
+    if same && p.seek.len() == 0 && p.cursor < p.len() { p.seek = p.folder.name(p.entry(p.cursor)).to_vec() }
+    let was = p.cursor
+    p.folder = move f
+    p.keys = move k
+    p.shown = move shown
+    p.picked = std.Vec.zeroed_u8(p.folder.len())
+    p.picks = 0
+    p.cursor = 0
+    p.most = 0
+    p.folders = 0
+    for s in p.shown {
+        let i = s.to_u64()
+        if p.folder.is_dir(i) { p.folders += 1 } else { p.most = std.num.max(p.most, p.folder.sizes[i]) }
+    }
+    if names.len() > 0 {
+        let map = std.Map.new<Vec<u8>, u64>()
+        for n in move names { let _ = map.insert(move n, 1) }
+        for i in 0..p.folder.len() { if map.contains(p.folder.name(i).to_vec()) {
+            p.picked[i] = 1
+            p.picks += 1
+        } }
+    }
+    let found: Option<u64> = if p.seek.len() > 0 { p.folder.find(p.seek) } else { .None }
+    match found {
+        .Some(i) => p.put_cursor_on(i)
+        .None => if same && p.len() > 0 { p.cursor = std.num.min(was, p.len() - 1) }
+    }
+    p.anchor = p.cursor
+    p.why = ""
+}
