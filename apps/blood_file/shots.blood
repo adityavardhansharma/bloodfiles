@@ -1,0 +1,116 @@
+/// Small pictures of the files on show: asked for when they come into sight, kept until many
+/// others came after them.
+namespace blood_file
+
+/// One picture. `id` is 0 while it's being made, and when it can't be.
+@derive(Copy)
+struct Shot { id: u32, w: u32, h: u32, full_w: u32, full_h: u32 }
+
+struct Shots {
+    known: Map<u64, Shot>
+    /// The keys of those that are kept, the oldest first.
+    line: Vec<u64>
+    /// Made, and not yet with the window.
+    fresh: Vec<(u32, thumbs.Shot)>
+    gone: Vec<u32>
+    next: u32
+    /// How many are being made.
+    busy: u64
+}
+
+fn Shots.new() -> Shots { Shots { known: Map.new(), line: [], fresh: [], gone: [], next: 1, busy: 0 } }
+
+/// How large they are at most: in a grid, and in the preview.
+const LITTLE: u32 = 144
+const BROAD: u32 = 560
+/// So many are kept: about 25 MB.
+const KEEP: u64 = 300
+/// No more than this are asked for at once, so that those in sight never wait for those that were.
+const ASKED: u64 = 8
+
+/// Stands for one picture of a file as it is now.
+fn shot_key(path: [u8], changed: i64, most: u32) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325 ^ changed.to_u64()
+    for c in path { h = (h ^ c.to_u64()).wrapping_mul(0x100_0000_01B3) }
+    (h ^ most.to_u64()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// The picture of an entry, if there is one by now.
+fn App.shot(a: App, p: Pane, i: u64, most: u32) -> Option<Shot> {
+    let s = a.shots.known.lookup(shot_key(p.folder.path_of(i), p.folder.times[i], most))
+    if s is .Some(x) { if x.id != 0 { return .Some(x) } }
+    .None
+}
+
+/// Asks for the pictures of what's in sight and has none.
+fn App.look_at(mut a: App) {
+    if a.shots.busy >= ASKED { return }
+    let want: Vec<(u64, Vec<u8>, u32)> = []
+    if a.info_on() {
+        let p: view Pane = a.pane()
+        if p.cursor < p.len() { a.miss(p, p.entry(p.cursor), BROAD, mut want) }
+    }
+    let t: view Tab = a.tabs[a.at]
+    let (w, h) = (a.list_w(), a.list_h())
+    for s in 0..t.panes.len() {
+        let p: view Pane = t.panes[s]
+        if p.look != .Grid { continue }
+        let (across, tall) = p.grid_of(w)
+        let first = (p.top / tall.to_f64()).to_u64() * across
+        let end = std.num.min(first + ((h / tall).to_u64() + 2) * across, p.len())
+        for k in first..end { a.miss(p, p.entry(k), LITTLE, mut want) }
+    }
+    for x in move want {
+        if a.shots.busy >= ASKED { break }
+        let (key, path, most) = move x
+        let _ = a.shots.known.insert(key, Shot { id: 0, w: 0, h: 0, full_w: 0, full_h: 0 })
+        a.shots.busy += 1
+        a.views.push(.Shoot { key, path: move path, most })
+    }
+}
+
+priv fn App.miss(a: App, p: Pane, i: u64, most: u32, mut want: Vec<(u64, Vec<u8>, u32)>) {
+    if want.len() >= ASKED || p.folder.is_dir(i) || p.folder.flags[i] & folder.KNOWN == 0 || !thumbs.can(p.folder.name(i)) { return }
+    let path = p.folder.path_of(i)
+    let key = shot_key(path, p.folder.times[i], most)
+    if a.shots.known.lookup(key) is .None { want.push((key, move path, most)) }
+}
+
+/// A picture is made, or can't be.
+fn Shots.come(mut s: Shots, key: u64, move shot: Option<thumbs.Shot>) {
+    if s.busy > 0 { s.busy -= 1 }
+    let Some(x) = move shot else { return }
+    let id = s.next
+    s.next += 1
+    let _ = s.known.insert(key, Shot { id, w: x.w, h: x.h, full_w: x.full_w, full_h: x.full_h })
+    s.line.push(key)
+    s.fresh.push((id, move x))
+    if s.line.len() > KEEP {
+        let old = (try s.line.remove(0)).ok() ?? 0
+        if s.known.lookup(old) is .Some(o) { s.gone.push(o.id) }
+        let _ = s.known.remove(old)
+    }
+}
+
+/// Gives the window what's new and takes away what's gone.
+fn App.hang(mut a: App, state: std.sync.Shared<std.sync.Mutex<host.Host>>) {
+    let fresh = std.mem.take(mut a.shots.fresh)
+    for x in fresh { host.picture(state, x.0, x.1.px, x.1.w, x.1.h) }
+    let gone = std.mem.take(mut a.shots.gone)
+    for id in gone { host.forget_picture(state, id) }
+}
+
+/// An entry in a grid: its picture if it has one, or what its kind looks like.
+fn picture(a: App, mut v: ui.View<Msg>, size: f32, p: Pane, i: u64, kind: kinds.Is, k: Looks) {
+    let faded = p.folder.hidden(i) || a.is_cut(p, i)
+    let shot: Option<Shot> = if kind == .Image { a.shot(p, i, LITTLE) } else { .None }
+    let Some(s) = shot else { return art(mut v, size, p.folder.name(i), kind, faded, k) }
+    v.col("art", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: if faded { k.faded } else { ui.StyleId.none() } }) { mut v => framed(mut v, s, size, size, k) }
+}
+
+/// A picture as large as fits into `w` by `h`, with round corners.
+fn framed(mut v: ui.View<Msg>, s: Shot, w: f32, h: f32, k: Looks) {
+    let by = std.num.min(std.num.min(w / s.w.to_f32(), h / s.h.to_f32()), 1.0)
+    let (x, y) = (std.num.max(s.w.to_f32() * by, 1.0), std.num.max(s.h.to_f32() * by, 1.0))
+    v.stack("frame", ui.Box { w: .Fixed(x), h: .Fixed(y), style: k.frame }) { mut v => v.image("i", ui.Size { w: x, h: y }, ui.ImageId { raw: s.id }) }
+}

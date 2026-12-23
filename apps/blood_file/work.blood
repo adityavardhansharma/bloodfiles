@@ -7,6 +7,8 @@ enum Job {
     /// Looks into one entry.
     Peek { path: Vec<u8>, changed: i64, kind: kinds.Is }
     Work { work: Work }
+    /// Makes a small picture of a file.
+    Shoot { key: u64, path: Vec<u8>, most: u32 }
 }
 
 enum Done {
@@ -16,6 +18,7 @@ enum Done {
     /// Work is done. `seek`: the path to put the cursor on; `edit`: and to rename.
     Worked { note: str, bad: bool, seek: Vec<u8>, edit: bool }
     Clashed { taken: Taken }
+    Shot { key: u64, shot: Option<thumbs.Shot> }
 }
 
 /// What the window and the workers share.
@@ -23,6 +26,8 @@ struct Desk {
     jobs: std.sync.Channel<Job>
     /// For a thread of its own, so that a slow file holds up nothing else.
     peeks: std.sync.Channel<Job>
+    /// Pictures, on several threads.
+    views: std.sync.Channel<Job>
     /// Work on files, one after another.
     hands: std.sync.Channel<Job>
     done: std.sync.Channel<Done>
@@ -49,6 +54,7 @@ fn Desk.work(d: Desk, jobs: std.sync.Channel<Job>) needs { kernel.Calls, std.os.
         match move job {
             .Open { ticket, path, sort, hidden, wanted } => d.open(ticket, path, sort, hidden, wanted)
             .Work { work } => d.labour(move work)
+            .Shoot { key, path, most } => d.tell(.Shot { key, shot: thumbs.of(path, most) })
             .Peek { path, changed, kind } => d.tell(.Peeked { peek: peek(path, changed, kind) })
         }
     }
@@ -71,17 +77,77 @@ fn peek(path: [u8], changed: i64, kind: kinds.Is) -> Peek needs { std.os.Libc } 
     let start = disk.read_upto(path, START) ?? []
     // Text has no zeros in it.
     if start.view_of().find_byte(0, start.len(), 0) < start.len() { return move out }
+    if start.len() < START {
+        out.rows = 1
+        for c in start { if c == 10 { out.rows += 1 } }
+        if start.len() == 0 || start[start.len() - 1] == 10 { out.rows -= 1 }
+    }
+    let prose = kind == .Text && !disk.name_of(path).ends_with(b".log")
+    let fenced = false
     let at: u64 = 0
     while at < start.len() && out.lines.len() < LINES {
         let end = start.view_of().find_byte(at, start.len(), 10)
         let line: Vec<u8> = []
-        for c in start.view_range(at, std.num.min(end, at + 120)) {
+        for c in start.view_range(at, std.num.min(end, at + (if prose { 600 } else { 160 }))) {
             if c == 9 { line.push_bytes(b"    ") } else if c >= 32 { line.push(c) }
         }
-        out.lines.push(std.text.from_utf8_lossy(line))
         at = end + 1
+        if prose && line.view_of().starts_with(b"```") {
+            fenced = !fenced
+            continue
+        }
+        out.lines.push(if prose && !fenced { written(line) } else { Line { text: std.text.from_utf8_lossy(line), how: if remark(line) { .Remark } else { .Code } } })
     }
     move out
+}
+
+/// A line of code that only explains.
+priv fn remark(line: [u8]) -> bool {
+    let i: u64 = 0
+    while i < line.len() && line[i] == ' ' { i += 1 }
+    let t = line[i..line.len()]
+    t.starts_with(b"//") || t.starts_with(b"/*") || t.starts_with(b"* ") || t.starts_with(b"# ") || t.starts_with(b"#!") || t.starts_with(b"<!--") || t.starts_with(b"-- ")
+}
+
+/// A line of Markdown or plain text, without the signs that say how it's meant.
+priv fn written(line: [u8]) -> Line {
+    let i: u64 = 0
+    while i < line.len() && line[i] == ' ' { i += 1 }
+    let t = line[i..line.len()]
+    if t.len() == 0 { return Line { text: "", how: .Gap } }
+    let deep: u64 = 0
+    while deep < t.len() && t[deep] == '#' { deep += 1 }
+    if deep > 0 && deep < t.len() && t[deep] == ' ' { return Line { text: bare(t[(deep + 1)..t.len()]), how: if deep == 1 { .Title } else { .Head } } }
+    if t.len() > 2 && (t[0] == '-' || t[0] == '*' || t[0] == '+') && t[1] == ' ' { return Line { text: bare(t[2..t.len()]), how: .Point } }
+    Line { text: bare(t), how: .Plain }
+}
+
+/// Without `**`, `` ` `` and the addresses of links.
+priv fn bare(t: [u8]) -> str {
+    let links = false
+    for i in 1..t.len() { if t[i - 1] == ']' && t[i] == '(' { links = true } }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == '`' || t[i] == '*' && (i + 1 < t.len() && t[i + 1] == '*' || i > 0 && t[i - 1] == '*') {
+            i += 1
+            continue
+        }
+        if t[i] == ']' && i + 1 < t.len() && t[i + 1] == '(' {
+            let end = t.find_byte(i, t.len(), ')')
+            if end < t.len() {
+                i = end + 1
+                continue
+            }
+        }
+        if t[i] == '[' && links {
+            i += 1
+            continue
+        }
+        out.push(t[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
 }
 
 priv fn Desk.open(d: Desk, ticket: u64, path: [u8], sort: folder.Sort, hidden: bool, wanted: [u8]) needs { std.os.Libc, std.tasks.Tasks } {
