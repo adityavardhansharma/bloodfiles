@@ -1,0 +1,274 @@
+/// Places that aren't folders but are shown like one: what a search found, what changed lately,
+/// the Trash, and the inside of an archive.
+///
+/// Their paths don't start with a slash: `find:SCOPE base NUL words`, `recent:`, `trash:`,
+/// `pack:/path/of/archive.zip NUL /folder/in/it`.
+namespace blood_file
+
+/// How far a search goes.
+@derive(Copy, Eq, Show)
+enum Scope { Here, Below, Everywhere, Inside }
+
+const SCOPES: [str; 4] = ["Here", "Folders below", "Everywhere", "Inside files"]
+const SCOPE_OF: [Scope; 4] = [.Here, .Below, .Everywhere, .Inside]
+
+enum Where {
+    Folder
+    Found { scope: Scope, base: Vec<u8>, words: str }
+    Recent, Trash
+    Pack { file: Vec<u8>, inner: Vec<u8> }
+}
+
+fn real(path: [u8]) -> bool { path.len() == 0 || path[0] == '/' }
+
+fn where_of(path: [u8]) -> Where {
+    if real(path) { return .Folder }
+    if path == b"recent:" { return .Recent }
+    if path == b"trash:" { return .Trash }
+    let cut = path.find_byte(0, path.len(), 0)
+    if path.len() < 6 || cut >= path.len() { return .Folder }
+    let after = path[(cut + 1)..path.len()]
+    if path.starts_with(b"pack:") { return .Pack { file: path[5..cut].to_vec(), inner: after.to_vec() } }
+    let scope: Scope = match path[5] { 'b' => .Below, 'e' => .Everywhere, _ => .Inside }
+    .Found { scope, base: path[6..cut].to_vec(), words: std.text.from_utf8_lossy(after) }
+}
+
+fn find_path(scope: Scope, base: [u8], words: str) -> Vec<u8> {
+    let out = std.bytes.of_str("find:")
+    out.push(match scope { .Below => 'b', .Everywhere => 'e', _ => 'i' })
+    out.push_bytes(base)
+    out.push(0)
+    out.push_bytes(std.bytes.of_str(words))
+    move out
+}
+
+fn pack_path(file: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str("pack:")
+    out.push_bytes(file)
+    out.push(0)
+    move out
+}
+
+/// The place above another, and the name to put the cursor on there.
+fn App.above(a: App, path: [u8]) -> (Vec<u8>, Vec<u8>) {
+    match where_of(path) {
+        .Folder => (disk.parent(path).to_vec(), disk.name_of(path).to_vec())
+        .Found { scope: _, base, words: _ } => (move base, [])
+        .Recent | .Trash => (a.home.clone(), [])
+        .Pack { file, inner } => {
+            if inner.len() < 2 { return (disk.parent(file).to_vec(), disk.name_of(file).to_vec()) }
+            let up = pack_path(file)
+            let above = disk.parent(inner)
+            if above.len() > 1 { up.push_bytes(above) }
+            (move up, disk.name_of(inner).to_vec())
+        }
+    }
+}
+
+/// The folder new things go into, when the pane shows one.
+fn App.dir_here(mut a: App) -> Option<Vec<u8>> {
+    let path = a.pane().path.clone()
+    if real(path) { return .Some(move path) }
+    a.undoable = false
+    a.bad = true
+    a.note = "Nothing can be put here. Open a folder first."
+    .None
+}
+
+/// The worker's side: fills a folder with what's in such a place.
+fn Desk.open_place(d: Desk, ticket: u64, path: [u8], sort: folder.Sort, hidden: bool, wanted: [u8]) needs { std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, ipc.Messages, kernel.Calls } {
+    let f = folder.Folder.new()
+    f.path = path.to_vec()
+    match where_of(path) {
+        .Folder => {}
+        .Found { scope, base, words } => {
+            if d.post.newest.load(.Relaxed) != ticket { return }
+            if scope == .Inside {
+                d.tell(.Opened { ticket, folder: move f, keys: folder.Keys.new(), shown: [], whole: false })
+                let n = efblood.holding(words, [move base], hidden, d.post, ticket)
+                d.tell(.Looked { ticket, n })
+                return
+            }
+            let argv = words_of(["--absolute-path", "--print0", "-n", "3000"])
+            if hidden { argv.push(std.bytes.of_str("-H")) }
+            if scope == .Below {
+                argv.push(std.bytes.of_str("--in"))
+                argv.push(base.clone())
+            }
+            argv.push(std.bytes.of_str("--"))
+            argv.push(std.bytes.of_str(words))
+            let said = efblood.find_quietly(argv, d.vars)
+            f.fill(said.out, if scope == .Below { base.view_of() } else { "" })
+            if f.len() == 0 && said.code == 2 {
+                d.tell(.Refused { ticket, why: sentence(said.err) })
+                return
+            }
+        }
+        .Recent => {
+            let said = efblood.find_quietly(words_of(["--absolute-path", "--print0", "-n", "500", "-t", "f", "--sort", "modified", "--changed-within", "30d"]), d.vars)
+            f.fill(said.out, "")
+        }
+        .Trash => {
+            d.trash_into(mut f)
+            return d.show(ticket, move f, sort, hidden, wanted)
+        }
+        .Pack { file, inner } => {
+            match packs.list(file) {
+                .Err(c) => {
+                    let why = packs.reason(c)
+                    d.tell(.Refused { ticket, why: "This archive can't be opened: $why" })
+                    return
+                }
+                .Ok(items) => f.level(items, if inner.len() > 1 { inner.view_range(1, inner.len()) } else { "" })
+            }
+            return d.show(ticket, move f, sort, true, wanted)
+        }
+    }
+    f.ask(d.width)
+    d.show(ticket, move f, sort, true, wanted)
+}
+
+priv fn Desk.show(d: Desk, ticket: u64, move f: folder.Folder, sort: folder.Sort, hidden: bool, wanted: [u8]) needs { std.os.Libc } {
+    let keys = f.keys()
+    let shown = f.order(keys, sort, hidden, wanted)
+    d.tell(.Opened { ticket, folder: move f, keys: move keys, shown: move shown, whole: true })
+}
+
+fn words_of(w: [str]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for x in w { out.push(std.bytes.of_str(x)) }
+    move out
+}
+
+/// What a command complained about, as a sentence.
+priv fn sentence(err: [u8]) -> str {
+    let end = err.find_byte(0, err.len(), 10)
+    let from: u64 = if err.starts_with(b"efblood: ") { 9 } else { 0 }
+    std.text.from_utf8_lossy(err[std.num.min(from, end)..end])
+}
+
+/// Paths that each end in a NUL. `base`: what they all lie under, and needn't be told.
+priv fn folder.Folder.fill(mut f: folder.Folder, out: [u8], base: [u8]) {
+    let at: u64 = 0
+    while at < out.len() {
+        let end = out.find_byte(at, out.len(), 0)
+        let p = out[at..end]
+        at = end + 1
+        if p.len() == 0 { continue }
+        let up = disk.parent(p)
+        f.push_far(p, disk.name_of(p), if base.len() > 1 && up == base { "" } else { up })
+    }
+}
+
+priv fn Desk.trash_into(d: Desk, mut f: folder.Folder) needs { std.os.Libc, kernel.Calls, std.sys.Clock, std.tasks.Tasks } {
+    let when: Vec<i64> = []
+    let now = search.Time.now()
+    for t in d.trashes() {
+        let read = try disk.list_path(t, false)
+        let Ok(l) = move read else { continue }
+        for e in l.entries {
+            let path = disk.join(t, l.name(e))
+            match ops.origin(path) {
+                .Some(o) => {
+                    f.push_far(path, disk.name_of(o.from), disk.parent(o.from))
+                    when.push(match search.parse_time(std.text.from_utf8_lossy(o.when), now) { .Some(x) => x.s, .None => 0 })
+                }
+                .None => {
+                    f.push_far(path, l.name(e), "")
+                    when.push(0)
+                }
+            }
+        }
+    }
+    f.ask(d.width)
+    for i in 0..when.len() { if when[i] != 0 { f.times[i] = when[i] } }
+}
+
+fn Desk.trashes(d: Desk) -> Vec<Vec<u8>> needs { std.os.Libc, kernel.Calls } { ops.trashes(d.home, settings.drives_in(std.text.from_utf8_lossy(disk.read("/proc/self/mountinfo") ?? []), d.home)) }
+
+/// What lies right in the folder `inner` of an archive. Folders that are only part of names count.
+priv fn folder.Folder.level(mut f: folder.Folder, items: Vec<packs.Item>, inner: [u8]) {
+    let seen = std.Map.new<Vec<u8>, u64>()
+    for x in items {
+        let name = packs.safe(x.name)
+        let skip: u64 = 0
+        if inner.len() > 0 {
+            if name.len() <= inner.len() + 1 || name.view_range(0, inner.len()) != inner || name[inner.len()] != '/' { continue }
+            skip = inner.len() + 1
+        }
+        let rest = name.view_range(skip, name.len())
+        if rest.len() == 0 { continue }
+        let slash = rest.find_byte(0, rest.len(), '/')
+        let part = rest[0..slash].to_vec()
+        let dir = slash < rest.len() || x.dir
+        let i = match seen.lookup(part) {
+            .Some(i) => i
+            .None => {
+                f.push(part, dir)
+                let i = f.len() - 1
+                f.flags[i] = f.flags[i] | folder.KNOWN
+                f.modes[i] = if dir { 0o755 } else { x.mode }
+                let _ = seen.insert(move part, i)
+                i
+            }
+        }
+        if slash >= rest.len() { f.times[i] = x.time } else if f.times[i] < x.time { f.times[i] = x.time }
+        if !dir { f.sizes[i] = x.size }
+    }
+}
+
+/// More files with the words in them have been found.
+fn App.come_in(mut a: App, ticket: u64, held: Vec<efblood.Held>) {
+    let Some((t, s)) = a.asked(ticket) else { return }
+    let hidden = a.hidden
+    let Where.Found { scope: _, base, words: _ } = where_of(a.tabs[t].panes[s].path) else { return }
+    a.tabs[t].panes[s].take_in(held, base, hidden)
+}
+
+priv fn Pane.take_in(mut p: Pane, held: Vec<efblood.Held>, base: [u8], hidden: bool) {
+    for h in held {
+        let i = p.folder.len()
+        // The line is what one looks for; with it, the folder is told by the title and the path below.
+        p.folder.push_far(h.path, disk.name_of(h.path), h.line)
+        p.folder.sizes[i] = h.meta.size
+        p.folder.times[i] = h.meta.mtime
+        p.folder.modes[i] = h.meta.mode
+        p.folder.flags[i] = p.folder.flags[i] | folder.KNOWN
+        p.picked.push(0)
+    }
+    p.keys = p.folder.keys()
+    p.arrange(hidden)
+    if p.picks == 0 && p.len() > 0 { p.go(0, false) }
+}
+
+/// The field at the top has changed, or how far the search goes.
+fn App.search_on(mut a: App) needs { kernel.Calls } {
+    let words = a.line.value.trim().clone()
+    let path = a.pane().path.clone()
+    let (from, base): (bool, Vec<u8>) = match where_of(path) { .Found { scope: _, base, words: _ } => (true, move base), _ => (false, path.clone()) }
+    if a.scope == .Here || words.len() == 0 || !real(base) {
+        if from { a.open(base, false, "") }
+        let hidden = a.hidden
+        let t = a.at
+        a.tabs[t].panes[a.tabs[t].at].filter(move words, hidden)
+        return
+    }
+    let to = find_path(a.scope, base, words)
+    if to.view_of() == path.view_of() { return }
+    a.open(to, !from, "")
+    a.newest = a.tickets
+}
+
+/// Leaves a search: back to where it began.
+fn App.leave_search(mut a: App) needs { kernel.Calls } {
+    let path = a.pane().path.clone()
+    if where_of(path) is .Found { scope: _, base, words: _ } {
+        a.newest = 0
+        let t = a.at
+        a.tabs[t].panes[a.tabs[t].at].drop_back(base)
+        a.open(base, false, "")
+    }
+}
+
+/// Going back shouldn't lead to the folder that's open.
+priv fn Pane.drop_back(mut p: Pane, path: [u8]) { if p.back.len() > 0 && p.back[p.back.len() - 1].path.view_of() == path { let _ = (try p.back.pop()).ok() } }

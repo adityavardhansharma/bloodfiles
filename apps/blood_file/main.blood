@@ -10,6 +10,8 @@ priv fn spots(home: [u8]) -> Vec<Spot> needs { std.os.Libc } {
         let path = disk.join(home, std.bytes.of_str(name))
         if disk.is_dir(path) { out.push(Spot { name: name.clone(), icon: icon.clone(), path: move path, room: .None }) }
     }
+    out.push(Spot { name: "Recent", icon: "clock", path: std.bytes.of_str("recent:"), room: .None })
+    out.push(Spot { name: "Trash", icon: "trash", path: std.bytes.of_str("trash:"), room: .None })
     move out
 }
 
@@ -29,18 +31,18 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let state = host.desk((try std.num.parse_u64(std.sys.Env.var("BLOOD_FILE_THREADS") ?? "")).ok() ?? 8, home, "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/${std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"}", shot, std.sys.Env.var("BLOOD_FILE_SCRIPT") ?? "")
     let cwd = std.sys.Env.var("PWD") ?? home
     let code: u8 = 0
-    provide { host.Raw, ipc.Messages, kernel.Calls, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, host.Raw, ipc.Messages, kernel.Calls, std.os.Libc, std.tasks.PoolTasks } {
         // Beside the program, or in the project it was built in.
         let exe = own_place()
         host.fonts_in(state, disk.join(disk.parent(disk.parent(exe)), "share/blood_file/fonts"))
         host.fonts_in(state, disk.join(disk.parent(disk.parent(exe)), "assets/fonts"))
-        code = run(state, home, if first.len() > 0 { disk.absolute(std.bytes.of_str(first), std.bytes.of_str(cwd)) } else { std.bytes.of_str(home) })
+        code = run(state, home, if first == "trash:" || first == "recent:" { std.bytes.of_str(first) } else if first.len() > 0 { disk.absolute(std.bytes.of_str(first), std.bytes.of_str(cwd)) } else { std.bytes.of_str(home) })
     }
     std.sync.Shared.release_mutex<host.Host>(move state)
     code
 }
 
-priv fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, home: str, start: [u8]) -> u8 needs { host.Raw, ipc.Messages, kernel.Calls, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
+priv fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, home: str, start: [u8]) -> u8 needs { std.sys.Env, host.Raw, ipc.Messages, kernel.Calls, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
     let bell = kernel.Bell.new() ?? kernel.Bell { hears: -1, rings: -1 }
     let eye = kernel.Eye.new() ?? kernel.Eye { fd: -1 }
     let now = std.time.wall_ns()
@@ -49,16 +51,18 @@ priv fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, home: str, start:
     let a = App {
         tabs: [Tab { panes: [Pane.new()], at: 0 }], at: 0, spots: spots(home), drives: drives(home), hidden: false, side: true, info: false, peek: Peek.new(), rooms: [], asked: [], shots: Shots.new(), reader: Reader.new(), w: 1100.0, h: 700.0, scale: 1.0
         typing: .Nothing, line: ui.TextField {}, jump: [], jump_till: 0, tickets: 0, jobs: [], peeks: [], views: [], hands: [], works: 0, doing: "", busy: Busy.none(), brake: .Free, note: "", bad: false, undoable: false, said: 0, clip: Clip { paths: [], cut: false, plain: false, text: [] }, share: false, paste: .No
-        over: .Nothing, over_at: 0, menu: [], menu_x: 0.0, menu_y: 0.0, clash: .None, packing: Packing.none(), edit: false, eye, bell, now: now / 1_000_000_000
-        zone: offset.ok() ?? 0, home: move home
+        over: .Nothing, over_at: 0, menu: [], menu_x: 0.0, menu_y: 0.0, clash: .None, scope: .Here, newest: 0, sure: false, packing: Packing.none(), edit: false, eye, bell, now: now / 1_000_000_000
+        zone: offset.ok() ?? 0, home: home.clone()
     }
     a.open(start, true, "")
-    let d = Desk { jobs: std.sync.Channel.unbounded<Job>(), peeks: std.sync.Channel.unbounded<Job>(), views: std.sync.Channel.unbounded<Job>(), done: std.sync.Channel.unbounded<Done>(), bell, width: std.os.cpu_count(), hands: std.sync.Channel.unbounded<Job>(), asks: std.sync.Channel.unbounded<Ask>(), meter: ops.Meter.new(), home: a.home.clone()
+    let places = settings.Places.find()
+    let d = Desk { jobs: std.sync.Channel.unbounded<Job>(), peeks: std.sync.Channel.unbounded<Job>(), views: std.sync.Channel.unbounded<Job>(), done: std.sync.Channel.unbounded<Done>(), bell, width: std.os.cpu_count(), hands: std.sync.Channel.unbounded<Job>(), finds: std.sync.Channel.unbounded<Job>(), post: efblood.Post { to: std.sync.Channel.unbounded<(u64, Vec<efblood.Held>)>(), newest: std.sync.Atomic.new<u64>(0), bell }, cache: disk.join(places.cache, "blood_file"), vars: efblood.around(), asks: std.sync.Channel.unbounded<Ask>(), meter: ops.Meter.new(), home: a.home.clone()
         state: disk.join(state_home(a.home), "blood_file") }
     let code: u8 = 0
     scope {
         let worker = fork { d.work(d.jobs) }
         let hand = fork { d.work(d.hands) }
+        let finder = fork { d.work(d.finds) }
         let looker = fork { d.work(d.peeks) }
         let scholar = fork { d.read(d.asks) }
         let see1 = fork { d.work(d.views) }
@@ -107,6 +111,8 @@ priv fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, home: str, start:
         std.sync.Channel.close(d.jobs)
         std.sync.Channel.close(d.peeks)
         std.sync.Channel.close(d.hands)
+        d.post.newest.store(0, .Relaxed)
+        std.sync.Channel.close(d.finds)
         std.sync.Channel.close(d.views)
         std.sync.Channel.close(d.asks)
         d.meter.stop()
@@ -114,12 +120,17 @@ priv fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, home: str, start:
         std.tasks.Task.join_ok(move looker)
         std.tasks.Task.join_ok(move scholar)
         std.tasks.Task.join_ok(move hand)
+        std.tasks.Task.join_ok(move finder)
         std.tasks.Task.join_ok(move see1)
         std.tasks.Task.join_ok(move see2)
         std.tasks.Task.join_ok(move see3)
         std.tasks.Task.join_ok(move see4)
     }
-    let Desk { jobs, peeks, views, hands, asks, done, .. } = move d
+    let Desk { jobs, peeks, views, hands, asks, done, finds, post, .. } = move d
+    let efblood.Post { to, newest, .. } = move post
+    std.sync.Channel.release(move finds)
+    std.sync.Channel.release(move to)
+    let _ = std.sync.Atomic.into_inner(move newest)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move peeks)
     std.sync.Channel.release(move hands)
@@ -131,8 +142,13 @@ priv fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, home: str, start:
 
 /// Hands the worker what there is to do.
 priv fn App.send(mut a: App, d: Desk) {
+    // Whatever is being searched for that isn't asked for any more stops.
+    d.post.newest.store(a.newest, .Relaxed)
     let jobs = std.mem.take(mut a.jobs)
-    for j in move jobs { let _ = d.jobs.try_send(move j) }
+    for j in move jobs {
+        let find = j is .Open { ticket, .. } && ticket == a.newest
+        let _ = if find { d.finds.try_send(move j) } else { d.jobs.try_send(move j) }
+    }
     let hands = std.mem.take(mut a.hands)
     for j in move hands { let _ = d.hands.try_send(move j) }
     let views = std.mem.take(mut a.views)
@@ -150,6 +166,11 @@ priv fn App.hear(mut a: App, d: Desk, mut cmds: ui.Cmds<Msg>) needs { kernel.Cal
         let got = d.done.try_recv()
         let Ok(x) = move got else { break }
         a.done(move x, mut cmds)
+    }
+    loop {
+        let got = d.post.to.try_recv()
+        let Ok(x) = move got else { break }
+        a.come_in(x.0, x.1)
     }
 }
 

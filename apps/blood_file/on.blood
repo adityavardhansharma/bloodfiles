@@ -34,6 +34,7 @@ enum Msg {
     Do { act: Act }
     Reader { do: Deed }
     Pack { do: PackIt }
+    Reach { scope: Scope }
     PageDown { x: f32, y: f32, button: ui.Button, clicks: u32 }
     PageDrag { x: f32, y: f32 }
     PageUp { x: f32, y: f32 }
@@ -73,6 +74,7 @@ fn App.info_on(a: App) -> bool { a.info && a.tabs[a.at].panes.len() == 1 && a.pa
 /// How high and wide the list of a pane is.
 fn App.high_of(a: App, p: Pane) -> f32 {
     let rest = a.h - 2.0 * GAP - MAST - 1.0
+    if a.has_strip() { rest -= STRIP_H }
     if a.tabs[a.at].panes.len() > 1 { rest -= NAMED }
     if a.tabs.len() > 1 { rest -= TABS }
     if p.look == .List { rest -= HEAD }
@@ -138,6 +140,7 @@ fn App.open(mut a: App, path: [u8], keep: bool, seek: [u8]) needs { kernel.Calls
     let ticket = a.ticket()
     let (hidden, eye, t) = (a.hidden, a.eye, a.at)
     if a.pane().path.view_of() != path { a.unwatch(t, a.tabs[t].at) }
+    if where_of(path) is .Found { .. } { a.newest = ticket } else if where_of(a.pane().path) is .Found { .. } { a.newest = 0 }
     let job = a.tabs[t].panes[a.tabs[t].at].leave(path, keep, seek, ticket, hidden, eye)
     a.jobs.push(move job)
 }
@@ -165,6 +168,18 @@ priv fn Pane.leave(mut p: Pane, path: [u8], keep: bool, seek: [u8], ticket: u64,
         let here = p.here()
         p.back.push(move here)
         p.ahead.clear()
+    }
+    // Searches and such come in an order of their own, and in a list.
+    if moved && !real(path) && p.usual is .None {
+        p.usual = .Some((p.sort, p.look))
+        if p.look == .Columns { p.look = .List }
+    }
+    if moved && real(path) { if std.mem.replace(mut p.usual, .None) is .Some(u) {
+        p.sort = u.0
+        p.look = u.1
+    } }
+    if moved && !real(path) && !(where_of(path) is .Found { .. } && where_of(p.path) is .Found { .. }) {
+        p.sort = match where_of(path) { .Pack { .. } => folder.Sort {}, .Trash => folder.Sort { by: .Time, down: true, folders_first: false }, _ => folder.Sort { by: .Given, folders_first: false } }
     }
     p.path = path.to_vec()
     p.seek = seek.to_vec()
@@ -206,8 +221,8 @@ fn App.room(a: App, path: [u8]) -> Option<u64> {
 fn App.look_beside(mut a: App) {
     let p: view Pane = a.pane()
     let want: Vec<Vec<u8>> = []
-    if p.look == .Columns && p.path.len() > 1 { want.push(disk.parent(p.path).to_vec()) }
-    if (p.look == .Columns || a.info_on()) && p.cursor < p.len() && p.folder.is_dir(p.entry(p.cursor)) { want.push(p.folder.path_of(p.entry(p.cursor))) }
+    if p.look == .Columns && p.path.len() > 1 && real(p.path) { want.push(disk.parent(p.path).to_vec()) }
+    if (p.look == .Columns || a.info_on()) && p.cursor < p.len() && p.folder.is_dir(p.entry(p.cursor)) && real(p.folder.path) { want.push(p.folder.path_of(p.entry(p.cursor))) }
     let hidden = a.hidden
     for w in move want {
         let waits = a.asked.len() > 3
@@ -225,7 +240,7 @@ priv fn App.enter(mut a: App, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.
 }
 
 /// The pane that waits for the answer to a request.
-priv fn App.asked(a: App, ticket: u64) -> Option<(u64, u64)> {
+fn App.asked(a: App, ticket: u64) -> Option<(u64, u64)> {
     for t in 0..a.tabs.len() { for s in 0..a.tabs[t].panes.len() { if a.tabs[t].panes[s].ticket == ticket { return .Some((t, s)) } } }
     .None
 }
@@ -239,6 +254,7 @@ fn App.look_inside(mut a: App) {
     let i = p.entry(p.cursor)
     if p.folder.flags[i] & folder.KNOWN == 0 { return }
     let path = p.folder.path_of(i)
+    if !real(path) { return }
     let changed = p.folder.times[i]
     if path.view_of() == a.peek.path.view_of() && changed == a.peek.changed { return }
     let kind = kinds.of(p.folder.name(i), p.folder.is_dir(i), p.folder.modes[i] & 0o111 != 0)
@@ -265,12 +281,34 @@ fn App.done(mut a: App, move d: Done, mut cmds: ui.Cmds<Msg>) {
             a.said += 1
             if !bad { cmds.after(std.time.seconds(6), .Hush { said: a.said }) }
             a.rooms = []
+            // Nothing tells when a place that isn't a folder changes.
+            for t in 0..a.tabs.len() { for s in 0..a.tabs[t].panes.len() { if !real(a.tabs[t].panes[s].path) { a.tabs[t].panes[s].stale = true } } }
+            cmds.send(.Refresh)
             if seek.len() > 0 {
                 let t = a.at
                 for s in 0..a.tabs[t].panes.len() { if a.tabs[t].panes[s].path.view_of() == disk.parent(seek) { a.tabs[t].panes[s].want(disk.name_of(seek)) } }
                 a.edit = edit
                 // It's in the list already, unless the folder is read after this.
                 a.found(mut cmds)
+            }
+        }
+        .Looked { ticket, n: _ } => {
+            if a.asked(ticket) is .Some((t, s)) { a.tabs[t].panes[s].waiting = false }
+        }
+        .Fetched { paths, then } => {
+            if a.works > 0 { a.works -= 1 }
+            if paths.len() == 0 { return }
+            match then {
+                .Launch => a.hands.push(.Work { work: .Launch { paths: move paths } })
+                .Read => {
+                    let kind = kinds.of(disk.name_of(paths[0]), false, false)
+                    a.read(paths[0].clone(), kind, "")
+                }
+                .Clip => {
+                    a.note = "${things(paths.len())} on the clipboard"
+                    a.clip = Clip { paths: move paths, cut: false, plain: false, text: [] }
+                    a.share = true
+                }
             }
         }
         .Clashed { taken } => {
@@ -293,6 +331,8 @@ fn App.done(mut a: App, move d: Done, mut cmds: ui.Cmds<Msg>) {
                 a.tabs[t].panes[s].waiting = false
                 a.tabs[t].panes[s].seek = []
             } else { a.tabs[t].panes[s].seek = move seek }
+            // Enter opens the first thing found.
+            if a.typing == .Filter && t == a.at && a.tabs[t].panes[s].picks == 0 && a.tabs[t].panes[s].len() > 0 && !real(a.tabs[t].panes[s].path) { a.tabs[t].panes[s].go(0, false) }
             if sought && t == a.at && s == a.tabs[t].at { a.reveal() }
             if whole { a.found(mut cmds) }
         }
@@ -347,6 +387,7 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
                 }
                 let ticket = a.ticket()
                 let hidden = a.hidden
+                if where_of(a.tabs[t].panes[s].path) is .Found { .. } { a.newest = ticket }
                 let job = a.tabs[t].panes[s].ask(ticket, hidden)
                 a.jobs.push(move job)
             } } }
@@ -361,6 +402,14 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
         .PageUp { x, y } => a.release_page(x, y, mut cmds)
         .PageWheel { dx, dy, exact, mods } => a.wheel_reader(dx, dy, exact, mods)
         .Pack { do } => a.pack_it(do, mut cmds)
+        .Reach { scope } => {
+            a.scope = scope
+            if a.typing != .Filter {
+                let words = a.search_words()
+                a.start_typing(.Filter, words, mut cmds)
+            }
+            a.search_on()
+        }
         .Reader { do } => match do {
             .Shut => a.shut_reader(mut cmds)
             .Rail => a.reader.rail = !a.reader.rail
@@ -401,7 +450,7 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
         .ShutTab { at } => a.shut(at, mut cmds)
         .Line { change } => {
             let _ = a.line.apply_change(change)
-            if a.typing == .Filter { a.filter_as_typed() }
+            if a.typing == .Filter { a.search_on() }
             if a.typing == .Seek {
                 let what = a.line.value.clone()
                 if what != a.reader.what { a.seek(what) }
@@ -416,6 +465,7 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
                 if key == .Escape || a.reader.what.len() == 0 { a.stop_typing(mut cmds) }
                 return
             }
+            if a.typing == .Filter { return a.filter_key(key, mut cmds) }
             match key {
                 .Enter => {
                     if a.typing == .Path {
@@ -426,10 +476,6 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
                     a.stop_typing(mut cmds)
                 }
                 .Escape => {
-                    if a.typing == .Filter {
-                        a.line = ui.TextField {}
-                        a.filter_as_typed()
-                    }
                     a.stop_typing(mut cmds)
                 }
                 _ => {}
@@ -448,13 +494,52 @@ priv fn App.typed_path(a: App) -> Vec<u8> {
     disk.absolute(t, a.pane().path)
 }
 
+/// The words that are being searched for.
+fn App.search_words(a: App) -> str {
+    let p: view Pane = a.pane()
+    match where_of(p.path) { .Found { scope: _, base: _, words } => words, _ => p.wanted.clone() }
+}
+
+/// Keys in the search field: the list below stays in reach.
+priv fn App.filter_key(mut a: App, key: ui.KeyIn, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let t = a.at
+    let s = a.tabs[t].at
+    match key {
+        .Escape => {
+            a.line = ui.TextField {}
+            a.leave_search()
+            a.filter_as_typed()
+            a.stop_typing(mut cmds)
+        }
+        .Enter => {
+            let some = a.line.value.trim().len() > 0 && a.pane().len() > 0
+            a.stop_typing(mut cmds)
+            if some { a.act(.Open, mut cmds) }
+        }
+        .Tab => {
+            let i: u64 = 0
+            for n in 0..SCOPE_OF.len() { if SCOPE_OF[n] == a.scope { i = n } }
+            a.scope = SCOPE_OF[(i + 1) % SCOPE_OF.len()]
+            a.search_on()
+        }
+        .Up | .Down => {
+            if a.pane().len() == 0 { return }
+            let c = a.pane().cursor
+            let to = if key == .Up { if c > 0 { c - 1 } else { 0 } } else if a.pane().picks == 0 { c } else { c + 1 }
+            a.tabs[t].panes[s].go(to, false)
+            a.reveal()
+        }
+        _ => {}
+    }
+}
+
 priv fn App.filter_as_typed(mut a: App) {
     let (t, hidden) = (a.at, a.hidden)
     let value = a.line.value.clone()
     a.tabs[t].panes[a.tabs[t].at].filter(move value, hidden)
 }
 
-priv fn Pane.filter(mut p: Pane, move wanted: str, hidden: bool) {
+fn Pane.filter(mut p: Pane, move wanted: str, hidden: bool) {
     p.wanted = move wanted
     p.arrange(hidden)
     if p.wanted.len() > 0 { p.go(0, false) }
@@ -608,15 +693,20 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
     let t = a.at
     let s = a.tabs[t].at
     let hidden = a.hidden
+    if act != .Empty { a.sure = false }
     match act {
         .Open => {
             let p: view Pane = a.tabs[t].panes[s]
             if p.cursor >= p.len() { return }
             let i = p.entry(p.cursor)
             let path = p.folder.path_of(i)
-            if p.folder.is_dir(i) { a.open(path, true, "") } else { a.hands.push(.Work { work: .Launch { paths: p.chosen() } }) }
+            if p.folder.is_dir(i) { a.open(path, true, "") }
+            else if !real(path) { a.fetch(.Launch) }
+            else if where_of(p.path) is .Found { scope, .. } && scope == .Inside { a.look_into() }
+            else if real(p.path) && packs.form_of(p.folder.name(i)) is .Some(_) { a.open(pack_path(path), true, "") }
+            else { a.hands.push(.Work { work: .Launch { paths: p.chosen() } }) }
         }
-        .Read => a.look_into()
+        .Read => if where_of(a.pane().path) is .Pack { .. } { a.fetch(.Read) } else { a.look_into() }
         .Back | .Ahead => {
             let from = a.tabs[t].panes[s].turn(act == .Back)
             let Some(place) = move from else { return }
@@ -625,7 +715,10 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
         }
         .Up => {
             let path = a.tabs[t].panes[s].path.clone()
-            if path.len() > 1 { a.open(disk.parent(path), true, disk.name_of(path)) }
+            if path.len() > 1 {
+                let (up, on) = a.above(path)
+                a.open(up, true, on)
+            }
         }
         .Home => {
             let home = a.home.clone()
@@ -672,12 +765,35 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
         .Sidebar => a.side = !a.side
         .Info => a.info = !a.info
         .TypePath => {
-            let text = std.text.from_utf8_lossy(a.tabs[t].panes[s].path)
+            let path = a.tabs[t].panes[s].path.clone()
+            let text = if real(path) { std.text.from_utf8_lossy(path) } else { "" }
             a.start_typing(.Path, text, mut cmds)
         }
         .Filter => {
-            let text = a.tabs[t].panes[s].wanted.clone()
+            let text = a.search_words()
+            if where_of(a.pane().path) is .Found { scope, .. } { a.scope = scope } else { a.scope = .Here }
             a.start_typing(.Filter, text, mut cmds)
+        }
+        .Search => {
+            let text = a.search_words()
+            a.scope = .Everywhere
+            a.start_typing(.Filter, text, mut cmds)
+            a.search_on()
+        }
+        .Reveal => {
+            let p: view Pane = a.tabs[t].panes[s]
+            if p.cursor >= p.len() { return }
+            let path = p.folder.path_of(p.entry(p.cursor))
+            if real(path) { a.open(disk.parent(path), true, disk.name_of(path)) }
+        }
+        .Restore => {
+            if !(where_of(a.pane().path) is .Trash) { return }
+            let paths = a.tabs[t].panes[s].chosen()
+            if paths.len() > 0 { a.work("Putting back", .Restore { paths: move paths }) }
+        }
+        // There's no way back from this one, so it's asked for twice.
+        .Empty => if a.sure { a.work("Emptying the Trash", .Empty) } else {
+            a.sure = true
         }
         .All => {
             for k in 0..a.tabs[t].panes[s].len() { a.tabs[t].panes[s].pick(k, true) }
@@ -689,7 +805,8 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
             }
         }
         .None => {
-            if a.tabs[t].panes[s].wanted.len() > 0 {
+            if where_of(a.tabs[t].panes[s].path) is .Found { .. } { a.leave_search() }
+            else if a.tabs[t].panes[s].wanted.len() > 0 {
                 a.line = ui.TextField {}
                 a.filter_as_typed()
             } else { a.tabs[t].panes[s].pick_none() }
@@ -700,6 +817,7 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
         .ByKind => a.sort_by(.Kind)
         .Copy | .Cut | .CopyPath => {
             let p: view Pane = a.tabs[t].panes[s]
+            if where_of(p.path) is .Pack { .. } && act != .CopyPath { return if act == .Copy { a.fetch(.Clip) } else { a.only_copy() } }
             let paths: Vec<Vec<u8>> = if act == .CopyPath && p.picks == 0 { [p.path.clone()] } else { p.chosen() }
             if paths.len() == 0 { return }
             a.bad = false
@@ -712,16 +830,18 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
         .Paste => a.paste = .Files
         .PasteLinks => a.paste = .Links
         .Trash | .Delete => {
+            if where_of(a.pane().path) is .Pack { .. } { return a.only_copy() }
             let paths = a.tabs[t].panes[s].chosen()
             if paths.len() == 0 { return }
-            if act == .Trash { a.work("Moving to the Trash", .Trash { paths: move paths }) } else { a.work("Deleting", .Delete { paths: move paths }) }
+            if act == .Trash && !(where_of(a.pane().path) is .Trash) { a.work("Moving to the Trash", .Trash { paths: move paths }) } else { a.work("Deleting", .Delete { paths: move paths }) }
         }
         .Undo => a.work("Undoing", .Undo)
         .Redo => a.work("Doing again", .Redo)
         .Rename => a.start_rename(mut cmds)
         .NewFolder | .NewFile => {
             let folder = act == .NewFolder
-            let path = disk.join(a.tabs[t].panes[s].path, if folder { "New folder" } else { "New file" })
+            let Some(dir) = a.dir_here() else { return }
+            let path = disk.join(dir, if folder { "New folder" } else { "New file" })
             a.work("Making", .Make { path: move path, folder })
         }
         .OpenTab | .OpenOther => {
@@ -729,7 +849,7 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
             if p.cursor >= p.len() { return }
             let i = p.entry(p.cursor)
             let dir = p.folder.is_dir(i)
-            let path = if dir { p.folder.path_of(i) } else { p.path.clone() }
+            let path = if dir { p.folder.path_of(i) } else if p.folder.far.len() > 0 { disk.parent(p.folder.path_of(i)).to_vec() } else { p.path.clone() }
             let seek = if dir { [] } else { p.folder.name(i).to_vec() }
             if act == .OpenTab { a.act(.NewTab, mut cmds) } else if a.tabs[t].panes.len() == 1 { a.act(.Twin, mut cmds) } else { a.act(.OtherSide, mut cmds) }
             a.open(path, act == .OpenOther, seek)
@@ -741,20 +861,32 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
             }
             let paths = a.tabs[t].panes[s].chosen()
             let into = a.tabs[t].panes[1 - s].path.clone()
-            if paths.len() == 0 { return }
+            if paths.len() == 0 || !real(paths[0]) { return }
+            if !real(into) {
+                a.note = "The other side isn't a folder"
+                return
+            }
             let moving = act == .MoveOver
             a.work(if moving { "Moving" } else { "Copying" }, .Put { put: Put { paths: move paths, into: move into, moving, clash: .None } })
         }
         .Extract => {
+            if where_of(a.pane().path) is .Pack { file, inner: _ } {
+                let into = disk.parent(file).to_vec()
+                if a.pane().picks == 0 { a.work("Extracting", .Unpack { paths: [move file], into: move into }) } else {
+                    let inner = a.inner_names()
+                    a.work("Extracting", .Pick { file: move file, inner: move inner, into: move into })
+                }
+                return
+            }
             let paths = a.tabs[t].panes[s].chosen()
             paths.retain(|x: Vec<u8>| packs.form_of(disk.name_of(x)) is .Some(_))
             if paths.len() == 0 { return }
-            let into = a.tabs[t].panes[s].path.clone()
+            let into = disk.parent(paths[0]).to_vec()
             a.work("Extracting", .Unpack { paths: move paths, into: move into })
         }
         .Compress => a.ask_pack(mut cmds)
         .Terminal => {
-            let path = a.tabs[t].panes[s].path.clone()
+            let Some(path) = a.dir_here() else { return }
             a.hands.push(.Work { work: .Terminal { path: move path } })
         }
         .Palette => {
@@ -847,6 +979,26 @@ priv fn App.press_over(mut a: App, key: ui.KeyIn, mut cmds: ui.Cmds<Msg>) needs 
     // Past the lines between groups.
     if a.over == .Menu && a.menu[at] is .None { at = if key == .Up { at - 1 } else { at + 1 } }
     a.over_at = at
+}
+
+/// The names of what's chosen, in the archive that's open.
+priv fn App.inner_names(a: App) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for p in a.pane().chosen() { if where_of(p) is .Pack { file: _, inner } { if inner.len() > 1 { out.push(inner.view_range(1, inner.len()).to_vec()) } } }
+    move out
+}
+
+/// Takes what's chosen out of the archive that's open, to do something with it.
+priv fn App.fetch(mut a: App, then: Then) {
+    let Where.Pack { file, inner: _ } = where_of(a.pane().path) else { return }
+    let inner = a.inner_names()
+    if inner.len() > 0 { a.work("Taking out", .Fetch { file: move file, inner: move inner, then }) }
+}
+
+priv fn App.only_copy(mut a: App) {
+    a.bad = true
+    a.undoable = false
+    a.note = "Archives can't be changed. Extract it first."
 }
 
 priv fn App.settle(mut a: App, how: u64, mut cmds: ui.Cmds<Msg>) {

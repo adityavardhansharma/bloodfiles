@@ -20,12 +20,23 @@ enum Work {
     Save { path: Vec<u8>, bytes: Vec<u8> }
     /// Unpacks each archive into the folder.
     Unpack { paths: Vec<Vec<u8>>, into: Vec<u8> }
+    /// Only these out of an archive.
+    Pick { file: Vec<u8>, inner: Vec<Vec<u8>>, into: Vec<u8> }
+    /// The same, out of sight, to do something with it.
+    Fetch { file: Vec<u8>, inner: Vec<Vec<u8>>, then: Then }
+    /// Puts things from the Trash back.
+    Restore { paths: Vec<Vec<u8>> }
+    Empty
     Pack { paths: Vec<Vec<u8>>, to: Vec<u8>, press: packs.Press }
     Undo, Redo
     /// Opens files with the programs they belong to.
     Launch { paths: Vec<Vec<u8>> }
     Terminal { path: Vec<u8> }
 }
+
+/// What to do with something from an archive.
+@derive(Copy, Eq)
+enum Then { Launch, Read, Clip }
 
 /// Work that's going on, as shown.
 struct Busy { name: str, bytes: u64, all: u64, things: u64, all_things: u64, paused: bool }
@@ -104,6 +115,43 @@ fn Desk.labour(d: Desk, move x: Work) needs { kernel.Calls, std.os.Libc, std.sys
             let at = made(r)
             let size = match disk.lstat(at) { .Some(m) => ", ${kinds.size(m.size)}", .None => "" }
             d.keep(move r, "Packed ${std.text.from_utf8_lossy(disk.name_of(at))}$size", move at, false)
+        }
+        .Pick { file, inner, into } => {
+            let all = ops.Report.new()
+            for i in inner { if !all.stopped { all.add(packs.pick(file, i, into, d.meter, d.width)) } }
+            let at = made(all)
+            d.keep(move all, "Extracted ${if inner.len() == 1 { std.text.from_utf8_lossy(disk.name_of(inner[0])) } else { things(inner.len()) }}", move at, false)
+        }
+        .Fetch { file, inner, then } => {
+            let into = disk.join(d.cache, std.bytes.of_str("inside/${std.sys.Clock.now()}"))
+            ops.make_folders(into)
+            let paths: Vec<Vec<u8>> = []
+            let r = ops.Report.new()
+            for i in inner {
+                let one = packs.pick(file, i, into, d.meter, d.width)
+                for x in one.deeds { if x is .Made { path } { paths.push(path.clone()) } }
+                r.add(move one)
+            }
+            if r.troubles.len() > 0 { d.told(r, "", [], false, false) } else { d.tell(.Fetched { paths: move paths, then }) }
+        }
+        .Restore { paths } => {
+            let r = ops.Report.new()
+            for p in paths {
+                match ops.origin(p) {
+                    .None => r.blame(p, 2)
+                    .Some(o) => match ops.restore_one(o.kept, o.from) { .Ok(x) => r.deeds.push(move x), .Err(c) => r.blame(p, c) }
+                }
+            }
+            let name = if paths.len() == 1 { std.text.from_utf8_lossy(disk.name_of(made(r))) } else { things(paths.len()) }
+            d.keep(move r, "Put $name back", [], false)
+        }
+        .Empty => {
+            let all: Vec<Vec<u8>> = []
+            for t in d.trashes() {
+                let read = try disk.list_path(t, false)
+                if read is .Ok(l) { for e in l.entries { all.push(disk.join(t, l.name(e))) } }
+            }
+            d.told(ops.delete(all, d.meter, d.width), "The Trash is empty", [], false, false)
         }
         .Undo => d.back(false)
         .Redo => d.back(true)
@@ -185,6 +233,7 @@ fn Pane.chosen(p: Pane) -> Vec<Vec<u8>> {
 fn App.is_cut(a: App, p: Pane, i: u64) -> bool {
     if !a.clip.cut || a.clip.paths.len() == 0 { return false }
     let name = p.folder.name(i)
+    if p.folder.far.len() > 0 { return a.clip.paths.contains(p.folder.path_of(i)) }
     for c in a.clip.paths { if disk.name_of(c) == name && disk.parent(c) == p.folder.path.view_of() { return true } }
     false
 }
@@ -199,7 +248,7 @@ fn App.work(mut a: App, name: str, move w: Work) {
 /// What's in the clipboard has been read. Files come as addresses, one to a line, after "copy"
 /// or "cut" from some programs.
 fn App.pasted(mut a: App, how: Paste, text: [u8], move image: Vec<u8>) {
-    let into = a.pane().path.clone()
+    let Some(into) = a.dir_here() else { return }
     let paths: Vec<Vec<u8>> = []
     let moving = false
     let at: u64 = 0
