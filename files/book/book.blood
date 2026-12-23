@@ -54,10 +54,34 @@ const HEAVY: u64 = 2 << 30
 
 /// Opens a file. Text that nothing else can read is shown as it is; anything with zeros in it is
 /// `Strange`.
-pub fn open(path: [u8], password: [u8]) -> Book needs { std.os.Libc } fails { No } {
+pub fn open(path: [u8], password: [u8]) -> Book needs { kernel.Calls, std.os.Libc } fails { No } {
     let name = disk.name_of(path)
+    if packs.form_of(name) is .Some(_) { return listed(path)? }
     let data = disk.read_upto(path, HEAVY) ?? fail No.Broken
     from_bytes(move data, name, disk.parent(path), password)?
+}
+
+/// So many names of an archive are shown.
+const NAMES: u64 = 5000
+
+/// What's in an archive, as a table.
+priv fn listed(path: [u8]) -> Book needs { kernel.Calls, std.os.Libc } fails { No } {
+    let Ok(items) = packs.list(path) else { fail No.Broken }
+    let text = std.bytes.of_str("Name\tSize\tChanged\n")
+    let bytes: u64 = 0
+    for i in 0..items.len() {
+        bytes += items[i].size
+        if i >= NAMES { continue }
+        for c in items[i].name { text.push(if c < 32 || c == '"' { ' ' } else { c }) }
+        text.push(9)
+        if !items[i].dir { text.push_bytes(std.bytes.of_str(kinds.size(items[i].size))) }
+        text.push(9)
+        if items[i].time > 0 { text.push_bytes(std.bytes.of_str(kinds.date(items[i].time, 0))) }
+        text.push(10)
+    }
+    let f = flow.values(text, true)
+    let many = "${kinds.count(items.len())} things, ${kinds.size(bytes)} unpacked"
+    start(.Text { t: Text { f: move f, laid: .None, prints: flow.Prints.new() } }, .Flowing, many)
 }
 
 pub fn from_bytes(move data: Vec<u8>, name: [u8], dir: [u8], password: [u8]) -> Book fails { No } {
@@ -165,6 +189,9 @@ priv fn cut(w: f32, h: f32, mut out: Vec<(f32, f32)>) {
     }
 }
 
+/// Whether it wants all the width there is, as tables do.
+pub fn Book.broad(b: Book) -> bool { match b.body { .Text { t } => t.f.broad, .Plain { p } => true, _ => false } }
+
 /// How large a picture is of its own, in pixels.
 pub fn Book.size(b: Book) -> (u32, u32) { match b.body { .Shown { s } => (s.w, s.h), _ => (0, 0) } }
 
@@ -201,7 +228,39 @@ pub fn Book.leaf(mut b: Book, n: u64) -> Leaf needs { std.os.Libc } {
     }
 }
 
+priv fn linear(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
+
+/// The sheet of the window documents lie on.
+const UNDER: f32 = 0.051
+
+/// How opaque a grey has to be where light adds up as light does, to look as it would if the numbers
+/// were simply mixed: by how bright it is, in 32 steps, and how opaque it was. Without it thin white
+/// letters on black look bold.
+priv fn veil() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32 * 256)
+    let low = linear(UNDER)
+    for i in 0..32u32 {
+        let c = i.to_f32() / 31.0
+        let high = linear(c)
+        for a in 0..256u32 {
+            let part = a.to_f32() / 255.0
+            let x = if (c - UNDER).abs() < 0.08 { part } else { (linear(UNDER + (c - UNDER) * part) - low) / (high - low) }
+            // Halfway: letters keep some of their body.
+            out.push((std.num.max(std.num.min(x * 0.7 + part * 0.3, 1.0), 0.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+    move out
+}
+
 priv fn of_flow(move d: flow.Drawn) -> Leaf {
+    let d = move d
+    let t = veil()
+    for i in 0..d.px.len() / 4 {
+        let a = d.px[4 * i + 3]
+        if a == 0 || a == 255 { continue }
+        let bright = (d.px[4 * i].to_u32() + d.px[4 * i + 1].to_u32() * 2 + d.px[4 * i + 2].to_u32()) / 4
+        d.px[4 * i + 3] = t[(bright / 8 * 256).to_u64() + a.to_u64()]
+    }
     let l: Vec<Letter> = []
     for x in d.letters { l.push(Letter { c: x.c, x: x.x, y: x.y, w: x.w, h: x.h }) }
     Leaf { w: d.w, h: d.h, px: std.mem.take(mut d.px), letters: move l }
