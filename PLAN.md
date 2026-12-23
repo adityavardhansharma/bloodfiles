@@ -113,7 +113,7 @@ Read from the Blood repository at commit `5c5e48d`. "Pure" means its manifest an
 
 | Package | Problem | Our replacement |
 |---|---|---|
-| `ui` | On Linux it compiles C and links `wgpu-native` (written in Rust), FreeType, HarfBuzz, Fontconfig and xkbcommon | `kit`, section 7 |
+| `ui`'s window host (`pkg/ui/linux`) | C, linking `wgpu-native` (Rust), FreeType, HarfBuzz, Fontconfig and xkbcommon. The rest of `ui` is Blood and we use it | Our own host in Blood, section 7 |
 | `ui.android` | Its host is C and must be compiled by hand with the NDK | `droid`, section 9 |
 | `quic` | Wraps `ngtcp2` and OpenSSL | `net/quic` |
 | `pty` | Contains C | Not needed; we only launch the user's terminal |
@@ -213,7 +213,7 @@ The freedesktop Trash and thumbnail cache stay shared, because that is what the 
 | 3 | Prove the scariest parts before building anything on them | A failed Android or Vulkan spike changes the whole plan |
 | 4 | Wayland only at first; X11 last | The target desktop is Hyprland |
 | 5 | One UI toolkit for desktop and phone | Two toolkits would double the largest piece of work |
-| 6 | Reuse Blood's pure-Blood `ui` engine if it can be separated from its C hosts | It is about 75,000 lines with layout, kits and accessibility. It is MIT, so keep the licence notice. If it can't be separated, write a smaller one |
+| 6 | Both apps use Blood's official `ui` package: layout, controls, text editing, animation, themes, accessibility | Decided 23 December 2026. It is about 75,000 lines of Blood. Its C is all behind one interface of about 70 functions, `ui.WindowHost`, which we write in Blood |
 | 7 | Google Drive talks to Google directly with your own client ID | We can't use rclone's Google approval without rclone |
 | 8 | No Google Play services | ML Kit isn't Blood. We write QR reading and document scanning |
 | 9 | Pin one Blood version per phase | Upgrades happen between phases, as their own change |
@@ -221,7 +221,9 @@ The freedesktop Trash and thumbnail cache stay shared, because that is what the 
 
 ---
 
-## 7. The desktop UI: `kit`
+## 7. The desktop UI: Blood's `ui` package on our own host
+
+The apps are written against the official `ui` package. `kit` is only what goes underneath it: the `blood_ui_*` functions of `ui.WindowHost` (window, input, text shaping, drawing frames), written in Blood instead of C. We keep a pinned copy of the package with its MIT notice and change nothing but the host, so updates stay easy to take.
 
 The UI is a new design, not a copy of EchoFiles. Parity means the same features, not the same look.
 
@@ -449,7 +451,7 @@ Throwaway spikes, each done just before the phase that needs it. The Android one
 - [ ] **CPU window:** the same window through `wl_shm`, with keyboard and mouse.
 - [ ] **Phone TLS:** connect to EchoFiles' own `fakephone` example with certificates on both sides.
 - [ ] **System calls:** file-descriptor passing, `getdents64`, `statx`, reflink and `mmap` from Blood.
-- [ ] **UI engine:** build Blood's `ui` engine without its C hosts, or decide to write our own.
+- [ ] **UI engine:** build Blood's `ui` package with our host in place of its C one, and show a window.
 - [ ] **Build scale:** generate a 50,000-line Blood project, then measure build time and disk use.
 - [ ] Write the first version of `tools/purity`.
 
