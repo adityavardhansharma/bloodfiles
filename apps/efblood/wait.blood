@@ -1,0 +1,89 @@
+/// `efblood wait`: returns as soon as something matching exists.
+namespace efblood
+
+/// Created, moved here, or written and closed; folders only.
+const NEWS: u32 = 0x100 | 0x80 | 0x8 | 0x0100_0000
+/// Folders watched. Changes deeper than these are found by looking again every so often.
+const WATCHED: u64 = 1024
+const LOOK_AGAIN_MS: u64 = 500
+
+pub fn wait_main(argv: [Vec<u8>], at: Place) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let limit: i64 = 120_000_000_000
+    if value(argv, "--timeout") is .Some(t) {
+        match search.parse_duration(shown(t)) { .Some(n) => { limit = n }, .None => { return failed("--timeout: try 30s, 5m or 1h") } }
+    }
+    let read = try parse(.Ef, without(argv, "--timeout"))
+    match read {
+        .Err(e) => failed(e.why)
+        .Ok(a) => {
+            if a.pattern is .None { return failed("usage: efblood wait PATTERN [FOLDER] [--timeout 2m] [any find option]") }
+            if a.paths.len() == 0 && !a.project { a.here = true }
+            a.live = true
+            a.hidden = true
+            watched_wait(a, limit.to_u64(), at)
+        }
+    }
+}
+
+priv fn watched_wait(a: Args, limit: u64, at: Place) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let scope = try scope_of(a, at)
+    match scope {
+        .Err(e) => failed(e.why)
+        .Ok(sc) => {
+            // Watching starts before the first look, so nothing can slip in between.
+            let h = (try std.sys.pal_watch_linux_open()).ok()
+            if h is .Some(w) {
+                for r in sc.roots { let _ = std.sys.pal_watch_linux_add_watch(w.ifd, r.view.walk, NEWS) }
+                watch_near(w, sc, at)
+            }
+            let code = until_found(a, sc, limit, at, h)
+            if h is .Some(w) { std.sys.pal_watch_linux_close(w.ifd, w.ep) }
+            code
+        }
+    }
+}
+
+/// Watches the folders just below the roots; those already watched stay so.
+priv fn watch_near(w: std.sys.LinuxWatchHandles, sc: Scope, at: Place) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let b = Args { flavor: .Ef, live: true, hidden: true, max_depth: .Some(2), max_results: .Some(WATCHED), sort: .Some(.None) }
+    b.types.dir = true
+    for r in sc.roots { b.paths.push(r.view.walk.clone()) }
+    let near = try ask(b, at)
+    if near is .Ok(x) { for r in x.hits.rows { let _ = std.sys.pal_watch_linux_add_watch(w.ifd, x.hits.path(r), NEWS) } }
+}
+
+priv fn until_found(a: Args, sc: Scope, limit: u64, at: Place, h: Option<std.sys.LinuxWatchHandles>) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let buf: Vec<u8> = []
+    for _ in 0..4096 { buf.push(0) }
+    while true {
+        let got = try ask(a, at)
+        match got {
+            .Err(e) => { return failed(e.why) }
+            .Ok(x) => {
+                if x.hits.len() > 0 {
+                    x.hits.sort(.Rank)
+                    for r in x.hits.rows {
+                        let p: Vec<u8> = []
+                        show(x.hits.path(r), x.scope.roots[r.root.to_u64()].view, false, mut p)
+                        print(shown(p))
+                    }
+                    return 0
+                }
+            }
+        }
+        let gone = std.sys.Clock.now() - t0
+        if gone >= limit { return failed("nothing matching appeared within ${span(limit / 1_000_000_000)}") }
+        let ms = std.num.min((limit - gone) / 1_000_000 + 1, LOOK_AGAIN_MS)
+        if h is .Some(w) {
+            if (try std.sys.pal_watch_linux_wait(w.ep, ms.to_i32())) is .Ok(true) {
+                while std.sys.pal_watch_linux_read(w.ifd, mut buf) > 0 {}
+                // The news may be a new folder.
+                watch_near(w, sc, at)
+            }
+        } else { std.sys.Clock.sleep(std.time.nanos(ms * 1_000_000)) }
+    }
+    1
+}
+
+priv fn span(s: u64) -> str { if s < 120 { "$s s" } else if s < 7200 { "${s / 60} min" } else { "${s / 3600} h" } }
