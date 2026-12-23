@@ -1,0 +1,379 @@
+/// The camera, on a thread of its own: Android calls back on the thread that opened it, which
+/// reads codes and finds sheets of paper, so that neither waits for the screen nor the other way.
+namespace echoblood
+
+/// The camera is open: it, its loop, its thread, and its callback.
+const CAMERA: u32 = 24
+/// A picture to show: the bytes, width, height, and how far it has to be turned.
+const FRAME: u32 = 25
+/// A code was read.
+const CODE: u32 = 26
+/// A photo was taken: it lies at the path in the text, a small copy next to it.
+const SHOT: u32 = 27
+/// Where a sheet of paper lies.
+const SHEET: u32 = 28
+/// The laptop asks for a photo: who, the question's number, whether it's a document.
+const ASKED: u32 = 29
+
+const CAM: str = "android/hardware/Camera"
+const PARAMETERS: str = "Landroid/hardware/Camera$$Parameters;"
+
+/// The size in a list of `Camera.Size` that's nearest to so many points, and 16 to 9 if `wide`.
+priv fn size_of(j: bridge.Java, list: jni.JObject, points: i64, wide: bool) -> (i32, i32) needs { std.Unsafe, jni.JniCall } {
+    let best: (i32, i32) = (0, 0)
+    let off: i64 = 1 << 60
+    for i in 0..j.int(list, "size", "()I", []) {
+        let s = j.get(list, "get", "(I)Ljava/lang/Object;", [bridge.nr(i)])
+        let (w, h) = (j.field(s, "width"), j.field(s, "height"))
+        let d = (w.to_i64() * h.to_i64() - points).abs()
+        if wide && w * 9 != h * 16 { d += points }
+        if d < off {
+            off = d
+            best = (w, h)
+        }
+    }
+    best
+}
+
+/// Opens the camera and stays with it until its loop is told to end. `how`: "code", "photo" or
+/// "paper"; it's part of the thread's name, where it can be changed at any time.
+fn watch(j: bridge.Java, how: str, dir: [u8]) needs { std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc } {
+    j.do_from("android/os/Looper", "prepare", "()V", [])
+    let cam = j.from(CAM, "open", "()Landroid/hardware/Camera;", [])
+    if cam.is_null() { cam = j.from(CAM, "open", "(I)Landroid/hardware/Camera;", [bridge.nr(0)]) }
+    if cam.is_null() {
+        tell(CAMERA, [0], "")
+        return
+    }
+    let about = j.new("android/hardware/Camera$$CameraInfo", "()V", [])
+    j.do_from(CAM, "getCameraInfo", "(ILandroid/hardware/Camera$$CameraInfo;)V", [bridge.nr(0), bridge.ob(about)])
+    let turn = j.field(about, "orientation")
+    let p = j.get(cam, "getParameters", "()$PARAMETERS", [])
+    let (w, h) = size_of(j, j.get(p, "getSupportedPreviewSizes", "()Ljava/util/List;", []), 1280 * 720, true)
+    let (pw, ph) = size_of(j, j.get(p, "getSupportedPictureSizes", "()Ljava/util/List;", []), 12_000_000, false)
+    j.do(p, "setPreviewSize", "(II)V", [bridge.nr(w), bridge.nr(h)])
+    j.do(p, "setPreviewFormat", "(I)V", [bridge.nr(17)])
+    j.do(p, "setPictureSize", "(II)V", [bridge.nr(pw), bridge.nr(ph)])
+    j.do(p, "setJpegQuality", "(I)V", [bridge.nr(93)])
+    j.do(p, "setRotation", "(I)V", [bridge.nr(turn)])
+    let modes = j.said(j.get(p, "getSupportedFocusModes", "()Ljava/util/List;", []))
+    if modes.contains("continuous-picture") { j.do(p, "setFocusMode", "(Ljava/lang/String;)V", [j.tx("continuous-picture")]) }
+    j.do(cam, "setParameters", "($PARAMETERS)V", [bridge.ob(p)])
+    // It draws into nothing; the bytes are all we want.
+    let nowhere = j.keep(j.new("android/graphics/SurfaceTexture", "(I)V", [bridge.nr(10)]))
+    j.do(cam, "setPreviewTexture", "(Landroid/graphics/SurfaceTexture;)V", [bridge.ob(nowhere)])
+    let eyes = j.keep(j.new("app/echoblood/Eyes", "()V", []))
+    j.do(cam, "setPreviewCallbackWithBuffer", "(Landroid/hardware/Camera$$PreviewCallback;)V", [bridge.ob(eyes)])
+    for _ in 0..3u64 { j.do(cam, "addCallbackBuffer", "([B)V", [bridge.ob(j.blank(w.to_u64() * h.to_u64() * 3 / 2))]) }
+    let me = j.from("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", [])
+    j.do(me, "setName", "(Ljava/lang/String;)V", [j.tx("eyes $w $h $turn ${std.text.from_utf8_lossy(dir)} $how")])
+    let _ = try std.os.mkdir_all(std.text.from_utf8_lossy(dir))
+    let loop_ = j.keep(j.from("android/os/Looper", "myLooper", "()Landroid/os/Looper;", []))
+    tell(CAMERA, [bridge.number(j.keep(cam)), bridge.number(loop_), bridge.number(j.keep(me)), bridge.number(eyes)], "")
+    j.do(cam, "startPreview", "()V", [])
+    j.do_from("android/os/Looper", "loop", "()V", [])
+    j.do(cam, "setPreviewCallbackWithBuffer", "(Landroid/hardware/Camera$$PreviewCallback;)V", [bridge.none()])
+    j.do(cam, "stopPreview", "()V", [])
+    j.do(cam, "release", "()V", [])
+    for o in [nowhere, eyes, loop_] { j.forget(o) }
+}
+
+/// What the thread's name says: width, height, turn, folder, and what's looked for.
+priv struct Task { w: u64, h: u64, turn: i64, dir: str, how: str }
+
+priv fn n(s: str) -> u64 { (try std.num.parse_u64(s)).ok() ?? 0 }
+
+priv fn task(j: bridge.Java) -> Option<Task> needs { std.Unsafe, jni.JniCall } {
+    let name = j.said(j.get(j.from("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", []), "getName", "()Ljava/lang/String;", []))
+    let p = name.split(" ")
+    if p.len() != 6 { return .None }
+    .Some(Task { w: n(p[1]), h: n(p[2]), turn: n(p[3]).to_i64(), dir: p[4].clone(), how: p[5].clone() })
+}
+
+@export("Java_app_echoblood_Eyes_onPreviewFrame")
+pub fn eyes_frame(env: u64, me: u64, data: u64, camera: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall, bridge.Os } {
+        let j = bridge.java(env)
+        if data == 0 { return }
+        let it = jni.JObject.from_raw(data)
+        let Some(t) = task(j) else { return }
+        tell(FRAME, [bridge.number(j.keep(it)), t.w.to_i64(), t.h.to_i64(), t.turn], "")
+        if t.how == "photo" { return }
+        let grey = j.some(it, t.w * t.h)
+        if t.how == "code" { if qr.read(grey, t.w, t.h) is .Some(b) { tell(CODE, [], b) } } else {
+            let p = vein.Pen.new()
+            if scan.find(grey, t.w, t.h) is .Some(c) { for q in c {
+                // As it's seen when it's turned upright, in thousandths.
+                let (x, y) = (q.0 / t.w.to_f64(), q.1 / t.h.to_f64())
+                let (u, v) = match t.turn { 90 => (1.0 - y, x), 180 => (1.0 - x, 1.0 - y), 270 => (y, 1.0 - x), _ => (x, y) }
+                p.n((std.num.min(std.num.max(u, 0.0), 1.0) * 1000.0).to_u64())
+                p.n((std.num.min(std.num.max(v, 0.0), 1.0) * 1000.0).to_u64())
+            } }
+            tell(SHEET, [], p.b)
+        }
+    } }
+}
+
+@export("Java_app_echoblood_Eyes_onPictureTaken")
+pub fn eyes_shot(env: u64, me: u64, data: u64, camera: u64) {
+    provide { std.Unsafe, std.os.Libc } { provide { jni.JniCall, bridge.Os, std.sys.Clock.Live } {
+        let j = bridge.java(env)
+        let Some(t) = task(j) else { return }
+        let b = j.bytes(jni.JObject.from_raw(data))
+        let path = "${t.dir}/${std.sys.Clock.now()}.jpg"
+        let paper = t.how == "paper"
+        // For the screen it only has to be so large.
+        let got = try thumbs.shrink(b, if paper { 4600 } else { 1200 })
+        let Ok(s) = move got else { return tell(SHOT, [], "") }
+        let s = move s
+        if paper {
+            let g = scan.page(s.px, s.w, s.h, 2600)
+            let made = try image.jpeg_encode_420(g, 82)
+            let Ok(jpeg) = move made else { return tell(SHOT, [], "") }
+            b = move jpeg
+            let (w, h) = thumbs.fit(g.w, g.h, 1200)
+            s.full_w = g.w
+            s.full_h = g.h
+            let small = try image.resample(g, w, h, .Box)
+            let Ok(small) = move small else { return tell(SHOT, [], "") }
+            let small = move small
+            s.w = w
+            s.h = h
+            s.px = std.mem.take(mut small.pixels)
+        }
+        let one = try std.fs_ops.write_atomic(path, b)
+        let two = try std.fs_ops.write_atomic("$path.small", s.px)
+        if one is .Err(_) || two is .Err(_) { return tell(SHOT, [], "") }
+        tell(SHOT, [s.w.to_i64(), s.h.to_i64(), s.full_w.to_i64(), s.full_h.to_i64()], std.bytes.of_str(path))
+    } }
+}
+
+/// A camera's picture (light for every point, colour for every four) made upright, half as large.
+fn upright(b: [u8], w: u64, h: u64, turn: i64) -> (Vec<u8>, u32, u32) {
+    let (hw, hh) = (w / 2, h / 2)
+    let side = turn == 90 || turn == 270
+    let (ow, oh) = if side { (hh, hw) } else { (hw, hh) }
+    let out = Vec<u8>.with_capacity(ow * oh * 4)
+    for y in 0..oh { for x in 0..ow {
+        let (sx, sy) = match turn { 90 => (y, hh - 1 - x), 180 => (hw - 1 - x, hh - 1 - y), 270 => (hw - 1 - y, x), _ => (x, y) }
+        let at = sy * 2 * w + sx * 2
+        let l = ((b[at].to_i32() + b[at + 1].to_i32() + b[at + w].to_i32() + b[at + w + 1].to_i32()) << 6)
+        let c = w * h + sy * w + sx * 2
+        let (r, u) = (b[c].to_i32() - 128, b[c + 1].to_i32() - 128)
+        out.push(tone((l + 359 * r) >> 8))
+        out.push(tone((l - 88 * u - 183 * r) >> 8))
+        out.push(tone((l + 454 * u) >> 8))
+        out.push(255)
+    } }
+    (move out, ow.to_u32(), oh.to_u32())
+}
+
+/// Marks the sheet that was found: red along its sides, and a little within.
+fn outline(mut px: Vec<u8>, w: u64, h: u64, q: [f32]) {
+    if q.len() != 8 { return }
+    let sides: Vec<(f32, f32, f32)> = []
+    for i in 0..4u64 {
+        let (ax, ay) = (q[i * 2] * w.to_f32(), q[i * 2 + 1] * h.to_f32())
+        let (bx, by) = (q[(i * 2 + 2) % 8] * w.to_f32(), q[(i * 2 + 3) % 8] * h.to_f32())
+        let long = std.num.max(((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt(), 1.0)
+        // How far a point is inside of this side.
+        let (nx, ny) = ((ay - by) / long, (bx - ax) / long)
+        sides.push((nx, ny, 0.0 - nx * ax - ny * ay))
+    }
+    for y in 0..h { for x in 0..w {
+        let d: f32 = 1.0e9
+        for s in sides { d = std.num.min(d, s.0 * x.to_f32() + s.1 * y.to_f32() + s.2) }
+        if d < -2.5 { continue }
+        let red = std.num.max(std.num.min(2.5 - d.abs(), 1.0), if d > 0.0 { 0.13 } else { 0.0 })
+        if red <= 0.0 { continue }
+        let at = (y * w + x) * 4
+        for (k, c) in [(0u64, 232.0f32), (1, 50.0), (2, 76.0)] {
+            let v = px[at + k].to_f32()
+            px[at + k] = (v + (c - v) * red).to_u8()
+        }
+    } }
+}
+
+@inline
+priv fn tone(x: i32) -> u8 { std.num.min(std.num.max(x, 0), 255).to_u8() }
+
+/// What our thread has of the camera.
+struct Sight { cam: i64, looper: i64, thread: i64, eyes: i64, how: str, dir: Vec<u8> }
+
+fn Sight.none(home: [u8]) -> Sight { Sight { cam: 0, looper: 0, thread: 0, eyes: 0, how: "", dir: disk.join(home, "shots") } }
+
+/// Opens it for `how`, changes what it looks for, or closes it with "".
+fn Limbs.look_for(mut l: Limbs, mut a: face.App, how: str) needs { std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc } {
+    let j = l.j
+    let was = l.sight.how.clone()
+    l.sight.how = how.clone()
+    if how == "" {
+        l.shut()
+        a.sheet = []
+        return
+    }
+    if !allowed(j, l.app, "CAMERA") {
+        l.sight.how = ""
+        return l.permit(a, "CAMERA")
+    }
+    if l.sight.cam != 0 {
+        let name = j.said(j.get(bridge.object(l.sight.thread), "getName", "()Ljava/lang/String;", []))
+        j.do(bridge.object(l.sight.thread), "setName", "(Ljava/lang/String;)V", [j.tx("${name[0..name.len() - was.len()]}$how")])
+        a.sheet = []
+        return
+    }
+    if was == "" {
+        let none = jni.JValue.null()
+        let t = j.new("app/echoblood/Heart", "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;J)V", [none, none, j.tx("eyes $how ${std.text.from_utf8_lossy(l.sight.dir)}"), bridge.far(64 << 20)])
+        j.do(t, "start", "()V", [])
+    }
+}
+
+/// Lets the camera go; its thread closes it.
+priv fn Limbs.shut(mut l: Limbs) needs { std.Unsafe, jni.JniCall } {
+    if l.sight.cam == 0 { return }
+    l.j.do(bridge.object(l.sight.looper), "quit", "()V", [])
+    for o in [l.sight.cam, l.sight.thread] { l.j.forget(bridge.object(o)) }
+    l.sight.cam = 0
+}
+
+/// What the camera's thread says. Whether it was that.
+fn Limbs.saw(mut l: Limbs, mut a: face.App, w: pocket.Wire, n: bridge.Note, state: std.sync.Shared<std.sync.Mutex<host.Host>>, mut cmds: ui.Cmds<face.Msg>) needs { std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc, std.sys.Clock } {
+    let j = l.j
+    match n.what {
+        CAMERA => {
+            if n.n[0] == 0 {
+                l.sight.how = ""
+                return a.tell("The camera can't be opened", mut cmds)
+            }
+            l.sight.cam = n.n[0]
+            l.sight.looper = n.n[1]
+            l.sight.thread = n.n[2]
+            l.sight.eyes = n.n[3]
+            // Closed again while it opened, or meant for something else by now.
+            if l.sight.how == "" { l.shut() } else {
+                let how = l.sight.how.clone()
+                let name = j.said(j.get(bridge.object(l.sight.thread), "getName", "()Ljava/lang/String;", []))
+                let p = name.split(" ")
+                if p.len() == 6 && p[5] != how { j.do(bridge.object(l.sight.thread), "setName", "(Ljava/lang/String;)V", [j.tx("${name[0..name.len() - p[5].len()]}$how")]) }
+            }
+        }
+        FRAME => {
+            let it = bridge.object(n.n[0])
+            if l.sight.cam != 0 && l.sight.how != "" {
+                let (pw, ph) = (n.n[1].to_u64(), n.n[2].to_u64())
+                let b = j.some(it, pw * ph * 3 / 2)
+                j.do(bridge.object(l.sight.cam), "addCallbackBuffer", "([B)V", [bridge.ob(it)])
+                if b.len() == pw * ph * 3 / 2 && a.shot == 0 {
+                    let (px, ow, oh) = upright(b, pw, ph, n.n[3])
+                    let px = move px
+                    outline(mut px, ow.to_u64(), oh.to_u64(), a.sheet)
+                    host.picture(state, face.SIGHT, px, ow, oh)
+                    a.sight = face.SIGHT
+                    a.sight_w = ow
+                    a.sight_h = oh
+                    a.seen += 1
+                }
+            }
+            j.forget(it)
+        }
+        SHEET => {
+            let r = vein.Slip.of(n.text)
+            let was = std.mem.take(mut a.sheet)
+            // It glides to where the sheet is, unless that's somewhere else altogether.
+            if n.text.len() > 0 { for i in 0..8u64 {
+                let x = r.n().to_f32() / 1000.0
+                a.sheet.push(if was.len() == 8 && (was[i] - x).abs() < 0.15 { was[i] + (x - was[i]) * 0.55 } else { x })
+            } }
+        }
+        CODE => if a.over == .Scan && l.sight.how == "code" {
+            a.over = .Nothing
+            l.look_for(mut a, "")
+            l.code(mut a, w, std.text.from_utf8_lossy(n.text), mut cmds)
+        }
+        SHOT => {
+            a.taking = false
+            if n.text.len() == 0 {
+                l.again(mut a)
+                return a.tell("That photo didn't work out. Try again.", mut cmds)
+            }
+            let path = std.text.from_utf8_lossy(n.text)
+            let small = std.bytes.of_str("$path.small")
+            let px = disk.read(small) ?? []
+            std.os.unlink_bytes_quiet(small)
+            if a.over != .Shoot || px.len() != (n.n[0] * n.n[1] * 4).to_u64() {
+                std.os.unlink_bytes_quiet(n.text)
+                return
+            }
+            host.picture(state, face.SHOT, px, n.n[0].to_u32(), n.n[1].to_u32())
+            a.shot = face.SHOT
+            a.shot_w = n.n[0].to_u32()
+            a.shot_h = n.n[1].to_u32()
+            a.sheet = []
+            l.pages.push(Taken { path: n.text.clone(), w: n.n[2].to_u32(), h: n.n[3].to_u32() })
+            a.pages = l.pages.len()
+        }
+        _ => {}
+    }
+}
+
+struct Taken { path: Vec<u8>, w: u32, h: u32 }
+
+/// Presses the button.
+fn Limbs.shoot(mut l: Limbs, mut a: face.App) needs { std.Unsafe, jni.JniCall } {
+    if l.sight.cam == 0 || a.taking { return }
+    a.taking = true
+    let kind = "Landroid/hardware/Camera$$PictureCallback;"
+    l.j.do(bridge.object(l.sight.cam), "takePicture", "(Landroid/hardware/Camera$$ShutterCallback;$kind$kind)V", [bridge.none(), bridge.none(), bridge.ob(bridge.object(l.sight.eyes))])
+}
+
+/// Back to what the camera sees.
+fn Limbs.again(l: Limbs, mut a: face.App) needs { std.Unsafe, jni.JniCall } {
+    a.shot = 0
+    if l.sight.cam != 0 { l.j.do(bridge.object(l.sight.cam), "startPreview", "()V", []) }
+}
+
+/// Throws the last one away, or all of them.
+fn Limbs.discard(mut l: Limbs, mut a: face.App, all: bool) needs { std.os.Libc } {
+    while l.pages.len() > 0 {
+        if (try l.pages.pop()).ok() is .Some(p) { std.os.unlink_bytes_quiet(p.path) }
+        if !all { break }
+    }
+    a.pages = l.pages.len()
+}
+
+/// Sends what was taken: a photo as it is, sheets as a PDF.
+fn Limbs.hand_over(mut l: Limbs, mut a: face.App, w: pocket.Wire, mut cmds: ui.Cmds<face.Msg>) needs { std.os.Libc, std.sys.Clock, kernel.Calls } {
+    if l.pages.len() == 0 { return }
+    let day = kinds.stamp(wall() / 1000, l.zone)
+    let paths: Vec<Vec<u8>> = []
+    if a.paper {
+        let all: Vec<scan.Page> = []
+        for p in l.pages { all.push(scan.Page { jpeg: disk.read(p.path) ?? [], w: p.w, h: p.h }) }
+        let to = disk.join(l.sight.dir, std.bytes.of_str("Scan $day.pdf"))
+        let done = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(to), scan.pdf(all))
+        if done is .Err(_) { return a.tell("There's no room for that", mut cmds) }
+        l.discard(mut a, true)
+        paths.push(move to)
+    } else {
+        for i in 0..l.pages.len() {
+            let to = disk.join(l.sight.dir, std.bytes.of_str("Photo $day${if i == 0 { "" } else { " ${i + 1}" }}.jpg"))
+            let moved = try std.os.rename_bytes(l.pages[i].path, to)
+            if moved is .Ok(_) { paths.push(move to) }
+        }
+        l.pages.clear()
+        a.pages = 0
+    }
+    if l.asked_id != 0 {
+        w.say(.Reply { peer: l.asked_peer, id: l.asked_id, path: paths[0].clone() })
+        l.asked_id = 0
+        a.tell("Sent", mut cmds)
+    } else { l.send_all(mut a, w, move paths, mut cmds) }
+}
+
+/// The laptop that asked for a photo doesn't get one.
+fn Limbs.decline(mut l: Limbs, w: pocket.Wire) needs { std.os.Libc } {
+    if l.asked_id == 0 { return }
+    w.say(.Reply { peer: l.asked_peer, id: l.asked_id, path: [] })
+    l.asked_id = 0
+}

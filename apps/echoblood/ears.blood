@@ -1,0 +1,118 @@
+/// The microphone, on a thread of its own, for dictation.
+namespace echoblood
+
+/// The microphone is on: the object that records.
+const MIC: u32 = 30
+/// A tenth of a second of sound, and how loud it was, of 100. None and -1: it can't be used.
+const HEARD: u32 = 31
+
+/// 16,000 samples a second.
+const RATE: i32 = 16000
+
+/// Records until the recording is stopped from outside.
+fn hearken(j: bridge.Java) needs { std.Unsafe, jni.JniCall, bridge.Os } {
+    // For recognising speech; one channel; 16 bits.
+    let r = j.new("android/media/AudioRecord", "(IIIII)V", [bridge.nr(6), bridge.nr(RATE), bridge.nr(16), bridge.nr(2), bridge.nr(32000)])
+    if r.is_null() || j.int(r, "getState", "()I", []) != 1 { return tell(HEARD, [-1], "") }
+    let r = j.keep(r)
+    j.do(r, "startRecording", "()V", [])
+    tell(MIC, [bridge.number(r)], "")
+    let b = j.blank(3200)
+    loop {
+        let n = j.int(r, "read", "([BII)I", [bridge.ob(b), bridge.nr(0), bridge.nr(3200)])
+        if n <= 0 || j.int(r, "getRecordingState", "()I", []) != 3 { break }
+        let s = j.some(b, n.to_u64())
+        tell(HEARD, [loudness(s)], s)
+    }
+    j.do(r, "release", "()V", [])
+}
+
+/// 0 for silence, 100 for shouting: by how much louder it seems, not by how much more it moves air.
+priv fn loudness(s: Vec<u8>) -> i64 {
+    let sum: f64 = 0.0
+    let n = s.len() / 2
+    if n == 0 { return 0 }
+    for i in 0..n {
+        let x = s[i * 2].to_i32() | s[i * 2 + 1].to_i32() << 8
+        let v = (if x > 32767 { x - 65536 } else { x }).to_f64() / 32768.0
+        sum += v * v
+    }
+    let db = 10.0 * std.num.max(sum / n.to_f64(), 1.0e-12).log10()
+    std.num.min(std.num.max((db + 55.0) * 2.0, 0.0), 100.0).to_i64()
+}
+
+struct Ears { rec: i64, on: bool, session: u64, seq: u64 }
+
+fn Limbs.voice(l: Limbs, a: face.App, w: pocket.Wire, move v: talk.Voice) needs { std.os.Libc } { if a.at < a.laptops.len() { w.say(.TellOne { peer: a.laptops[a.at].peer, op: line.DICTATE, body: v.body() }) } }
+
+/// Opens the microphone, for `session` if the laptop asked for it.
+fn Limbs.listen_on(mut l: Limbs, mut a: face.App, w: pocket.Wire, session: u64) needs { std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc, std.sys.Clock } {
+    if l.ears.on || !a.up() { return }
+    if !allowed(l.j, l.app, "RECORD_AUDIO") { return l.permit(a, "RECORD_AUDIO") }
+    l.ears = Ears { rec: 0, on: true, session: if session == 0 { wall().to_u64() } else { session }, seq: 0 }
+    a.listening = true
+    a.heard = ""
+    a.phase = "listening"
+    a.loud.clear()
+    if session == 0 { l.voice(a, w, talk.Voice { what: talk.START, session: l.ears.session }) }
+    let none = jni.JValue.null()
+    let t = l.j.new("app/echoblood/Heart", "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;J)V", [none, none, l.j.tx("ears"), bridge.far(16 << 20)])
+    l.j.do(t, "start", "()V", [])
+}
+
+/// Closes it: that was all.
+fn Limbs.listen_off(mut l: Limbs, mut a: face.App, w: pocket.Wire, what: u64) needs { std.Unsafe, jni.JniCall, std.os.Libc } {
+    if !l.ears.on { return }
+    l.ears.on = false
+    a.listening = false
+    l.quiet_mic()
+    if what != 0 { l.voice(a, w, talk.Voice { what, session: l.ears.session }) }
+}
+
+priv fn Limbs.quiet_mic(mut l: Limbs) needs { std.Unsafe, jni.JniCall } {
+    if l.ears.rec == 0 { return }
+    l.j.do(bridge.object(l.ears.rec), "stop", "()V", [])
+    l.j.forget(bridge.object(l.ears.rec))
+    l.ears.rec = 0
+}
+
+/// What the microphone's thread says.
+fn Limbs.hark(mut l: Limbs, mut a: face.App, w: pocket.Wire, n: bridge.Note, mut cmds: ui.Cmds<face.Msg>) needs { std.Unsafe, jni.JniCall, std.os.Libc } {
+    if n.what == MIC {
+        l.ears.rec = n.n[0]
+        // Let go before it was even open.
+        if !l.ears.on { l.quiet_mic() }
+        return
+    }
+    if n.n[0] < 0 {
+        l.listen_off(mut a, w, talk.CANCEL)
+        return a.tell("The microphone is busy", mut cmds)
+    }
+    if !l.ears.on { return }
+    l.voice(a, w, talk.Voice { what: talk.SOUND, session: l.ears.session, seq: l.ears.seq, sound: n.text.clone() })
+    l.ears.seq += 1
+    a.loud.push(n.n[0].to_f32() / 100.0)
+    if a.loud.len() > 80 { let _ = (try a.loud.remove(0)).ok() }
+}
+
+/// What the laptop says about it.
+fn Limbs.voiced(mut l: Limbs, mut a: face.App, w: pocket.Wire, v: talk.Voice) needs { std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc, std.sys.Clock } {
+    match v.what {
+        talk.LIVE => a.heard = v.text.clone()
+        talk.STATE => {
+            a.phase = v.phase.clone()
+            if v.phase == "done" && v.text != "" { a.heard = v.text.clone() }
+            if v.phase == "gone" || v.phase == "error" { a.heard = v.text.clone() }
+            if v.phase == "gone" || v.phase == "error" || v.phase == "done" { l.listen_off(mut a, w, 0) }
+        }
+        talk.CAPTURE => {
+            a.over = .Dictate
+            if l.seen { l.listen_on(mut a, w, v.session) } else {
+                l.wanted = v.session
+                post(l.j, l.app, 43, "Your laptop wants to listen", "Tap to speak into this phone", "", "")
+            }
+        }
+        talk.RELEASE => l.listen_off(mut a, w, 0)
+        _ => {}
+    }
+}

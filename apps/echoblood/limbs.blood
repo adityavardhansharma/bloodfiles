@@ -18,6 +18,10 @@ struct Limbs {
     seen: bool
     /// When an intent came before there was a laptop to send to.
     waiting: Vec<Vec<u8>>
+    ears: Ears, wanted: u64
+    sight: Sight, pages: Vec<Taken>
+    /// The laptop that wants a photo, and the number of its question; 0 if none does.
+    asked_peer: u64, asked_id: u64
 }
 
 const STORAGE: str = "/storage/emulated/0"
@@ -34,10 +38,12 @@ priv fn bit(key: str) -> u64 {
     }
 }
 
-fn Limbs.new(j: bridge.Java, app: jni.JObject, home: Vec<u8>) -> Limbs needs { std.Unsafe, jni.JniCall, std.os.Libc, std.sys.Clock } {
+fn Limbs.new(j: bridge.Java, app: jni.JObject, home: Vec<u8>) -> Limbs needs { std.Unsafe, jni.JniCall, std.os.Libc, std.sys.Clock, kernel.Calls, std.tasks.Tasks } {
+    // Copies that were on their way when we last ended.
+    ops.delete([disk.join(home, "shots"), disk.join(home, "sending")], ops.Meter.new(), 1)
     let zone = j.from("java/util/TimeZone", "getDefault", "()Ljava/util/TimeZone;", [])
     let open = match disk.read(disk.join(home, "gates")) { .Some(b) => (try std.num.parse_u64(std.text.from_utf8_lossy(b).trim())).ok() ?? ALL, .None => ALL }
-    Limbs { j, app, home: home.clone(), places: [], paces: [], open, copied: "", composing: "", zone: j.int(zone, "getOffset", "(J)I", [bridge.far(wall())]).to_i64() / 1000, seen: false, waiting: [] }
+    Limbs { j, app, home: home.clone(), places: [], paces: [], open, copied: "", composing: "", zone: j.int(zone, "getOffset", "(J)I", [bridge.far(wall())]).to_i64() / 1000, seen: false, waiting: [], ears: Ears { rec: 0, on: false, session: 0, seq: 0 }, wanted: 0, sight: Sight.none(home), pages: [], asked_peer: 0, asked_id: 0 }
 }
 
 const ALL: u64 = 0xffff
@@ -78,7 +84,12 @@ fn Limbs.gates(l: Limbs, mut a: face.App, w: pocket.Wire) needs { std.Unsafe, jn
 priv fn Limbs.ask_for(l: Limbs, a: face.App, key: str) needs { std.Unsafe, jni.JniCall, bridge.Os } {
     match key {
         "files" | "photos" => l.settings_page(a, "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION", true)
-        "notes" => l.settings_page(a, "android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS", false)
+        "notes" => {
+            // The page of ours alone.
+            let i = l.j.new("android/content/Intent", "(Ljava/lang/String;)V", [l.j.tx("android.settings.NOTIFICATION_LISTENER_DETAIL_SETTINGS")])
+            let _ = l.j.get(i, "putExtra", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;", [l.j.tx("android.provider.extra.NOTIFICATION_LISTENER_COMPONENT_NAME"), l.j.tx("app.echoblood/app.echoblood.Ear")])
+            if a.activity != 0 { l.j.do(bridge.object(a.activity), "startActivity", "(Landroid/content/Intent;)V", [bridge.ob(i)]) }
+        }
         "quiet" => l.settings_page(a, "android.settings.NOTIFICATION_POLICY_ACCESS_SETTINGS", false)
         "awake" => l.settings_page(a, "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", true)
         "texts" => l.permit(a, "READ_SMS SEND_SMS RECEIVE_SMS")
@@ -181,7 +192,30 @@ fn Limbs.serve(mut l: Limbs, mut a: face.App, w: pocket.Wire, mut cmds: ui.Cmds<
         }
         .Type { text } => w.say(.Ask { peer, tag: 0, op: line.CLIP, body: talk.Clip { text: text.clone() }.body() })
         .Keys { on } => if a.screen != 0 { l.over_there(a, bridge.note(KEYBOARD, [a.screen, if on { 1 } else { 0 }], "")) }
-        .Scan { .. } | .Shoot | .Dictate { .. } => {}
+        .Eyes { how } => {
+            // Leaving with sheets that weren't sent.
+            if how == "" {
+                l.discard(mut a, true)
+                l.decline(w)
+            }
+            l.look_for(mut a, how)
+        }
+        .Shoot => l.shoot(mut a)
+        .Again { keep } => {
+            if !keep { l.discard(mut a, false) }
+            l.again(mut a)
+        }
+        .HandOver => {
+            l.hand_over(mut a, w, mut cmds)
+            a.over = .Nothing
+            a.shot = 0
+            l.look_for(mut a, "")
+        }
+        .Dictate { on } => if on { l.listen_on(mut a, w, 0) } else { l.listen_off(mut a, w, talk.STOP) }
+        .Hear { on } => {
+            if on { a.heard = "" } else { l.listen_off(mut a, w, talk.CANCEL) }
+            l.voice(a, w, talk.Voice { what: if on { talk.HELLO } else { talk.BYE } })
+        }
         .Leave => if a.activity != 0 { let _ = j.is(bridge.object(a.activity), "moveTaskToBack", "(Z)Z", [bridge.yes(true)]) }
     } }
 }
@@ -294,6 +328,7 @@ fn Limbs.news(mut l: Limbs, mut a: face.App, w: pocket.Wire, x: pocket.From, mut
                 set_clip(j, l.app, c)
                 if !c.secret { l.clipped(mut a, c.text, false) }
             }
+            line.DICTATE => l.voiced(mut a, w, talk.Voice.of(body))
             line.MEDIA => if peer == a.at { playing(mut a, talk.get_media(body)) }
             line.NOTIFY => {
                 let n = talk.Alert.of(body)
@@ -470,7 +505,7 @@ priv fn kernel_copy(from: i32, to: [u8]) -> bool needs { kernel.Calls } {
 }
 
 /// Sends files other apps gave us, now or once the laptop is there.
-priv fn Limbs.send_all(mut l: Limbs, mut a: face.App, w: pocket.Wire, move paths: Vec<Vec<u8>>, mut cmds: ui.Cmds<face.Msg>) needs { std.os.Libc } {
+fn Limbs.send_all(mut l: Limbs, mut a: face.App, w: pocket.Wire, move paths: Vec<Vec<u8>>, mut cmds: ui.Cmds<face.Msg>) needs { std.os.Libc } {
     if paths.len() == 0 { return a.tell("That can't be read", mut cmds) }
     if a.up() {
         w.say(.Send { peer: a.at, paths: move paths })
