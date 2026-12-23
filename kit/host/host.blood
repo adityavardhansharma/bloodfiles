@@ -1,0 +1,201 @@
+/// The windows of a program and everything they share.
+namespace host
+
+struct Win {
+    id: u64
+    hidden: bool
+    headless: bool
+    /// In points, before `zoom`.
+    w: f32
+    h: f32
+    /// Pixels in a point as the screen has it, and how much larger the app wants everything.
+    scale: f32
+    zoom: f32
+    canvases: Vec<Canvas>
+    /// Which canvas has the newest picture.
+    last: u64
+    events: Vec<ui.engine.HostEvent>
+    /// The app is moving something and wants to draw again soon.
+    moving: bool
+    next_tick: u64
+}
+
+fn Win.pixels(w: Win) -> (u32, u32) { (std.num.max((w.w * w.scale + 0.5).to_u32(), 1), std.num.max((w.h * w.scale + 0.5).to_u32(), 1)) }
+
+fn Win.push(mut w: Win, kind: u32, mods: u32, a: i32, b: i32, t: u64) {
+    // Only the newest place of the pointer matters.
+    let n = w.events.len()
+    if kind == ui.engine.EV_MOVE && n > 0 && w.events[n - 1].kind == kind {
+        w.events[n - 1] = ui.engine.HostEvent { kind, mods, a, b, t_ns: t }
+        return
+    }
+    w.events.push(ui.engine.HostEvent { kind, mods, a, b, t_ns: t })
+}
+
+fn Win.push_size(mut w: Win, t: u64) { w.push(ui.engine.EV_RESIZE, 0, (w.w / w.zoom * 16.0 + 0.5).to_i32(), (w.h / w.zoom * 16.0 + 0.5).to_i32(), t) }
+
+pub struct Host {
+    text: Text
+    scene: Scene
+    tables: Tables
+    images: Vec<Image>
+    made: u64
+    wins: Vec<Win>
+    next: u64
+    /// How many threads draw.
+    width: u64
+    /// Where to put a picture of the window, and how often the app asked for news.
+    shot: Vec<u8>
+    asked: u64
+    done: Vec<u8>
+}
+
+fn Host.new(width: u64, home: [u8], shot: [u8]) -> Host {
+    Host { text: Text.new(home), scene: Scene.new(), tables: Tables.new(), images: [], made: 0, wins: [], next: 1, width, shot: shot.to_vec(), asked: 0, done: [] }
+}
+
+fn Host.at(h: Host, id: u64) -> Option<u64> {
+    for i in 0..h.wins.len() { if h.wins[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Host.open_hidden(mut h: Host, w: u64, height: u64, kind: u64, now: u64) -> u64 {
+    let id = h.next
+    h.next += 1
+    let win = Win { id, hidden: false, headless: true, w: w.to_f32(), h: height.to_f32(), scale: if kind & ui.WINDOW_SCALE_1X != 0 { 1.0 } else { 2.0 }, zoom: 1.0, canvases: [], last: 0, events: [], moving: false, next_tick: 0 }
+    win.push_size(now)
+    h.wins.push(move win)
+    id
+}
+
+/// A canvas that nobody is reading, of the size the window has now.
+fn Win.ready(mut w: Win) -> Option<u64> needs { Raw, ipc.Messages, std.os.Libc } {
+    let (pw, ph) = w.pixels()
+    for i in 0..w.canvases.len() { if !w.canvases[i].busy && w.canvases[i].w == pw && w.canvases[i].h == ph { return .Some(i) } }
+    for i in 0..w.canvases.len() {
+        if w.canvases[i].busy { continue }
+        let Some(c) = Canvas.new(pw, ph) else { return .None }
+        w.canvases[i].mem.close()
+        w.canvases[i] = move c
+        return .Some(i)
+    }
+    if w.canvases.len() >= 4 { return .None }
+    let Some(c) = Canvas.new(pw, ph) else { return .None }
+    w.canvases.push(move c)
+    .Some(w.canvases.len() - 1)
+}
+
+fn Host.keep_image(mut h: Host, id: u32, px: [u8], w: u64, height: u64) -> bool {
+    if w == 0 || height == 0 || px.len() < w * height * 4 { return false }
+    h.drop_image(id)
+    h.made += 1
+    h.images.push(Image { id, w: w.to_u32(), h: height.to_u32(), made: h.made & 0xFFFF_FFFF, px: px[0..(w * height * 4)].to_vec() })
+    true
+}
+
+fn Host.drop_image(mut h: Host, id: u32) -> bool {
+    for i in 0..h.images.len() { if h.images[i].id == id {
+        let _ = (try h.images.swap_remove(i)).ok()
+        return true
+    } }
+    false
+}
+
+/// The face a caller of `measure_text` means.
+fn face_of(weight: u64, family: [u8]) -> u8 {
+    if family == b"mono" { return ui.FACE_MONO }
+    if weight < FALLBACK.to_u64() { weight.to_u8() } else { ui.FACE_REGULAR }
+}
+
+/// Where each of the `bytes` offsets lies in `text`, in points.
+fn Host.offsets(mut h: Host, text: [u8], size: f32, face: u8, bytes: [u64]) -> Vec<f32> needs { std.os.Libc } {
+    // Measured large: widths grow evenly with size.
+    let k: f32 = size / 64.0
+    let _ = h.text.shape(face, text, 64.0)
+    let out: Vec<f32> = []
+    for i in 0..bytes.len() {
+        let x: f32 = 0.0
+        for l in h.text.letters { if l.byte.to_u64() < bytes[i] { x += l.x } }
+        out.push(x * k)
+    }
+    move out
+}
+
+fn Host.post(mut h: Host, id: u64, kind: u64, mods: u64, a: i64, b: i64, now: u64) -> u64 {
+    let Some(i) = h.at(id) else { return 0 }
+    h.wins[i].push(kind.to_u32(), mods.to_u32(), a.to_i32(), b.to_i32(), now)
+    1
+}
+
+/// Hands over what happened in a window, `most` events at a time.
+fn Host.take(mut h: Host, id: u64, now: u64, most: u64) -> Vec<ui.engine.HostEvent> needs { Raw } {
+    if h.shot.len() > 0 { h.shoot(id, now) }
+    let Some(i) = h.at(id) else { return [] }
+    let all = std.mem.take(mut h.wins[i].events)
+    if all.len() <= most { return move all }
+    let out: Vec<ui.engine.HostEvent> = []
+    for k in 0..all.len() { if k < most { out.push(all[k]) } else { h.wins[i].events.push(all[k]) } }
+    move out
+}
+
+fn Host.zoom(mut h: Host, id: u64, milli: u64, now: u64) -> u64 {
+    let Some(i) = h.at(id) else { return 0 }
+    h.wins[i].zoom = std.num.max(std.num.min(milli, ui.UI_SCALE_MAX_MILLI), ui.UI_SCALE_MIN_MILLI).to_f32() / 1000.0
+    h.wins[i].push_size(now)
+    1
+}
+
+/// Draws a frame. The window's canvas and the tiles that changed on it.
+fn Host.present(mut h: Host, id: u64, quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], icons: [ui.engine.IconRun], runs: [ui.engine.TextRun], bytes: [u8], strokes: [ui.engine.StrokeInst], images: [ui.engine.ImageInst], clips: [ui.engine.ClipRect], flags: u64) needs { Raw, ipc.Messages, std.os.Libc, std.tasks.Tasks } {
+    let Some(i) = h.at(id) else { return }
+    h.wins[i].moving = flags & 1 != 0
+    let Some(c) = h.wins[i].ready() else { return }
+    let (pw, ph) = h.wins[i].pixels()
+    let scale = h.wins[i].scale * h.wins[i].zoom
+    h.scene.build(mut h.text, h.images, pw, ph, scale, quads, tris, runs, bytes, strokes, images, clips)
+    let _ = h.scene.render(h.text, h.images, h.tables, mut h.wins[i].canvases[c], h.width)
+    h.wins[i].last = c
+}
+
+/// The newest picture: its size, the width in the upper half, and its bytes.
+fn Host.pixels(h: Host, id: u64) -> (u64, Vec<u8>) needs { Raw } {
+    let Some(i) = h.at(id) else { return (0, []) }
+    if h.wins[i].canvases.len() == 0 { return (0, []) }
+    let c: view Canvas = h.wins[i].canvases[h.wins[i].last]
+    let need = c.w.to_u64() * c.h.to_u64() * 4
+    let px = std.Vec.zeroed_u8(need)
+    let at: u64 = 0
+    while at < need {
+        let got = Raw.pread(c.mem.fd, mut px[at..need], at.to_i64())
+        if got <= 0 { return (0, []) }
+        at += got.to_u64()
+    }
+    (c.w.to_u64() << 32 | c.h.to_u64(), move px)
+}
+
+/// Saves the window's picture once things have come to rest, and asks the app to quit.
+priv fn Host.shoot(mut h: Host, id: u64, now: u64) needs { Raw } {
+    h.asked += 1
+    let Some(i) = h.at(id) else { return }
+    if h.wins[i].moving { h.wins[i].push(ui.engine.EV_TICK, 0, 0, 0, now) }
+    if h.asked < 60 { return }
+    let (w, height) = h.wins[i].pixels()
+    let (size, px) = h.pixels(id)
+    if size != 0 {
+        let out = std.bytes.of_str("P6 $w $height 255\n")
+        for k in 0..(w.to_u64() * height.to_u64()) {
+            out.push(px[k * 4 + 2])
+            out.push(px[k * 4 + 1])
+            out.push(px[k * 4])
+        }
+        h.done = move out
+    }
+    h.wins[i].push(ui.engine.EV_QUIT, 0, 0, 0, now)
+}
+
+/// The state for [[Desk]]. `width`: how many threads draw. `home`: the user's folder, for the
+/// fonts in it. `shot`: a file; windows then stay hidden, and their picture is written there
+/// (PPM) before the program is told to quit.
+pub fn desk(width: u64, home: str, shot: str) -> std.sync.Shared<std.sync.Mutex<Host>> {
+    std.sync.Shared.new_mutex<Host>(Host.new(width, std.bytes.of_str(home), std.bytes.of_str(shot)))
+}
