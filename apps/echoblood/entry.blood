@@ -1,0 +1,207 @@
+/// What Android calls. Each says on the line what happened, and is over.
+namespace echoblood
+
+/// What's said on the line, to us.
+const ACTIVITY: u32 = 1
+const SURFACE: u32 = 2
+const GONE: u32 = 3
+const TOUCH: u32 = 4
+const TYPED: u32 = 5
+const ERASED: u32 = 6
+const KEY: u32 = 7
+const BACK: u32 = 8
+const SEEN: u32 = 9
+const UNSEEN: u32 = 10
+const EDGES: u32 = 11
+const INTENT: u32 = 12
+const SERVICE: u32 = 13
+const COMPOSED: u32 = 14
+
+/// And to Android's thread.
+const KEYBOARD: u32 = 1
+
+priv fn tell(what: u32, n: [i64], text: [u8]) needs { bridge.Os } { bridge.say(bridge.ANDROID_END, bridge.note(what, n, text)) }
+
+/// Makes the line and starts our thread, when Android first calls.
+priv fn awake(j: bridge.Java) needs { std.Unsafe, jni.JniCall, bridge.Os } {
+    if bridge.line() { return }
+    bridge.log("waking up")
+    let none = jni.JValue.null()
+    // 64 MB of stack: Android's own amount is for Java.
+    let heart = j.new("app/echoblood/Heart", "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;J)V", [none, none, jni.JValue.from_obj(j.text("heart")), jni.JValue.from_i64(64 << 20)])
+    j.do(heart, "start", "()V", [])
+}
+
+@export("Java_app_echoblood_Heart_run")
+pub fn heart_run(env: u64, me: u64) {
+    provide { std.Unsafe, std.os.Libc } {
+        provide { jni.JniCall, bridge.Os, std.sys.Clock.Live, host.Raw, ipc.Messages, kernel.Calls, std.tasks.PoolTasks } { beat(bridge.java(env)) }
+    }
+}
+
+@export("Java_app_echoblood_Main_n_1onCreate")
+pub fn main_create(env: u64, me: u64, saved: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall, bridge.Os } {
+        let j = bridge.java(env)
+        awake(j)
+        let it = jni.JObject.from_raw(me)
+        let screen = j.new("app/echoblood/Screen", "(Landroid/content/Context;)V", [jni.JValue.from_obj(it)])
+        let holder = j.get(screen, "getHolder", "()Landroid/view/SurfaceHolder;", [])
+        j.do(holder, "addCallback", "(Landroid/view/SurfaceHolder$$Callback;)V", [jni.JValue.from_obj(screen)])
+        for n in ["setFocusable", "setFocusableInTouchMode"] { j.do(screen, n, "(Z)V", [jni.JValue.from_bool(true)]) }
+        j.do(it, "setContentView", "(Landroid/view/View;)V", [jni.JValue.from_obj(screen)])
+        let _ = j.is(screen, "requestFocus", "()Z", [])
+        tell(ACTIVITY, [bridge.number(j.keep(it)), bridge.number(j.keep(screen))], "")
+        said_intent(j, j.get(it, "getIntent", "()Landroid/content/Intent;", []))
+    } }
+}
+
+priv fn said_intent(j: bridge.Java, i: jni.JObject) needs { std.Unsafe, jni.JniCall, bridge.Os } {
+    if !i.is_null() { tell(INTENT, [bridge.number(j.keep(i))], std.bytes.of_str(j.said(j.get(i, "getAction", "()Ljava/lang/String;", [])))) }
+}
+
+@export("Java_app_echoblood_Main_n_1onNewIntent")
+pub fn main_intent(env: u64, me: u64, intent: u64) { provide { std.Unsafe } { provide { jni.JniCall, bridge.Os } { said_intent(bridge.java(env), jni.JObject.from_raw(intent)) } } }
+
+@export("Java_app_echoblood_Main_n_1onResume")
+pub fn main_resume(env: u64, me: u64) { provide { bridge.Os } { tell(SEEN, [], "") } }
+
+@export("Java_app_echoblood_Main_n_1onPause")
+pub fn main_pause(env: u64, me: u64) { provide { bridge.Os } { tell(UNSEEN, [], "") } }
+
+@export("Java_app_echoblood_Main_n_1onDestroy")
+pub fn main_destroy(env: u64, me: u64) {}
+
+@export("Java_app_echoblood_Main_n_1onActivityResult")
+pub fn main_result(env: u64, me: u64, code: i32, how: i32, data: u64) {}
+
+@export("Java_app_echoblood_Main_n_1onRequestPermissionsResult")
+pub fn main_allowed(env: u64, me: u64, code: i32, names: u64, how: u64) { provide { bridge.Os } { tell(SEEN, [], "") } }
+
+@export("Java_app_echoblood_Main_onBackPressed")
+pub fn main_back(env: u64, me: u64) { provide { bridge.Os } { tell(BACK, [], "") } }
+
+@export("Java_app_echoblood_Screen_surfaceCreated")
+pub fn screen_made(env: u64, me: u64, holder: u64) {}
+
+@export("Java_app_echoblood_Screen_surfaceChanged")
+pub fn screen_changed(env: u64, me: u64, holder: u64, format: i32, w: i32, h: i32) {
+    provide { std.Unsafe } { provide { jni.JniCall, bridge.Os } {
+        let j = bridge.java(env)
+        let surface = j.get(jni.JObject.from_raw(holder), "getSurface", "()Landroid/view/Surface;", [])
+        let view = jni.JObject.from_raw(me)
+        let r = j.get(view, "getResources", "()Landroid/content/res/Resources;", [])
+        let c = j.get(r, "getConfiguration", "()Landroid/content/res/Configuration;", [])
+        let dpi = field_int(j, c, "densityDpi")
+        // As fast as the screen can go.
+        j.do(surface, "setFrameRate", "(FI)V", [jni.JValue.from_f32(120.0), jni.JValue.from_i32(0)])
+        tell(SURFACE, [bridge.Os.ANativeWindow_fromSurface(env, surface.raw()).to_i64(), w.to_i64(), h.to_i64(), dpi.to_i64()], "")
+        edges(j, view)
+    } }
+}
+
+priv fn field_int(j: bridge.Java, o: jni.JObject, name: str) -> i32 needs { std.Unsafe, jni.JniCall } { j.field(o, name) }
+
+/// How much of the screen the system covers: above, below, and with its keyboard.
+priv fn edges(j: bridge.Java, view: jni.JObject) needs { std.Unsafe, jni.JniCall, bridge.Os } {
+    let all = j.get(view, "getRootWindowInsets", "()Landroid/view/WindowInsets;", [])
+    if all.is_null() { return }
+    let n: [i64; 3] = [0; 3]
+    // Bars and the camera; the keyboard.
+    let bars = j.get(all, "getInsets", "(I)Landroid/graphics/Insets;", [jni.JValue.from_i32(1 | 2 | 128)])
+    let keys = j.get(all, "getInsets", "(I)Landroid/graphics/Insets;", [jni.JValue.from_i32(8)])
+    n[0] = j.field(bars, "top").to_i64()
+    n[1] = j.field(bars, "bottom").to_i64()
+    n[2] = j.field(keys, "bottom").to_i64()
+    tell(EDGES, n, "")
+}
+
+@export("Java_app_echoblood_Screen_onApplyWindowInsets")
+pub fn screen_edges(env: u64, me: u64, insets: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall, bridge.Os } { edges(bridge.java(env), jni.JObject.from_raw(me)) } }
+    insets
+}
+
+@export("Java_app_echoblood_Screen_surfaceDestroyed")
+pub fn screen_gone(env: u64, me: u64, holder: u64) {
+    provide { bridge.Os } {
+        tell(GONE, [], "")
+        bridge.wait_let_go()
+    }
+}
+
+@export("Java_app_echoblood_Screen_onTouchEvent")
+pub fn screen_touch(env: u64, me: u64, event: u64) -> u8 {
+    provide { std.Unsafe } { provide { jni.JniCall, bridge.Os } {
+        let j = bridge.java(env)
+        let e = jni.JObject.from_raw(event)
+        let action = j.int(e, "getActionMasked", "()I", [])
+        if action > 3 { return 1 }
+        let x = j.float(e, "getX", "()F", [])
+        let y = j.float(e, "getY", "()F", [])
+        let at = j.long(e, "getEventTime", "()J", [])
+        tell(TOUCH, [action.to_i64(), (x * 16.0).to_i64(), (y * 16.0).to_i64(), at], "")
+    } }
+    1
+}
+
+@export("Java_app_echoblood_Screen_onCheckIsTextEditor")
+pub fn screen_edits(env: u64, me: u64) -> u8 { 1 }
+
+@export("Java_app_echoblood_Screen_onCreateInputConnection")
+pub fn screen_keyboard(env: u64, me: u64, info: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let j = bridge.java(env)
+        let e = jni.JObject.from_raw(info)
+        // Text without suggestions, and no field of the keyboard's own over the whole screen.
+        j.set_field(e, "inputType", 0x80001)
+        j.set_field(e, "imeOptions", 0x12000006)
+        j.new("app/echoblood/Typist", "(Landroid/view/View;Z)V", [jni.JValue.from_obj(jni.JObject.from_raw(me)), jni.JValue.from_bool(false)]).raw()
+    } }
+}
+
+@export("Java_app_echoblood_Typist_commitText")
+pub fn typist_text(env: u64, me: u64, text: u64, cursor: i32) -> u8 {
+    provide { std.Unsafe } { provide { jni.JniCall, bridge.Os } { tell(TYPED, [], std.bytes.of_str(bridge.java(env).said(jni.JObject.from_raw(text)))) } }
+    1
+}
+
+@export("Java_app_echoblood_Typist_setComposingText")
+pub fn typist_composes(env: u64, me: u64, text: u64, cursor: i32) -> u8 {
+    provide { std.Unsafe } { provide { jni.JniCall, bridge.Os } { tell(COMPOSED, [], std.bytes.of_str(bridge.java(env).said(jni.JObject.from_raw(text)))) } }
+    1
+}
+
+@export("Java_app_echoblood_Typist_finishComposingText")
+pub fn typist_done(env: u64, me: u64) -> u8 { 1 }
+
+@export("Java_app_echoblood_Typist_deleteSurroundingText")
+pub fn typist_erase(env: u64, me: u64, before: i32, after: i32) -> u8 {
+    provide { bridge.Os } { tell(ERASED, [before.to_i64()], "") }
+    1
+}
+
+@export("Java_app_echoblood_Typist_sendKeyEvent")
+pub fn typist_key(env: u64, me: u64, event: u64) -> u8 {
+    provide { std.Unsafe } { provide { jni.JniCall, bridge.Os } {
+        let j = bridge.java(env)
+        let e = jni.JObject.from_raw(event)
+        if j.int(e, "getAction", "()I", []) == 0 { tell(KEY, [j.int(e, "getKeyCode", "()I", []).to_i64()], "") }
+    } }
+    1
+}
+
+/// What our thread wants from Android's.
+@export("Java_app_echoblood_Post_run")
+pub fn post_run(env: u64, me: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall, bridge.Os } {
+        let j = bridge.java(env)
+        while bridge.hear(bridge.ANDROID_END) is .Some(m) {
+            if m.what == KEYBOARD {
+                let screen = bridge.object(m.n[0])
+                let c = j.get(screen, "getWindowInsetsController", "()Landroid/view/WindowInsetsController;", [])
+                j.do(c, if m.n[1] != 0 { "show" } else { "hide" }, "(I)V", [jni.JValue.from_i32(8)])
+            }
+        }
+    } }
+}

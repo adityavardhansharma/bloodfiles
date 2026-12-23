@@ -1,0 +1,132 @@
+/// Our thread: it hears what Android says, does the work, and draws.
+namespace echoblood
+
+/// The surface to draw on; 0 while there is none. Whoever holds the lock may use it.
+priv struct Pane { window: u64, w: i32, h: i32 }
+
+/// Shows every finished picture, for as long as the app lives.
+priv fn show(state: std.sync.Shared<std.sync.Mutex<host.Host>>, pane: std.sync.Mutex<Pane>, bell: i32) needs { bridge.Os, host.Raw, std.os.Libc, std.sys.Clock } {
+    let b = std.Vec.zeroed_u8(64)
+    loop {
+        let p: [i32; 2] = [bell, 1]
+        let _ = bridge.Os.poll(mut p, 1, -1)
+        let got = (try std.sys.read_raw(bell, mut b)).ok() ?? 0
+        if got == 0 { break }
+        let Some(next) = host.next_picture(state) else { continue }
+        pane.with { mut g: Pane =>
+            if g.window != 0 && next.w == g.w.to_u32() && next.h == g.h.to_u32() { paint(g.window, next) }
+        }
+        host.shown(state, next)
+    }
+}
+
+/// Copies a picture onto the screen. Android says which rows it wants besides those that changed.
+priv fn paint(window: u64, p: host.Picture) needs { bridge.Os } {
+    let dirty: [i32; 4] = [0, p.from.to_i32(), p.w.to_i32(), p.to.to_i32()]
+    let buffer: [u64; 6] = [0; 6]
+    if bridge.Os.ANativeWindow_lock(window, mut buffer, mut dirty) != 0 { return }
+    let stride = (buffer[1] & 0xffffffff) * 4
+    let bits = buffer[2]
+    let row = p.w.to_u64() * 4
+    let from = std.num.max(dirty[1], 0).to_u64()
+    let to = std.num.min(std.num.max(dirty[3], 0).to_u64(), p.h.to_u64())
+    if stride == row { bridge.copy_far(bits + from * stride, p.at + from * row, (to - std.num.min(from, to)) * row) } else {
+        for y in from..to { bridge.copy_far(bits + y * stride, p.at + y * row, row) }
+    }
+    let _ = bridge.Os.ANativeWindow_unlockAndPost(window)
+}
+
+/// Everything, from the first call to the last.
+fn beat(j: bridge.Java) needs { std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc, std.sys.Clock, host.Raw, ipc.Messages, kernel.Calls, std.tasks.Tasks } {
+    bridge.log("the heart beats")
+    let app = j.from("android/app/ActivityThread", "currentApplication", "()Landroid/app/Application;", [])
+    let home = std.bytes.of_str(j.said(j.get(app, "getFilesDir", "()Ljava/io/File;", [])))
+    bridge.log("home is ${std.text.from_utf8_lossy(home)}")
+    unpack_fonts(j, app, home)
+    let state = host.desk(6, std.text.from_utf8_lossy(home), "", "", "")
+    host.fonts_in(state, disk.join(home, "fonts"))
+    host.fonts_in(state, "/system/fonts")
+    let bell = host.on_glass(state)
+    let pane = std.sync.Mutex.new(Pane { window: 0, w: 0, h: 0 })
+    let a = App.new()
+    a.home = home.clone()
+    a.app = bridge.number(j.keep(app))
+    scope {
+        let painter = fork { show(state, pane, bell) }
+        provide { host.Desk(state) } {
+            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            defer r.close()
+            while r.next(mut a,
+                |a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>| {
+                    sh.window(ui.app.MAIN, "echoblood", 360.0, 780.0)
+                    sh.on_change { w => .Size { info: w } }
+                    sh.fd(bridge.OUR_END, .Line)
+                },
+                |_w: ui.app.Main, a: App, mut v: ui.View<Msg>| draw(a, mut v),
+                |mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>| {
+                    if m is .Line {
+                        while bridge.hear(bridge.OUR_END) is .Some(n) { a.heard(j, n, state, pane, mut cmds) }
+                    } else { a.on(move m, mut cmds) }
+                }) {}
+        }
+        std.tasks.Task.cancel(move painter)
+    }
+    let _ = std.sync.Mutex.into_inner(move pane)
+    std.sync.Shared.release_mutex<host.Host>(move state)
+}
+
+/// The fonts that came with the app, once, as files.
+priv fn unpack_fonts(j: bridge.Java, app: jni.JObject, home: [u8]) needs { std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc, kernel.Calls } {
+    let m = bridge.Os.AAssetManager_fromJava(j.env.raw(), j.get(app, "getAssets", "()Landroid/content/res/AssetManager;", []).raw())
+    let dir = disk.join(home, "fonts")
+    let _ = try kernel.Calls.mkdirat(kernel.HERE, kernel.z(dir), 0o700)
+    for name in ["Anton-Regular.ttf", "AdwaitaSans-Regular.ttf"] {
+        let to = disk.join(dir, std.bytes.of_str(name))
+        let a = bridge.Os.AAssetManager_open(m, kernel.z(std.bytes.of_str(name)), 3)
+        if a == 0 { continue }
+        let size = bridge.Os.AAsset_getLength64(a).to_u64()
+        let have = match disk.lstat(to) { .Some(x) => x.size, .None => 0 }
+        if have != size {
+            let b = std.Vec.zeroed_u8(size)
+            let _ = bridge.Os.AAsset_read(a, mut b)
+            let _ = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(to), b)
+        }
+        bridge.Os.AAsset_close(a)
+    }
+}
+
+fn App.heard(mut a: App, j: bridge.Java, n: bridge.Note, state: std.sync.Shared<std.sync.Mutex<host.Host>>, pane: std.sync.Mutex<Pane>, mut cmds: ui.Cmds<Msg>) needs { std.Unsafe, jni.JniCall, bridge.Os, std.sys.Clock } {
+    match n.what {
+        ACTIVITY => {
+            a.activity = n.n[0]
+            a.screen = n.n[1]
+        }
+        SURFACE => {
+            let (window, w, h) = (n.n[0].to_u64(), n.n[1].to_i32(), n.n[2].to_i32())
+            // Red, green, blue, alpha.
+            let _ = bridge.Os.ANativeWindow_setBuffersGeometry(window, w, h, 1)
+            pane.with { mut g: Pane =>
+                if g.window != 0 { bridge.Os.ANativeWindow_release(g.window) }
+                g = Pane { window, w, h }
+            }
+            a.scale = n.n[3].to_f32() / 160.0
+            host.glass_size(state, w.to_u32(), h.to_u32(), a.scale)
+        }
+        GONE => {
+            pane.with { mut g: Pane =>
+                if g.window != 0 { bridge.Os.ANativeWindow_release(g.window) }
+                g.window = 0
+            }
+            bridge.let_go()
+        }
+        TOUCH => host.touch(state, n.n[0].to_u32(), n.n[1].to_f32() / 16.0, n.n[2].to_f32() / 16.0, std.sys.Clock.now())
+        TYPED => for c in std.text.from_utf8_lossy(n.text).chars() { host.happen(state, ui.engine.EV_TEXT, 0, 0, c.to_i32()) }
+        EDGES => {
+            a.above = n.n[0].to_f32() / a.scale
+            a.below = n.n[1].to_f32() / a.scale
+            a.keys = n.n[2].to_f32() / a.scale
+        }
+        BACK => a.on(.Back, mut cmds)
+        _ => bridge.log("heard ${n.what} ${std.text.from_utf8_lossy(n.text)}")
+    }
+}
