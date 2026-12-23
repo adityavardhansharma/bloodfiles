@@ -1,0 +1,339 @@
+/// One way to look into a file, whatever it is.
+namespace book
+
+@derive(Copy, Eq, Show)
+pub enum Is { Pages, Flowing, Lines, Picture }
+
+@derive(Copy, Eq, Show)
+pub enum No { Locked, Broken, Strange }
+
+/// A letter in reading order, in pixels from the top left of its sheet.
+@derive(Copy)
+pub struct Letter { c: u32, x: f32, y: f32, w: f32, h: f32 }
+
+/// A sheet, drawn. `px` is red, green, blue, alpha.
+pub struct Leaf { w: u32, h: u32, px: Vec<u8>, letters: Vec<Letter> }
+
+/// Something found: letters `from..to` of a sheet, and how far down it that is.
+@derive(Copy)
+pub struct Hit { sheet: u64, from: u32, to: u32, y: f32 }
+
+/// A title in the list of contents: on which sheet, and how far down.
+pub struct Place { name: str, level: u32, sheet: u64, y: f32 }
+
+/// A link on a sheet. `sheet` is where it leads, unless `to` has an address.
+pub struct Link { x: f32, y: f32, w: f32, h: f32, sheet: u64, down: f32, to: str }
+
+struct Pdf { doc: paper.Doc, painter: paper.Painter, by: f64 }
+struct Text { f: flow.Flow, laid: Option<flow.Laid>, prints: flow.Prints }
+struct Shown { bytes: Vec<u8>, w: u32, h: u32, drawing: bool, turn: u32 }
+
+enum Body {
+    Pdf { p: Pdf }
+    Text { t: Text }
+    Plain { p: flow.Plain }
+    Shown { s: Shown }
+    Lent
+}
+
+pub struct Book {
+    body: Body
+    faces: flow.Faces
+    pub is: Is
+    pub title: str
+    /// How large each sheet is at the width it was fitted to, in pixels, and the room between two.
+    pub sheets: Vec<(f32, f32)>
+    pub gap: f32
+    w: f32
+    k: f32
+    /// The letters of sheets that were read already.
+    read: Map<u64, Vec<Letter>>
+}
+
+const HEAVY: u64 = 2 << 30
+
+/// Opens a file. Text that nothing else can read is shown as it is; anything with zeros in it is
+/// `Strange`.
+pub fn open(path: [u8], password: [u8]) -> Book needs { std.os.Libc } fails { No } {
+    let name = disk.name_of(path)
+    let data = disk.read_upto(path, HEAVY) ?? fail No.Broken
+    from_bytes(move data, name, disk.parent(path), password)?
+}
+
+pub fn from_bytes(move data: Vec<u8>, name: [u8], dir: [u8], password: [u8]) -> Book fails { No } {
+    let head = data.view_range(0, std.num.min(data.len(), 1024))
+    let end = std.text.from_utf8_lossy(kinds.ending(name))
+    if end == "pdf" || head.starts_with(b"%PDF-") {
+        let got = try paper.open(move data, password)
+        match move got {
+            .Ok(doc) => {
+                let doc = move doc
+                let title = doc.about(b"Title")
+                return start(.Pdf { p: Pdf { doc: move doc, painter: paper.Painter.new(), by: 1.0 } }, .Pages, title)
+            }
+            .Err(e) => { if e == .Locked { fail No.Locked } else { fail No.Broken } }
+        }
+    }
+    let kind = flow.kind_of(name)
+    if kind != .Other && data.len() < 128 << 20 {
+        if kind == .Office || !zeros(data) {
+            let got = flow.read(move data, name, dir)
+            let Some(f) = move got else { fail No.Broken }
+            let title = f.title.clone()
+            return start(.Text { t: Text { f: move f, laid: .None, prints: flow.Prints.new() } }, .Flowing, title)
+        }
+        fail No.Strange
+    }
+    if end == "svg" {
+        let got = try svg.render(data, 0, 0)
+        if got is .Ok(s) { return start(.Shown { s: Shown { bytes: move data, w: s.width.to_u32(), h: s.height.to_u32(), drawing: true, turn: 1 } }, .Picture, "") }
+        fail No.Broken
+    }
+    let seen = try image.inspect(data, image.Caps { max_pixels: 400_000_000 })
+    if seen is .Ok(h) {
+        let turn = if h.format == .Jpeg { thumbs.turned(data) } else { 1 }
+        let across = turn >= 5
+        return start(.Shown { s: Shown { bytes: move data, w: if across { h.h } else { h.w }, h: if across { h.w } else { h.h }, drawing: false, turn } }, .Picture, "")
+    }
+    if zeros(data) { fail No.Strange }
+    start(.Plain { p: flow.plain(move data, name, flow.Inks.dark()) }, .Lines, "")
+}
+
+priv fn start(move body: Body, is: Is, move title: str) -> Book {
+    Book { body: move body, faces: flow.Faces.new(), is, title: move title, sheets: [], gap: 0.0, w: 0.0, k: 1.0, read: Map.new() }
+}
+
+/// Text has no zeros in it.
+priv fn zeros(d: Vec<u8>) -> bool {
+    let n = std.num.min(d.len(), 65536)
+    d.view_of().find_byte(0, n, 0) < n
+}
+
+/// Lays it out for a column `w` pixels wide, with `k` pixels to a point.
+pub fn Book.fit(mut b: Book, w: f32, k: f32) needs { std.os.Libc } {
+    if b.w == w && b.k == k && b.sheets.len() > 0 { return }
+    b.w = w
+    b.k = k
+    b.gap = 0.0
+    b.read = Map.new()
+    let sheets: Vec<(f32, f32)> = []
+    match move std.mem.replace(mut b.body, .Lent) {
+        .Pdf { p } => {
+            let p = move p
+            // The widest page fills the column.
+            let most: f64 = 1.0
+            for i in 0..p.doc.pages.len() { most = std.num.max(most, p.doc.size(i).0) }
+            p.by = w.to_f64() / most
+            for i in 0..p.doc.pages.len() {
+                let (x, y) = p.doc.size(i)
+                sheets.push((std.num.max((x * p.by).round(), 1.0).to_f32(), std.num.max((y * p.by).round(), 1.0).to_f32()))
+            }
+            b.gap = (14.0 * k).round()
+            b.body = .Pdf { p: move p }
+        }
+        .Text { t } => {
+            let t = move t
+            let l = flow.lay(t.f, mut b.faces, w, k, flow.Inks.dark(), 0.0)
+            t.prints = flow.Prints.new()
+            cut(w, l.h, mut sheets)
+            t.laid = .Some(move l)
+            b.body = .Text { t: move t }
+        }
+        .Plain { p } => {
+            let p = move p
+            p.fit(mut b.faces, w, k)
+            cut(w, p.high(), mut sheets)
+            b.body = .Plain { p: move p }
+        }
+        .Shown { s } => {
+            let (x, y) = (s.w.to_f32(), s.h.to_f32())
+            sheets.push((std.num.max(w.round(), 1.0), std.num.max((w * y / x).round(), 1.0)))
+            b.body = .Shown { s: move s }
+        }
+        .Lent => {}
+    }
+    b.sheets = move sheets
+}
+
+/// One long page in strips.
+priv fn cut(w: f32, h: f32, mut out: Vec<(f32, f32)>) {
+    let high = flow.STRIP.to_f32()
+    let y: f32 = 0.0
+    while y < h || out.len() == 0 {
+        out.push((w, std.num.min(std.num.max((h - y).ceil(), 1.0), high)))
+        y += high
+    }
+}
+
+/// How large a picture is of its own, in pixels.
+pub fn Book.size(b: Book) -> (u32, u32) { match b.body { .Shown { s } => (s.w, s.h), _ => (0, 0) } }
+
+/// Draws sheet `n`.
+pub fn Book.leaf(mut b: Book, n: u64) -> Leaf needs { std.os.Libc } {
+    if n >= b.sheets.len() { return Leaf { w: 0, h: 0, px: [], letters: [] } }
+    let (sw, sh) = b.sheets[n]
+    match move std.mem.replace(mut b.body, .Lent) {
+        .Pdf { p } => {
+            let p = move p
+            let d = p.painter.page(mut p.doc, n, p.by)
+            b.body = .Pdf { p: move p }
+            let l: Vec<Letter> = []
+            for x in d.letters { l.push(Letter { c: x.c, x: x.x, y: x.y, w: x.w, h: x.h }) }
+            Leaf { w: d.w, h: d.h, px: std.mem.take(mut d.px), letters: move l }
+        }
+        .Text { t } => {
+            let t = move t
+            let out = if t.laid is .Some(l) { of_flow(l.strip(t.f, mut b.faces, mut t.prints, n, .None)) } else { Leaf { w: 0, h: 0, px: [], letters: [] } }
+            b.body = .Text { t: move t }
+            move out
+        }
+        .Plain { p } => {
+            let out = of_flow(p.strip(mut b.faces, n, .None))
+            b.body = .Plain { p: move p }
+            move out
+        }
+        .Shown { s } => {
+            let out = s.draw(sw.to_u32(), sh.to_u32())
+            b.body = .Shown { s: move s }
+            move out
+        }
+        .Lent => Leaf { w: 0, h: 0, px: [], letters: [] }
+    }
+}
+
+priv fn of_flow(move d: flow.Drawn) -> Leaf {
+    let l: Vec<Letter> = []
+    for x in d.letters { l.push(Letter { c: x.c, x: x.x, y: x.y, w: x.w, h: x.h }) }
+    Leaf { w: d.w, h: d.h, px: std.mem.take(mut d.px), letters: move l }
+}
+
+priv fn Shown.draw(s: Shown, w: u32, h: u32) -> Leaf {
+    // Never larger than it is: the window stretches it further.
+    let (w, h) = if s.drawing || w <= s.w { (w, h) } else { (s.w, s.h) }
+    if s.drawing {
+        let got = try svg.render(s.bytes, std.num.min(w, 8192).to_u64(), std.num.min(h, 8192).to_u64())
+        return match move got { .Ok(x) => { let x = move x; Leaf { w: x.width.to_u32(), h: x.height.to_u32(), px: std.mem.take(mut x.pixels), letters: [] } }, .Err(_) => Leaf { w: 0, h: 0, px: [], letters: [] } }
+    }
+    let got = try thumbs.shrink(s.bytes, std.num.max(w, h))
+    match move got { .Ok(x) => { let x = move x; Leaf { w: x.w, h: x.h, px: std.mem.take(mut x.px), letters: [] } }, .Err(_) => Leaf { w: 0, h: 0, px: [], letters: [] } }
+}
+
+/// The letters of a sheet.
+pub fn Book.letters(mut b: Book, n: u64) -> Vec<Letter> needs { std.os.Libc } {
+    if b.read.lookup(n) is .Some(l) { return l.clone() }
+    let l = b.leaf(n).letters
+    // Pages are small; a gigabyte of log isn't.
+    if b.is == .Pages { let _ = b.read.insert(n, l.clone()) }
+    move l
+}
+
+pub fn Book.places(mut b: Book) -> Vec<Place> {
+    let out: Vec<Place> = []
+    match move std.mem.replace(mut b.body, .Lent) {
+        .Pdf { p } => { let p = move p
+            for m in p.doc.contents() { out.push(Place { name: m.name.clone(), level: m.level, sheet: m.page, y: (m.down * p.by).to_f32() }) }
+            b.body = .Pdf { p: move p }
+        }
+        .Text { t } => { if t.laid is .Some(l) { for x in l.places {
+            let s = (x.y / flow.STRIP.to_f32()).to_u64()
+            out.push(Place { name: x.name.clone(), level: x.level, sheet: s, y: x.y - (s * flow.STRIP.to_u64()).to_f32() })
+        } }
+            b.body = .Text { t: move t }
+        }
+        other => { b.body = move other }
+    }
+    move out
+}
+
+pub fn Book.links(mut b: Book, n: u64) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let strip = flow.STRIP.to_f32()
+    match move std.mem.replace(mut b.body, .Lent) {
+        .Pdf { p } => { let p = move p
+            for l in p.doc.links(n) {
+            out.push(Link { x: (l.x * p.by).to_f32(), y: (l.y * p.by).to_f32(), w: (l.w * p.by).to_f32(), h: (l.h * p.by).to_f32(), sheet: if l.page == paper.NOWHERE { 0 } else { l.page }, down: (l.down * p.by).to_f32(), to: std.text.from_utf8_lossy(l.to) })
+            }
+            b.body = .Pdf { p: move p }
+        }
+        .Text { t } => { if t.laid is .Some(l) {
+            let top = n.to_f32() * strip
+            for h in l.hots {
+                if h.y + h.h < top || h.y > top + strip { continue }
+                let dest: view Vec<u8> = t.f.links[(h.link - 1).to_u64()]
+                let y: f32 = -1.0
+                for a in t.f.anchors { if a.0 == dest { y = if a.1 < l.tops.len() { l.tops[a.1] } else { 0.0 } } }
+                let far = dest.view_of().find_byte(0, dest.len(), ':') < dest.len()
+                // Not in the document and nowhere else either.
+                if y < 0.0 && dest.len() > 0 && dest[0] == '#' { continue }
+                let s = std.num.max(y / strip, 0.0).to_u64()
+                out.push(Link { x: h.x, y: h.y - top, w: h.w, h: h.h, sheet: s, down: if y < 0.0 { 0.0 } else { y - s.to_f32() * strip }, to: if y >= 0.0 && !far { "" } else { std.text.from_utf8_lossy(dest.view_of()) } })
+            }
+        }
+            b.body = .Text { t: move t }
+        }
+        other => { b.body = move other }
+    }
+    move out
+}
+
+/// The same letter, large or small.
+@inline
+priv fn same(c: u32) -> u32 { if c >= 'A' && c <= 'Z' || c >= 0xC0 && c < 0xDE && c != 0xD7 || c >= 0x391 && c < 0x3AA || c >= 0x410 && c < 0x430 { c + 32 } else if c == 10 || c == 0xA0 { 32 } else { c } }
+
+/// Whether a space or a line's end is between two letters, by where they are.
+priv fn apart(a: Letter, b: Letter) -> bool { (b.y - a.y).abs() > b.h * 0.6 || b.x - a.x - a.w > b.h * 0.18 }
+
+/// Finds `what` on sheet `n`. A line's end counts as a space.
+pub fn Book.find(mut b: Book, what: str, n: u64) -> Vec<Hit> needs { std.os.Libc } {
+    let q: Vec<u32> = []
+    let w: [u8] = what
+    let at: u64 = 0
+    while at < w.len() {
+        let (c, long) = flow.decode(w, at)
+        q.push(same(c))
+        at += long
+    }
+    let out: Vec<Hit> = []
+    if q.len() == 0 { return move out }
+    let l = b.letters(n)
+    let i: u64 = 0
+    while i + q.len() <= l.len() {
+        if same(l[i].c) != q[0] {
+            i += 1
+            continue
+        }
+        let (k, j): (u64, u64) = (1, i + 1)
+        while k < q.len() {
+            if j < l.len() && same(l[j].c) == q[k] {
+                j += 1
+                k += 1
+            } else if q[k] == 32 && j < l.len() && apart(l[j - 1], l[j]) {
+                // PDFs seldom write the space at a line's end.
+                k += 1
+            } else { break }
+        }
+        if k == q.len() {
+            out.push(Hit { sheet: n, from: i.to_u32(), to: j.to_u32(), y: l[i].y })
+            i = j
+        } else { i += 1 }
+    }
+    move out
+}
+
+/// The text of a sheet, from letter `from` to `to`.
+pub fn Book.text(mut b: Book, n: u64, from: u64, to: u64, mut out: Vec<u8>) needs { std.os.Libc } {
+    let l = b.letters(n)
+    let last: f32 = -1.0e9
+    let end: f32 = 0.0
+    for i in std.num.min(from, l.len())..std.num.min(to, l.len()) {
+        let x = l[i]
+        if b.is == .Pages && last > -1.0e8 {
+            // PDFs only say where letters are: a new line or a space is where one would be.
+            if (x.y - last).abs() > x.h * 0.6 { out.push(10) } else if x.x - end > x.h * 0.18 && x.c != 32 && out.len() > 0 && out[out.len() - 1] != ' ' { out.push(' ') }
+        }
+        last = x.y
+        end = x.x + x.w
+        if x.c > 0 { flow.put_char(mut out, x.c) }
+    }
+    if b.is == .Pages { out.push(10) }
+}
