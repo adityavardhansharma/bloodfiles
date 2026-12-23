@@ -1,0 +1,110 @@
+/// The phones' files as they were last listed: in searches of everywhere, and for the phone's
+/// commands while it's away.
+namespace efblood
+
+/// Whether a search covers the phones too: one of everywhere, whose results are only shown.
+pub fn wants_phones(a: Args, everywhere: bool, at: Place) -> bool {
+    everywhere && a.flavor == .Ef && at.set.phone.phone_index && !a.live && !a.list_details && a.exec.len() == 0 && a.owner is .None && a.ignore_contain.len() == 0
+}
+
+/// Adds what the phones have to the answer.
+pub fn add_phones(s: search.Search, mut x: Answer, at: Place) needs { std.os.Libc, std.tasks.Tasks } {
+    let own: Vec<desk.List> = if at.phones is .None { desk.lists(at.cache, s.filters.needs_stat()) } else { [] }
+    let all: [desk.List] = match at.phones { .Some(p) => p, .None => own }
+    if all.len() == 0 { return }
+    let found = std.sync.Atomic.new<u64>(x.hits.len())
+    let got = search.Found {}
+    for p in all {
+        let name = std.bytes.of_str("phone:${p.name}")
+        provide { search.Taker.Keep } { search.search_away(s, p.kept, name, x.scope.roots.len().to_u16(), at.homes, found, mut got) }
+        x.scope.roots.push(Root { view: RootView { walk: name.clone(), shown: name.clone() }, real: move name })
+        x.indexed.push(true)
+    }
+    let _ = std.sync.Atomic.into_inner(move found)
+    x.hits.append(got.joined())
+}
+
+/// `phone:NAME/Download/x` as a phone's name and `Download/x`.
+pub fn phone_path(p: str) -> Option<(str, str)> {
+    if !p.starts_with("phone:") { return .None }
+    let s = "${p[6..p.len()]}"
+    match (try s.find("/")).ok() { .Some(i) => .Some(("${s[0..i]}", "${s[(i + 1)..s.len()]}")), .None => .Some((s.clone(), "")) }
+}
+
+/// The saved list of the phone that's meant, and a word on how old it is.
+fn saved_list(at: Place, name: Option<str>) -> Option<desk.List> needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    for l in desk.lists(at.cache, true) { if match name { .Some(n) => l.name.lower().contains(n.lower()), .None => true } {
+        say("the phone isn't there; this is its list from ${search.ago(search.Time { s: l.at }, search.Time.now())}")
+        return .Some(l.clone())
+    } }
+    .None
+}
+
+priv fn entry_of(v: search.View, id: u32, name: str) -> talk.Entry {
+    let m = v.meta(id)
+    talk.Entry { name: name.clone(), size: match m { .Some(x) => x.size, .None => 0 }, when: match m { .Some(x) => x.mtime * 1000, .None => 0 }, dir: v.is_dir(id) }
+}
+
+/// What's in a folder, by a saved list. `None` if there's no such folder.
+fn saved_folder(l: desk.List, dir: str) -> Option<Vec<talk.Entry>> {
+    let v = search.View.watched(l.kept.image, l.kept.fresh, l.kept.metas)?
+    // The shared storage is the list's top, whatever that's called on the phone.
+    let shared = "/storage/emulated/0"
+    let at = if dir.starts_with(shared) { "${std.text.from_utf8_lossy(l.kept.root)}${dir[shared.len()..dir.len()]}" } else { dir.clone() }
+    let id = v.find(std.bytes.of_str(at))?
+    if !v.is_dir(id) { return .None }
+    let out: Vec<talk.Entry> = []
+    let c = id + 1
+    while c < v.end(id) {
+        out.push(entry_of(v, c, std.text.from_utf8_lossy(v.name(c))))
+        c = v.end(c)
+    }
+    .Some(move out)
+}
+
+/// Files whose names have the words, best first.
+fn saved_find(l: desk.List, words: str, most: u64, at: Place) -> Vec<talk.Entry> needs { std.os.Libc, std.tasks.Tasks } {
+    let out: Vec<talk.Entry> = []
+    let p = (try search.Pattern.new(words, .Words, .Insensitive, false)).ok()
+    let Some(p) = move p else { return move out }
+    let f = search.Filters { patterns: [move p], want_meta: true }
+    let s = search.Search { filters: move f, ignore: search.IgnoreOptions.none(), rank: true }
+    let found = std.sync.Atomic.new<u64>(0)
+    let got = search.Found {}
+    provide { search.Taker.Keep } { search.search_away(s, l.kept, l.kept.root, 0, at.homes, found, mut got) }
+    let _ = std.sync.Atomic.into_inner(move found)
+    let h = got.joined()
+    h.best(.Rank, most)
+    for r in h.rows {
+        let m = h.meta(r)
+        out.push(talk.Entry { name: std.text.from_utf8_lossy(h.path(r)), size: match m { .Some(x) => x.size, .None => 0 }, when: match m { .Some(x) => x.mtime * 1000, .None => 0 }, dir: r.kind == .Dir })
+    }
+    move out
+}
+
+/// Photos and videos by a saved list, the newest first. When they were taken isn't in it, so the
+/// time of the file stands for that.
+fn saved_photos(l: desk.List, q: talk.Shots) -> Vec<talk.Photo> {
+    let out: Vec<talk.Photo> = []
+    let Some(v) = search.View.watched(l.kept.image, l.kept.fresh, l.kept.metas) else { return move out }
+    let top = l.kept.root.len()
+    for id in 1..v.l.n.to_u32() {
+        if v.is_dir(id) { continue }
+        let is = kinds.of(v.name(id), false, false)
+        if !(is is .Image && q.photos || is is .Video && q.videos) { continue }
+        let Some(m) = v.meta(id) else { continue }
+        let when = m.mtime * 1000
+        if when < q.since || q.until != 0 && when >= q.until { continue }
+        let p: Vec<u8> = []
+        v.path_into(id, mut p)
+        let path = std.text.from_utf8_lossy(p)
+        let low = "${path[std.num.min(top, path.len())..path.len()]}".lower()
+        if low.contains("/.") || low.contains("/android/data/") { continue }
+        let kind = talk.album_kind(low)
+        if q.kinds != 0 && q.kinds >> kind & 1 == 0 { continue }
+        out.push(talk.Photo { path, size: m.size, when, album: std.text.from_utf8_lossy(v.name(v.parent(id))), kind })
+    }
+    out.sort_by(|a: talk.Photo, b: talk.Photo| -> std.Ordering { b.when.cmp(a.when) })
+    if q.most > 0 && out.len() > q.most { out.truncate(q.most) }
+    move out
+}

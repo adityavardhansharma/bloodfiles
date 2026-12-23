@@ -3,7 +3,7 @@
 namespace desk
 
 /// Someone on this computer.
-struct Client { id: u64, fd: i32, have: Vec<u8>, out: Vec<u8>, watch: bool, gone: bool }
+struct Client { id: u64, fd: i32, have: Vec<u8>, out: Vec<u8>, sent: u64, watch: bool, gone: bool }
 
 /// A question that went on to a phone: whose it was, and which.
 @derive(Copy)
@@ -14,7 +14,7 @@ struct Relay { ask: u64, client: u64, id: u64, op: u64 }
 struct Waiter { ask: u64, load: u64, client: u64, id: u64, dest: Vec<u8> }
 
 /// What a phone has told about itself.
-pub struct About { pub status: talk.Status = talk.Status {}, pub clip: Option<talk.Clip> = .None, pub notes: Vec<talk.Note> = [], pub media: Vec<talk.Media> = [], pub call: Option<talk.Call> = .None }
+pub struct About { pub status: talk.Status = talk.Status {}, pub clip: Option<talk.Clip> = .None, pub notes: Vec<talk.Note> = [], pub media: Vec<talk.Media> = [], pub call: Option<talk.Call> = .None, asked_at: u64 = 0 }
 
 /// A notification on this desktop: its number there, and what it stands for.
 struct Shown { id: u32, peer: u64, key: str, load: u64, actions: u64 }
@@ -108,14 +108,10 @@ priv fn Desk.loop_on(mut d: Desk, crew: share.Crew) needs { line.Net, kernel.Cal
             if c.reading >= 0 { extra.push(c.reading) }
         }
         if d.scribe.fd >= 0 { extra.push(d.scribe.fd) }
-        let owed = false
-        for c in d.clients {
-            extra.push(c.fd)
-            if c.out.len() > 0 { owed = true }
-        }
+        for c in d.clients { extra.push(if c.out.len() > 0 { c.fd + line.WRITES } else { c.fd }) }
         let going = false
         for l in d.s.loads { if l.state == .Going { going = true } }
-        for e in d.s.turn(extra, if owed { 20 } else if going { 200 } else { 10_000 }) { d.happened(crew, e) }
+        for e in d.s.turn(extra, if going { 200 } else { 10_000 }) { d.happened(crew, e) }
         crew.deliver(mut d.s)
         d.let_in()
         d.hear_clients(crew)
@@ -153,7 +149,7 @@ priv fn Desk.let_in(mut d: Desk) needs { std.os.Libc, kernel.Calls } {
         // Not waiting, for reads and writes both.
         let _ = try kernel.Calls.fcntl(fd, 4, 0o4000)
         d.next += 1
-        d.clients.push(Client { id: d.next, fd, have: [], out: [], watch: false, gone: false })
+        d.clients.push(Client { id: d.next, fd, have: [], out: [], sent: 0, watch: false, gone: false })
     }
 }
 
@@ -183,7 +179,7 @@ priv fn Desk.hear_clients(mut d: Desk, crew: share.Crew) needs { line.Net, kerne
 }
 
 priv fn Desk.flush(mut d: Desk, i: u64) needs { std.os.Libc } {
-    let at: u64 = 0
+    let at = d.clients[i].sent
     while at < d.clients[i].out.len() && !d.clients[i].gone {
         let r = try std.os.Libc.write(d.clients[i].fd, d.clients[i].out.view_range(at, d.clients[i].out.len()))
         match r {
@@ -194,7 +190,11 @@ priv fn Desk.flush(mut d: Desk, i: u64) needs { std.os.Libc } {
             }
         }
     }
-    if at > 0 { d.clients[i].out = d.clients[i].out.view_range(at, d.clients[i].out.len()).to_vec() }
+    if at >= d.clients[i].out.len() {
+        d.clients[i].out.clear()
+        at = 0
+    }
+    d.clients[i].sent = at
 }
 
 /// Answers a program, if it's still there.
@@ -210,9 +210,7 @@ fn Desk.spread(mut d: Desk, op: u64, body: [u8]) {
 fn Desk.peers(d: Desk) -> Vec<u8> {
     let out: Vec<Peer> = []
     for i in 0..d.s.me.peers.len() {
-        let key = ""
-        for j in 0..4u64 { key = "$key${std.text.fmt_hex_u64(d.s.me.peers[i].key[j].to_u64(), 2)}" }
-        out.push(Peer { name: d.s.me.peers[i].name.clone(), key, up: d.s.is_up(i), place: match d.s.where(i) { .Some(p) => p.text(), .None => "" }, status: d.about[i].status.clone() })
+        out.push(Peer { name: d.s.me.peers[i].name.clone(), key: d.key_of(i), up: d.s.is_up(i), place: match d.s.where(i) { .Some(p) => p.text(), .None => "" }, status: d.about[i].status.clone() })
     }
     put_peers(out)
 }
@@ -242,6 +240,7 @@ priv fn Desk.look_up(mut d: Desk) needs { line.Net, kernel.Calls, std.os.Libc, s
     if now > d.checked + 30_000 {
         d.checked = now
         d.tell_status(false)
+        for i in 0..d.s.me.peers.len() { d.ask_list(i, 3_600_000) }
         let t = disk.changed_at_path(d.places.settings_file(), true)
         if t != d.set_at {
             d.set_at = t

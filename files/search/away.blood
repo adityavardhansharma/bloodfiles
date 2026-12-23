@@ -1,0 +1,126 @@
+/// The list of a device that isn't at hand: its index, with sizes and times beside it, so that
+/// searches of a phone answer as fast as those here, and while it's away too.
+///
+/// ```text
+/// magic, length of the index (u64), the index, sizes [u64; n], times [u32; n] (seconds)
+/// ```
+namespace search
+
+const AWAY: [u8; 8] = b"BLOODAW1"
+
+/// Reads everything below `root` for another device.
+pub fn pack_away(root: [u8]) -> Vec<u8> needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock } {
+    let image = build_index(root, LeaveOut {})
+    let Some(v) = View.of(image) else { return [] }
+    let n = v.l.n
+    let at = 16 + image.len()
+    let out: Vec<u8> = std.Vec.zeroed_u8(at + 12 * n)
+    put(mut out, 0, AWAY)
+    out.put_u64_le(8, image.len())
+    put(mut out, 16, image)
+    let next = std.sync.Atomic.new<u64>(0)
+    for part in move std.tasks.run_workers<Vec<(u64, u64, u32)>>(if n < 64 { 1 } else { crew_size() }, |_w: u64| -> Vec<(u64, u64, u32)> {
+        let got: Vec<(u64, u64, u32)> = []
+        let path: Vec<u8> = []
+        while true {
+            let from = next.fetch_add(256, .Relaxed)
+            if from >= n { break }
+            for id in from..std.num.min(from + 256, n) {
+                path.clear()
+                v.path_into(id.to_u32(), mut path)
+                if disk.lstat(path) is .Some(m) { got.push((id, if m.kind == .Dir { 0 } else { m.size }, std.num.min(std.num.max(m.mtime, 0), 0xFFFF_FFFF).to_u32())) }
+            }
+        }
+        got
+    }) { for (id, size, when) in part {
+        out.put_u64_le(at + 8 * id, size)
+        out.put_u32_le(at + 8 * n + 4 * id, when)
+    } }
+    let _ = std.sync.Atomic.into_inner(move next)
+    out
+}
+
+/// A number that stays the same as long as the same files are there, whenever the list was made.
+pub fn stamp_away(d: [u8]) -> u64 {
+    if d.len() < 16 || !d.starts_with(AWAY) { return 0 }
+    let len = std.bytes.load_u64_le(d, 8)
+    if len > d.len() - 16 { return 0 }
+    let Some(v) = View.of(d[16..(16 + len)]) else { return 0 }
+    std.num.max(mix(mix(0x9E37_79B9, d[(16 + v.l.end)..(16 + v.l.signs)]), d[(16 + len)..d.len()]), 1)
+}
+
+@overflow(wrap)
+priv fn mix(from: u64, b: [u8]) -> u64 {
+    let h = from
+    let at: u64 = 0
+    while at + 8 <= b.len() {
+        h = (h ^ std.bytes.load_u64_le(b, at)) * 0x9FB2_1C65_1E98_DF25
+        h = h ^ (h >> 29)
+        at += 8
+    }
+    while at < b.len() {
+        h = (h ^ b[at].to_u64()) * 0x0000_0100_0000_01b3
+        at += 1
+    }
+    h ^ (h >> 32)
+}
+
+/// Whether an index hangs together. One that came from elsewhere is looked over once, before it's
+/// kept: no entry may lie outside its folder, and no name may lead out of it.
+priv fn sound(v: View) -> bool {
+    let l = v.l
+    let n = l.n.to_u32()
+    if v.end(0) != n || v.start(0) != 0 || v.start(n).to_u64() != l.folded_len || !v.is_dir(0) || !v.root().starts_with("/") { return false }
+    if l.folders == 0 || l.folders > l.n || v.folder(0) != 0 { return false }
+    for id in 0..n {
+        let (a, b) = (v.start(id), v.start(id + 1))
+        if b <= a || b.to_u64() > l.folded_len || v.d[l.folded + b.to_u64() - 1] != 0 { return false }
+        if v.end(id) <= id || v.end(id) > n || !v.is_dir(id) && v.end(id) != id + 1 { return false }
+        let o = v.at32(l.ooff, id)
+        if o != NONE && (o.to_u64() >= l.orig_len || v.d.find_byte(l.orig + o.to_u64(), l.orig + l.orig_len, 0) == l.orig + l.orig_len) { return false }
+        if id == 0 { continue }
+        let up = v.parent(id)
+        if up >= id || !v.is_dir(up) || v.end(id) > v.end(up) { return false }
+        let name = v.name(id)
+        if name.len() == 0 || name == b"." || name == b".." || name.find_byte(0, name.len(), '/') < name.len() || v.folded(id).find_byte(0, (b - a - 1).to_u64(), 0) < (b - a - 1).to_u64() { return false }
+    }
+    // Every folder in its place, in order.
+    let k: u64 = 0
+    for id in 0..n { if v.is_dir(id) {
+        if k >= l.folders || v.folder(k) != id { return false }
+        k += 1
+    } }
+    k == l.folders
+}
+
+/// Reads such a list; `None` if it's damaged. `trusted`: it was looked over before. `sizes`: with
+/// sizes and times, which take most of the time to read.
+pub fn open_away(d: [u8], trusted: bool, sizes: bool) -> Option<Kept> {
+    if d.len() < 16 || !d.starts_with(AWAY) { return .None }
+    let len = std.bytes.load_u64_le(d, 8)
+    if len > d.len() - 16 { return .None }
+    let image = d[16..(16 + len)].to_vec()
+    let (n, folders, root) = match View.of(image) {
+        .Some(v) => {
+            if d.len() != 16 + len + 12 * v.l.n || !trusted && !sound(v) { return .None }
+            (v.l.n, v.l.folders, v.root().to_vec())
+        }
+        .None => { return .None }
+    }
+    let metas: Vec<disk.Meta> = Vec.with_capacity(if sizes { n } else { 0 })
+    let sized = 16 + len
+    let times = sized + 8 * n
+    if sizes && View.of(image) is .Some(v) { for id in 0..n {
+        let kind = kind_of_flags(v.flags(id.to_u32()))
+        metas.push(disk.Meta { kind, size: std.bytes.load_u64_le(d, sized + 8 * id), mtime: std.bytes.load_u32_le(d, times + 4 * id).to_i64(), mtime_ns: 0, mode: if kind == .Dir { 0o755 } else { 0o644 }, uid: 0, gid: 0, nlink: 1, dev: 0, ino: id })
+    } }
+    // Nothing of it can be looked at, so all of it is taken at its word.
+    let fresh: Vec<u8> = std.Vec.zeroed_u8(folders)
+    for i in 0..folders { fresh[i] = 1 }
+    .Some(Kept { root: move root, image: move image, fresh: move fresh, ruled: [], rules: [], metas: move metas })
+}
+
+/// Searches all of such a list; what's found is called `name/...`.
+pub fn search_away(s: Search, k: Kept, name: [u8], root_no: u16, homes: Homes, found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks, Taker } {
+    if View.watched(k.image, k.fresh, k.metas) is .Some(v) { search_in(s, IgnoreOptions.none(), v, 0, name, root_no, homes, k.ruled, k.rules, found, mut out) }
+}

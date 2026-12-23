@@ -1,0 +1,87 @@
+/// The lists of the phones' files, kept here so that searches answer while a phone is away.
+///
+/// A file is a phone's list ([`search.pack_away`]) with its stamp (u64), the length of the phone's
+/// name (u64) and the name before it.
+namespace desk
+
+pub fn lists_dir(cache: [u8]) -> Vec<u8> { disk.join(cache, "blood_file/phone-list") }
+
+/// A phone's list as it was last sent.
+pub struct List { pub name: str, pub key: str, pub at: i64, pub kept: search.Kept }
+
+/// The lists of all phones, by name. `sizes`: with sizes and times.
+pub fn lists(cache: [u8], sizes: bool) -> Vec<List> needs { std.os.Libc } {
+    let out: Vec<List> = []
+    let dir = lists_dir(cache)
+    let l = try disk.list_path(dir, false)
+    let Ok(all) = move l else { return move out }
+    for e in all.entries {
+        let file = all.name(e)
+        if !file.ends_with(".list") { continue }
+        let path = disk.join(dir, file)
+        let Some(d) = disk.read(path) else { continue }
+        if d.len() < 16 { continue }
+        let n = std.bytes.load_u64_le(d, 8)
+        if n > d.len() - 16 { continue }
+        if search.open_away(d[(16 + n)..d.len()], true, sizes) is .Some(k) {
+            let at = match disk.stat(path) { .Some(m) => m.mtime, .None => 0 }
+            out.push(List { name: std.text.from_utf8_lossy(d[16..(16 + n)]), key: std.text.from_utf8_lossy(file[0..(file.len() - 5)]), at, kept: k.clone() })
+        }
+    }
+    out.sort_by(|a: List, b: List| -> std.Ordering { std.bytes.cmp(std.bytes.of_str(a.name), std.bytes.of_str(b.name)) })
+    move out
+}
+
+fn Desk.key_of(d: Desk, i: u64) -> str {
+    let key = ""
+    for j in 0..4u64 { key = "$key${std.text.fmt_hex_u64(d.s.me.peers[i].key[j].to_u64(), 2)}" }
+    key
+}
+
+priv fn Desk.list_file(d: Desk, i: u64) -> Vec<u8> { disk.join(lists_dir(d.places.cache), std.bytes.of_str("${d.key_of(i)}.list")) }
+
+/// Asks a phone for its list if ours is older than `ms`.
+fn Desk.ask_list(mut d: Desk, peer: u64, age: u64) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if !d.set.phone.phone_index || !d.s.is_up(peer) || d.about[peer].asked_at != 0 && ms() < d.about[peer].asked_at + age { return }
+    d.about[peer].asked_at = ms()
+    let p = vein.Pen.new()
+    // What we have: the phone sends nothing if that's still what's there.
+    let head: [u8; 8] = [0; 8]
+    if (try kernel.Calls.openat(kernel.HERE, kernel.z(d.list_file(peer)), 0o2000000, 0)) is .Ok(fd) {
+        let _ = try kernel.Calls.read(fd, mut head)
+        let _ = kernel.Calls.close(fd)
+    }
+    p.n(std.bytes.load_u64_le(head, 0))
+    let _ = d.s.ask(peer, line.INDEX, p.b)
+}
+
+/// Keeps what a phone sent.
+fn Desk.keep_list(mut d: Desk, peer: u64, b: [u8]) needs { kernel.Calls, std.os.Libc } {
+    let path = d.list_file(peer)
+    if b.len() == 0 {
+        // Nothing is new; it's as good as fresh.
+        let now: i64 = (1 << 30) - 1
+        let _ = try kernel.Calls.utimensat(kernel.HERE, kernel.z(path), [0, now, 0, now], 0)
+        return
+    }
+    if search.open_away(b, false, false) is .None { return }
+    let name = d.s.me.peers[peer].name.replace("\n", " ").replace("/", "-")
+    let out: Vec<u8> = std.Vec.zeroed_u8(16)
+    out.put_u64_le(0, search.stamp_away(b))
+    out.put_u64_le(8, name.len())
+    out.push_bytes(std.bytes.of_str(name))
+    out.push_bytes(b)
+    let _ = try search.save_index(path, out)
+}
+
+/// Drops the lists of phones that aren't ours any more.
+fn Desk.tidy_lists(d: Desk) needs { std.os.Libc } {
+    let ours: Vec<Vec<u8>> = []
+    for i in 0..d.s.me.peers.len() { ours.push(d.list_file(i)) }
+    let dir = lists_dir(d.places.cache)
+    let l = try disk.list_path(dir, false)
+    if move l is .Ok(all) { for e in all.entries {
+        let p = disk.join(dir, all.name(e))
+        if p.view_of().ends_with(".list") && !ours.contains(p) { std.os.unlink_bytes_quiet(p) }
+    } }
+}

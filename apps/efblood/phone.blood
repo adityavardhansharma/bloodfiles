@@ -29,19 +29,29 @@ const HAS_VALUE: [str; 12] = ["--to", "--phone", "-n", "--last", "--since", "--u
 
 priv fn said_with(argv: [Vec<u8>], name: str) -> Option<str> { match value(argv, name) { .Some(v) => .Some(shown(v)), .None => .None } }
 
+/// The phone's name, if one is given: with `--phone`, or in a path like `phone:NAME/Download/x`.
+priv fn named(argv: [Vec<u8>]) -> Option<str> {
+    if said_with(argv, "--phone") is .Some(n) { return .Some(n) }
+    for w in argv { if phone_path(shown(w)) is .Some(x) && x.0 != "" { return .Some(x.0.clone()) } }
+    .None
+}
+
 /// The phone named with `--phone`, or whichever is there.
 priv fn which(mut c: desk.Caller, argv: [Vec<u8>]) -> std.Result<u64, str> needs { std.os.Libc } {
-    let Some(name) = said_with(argv, "--phone") else { return .Ok(desk.ANY) }
+    let Some(name) = named(argv) else { return .Ok(desk.ANY) }
     let got = c.get(desk.PEERS, "", 5000)
     match got {
         .Err(e) => .Err(e.clone())
         .Ok(b) => {
             let all = desk.get_peers(b)
-            for i in 0..all.len() { if all[i].name.lower().contains(name.lower()) { return .Ok(i) } }
+            // One that's there comes first.
+            for up in [true, false] { for i in 0..all.len() { if all[i].up == up && all[i].name.lower().contains(name.lower()) { return .Ok(i) } } }
             .Err("no phone is called $name")
         }
     }
 }
+
+const NOT_THERE: str = "the phone isn't there"
 
 /// Waits for the link, a few seconds at most: it may only just have started.
 priv fn wait_up(mut c: desk.Caller, peer: u64, ms: u64) -> std.Result<(), str> needs { std.os.Libc, std.sys.Clock } {
@@ -56,7 +66,7 @@ priv fn wait_up(mut c: desk.Caller, peer: u64, ms: u64) -> std.Result<(), str> n
                 for i in 0..all.len() { if all[i].up && (peer == desk.ANY || peer == i) { return .Ok(()) } }
             }
         }
-        if std.perf.now_ns() > end { return .Err("the phone isn't there") }
+        if std.perf.now_ns() > end { return .Err(NOT_THERE) }
         std.sys.Clock.sleep(std.time.millis(100))
     }
 }
@@ -65,7 +75,8 @@ priv fn wait_up(mut c: desk.Caller, peer: u64, ms: u64) -> std.Result<(), str> n
 priv fn phone_says(mut c: desk.Caller, peer: u64, op: u64, body: [u8], ms: i32) -> std.Result<Vec<u8>, str> needs { std.os.Libc, std.sys.Clock } {
     let got = c.get(desk.TO, desk.to_phone(peer, op, body), ms)
     if got is .Err(e) && e == desk.AWAY {
-        if wait_up(mut c, peer, 6000) is .Err(why) { return .Err(why.clone()) }
+        // Where a saved list answers as well, not for long.
+        if wait_up(mut c, peer, if op == line.LIST || op == line.ROOTS || op == line.FIND || op == line.PHOTOS { 2500 } else { 6000 }) is .Err(why) { return .Err(why.clone()) }
         return c.get(desk.TO, desk.to_phone(peer, op, body), ms)
     }
     move got
@@ -126,7 +137,7 @@ pub fn is_phone(first: str, rest: [Vec<u8>]) -> bool {
     if first != "phone" { return false }
     if rest.len() == 0 || rest[0].len() > 0 && rest[0][0] == '-' { return true }
     match shown(rest[0]) {
-        "status" | "pair" | "forget" | "send" | "get" | "ls" | "find" | "rm" | "mkdir" | "mv" | "photos" | "videos" | "media" | "clip" | "notify" | "open" | "notes" | "press" | "reply" | "dismiss" | "ring" | "quiet" | "capture" | "texts" | "text" | "people" | "call" | "play" | "next" | "previous" | "volume" | "transfers" | "cache" | "help" => true
+        "status" | "pair" | "forget" | "send" | "get" | "ls" | "find" | "rm" | "mkdir" | "mv" | "photos" | "videos" | "media" | "clip" | "notify" | "open" | "notes" | "press" | "reply" | "dismiss" | "ring" | "quiet" | "capture" | "texts" | "text" | "people" | "call" | "play" | "next" | "previous" | "volume" | "transfers" | "cache" | "index" | "help" => true
         _ => false
     }
 }
@@ -211,7 +222,7 @@ pub fn phone_main(first: str, argv: [Vec<u8>], at: Place) -> u8 needs { std.sys.
             if one == "" {
                 let got = phone_says(mut c, peer, line.ROOTS, "", 10_000)
                 match got {
-                    .Err(e) => { return why(e) }
+                    .Err(e) => { if !(e == desk.AWAY || e == NOT_THERE) { return why(e) } }
                     .Ok(b) => {
                         // A phone has one place for files, a laptop perhaps several.
                         let roots = talk.get_entries(b)
@@ -225,21 +236,22 @@ pub fn phone_main(first: str, argv: [Vec<u8>], at: Place) -> u8 needs { std.sys.
             }
             let dir = on_phone(one)
             let got = phone_says(mut c, peer, line.LIST, talk.Look { path: dir.clone() }.body(), 30_000)
+            if got is .Err(e) && (e == desk.AWAY || e == NOT_THERE) && saved_list(at, named(argv)) is .Some(l) {
+                let all = saved_folder(l, if one == "" { std.text.from_utf8_lossy(l.kept.root) } else { dir.clone() })
+                let Some(all) = move all else { return why("there's no such folder in it") }
+                return folder_listing(move all, dir, argv)
+            }
             match got {
                 .Err(e) => why(e)
-                .Ok(b) => {
-                    let all = talk.get_entries(b)
-                    all.sort_by(|a: talk.Entry, b: talk.Entry| -> std.Ordering { if a.dir != b.dir { if a.dir { .Less } else { .Greater } } else { std.bytes.cmp(std.bytes.of_str(a.name.lower()), std.bytes.of_str(b.name.lower())) } })
-                    if !flag(argv, "-a") && !flag(argv, "--all") { all = visible(all) }
-                    listing(all, if dir == "/" { "" } else { dir }, argv)
-                }
+                .Ok(b) => folder_listing(talk.get_entries(b), dir, argv)
             }
         }
         "find" => {
             if one == "" { return failed("efblood phone find WORDS [-n N]") }
-            let q = talk.Look { words: all_words, most: number_after(argv, "-n", 50) }
+            let q = talk.Look { words: all_words.clone(), most: number_after(argv, "-n", 50) }
             // The first time, the phone reads all its folders.
             let got = phone_says(mut c, peer, line.FIND, q.body(), 120_000)
+            if got is .Err(e) && (e == desk.AWAY || e == NOT_THERE) && saved_list(at, named(argv)) is .Some(l) { return listing(saved_find(l, all_words, q.most, at), "", argv) }
             match got { .Err(e) => why(e), .Ok(b) => listing(talk.get_entries(b), "", argv) }
         }
         "rm" => {
@@ -368,6 +380,13 @@ pub fn phone_main(first: str, argv: [Vec<u8>], at: Place) -> u8 needs { std.sys.
             }
             0
         }
+        "index" => {
+            let got = phone_says(mut c, peer, line.INDEX, "\0", 300_000)
+            if got is .Err(e) { return why(e) }
+            // The keeper of the link saves it before it passes the answer on.
+            for l in desk.lists(at.cache, true) { print("${l.name}: ${l.kept.metas.len()} files and folders, listed ${search.ago(search.Time { s: l.at }, search.Time.now())}") }
+            0
+        }
         "cache" => {
             let dir = disk.join(at.cache, "blood_file/phone")
             if flag(argv, "--clear") {
@@ -433,9 +452,18 @@ priv fn after_line(s: str) -> str {
 
 /// A path on the phone. `Download/x` and `~/Download/x` mean the shared storage.
 priv fn on_phone(p: str) -> str {
+    if phone_path(p) is .Some(x) { return on_phone(x.1) }
     let s = if p.starts_with("~/") { "${p[2..p.len()]}" } else if p == "~" { "" } else { p.clone() }
     if s.starts_with("/") { return s }
     if s == "" { "/storage/emulated/0" } else { "/storage/emulated/0/$s" }
+}
+
+/// What `ls` prints: folders first, without the hidden ones unless they're asked for.
+priv fn folder_listing(move all: Vec<talk.Entry>, dir: str, argv: [Vec<u8>]) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let all = move all
+    all.sort_by(|a: talk.Entry, b: talk.Entry| -> std.Ordering { if a.dir != b.dir { if a.dir { .Less } else { .Greater } } else { std.bytes.cmp(std.bytes.of_str(a.name.lower()), std.bytes.of_str(b.name.lower())) } })
+    if !flag(argv, "-a") && !flag(argv, "--all") { all = visible(all) }
+    listing(all, if dir == "/" { "" } else { dir }, argv)
 }
 
 priv fn visible(all: Vec<talk.Entry>) -> Vec<talk.Entry> {
@@ -490,7 +518,7 @@ priv fn status(mut c: desk.Caller, argv: [Vec<u8>]) -> u8 needs { std.sys.Stdio,
             out.push_bytes(b"{\"name\":")
             push_json(mut out, std.bytes.of_str(p.name))
             out.push_bytes(std.bytes.of_str(",\"connected\":${p.up},\"address\":\"${p.place}\""))
-            if p.up { out.push_bytes(std.bytes.of_str(",\"battery\":${p.status.battery},\"charging\":${p.status.charging},\"free\":${p.status.free},\"total\":${p.status.total},\"quiet\":${p.status.quiet}")) }
+            if p.up { out.push_bytes(std.bytes.of_str(",\"battery\":${p.status.battery},\"charging\":${p.status.charging},\"free\":${p.status.free},\"total\":${p.status.total},\"quiet\":${p.status.quiet},\"allows\":[${std.text.join(quoted(allowed(p.status.can).0), ",")}]")) }
             out.push('}')
         }
         out.push_bytes(b"]\n")
@@ -513,8 +541,26 @@ priv fn status(mut c: desk.Caller, argv: [Vec<u8>]) -> u8 needs { std.sys.Stdio,
         if s.total > 0 { words = "$words, ${size_words(s.free)} free of ${size_words(s.total)}" }
         if s.quiet { words = "$words, do not disturb" }
         print(words)
+        let (may, not) = allowed(s.can)
+        print("  allows: ${if may.len() == 0 { "nothing yet" } else { std.text.join(may, ", ") }}")
+        if not.len() > 0 { print("  not:    ${std.text.join(not, ", ")} (echoblood, Settings)") }
     }
     0
+}
+
+priv fn quoted(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in all { out.push("\"$x\"") }
+    out
+}
+
+/// What a phone lets this computer do, and what not.
+priv fn allowed(can: u64) -> (Vec<str>, Vec<str>) {
+    let (may, not): (Vec<str>, Vec<str>) = ([], [])
+    for x in [(talk.CAN_FILES, "files"), (talk.CAN_PHOTOS, "photos"), (talk.CAN_CLIP, "clipboard"), (talk.CAN_NOTES, "notifications"), (talk.CAN_MEDIA, "music"), (talk.CAN_TEXTS, "texts"), (talk.CAN_PEOPLE, "people"), (talk.CAN_CALLS, "calls"), (talk.CAN_CAMERA, "camera"), (talk.CAN_MIC, "microphone"), (talk.CAN_QUIET, "do not disturb")] {
+        if can & x.0 != 0 { may.push(x.1.clone()) } else { not.push(x.1.clone()) }
+    }
+    (may, not)
 }
 
 /// Shows the code, and the number for those who'd rather compare.
@@ -684,10 +730,27 @@ fn shots_of(what: str, words: Vec<Vec<u8>>, argv: [Vec<u8>]) -> Option<talk.Shot
 
 priv fn photos(mut c: desk.Caller, peer: u64, what: str, words: Vec<Vec<u8>>, argv: [Vec<u8>], at: Place) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } {
     let Some(q) = shots_of(what, words, argv) else { return failed("when? today, yesterday, week, month, all, 3d, 6h, 2026-10-20, 2026-10-20..2026-10-25, or how many") }
-    let all: Vec<talk.Photo> = match phone_says(mut c, peer, line.PHOTOS, q.body(), 60_000) { .Ok(b) => talk.get_photos(b), .Err(e) => { return why(e) } }
+    let from = said_with(argv, "--from") ?? "auto"
+    if !(from == "auto" || from == "phone" || from == "saved") { return failed("--from auto, phone or saved") }
+    // `saved`: nothing is asked of the phone; what was copied before is all there is.
+    let saved = from == "saved"
+    let all: Vec<talk.Photo> = []
+    if !saved {
+        match phone_says(mut c, peer, line.PHOTOS, q.body(), 60_000) {
+            .Ok(b) => all = talk.get_photos(b)
+            .Err(e) => {
+                if from == "phone" || !(e == desk.AWAY || e == NOT_THERE) { return why(e) }
+                saved = true
+            }
+        }
+    }
+    if saved {
+        let Some(l) = saved_list(at, named(argv)) else { return why("$NOT_THERE, and there's no list of its files yet") }
+        all = saved_photos(l, q)
+    }
     if flag(argv, "--list") || flag(argv, "--json") && flag(argv, "--list") {
         if flag(argv, "--json") { return photo_json(all, []) }
-        for p in all { print("${search.format_local(search.Time { s: p.when / 1000 })}  ${right(size_words(p.size), 8)}  ${right("${p.wide}x${p.high}", 10)}  ${p.path}") }
+        for p in all { print("${search.format_local(search.Time { s: p.when / 1000 })}  ${right(size_words(p.size), 8)}  ${right(if p.wide == 0 { "-" } else { "${p.wide}x${p.high}" }, 10)}  ${p.path}") }
         return if all.len() == 0 { 1 } else { 0 }
     }
     let most = number_after(argv, "--max", 50)
@@ -705,6 +768,18 @@ priv fn photos(mut c: desk.Caller, peer: u64, what: str, words: Vec<Vec<u8>>, ar
         let dir = disk.join(keep, std.bytes.of_str(p.album.replace("/", "_")))
         paths.push(disk.join(dir, disk.name_of(std.bytes.of_str(p.path))))
         if !albums.contains(p.album) { albums.push(p.album.clone()) }
+    }
+    if saved {
+        let here: Vec<talk.Photo> = []
+        let kept: Vec<Vec<u8>> = []
+        for i in 0..all.len() { if disk.stat(paths[i]) is .Some(m) && m.size == all[i].size {
+            here.push(all[i].clone())
+            kept.push(paths[i].clone())
+        } }
+        if here.len() < all.len() { say("${all.len() - here.len()} of ${all.len()} were never copied here, and need the phone (--list shows them)") }
+        all = move here
+        paths = move kept
+        albums = []
     }
     for a in albums {
         let want: Vec<str> = []
@@ -766,7 +841,7 @@ priv fn photo_json(all: Vec<talk.Photo>, here: Vec<Vec<u8>>) -> u8 needs { std.s
     0
 }
 
-const HELP_PHONE: [str; 45] = [
+const HELP_PHONE: [str; 48] = [
     "efblood phone: your phone, with echoblood on it",
     "",
     "  efblood phone                        is it there, its battery and room; --json",
@@ -777,11 +852,14 @@ const HELP_PHONE: [str; 45] = [
     "  get PATH... [--to FOLDER]            from the phone; Download/x is in its shared storage",
     "  ls [PATH] [-a] [-l] [--json]         find WORDS [-n N]",
     "  mkdir PATH      mv FROM TO           rm PATH...",
+    "  index                                reads the list of its files anew; it's used while the phone is away,",
+    "                                       and by efblood WORDS, which finds phone:NAME/Download/x",
     "  transfers       transfers ID [--accept|--refuse]     what's under way; an ID alone stops it",
     "",
     "PHOTOS",
     "  photos [WHEN...]   videos [WHEN...]   media [WHEN...]     copies them, prints their paths",
     "    WHEN  today  yesterday  week  month  all  3d  2w  6h  2026-10-20  2026-10-20..2026-10-25",
+    "    --from auto|phone|saved            saved: only from what's known and copied here",
     "          or how many (usually the newest 10)",
     "    --camera  --screenshots  --chats  --other     only these",
     "    --since T  --until T  -n N  --max N  --videos  --only-videos",
