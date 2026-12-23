@@ -1,0 +1,242 @@
+/// The live walk: folders read from disk by many workers at once.
+///
+/// It goes in rounds. Each worker takes a folder and walks below it, depth first, until it has
+/// read its share; what's left goes back for the next round. Between rounds nobody else is
+/// running, so new ignore rules join the shared ones without locks or reference counts.
+namespace search
+
+/// One search: what to find and how to walk.
+pub struct Search {
+    pub filters: Filters = Filters {}
+    pub ignore: IgnoreOptions = IgnoreOptions {}
+    /// `--exclude` globs, relative to each root.
+    pub excludes: Vec<Vec<u8>> = []
+    pub ignore_files: Vec<Vec<u8>> = []
+    /// Stop after this many (0 for no limit).
+    pub max_results: u64 = 0
+    /// Compute rank keys.
+    pub rank: bool = false
+    /// Leave out what the index leaves out: these names and absolute paths...
+    pub skip_names: Vec<Vec<u8>> = []
+    pub skip_paths: Vec<Vec<u8>> = []
+    /// ...and the contents of folders with a `CACHEDIR.TAG`.
+    pub skip_cache_tagged: bool = false
+}
+
+/// A folder to read.
+pub struct Job {
+    pub path: Vec<u8>
+    pub depth: u32
+    /// The rules in force above it.
+    pub rules: u32
+    pub is_root: bool = false
+    /// With links followed: (device, inode) of the folders above.
+    pub above: Vec<(u64, u64)> = []
+}
+
+/// What went wrong where.
+pub struct WalkError { pub path: Vec<u8>, pub why: str }
+
+/// What one worker brings back.
+struct Batch {
+    hits: Hits = Hits {}
+    left: Vec<Job> = []
+    links: Links = Links.new()
+    errors: Vec<WalkError> = []
+}
+
+/// Buffers one worker reuses for every folder.
+struct Scratch {
+    dents: std.bytes.Bytes = std.bytes.Bytes.new()
+    listing: disk.Listing = disk.Listing.new()
+    abs: Vec<u8> = []
+    folded: Vec<u8> = []
+    probe: Vec<u8> = []
+}
+
+/// Facts worked out once per root.
+@derive(Copy)
+struct Plan {
+    root: u16
+    root_dev: u64
+    fold: bool
+    ignoring: bool
+    follow: bool
+    hidden: bool
+}
+
+/// `CACHEDIR.TAG` in the folder at `abs`.
+priv fn holds(abs: [u8], name: [u8], mut buf: Vec<u8>) -> bool needs { std.os.Libc } {
+    buf.clear()
+    buf.push_bytes(abs)
+    buf.push('/')
+    buf.push_bytes(name)
+    disk.exists(buf)
+}
+
+priv fn listed_in(names: Vec<Vec<u8>>, n: [u8]) -> bool {
+    for i in 0..names.len() { if n == names[i].view_of() { return true } }
+    false
+}
+
+/// Reads one folder: hits and folders to enter go into `b`.
+priv fn read_dir(s: Search, r: Rules, p: Plan, job: Job, mut w: Scratch, mut b: Batch, found: std.sync.Atomic<u64>) needs { std.os.Libc } {
+    let f = s.filters
+    let opened = try std.os.DirFd.open_path_bytes(job.path, job.is_root || p.follow)
+    match move opened {
+        .Err(e) => { b.errors.push(WalkError { path: job.path.clone(), why: e.message() }) }
+        .Ok(dir) => {
+            let above: Vec<(u64, u64)> = []
+            if p.follow {
+                above = job.above.clone()
+                if disk.stat(job.path) is .Some(m) { above.push((m.dev, m.ino)) }
+            }
+            let got = try disk.list(dir, mut w.dents, mut w.listing)
+            if got is .Err(e) { b.errors.push(WalkError { path: job.path.clone(), why: e.message() }) }
+            let at = job.rules
+            // Rule files count before any entry is judged.
+            if r.opts.any() {
+                let present = Present {}
+                for e in w.listing.entries { present.note(w.listing.name(e)) }
+                let own = DirRules.load(job.path, present, r.opts)
+                match move own { .Some(d) => { at = r.link_own(mut b.links, at, move d) }, .None => {} }
+            }
+            let depth = job.depth + 1
+            w.abs.clear()
+            w.abs.push_bytes(job.path)
+            if w.abs[w.abs.len() - 1] != '/' { w.abs.push('/') }
+            let stem = w.abs.len()
+            for i in 0..w.listing.entries.len() {
+                let e = w.listing.entries[i]
+                let name = w.listing.name(e)
+                let hidden = name[0] == '.'
+                if hidden && !p.hidden && !p.ignoring { continue }
+                w.abs.truncate(stem)
+                w.abs.push_bytes(name)
+                if s.skip_paths.len() > 0 && listed_in(s.skip_paths, w.abs) { continue }
+                let kind = e.kind
+                if kind == .Unknown && disk.stat_at(dir, name, false) is .Some(m) { kind = m.kind }
+                let is_dir = kind == .Dir
+                let dev: Option<u64> = .None
+                if p.follow && kind == .Symlink && disk.stat_at(dir, name, true) is .Some(m) && m.kind == .Dir {
+                    let id = (m.dev, m.ino)
+                    let loops = false
+                    for a in above { if a == id { loops = true } }
+                    if loops {
+                        b.errors.push(WalkError { path: w.abs.clone(), why: "file system loop found" })
+                        continue
+                    }
+                    is_dir = true
+                    dev = .Some(m.dev)
+                }
+                if p.ignoring {
+                    let v = r.check(b.links, at, w.abs, is_dir)
+                    if v == .Ignore || (hidden && !p.hidden && v != .Keep) { continue }
+                }
+                if is_dir && f.ignore_contain.len() > 0 {
+                    let marked = false
+                    for k in 0..f.ignore_contain.len() { if holds(w.abs, f.ignore_contain[k], mut w.probe) { marked = true } }
+                    if marked { continue }
+                }
+                let matched = false
+                if depth >= f.min_depth {
+                    if p.fold {
+                        w.folded.clear()
+                        fold.fold_into(name, mut w.folded)
+                    }
+                    if f.name_ok(name, w.folded, w.abs) {
+                        let probe = Probe {}
+                        if f.rest_ok(kind, mut probe, w.abs) is .Some(ok) {
+                            matched = true
+                            if s.max_results > 0 && found.fetch_add(1, .Relaxed) >= s.max_results { break }
+                            b.hits.push(w.abs, depth, p.root, ok, if s.rank { f.rank(name, w.folded) } else { 0 })
+                        }
+                    }
+                }
+                if !is_dir || depth >= f.max_depth || (matched && f.prune) { continue }
+                if s.skip_names.len() > 0 && listed_in(s.skip_names, name) { continue }
+                if s.skip_cache_tagged && holds(w.abs, "CACHEDIR.TAG", mut w.probe) { continue }
+                if f.one_fs {
+                    if dev is .None && disk.stat_at(dir, name, p.follow) is .Some(m) { dev = .Some(m.dev) }
+                    if (dev ?? p.root_dev + 1) != p.root_dev { continue }
+                }
+                b.left.push(Job { path: w.abs.clone(), depth, rules: at, above: if p.follow { above.clone() } else { [] } })
+            }
+            dir.close_quiet()
+        }
+    }
+}
+
+/// Entries a worker reads before handing back what's left.
+const SHARE: u64 = 4096
+
+/// Walks below `job` until `share` entries are read.
+priv fn work(s: Search, r: Rules, p: Plan, job: Job, share: u64, found: std.sync.Atomic<u64>) -> Batch needs { std.os.Libc } {
+    let b = Batch {}
+    let w = Scratch {}
+    read_dir(s, r, p, job, mut w, mut b, found)
+    let read = w.listing.entries.len() + 16
+    while read < share {
+        if s.max_results > 0 && found.load(.Relaxed) >= s.max_results { break }
+        let next = (try b.left.pop()).ok()
+        match move next {
+            .None => { break }
+            .Some(j) => {
+                read_dir(s, r, p, j, mut w, mut b, found)
+                // Opening a folder costs about as much as reading 16 entries.
+                read += w.listing.entries.len() + 16
+            }
+        }
+    }
+    b
+}
+
+/// Everything found, and what couldn't be read.
+pub struct Found {
+    pub hits: Hits = Hits {}
+    pub errors: Vec<WalkError> = []
+}
+
+/// Walks the folders in `jobs` and all below them.
+pub fn walk(s: Search, mut r: Rules, root: [u8], root_no: u16, move jobs: Vec<Job>, found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks } {
+    let f = s.filters
+    let p = Plan {
+        root: root_no
+        root_dev: match disk.stat(root) { .Some(m) => m.dev, .None => 0 }
+        fold: f.needs_fold()
+        ignoring: r.active()
+        follow: f.follow
+        hidden: f.hidden
+    }
+    if f.max_depth == 0 { return }
+    let todo = move jobs
+    while todo.len() > 0 {
+        if s.max_results > 0 && found.load(.Relaxed) >= s.max_results { break }
+        // Few folders: read a little and spread out. Many: bigger shares, fewer rounds.
+        let share: u64 = if todo.len() < 64 { 512 } else { SHARE }
+        let batches: Vec<Batch> = if todo.len() == 1 {
+            [work(s, r, p, todo[0], share, found)]
+        } else {
+            std.tasks.par_map_dynamic(todo.view_of(), 1, |j: Job| -> Batch { work(s, r, p, j, share, found) })
+        }
+        todo = []
+        for b in move batches {
+            let Batch { hits, left, links, errors } = move b
+            let base = r.adopt(move links)
+            out.hits.append(move hits)
+            out.errors.append_move(move errors)
+            for j in move left {
+                j.rules = shared(j.rules, base)
+                todo.push(move j)
+            }
+        }
+    }
+}
+
+/// Searches the folder `root` (absolute) on disk.
+pub fn search_live(s: Search, root: [u8], root_no: u16, homes: Homes, found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks } {
+    let buf: Vec<u8> = []
+    for i in 0..s.filters.ignore_contain.len() { if holds(root, s.filters.ignore_contain[i], mut buf) { return } }
+    let (r, at) = Rules.new(s.ignore, root, s.excludes, s.ignore_files, homes)
+    walk(s, mut r, root, root_no, [Job { path: root.to_vec(), depth: 0, rules: at, is_root: true }], found, mut out)
+}
