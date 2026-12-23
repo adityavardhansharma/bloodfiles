@@ -1,0 +1,204 @@
+namespace fuse
+
+/// What the kernel asks for.
+pub const LOOKUP: u32 = 1
+pub const FORGET: u32 = 2
+pub const GETATTR: u32 = 3
+pub const SETATTR: u32 = 4
+pub const READLINK: u32 = 5
+pub const SYMLINK: u32 = 6
+pub const MKDIR: u32 = 9
+pub const UNLINK: u32 = 10
+pub const RMDIR: u32 = 11
+pub const RENAME: u32 = 12
+pub const OPEN: u32 = 14
+pub const READ: u32 = 15
+pub const WRITE: u32 = 16
+pub const STATFS: u32 = 17
+pub const RELEASE: u32 = 18
+pub const FSYNC: u32 = 20
+pub const FLUSH: u32 = 25
+pub const INIT: u32 = 26
+pub const OPENDIR: u32 = 27
+pub const READDIR: u32 = 28
+pub const RELEASEDIR: u32 = 29
+pub const CREATE: u32 = 35
+pub const INTERRUPT: u32 = 36
+pub const DESTROY: u32 = 38
+pub const FORGETS: u32 = 42
+pub const READDIRPLUS: u32 = 44
+pub const RENAME2: u32 = 45
+
+/// The most one write brings.
+pub const MOST: u64 = 1 << 20
+/// The room a request needs: the most data, and what comes before it.
+pub const REQUEST: u64 = MOST + 4096
+
+/// A question of the kernel; what comes after its head stays where it was read.
+@derive(Copy)
+pub struct Ask { pub what: u32, pub id: u64, pub node: u64 }
+
+const HEAD: u64 = 40
+
+/// Reads the head of a request.
+pub fn ask_of(b: [u8]) -> Option<Ask> {
+    if b.len() < HEAD || std.bytes.load_u32_le(b, 0).to_u64() != b.len() { return .None }
+    .Some(Ask { what: std.bytes.load_u32_le(b, 4), id: std.bytes.load_u64_le(b, 8), node: std.bytes.load_u64_le(b, 16) })
+}
+
+/// What comes after the head.
+pub fn body(b: [u8]) -> [u8] from { b } { b[HEAD..b.len()] }
+
+pub fn n32(b: [u8], at: u64) -> u32 { if at + 4 <= b.len() { std.bytes.load_u32_le(b, at) } else { 0 } }
+pub fn n64(b: [u8], at: u64) -> u64 { if at + 8 <= b.len() { std.bytes.load_u64_le(b, at) } else { 0 } }
+
+/// The name from `at` on, up to its NUL.
+pub fn name(b: [u8], at: u64) -> [u8] from { b } {
+    if at >= b.len() { return b[0..0] }
+    let end = b.find_byte(at, b.len(), 0)
+    b[at..std.num.min(end, b.len())]
+}
+
+/// An answer while it's written.
+pub struct Pen { pub b: Vec<u8> }
+
+pub fn Pen.to(id: u64) -> Pen {
+    let p = Pen { b: std.Vec.with_capacity(256) }
+    p.n64(0)
+    p.n64(id)
+    p
+}
+pub fn Pen.n16(mut p: Pen, v: u32) {
+    p.b.push((v & 255).to_u8())
+    p.b.push((v >> 8 & 255).to_u8())
+}
+pub fn Pen.n32(mut p: Pen, v: u32) {
+    p.n16(v & 0xffff)
+    p.n16(v >> 16)
+}
+pub fn Pen.n64(mut p: Pen, v: u64) {
+    p.n32((v & 0xffff_ffff).to_u32())
+    p.n32((v >> 32).to_u32())
+}
+
+/// Sends the answer.
+pub fn Pen.go(mut p: Pen, fd: i32) needs { std.os.Libc } {
+    let n = p.b.len().to_u32()
+    std.bytes.store_u32_le_slice(mut p.b, 0, n)
+    let _ = try std.os.Libc.write(fd, p.b)
+}
+
+/// Says no, or with 0 only that it's done.
+pub fn say(fd: i32, id: u64, code: i32) needs { std.os.Libc } {
+    let b: [u8; 16] = [0; 16]
+    std.bytes.store_u32_le_slice(mut b, 0, 16)
+    std.bytes.store_u32_le_slice(mut b, 4, if code == 0 { 0 } else { (0x1_0000_0000 - code.to_i64()).to_u32() })
+    std.bytes.store_u32_le_slice(mut b, 8, (id & 0xffff_ffff).to_u32())
+    std.bytes.store_u32_le_slice(mut b, 12, (id >> 32).to_u32())
+    let _ = try std.os.Libc.write(fd, b)
+}
+
+/// What there is to know about a file.
+@derive(Copy)
+pub struct About { pub node: u64, pub size: u64, pub mode: u32, pub changed: i64, pub used: i64, pub uid: u32, pub gid: u32 }
+
+pub fn Pen.about(mut p: Pen, a: About) {
+    p.n64(a.node)
+    p.n64(a.size)
+    p.n64((a.size + 511) / 512)
+    p.n64(std.num.max(a.used, 0).to_u64())
+    p.n64(std.num.max(a.changed, 0).to_u64())
+    p.n64(std.num.max(a.changed, 0).to_u64())
+    p.n64(0)
+    p.n32(0)
+    p.n32(a.mode)
+    p.n32(1)
+    p.n32(a.uid)
+    p.n32(a.gid)
+    p.n32(0)
+    p.n32(1 << 17)
+    p.n32(0)
+}
+
+/// A name that was found; `keep`: for how many seconds the kernel needn't ask again. With node 0
+/// there's nothing of that name.
+pub fn Pen.entry(mut p: Pen, a: About, keep: u64) {
+    p.n64(a.node)
+    p.n64(0)
+    p.n64(keep)
+    p.n64(keep)
+    p.n64(0)
+    p.about(a)
+}
+
+pub fn Pen.attributes(mut p: Pen, a: About, keep: u64) {
+    p.n64(keep)
+    p.n64(0)
+    p.about(a)
+}
+
+pub fn Pen.opened(mut p: Pen, file: u64, keep_pages: bool) {
+    p.n64(file)
+    p.n32(if keep_pages { 2 } else { 0 })
+    p.n32(0)
+}
+
+/// How long one line of a listing is.
+pub fn line_size(name: u64) -> u64 { 128 + (24 + name + 7) / 8 * 8 }
+
+/// One line of a listing, with all there is to know. `next`: where to go on after it.
+pub fn Pen.line(mut p: Pen, a: About, next: u64, name: [u8], keep: u64) {
+    // `.` and `..` only have a name.
+    if a.node == 0 { for _ in 0..16u64 { p.n64(0) } } else { p.entry(a, keep) }
+    p.n64(if a.node == 0 { 1 } else { a.node })
+    p.n64(next)
+    p.n32(name.len().to_u32())
+    p.n32(a.mode >> 12)
+    p.b.push_bytes(name)
+    while p.b.len() % 8 != 0 { p.b.push(0) }
+}
+
+/// Answers the kernel's first words.
+pub fn greet(fd: i32, a: Ask, b: [u8]) needs { std.os.Libc } {
+    let p = Pen.to(a.id)
+    p.n32(7)
+    p.n32(std.num.min(n32(b, 4), 38))
+    p.n32(MOST.to_u32())
+    // Reads that don't wait for each other, truncating while opening, big writes, listings with
+    // everything in them, looking up side by side, up to a megabyte at once, links kept.
+    p.n32(n32(b, 12) & (1 | 8 | 32 | 1 << 13 | 1 << 18 | 1 << 22 | 1 << 23))
+    p.n16(64)
+    p.n16(48)
+    p.n32(MOST.to_u32())
+    p.n32(1)
+    p.n16((MOST / 4096).to_u32())
+    p.n16(0)
+    for _ in 0..8u64 { p.n32(0) }
+    p.go(fd)
+}
+
+/// Puts a file system at `dir`; the file the kernel asks through. `name`: what it's called in the
+/// list of mounts.
+pub fn mount(dir: [u8], name: str) -> Option<i32> needs { std.sys.Process, ipc.Messages, std.os.Libc, kernel.Calls } {
+    let ends = (try ipc.ends()).ok()?
+    let words: Vec<std.bytes.Bytes> = []
+    // Only this program may mount for a user who isn't root. It hands us the file over a socket.
+    for w in ["env", "_FUSE_COMMFD=${ends.1}", "fusermount3", "-o", "nosuid,nodev,fsname=$name,subtype=blood_file", "--"] { words.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
+    words.push(std.bytes.Bytes.from_vec(dir.to_vec()))
+    let ran = try std.sys.run_raw_inherit(std.sys.RawCommand.new(move words), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })
+    let _ = kernel.Calls.close(ends.1)
+    let files: Vec<i32> = []
+    if ran is .Ok(_) {
+        let b: [u8; 8] = [0; 8]
+        let _ = try ipc.receive(ends.0, mut b, mut files, 0x40)
+    }
+    let _ = kernel.Calls.close(ends.0)
+    if files.len() > 0 { .Some(files[0]) } else { .None }
+}
+
+/// Takes it away again. `busy`: even while something in it is open.
+pub fn unmount(dir: [u8], busy: bool) -> bool needs { std.sys.Process } {
+    let words: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("fusermount3")), std.bytes.Bytes.from_vec(std.bytes.of_str(if busy { "-uz" } else { "-u" })), std.bytes.Bytes.from_vec(std.bytes.of_str("--")), std.bytes.Bytes.from_vec(dir.to_vec())]
+    let ran = try std.sys.run_raw_inherit(std.sys.RawCommand.new(move words), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })
+    ran is .Ok(x) && x is .Code { code: 0 }
+}
