@@ -1,0 +1,675 @@
+/// A device's end of all its links. [[Station.turn]] is the whole life of it: it waits for
+/// something to happen, deals with it, and tells what the program above should know.
+namespace line
+
+pub enum Event {
+    Up { peer: u64 }
+    Down { peer: u64 }
+    /// Something was said. Answers come here too, with the question's id.
+    Heard { peer: u64, said: Said }
+    /// Someone wants to pair: does the user see the same number there? See [[Station.agree]].
+    Meet { conn: u64, number: u32 }
+    /// Pairing came to nothing.
+    Parted { conn: u64 }
+    Paired { peer: u64 }
+    /// A laptop that would pair, and how to reach it.
+    Nearby { name: str, place: Place }
+    /// The other side would send files. See [[Station.accept]].
+    Offered { load: u64, peer: u64, title: str, count: u64, bytes: u64, pull: u64 }
+    /// A load is over; how many files didn't make it.
+    Ended { load: u64, ok: bool, failed: u64 }
+}
+
+/// Open while the user wants to pair.
+struct Door { secret: [u8; 16], till: u64 }
+
+/// When to look for a peer again, and how long to wait after that.
+@derive(Copy)
+struct Try { at: u64, wait: u64 }
+
+pub struct Station {
+    pub me: Me
+    file: Vec<u8>
+    /// Where we listen.
+    pub port: u64
+    door_fd: i32
+    ear: i32
+    conns: Vec<Conn>
+    pub loads: Vec<Load>
+    door: Option<Door>
+    tries: Vec<Try>
+    once: [u8; 16]
+    /// Whether calls to strangers are out, till when.
+    seeking: u64
+    next: u64
+    news: Vec<Event>
+    plain: std.bytes.Bytes
+    raw: Vec<u8>
+    /// Loads to offer again.
+    owed: Vec<u64>
+    /// The longest pause between two looks for a peer (ms).
+    pub patience: u64
+    /// Whether we send something now and then on a quiet line.
+    pub pings: bool
+}
+
+const SECOND: u64 = 1000
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Starts to listen. `file`: where our key and our peers are kept.
+pub fn Station.new(file: [u8], name: str, port: u64) -> Station needs { Net, kernel.Calls, std.os.Libc, std.sys.Random, std.sys.Clock } {
+    let me = Me.load(file, name)
+    let (fd, got) = listen_on(port) ?? (-1, 0)
+    let tries: Vec<Try> = []
+    let now = now_ms()
+    for _ in 0..me.peers.len() { tries.push(Try { at: now, wait: SECOND }) }
+    let once: [u8; 16] = [0; 16]
+    let r = fresh()
+    for i in 0..16u64 { once[i] = r[i] }
+    Station { me: move me, file: file.to_vec(), port: got, door_fd: fd, ear: ear_on(port), conns: [], loads: [], door: .None, tries: move tries, once, seeking: 0, next: std.bytes.load_u32_le(r, 20).to_u64() << 16 | 1, news: [], plain: std.bytes.Bytes.new(), owed: [], raw: std.Vec.zeroed_u8(PIECE_BYTES + 8192), patience: 60 * SECOND, pings: true }
+}
+
+pub fn Station.save(s: Station) needs { kernel.Calls, std.os.Libc } { s.me.save(s.file) }
+
+fn Station.id(mut s: Station) -> u64 {
+    s.next += 1
+    s.next
+}
+
+/// The line to a peer.
+fn Station.line_of(s: Station, peer: u64) -> Option<u64> {
+    for i in 0..s.conns.len() { if s.conns[i].step == .Line && s.conns[i].peer == peer.to_i64() { return .Some(i) } }
+    .None
+}
+
+pub fn Station.is_up(s: Station, peer: u64) -> bool { s.line_of(peer) is .Some(_) }
+
+/// Where a peer is right now.
+pub fn Station.where(s: Station, peer: u64) -> Option<Place> { .Some(s.conns[s.line_of(peer)?].place) }
+
+/// Says something on a peer's line. False if there's none.
+fn Station.put(mut s: Station, peer: u64, b: [u8]) -> bool needs { Net } {
+    let Some(i) = s.line_of(peer) else { return false }
+    s.conns[i].sealed(b)
+    if !s.conns[i].flush() { s.conns[i].step = .Over }
+    true
+}
+
+pub fn Station.say(mut s: Station, peer: u64, op: u64, body: [u8]) -> bool needs { Net } { s.put(peer, wrap(0, 0, op, body)) }
+
+/// Asks something; the answer comes as an event with this id. 0 if there's no line.
+pub fn Station.ask(mut s: Station, peer: u64, op: u64, body: [u8]) -> u64 needs { Net } {
+    let id = s.id()
+    if s.put(peer, wrap(1, id, op, body)) { id } else { 0 }
+}
+
+pub fn Station.answer(mut s: Station, peer: u64, id: u64, op: u64, body: [u8]) needs { Net } { let _ = s.put(peer, wrap(2, id, op, body)) }
+
+pub fn Station.sorry(mut s: Station, peer: u64, id: u64, op: u64, why: str) needs { Net } { let _ = s.put(peer, wrap(3, id, op, std.bytes.of_str(why))) }
+
+/// Lets a stranger in for `ms`: the secret for the code to scan. Pairing by number works too.
+pub fn Station.open_door(mut s: Station, ms: u64) -> [u8; 16] needs { std.sys.Random, std.sys.Clock } {
+    let r = fresh()
+    let secret: [u8; 16] = [0; 16]
+    for i in 0..16u64 { secret[i] = r[i] }
+    s.door = .Some(Door { secret, till: now_ms() + ms })
+    secret
+}
+
+pub fn Station.close_door(mut s: Station) { s.door = .None }
+
+/// The code that lets a phone in while the door is open.
+pub fn Station.card(s: Station, secret: [u8; 16]) -> vein.Card needs { std.os.Libc } {
+    let at: Vec<Vec<u8>> = []
+    for p in own_places(s.port) { if at.len() < 4 { at.push(p.bytes()) } }
+    vein.Card { name: s.me.name.clone(), key: std.crypto.x25519_public(s.me.key), secret, port: s.port, at: move at }
+}
+
+fn Station.start(mut s: Station, p: Place, step: Step, now: u64) -> Option<u64> needs { Net } {
+    let fd = dial(p)?
+    let id = s.id()
+    s.conns.push(Conn.new(id, fd, step, p, true, now))
+    .Some(s.conns.len() - 1)
+}
+
+/// Pairs with the laptop whose code was scanned.
+pub fn Station.meet(mut s: Station, c: vein.Card) needs { Net, std.sys.Clock, std.sys.Random } {
+    let now = now_ms()
+    for a in c.at {
+        let Some(p) = Place.of(a, c.port) else { continue }
+        let Some(i) = s.start(p, .Dialing, now) else { continue }
+        s.conns[i].peer = -2
+        s.conns[i].secret = vein.once(c.secret)
+        s.conns[i].name = c.name.clone()
+        // Until we're connected, this is where their key waits.
+        s.conns[i].said = c.key.to_vec()
+    }
+}
+
+/// Pairs by number with a laptop at `p`.
+pub fn Station.meet_at(mut s: Station, p: Place, name: str) needs { Net, std.sys.Clock, std.sys.Random } {
+    if s.start(p, .Dialing, now_ms()) is .Some(i) {
+        s.conns[i].peer = -3
+        s.conns[i].name = name.clone()
+        s.conns[i].e = fresh()
+    }
+}
+
+/// Calls out for laptops that would pair, for `ms`.
+pub fn Station.look_around(mut s: Station, ms: u64) needs { Net, std.sys.Clock } {
+    s.seeking = now_ms() + ms
+    s.shout(true)
+}
+
+fn Station.secrets(s: Station) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = []
+    for p in s.me.peers { out.push(p.secret) }
+    move out
+}
+
+fn Station.shout(s: Station, open: bool) needs { Net } {
+    let all: [u8; 4] = [255; 4]
+    if Place.of(all, vein.PORT) is .Some(p) { send_to(s.ear, vein.seek(s.once, s.secrets(), open), p) }
+}
+
+/// The user says whether both numbers were the same.
+pub fn Station.agree(mut s: Station, conn: u64, yes: bool) needs { Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    for i in 0..s.conns.len() { if s.conns[i].id == conn && s.conns[i].step == .Comparing {
+        if !yes {
+            s.conns[i].step = .Over
+            return
+        }
+        s.conns[i].mine_ok = true
+        // Proof that this side's user agreed, and our name, both only for the other.
+        let p = vein.Pen.new()
+        p.text(s.me.name)
+        let secret = s.conns[i].secret
+        let said: Vec<u8> = vein.tag(secret, if s.conns[i].ours { "agree phone" } else { "agree laptop" }, p.b).to_vec()
+        said.push_bytes(p.b)
+        s.conns[i].plain(said)
+        s.settle(i)
+    } }
+}
+
+/// Both agreed: they know each other from now on.
+fn Station.settle(mut s: Station, i: u64) needs { Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if !s.conns[i].mine_ok || !s.conns[i].theirs_ok {
+        let _ = s.conns[i].flush()
+        return
+    }
+    let shown = s.conns[i].said.clone()
+    let from: u64 = if s.conns[i].ours { 0 } else { 37 }
+    let key = key_of(shown.view_range(from, from + 32))
+    let (secret, name, place, ours) = (s.conns[i].secret, s.conns[i].name.clone(), s.conns[i].place, s.conns[i].ours)
+    let _ = s.conns[i].flush()
+    s.conns[i].step = .Over
+    s.conns[i].peer = -4
+    let n = s.befriend(name, key, secret, if ours { .Some(place) } else { .None })
+    // The laptop is found where it was; the phone comes back by itself.
+    s.tries[n] = Try { at: now_ms() + if ours { 200 } else { 5 * SECOND }, wait: SECOND }
+}
+
+/// Adds a peer, or renews one we knew. Its place.
+fn Station.befriend(mut s: Station, name: str, key: [u8; 32], secret: [u8; 32], at: Option<Place>) -> u64 needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let n = s.me.peers.len()
+    for i in 0..s.me.peers.len() { if s.me.peers[i].key == key { n = i } }
+    if n == s.me.peers.len() {
+        s.me.peers.push(Peer { name: name.clone(), key, secret, at: [], pinned: [] })
+        s.tries.push(Try { at: now_ms() + SECOND, wait: SECOND })
+    } else {
+        s.me.peers[n].secret = secret
+        s.me.peers[n].name = name.clone()
+    }
+    if at is .Some(p) { s.me.peers[n].at = [p] }
+    s.door = .None
+    s.seeking = 0
+    // Calls to its other addresses aren't needed any more.
+    for c in 0..s.conns.len() { if s.conns[c].peer == -2 {
+        s.conns[c].step = .Over
+        s.conns[c].peer = -4
+    } }
+    s.save()
+    s.news.push(.Paired { peer: n })
+    n
+}
+
+/// Unknows a peer.
+pub fn Station.forget(mut s: Station, peer: u64) needs { Net, kernel.Calls, std.os.Libc } {
+    if peer >= s.me.peers.len() { return }
+    let _ = s.say(peer, FORGET, "")
+    s.drop_peer(peer)
+}
+
+fn Station.drop_peer(mut s: Station, peer: u64) needs { kernel.Calls, std.os.Libc } {
+    let _ = (try s.me.peers.remove(peer)).ok()
+    let _ = (try s.tries.remove(peer)).ok()
+    for i in 0..s.conns.len() {
+        let p = s.conns[i].peer
+        if p == peer.to_i64() {
+            s.conns[i].step = .Over
+            s.conns[i].peer = -4
+        } else if p > peer.to_i64() { s.conns[i].peer = p - 1 }
+    }
+    for i in 0..s.loads.len() { if s.loads[i].peer == peer { s.loads[i].state = .Broken } else if s.loads[i].peer > peer { s.loads[i].peer -= 1 } }
+    s.save()
+}
+
+/// The network changed, or the user is waiting: look for everyone now.
+pub fn Station.hurry(mut s: Station) needs { std.sys.Clock } {
+    let now = now_ms()
+    for i in 0..s.tries.len() { s.tries[i] = Try { at: now, wait: SECOND } }
+}
+
+/// Files of the program above that wake a turn up.
+pub fn Station.turn(mut s: Station, extra: [i32], ms: u64) -> Vec<Event> needs { Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let now = now_ms()
+    s.tend(now)
+    let set: Vec<u64> = []
+    for fd in [s.door_fd, s.ear] { set.push((fd.to_i64() & 0xffff_ffff).to_u64() | 1 << 32) }
+    let first = set.len()
+    for i in 0..s.conns.len() {
+        let c: view Conn = s.conns[i]
+        let hungry = c.step == .Lane && s.can_feed(i)
+        let what: u64 = if c.step == .Dialing { 4 } else if c.waits() || hungry { 5 } else { 1 }
+        set.push((c.fd.to_i64() & 0xffff_ffff).to_u64() | what << 32)
+    }
+    let many = s.conns.len()
+    for fd in extra { set.push((fd.to_i64() & 0xffff_ffff).to_u64() | 1 << 32) }
+    let left = if s.news.len() > 0 { 0 } else { std.num.min(ms, s.till_next(now)) }
+    let n = set.len()
+    let _ = Net.poll(mut set, n, left.to_i32())
+    let now = now_ms()
+    for i in 0..many {
+        let hit = set[first + i] >> 48
+        if hit != 0 { s.stir(i, hit, now) }
+    }
+    if set[0] >> 48 != 0 { while accept(s.door_fd) is .Some(who) {
+        // Strangers can't fill the house.
+        let open: u64 = 0
+        for c in s.conns { if c.step == .Greeting { open += 1 } }
+        if open >= 24 {
+            let _ = Net.close(who.0)
+            continue
+        }
+        let id = s.id()
+        s.conns.push(Conn.new(id, who.0, .Greeting, who.1, false, now))
+    } }
+    if set[1] >> 48 != 0 { s.listen_around(now) }
+    s.pay()
+    s.bury(now)
+    std.mem.take(mut s.news)
+}
+
+/// How long nothing needs doing.
+fn Station.till_next(s: Station, now: u64) -> u64 {
+    let at = now + 10 * SECOND
+    for i in 0..s.tries.len() { if !s.is_up(i) { at = std.num.min(at, s.tries[i].at) } }
+    for c in s.conns { if c.step != .Line && c.step != .Lane { at = std.num.min(at, now + SECOND) } }
+    if s.seeking > now { at = std.num.min(at, now + SECOND) }
+    if at > now { at - now } else { 0 }
+}
+
+/// What is due.
+fn Station.tend(mut s: Station, now: u64) needs { Net, std.sys.Clock, std.sys.Random } {
+    if s.door is .Some(d) && now > d.till { s.door = .None }
+    let loud = false
+    for i in 0..s.me.peers.len() {
+        if s.is_up(i) || now < s.tries[i].at { continue }
+        loud = true
+        let to: Vec<Place> = s.me.peers[i].at.clone()
+        for p in s.me.peers[i].pinned { if !to.contains(p) { to.push(p) } }
+        for p in to { s.call(i, p, now) }
+        let wait = s.tries[i].wait
+        s.tries[i] = Try { at: now + wait, wait: std.num.min(wait * 2, s.patience) }
+    }
+    if loud || s.seeking > now { s.shout(s.seeking > now) }
+    for i in 0..s.conns.len() {
+        let c: view Conn = s.conns[i]
+        let (step, since, heard) = (c.step, c.since, c.heard)
+        match step {
+            .Line => {
+                if now > heard + 70 * SECOND { s.conns[i].step = .Over } else if s.pings && now > heard + 25 * SECOND && now > since + 25 * SECOND {
+                    s.conns[i].since = now
+                    s.conns[i].sealed(wrap(0, 0, PING, ""))
+                    if !s.conns[i].flush() { s.conns[i].step = .Over }
+                }
+            }
+            // The user may take a while to look.
+            .Comparing => if now > since + 90 * SECOND { s.conns[i].step = .Over }
+            .Lane | .Over => {}
+            _ => if now > since + 8 * SECOND { s.conns[i].step = .Over }
+        }
+    }
+}
+
+/// Calls a peer at `p`, unless that is under way.
+fn Station.call(mut s: Station, peer: u64, p: Place, now: u64) needs { Net } {
+    for c in s.conns { if c.peer == peer.to_i64() && c.ours && c.place == p && (c.step == .Dialing || c.step == .Calling) { return } }
+    if s.start(p, .Dialing, now) is .Some(i) { s.conns[i].peer = peer.to_i64() }
+}
+
+/// Calls and answers from the network.
+fn Station.listen_around(mut s: Station, now: u64) needs { Net, std.sys.Random } {
+    let b: [u8; 1500] = [0; 1500]
+    let all = s.secrets()
+    while hear_from(s.ear, mut b) is .Some(got) {
+        let (n, from) = got
+        let m: [u8] = b[0..n]
+        if vein.is_call(m) {
+            // Our own, come back?
+            if n >= 22 && m[6..22] == s.once { continue }
+            if vein.sought(m, all) is .Some(i) {
+                if !s.is_up(i) {
+                    send_to(s.ear, vein.found(m, all[i], s.port), from)
+                    s.tries[i] = Try { at: now + 1500, wait: SECOND }
+                }
+            } else if vein.strangers_welcome(m) && s.door is .Some(_) { send_to(s.ear, vein.here(s.port, s.me.name), from) }
+            continue
+        }
+        match vein.who(m, s.once, all) {
+            .Some(.Known { i, port }) => if !s.is_up(i) {
+                let p = from
+                p.port = port
+                s.call(i, p, now)
+            }
+            .Some(.Stranger { name, port }) => if s.seeking > now {
+                let p = from
+                p.port = port
+                s.news.push(.Nearby { name: name.clone(), place: p })
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Something happened on a connection.
+fn Station.stir(mut s: Station, i: u64, hit: u64, now: u64) needs { Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    if s.conns[i].step == .Over { return }
+    if s.conns[i].step == .Dialing {
+        if !connected(s.conns[i].fd) { s.conns[i].step = .Over } else { s.greet(i, now) }
+        return
+    }
+    if hit & 4 != 0 {
+        if !s.conns[i].flush() {
+            s.conns[i].step = .Over
+            return
+        }
+        if s.conns[i].step == .Lane { s.feed(i) }
+    }
+    if hit & 0x19 == 0 { return }
+    // A good deal at once, but others have a turn too.
+    for _ in 0..8u64 {
+        let alive = s.conns[i].fill()
+        s.take_in(i, now)
+        if s.conns[i].step == .Over { return }
+        if !alive {
+            s.conns[i].step = .Over
+            return
+        }
+        if s.conns[i].step != .Lane || s.conns[i].have < s.conns[i].inb.len() / 2 { break }
+    }
+}
+
+/// We're connected: the first words.
+fn Station.greet(mut s: Station, i: u64, now: u64) needs { Net, std.sys.Random } {
+    let c: view Conn = s.conns[i]
+    let (peer, lane) = (c.peer, c.load != 0)
+    s.conns[i].heard = now
+    if lane {
+        // A lane of a line: its keys are ready, and it says at once what it's for.
+        let k = s.conns[i].keys
+        let n = s.conns[i].lanes
+        s.conns[i].plain(vein.lane_head(k, n))
+        s.conns[i].seal_with(vein.lane(k, n, true))
+        let p = vein.Pen.new()
+        p.n(s.conns[i].load)
+        s.conns[i].sealed(p.b)
+        s.conns[i].step = .Lane
+        s.conns[i].begun = true
+    } else if peer == -3 {
+        let e = s.conns[i].e
+        let m = vein.promise(s.me.key, e)
+        s.conns[i].plain(m)
+        s.conns[i].step = .Promised
+    } else {
+        let them = if peer >= 0 { s.me.peers[peer.to_u64()].key } else { key_of(s.conns[i].said) }
+        let secret = if peer >= 0 { s.me.peers[peer.to_u64()].secret } else { s.conns[i].secret }
+        let p = vein.Pen.new()
+        p.text(s.me.name)
+        let Some((caller, m)) = vein.call(s.me.key, fresh(), them, secret, p.b) else {
+            s.conns[i].step = .Over
+            return
+        }
+        s.conns[i].caller = .Some(move caller)
+        s.conns[i].plain(m)
+        s.conns[i].step = .Calling
+    }
+    if !s.conns[i].flush() { s.conns[i].step = .Over }
+}
+
+/// Everything that has come in on a connection.
+fn Station.take_in(mut s: Station, i: u64, now: u64) needs { Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    loop {
+        let step = s.conns[i].step
+        if step == .Over { return }
+        if step == .Line || step == .Lane {
+            let to = std.mem.take(mut s.plain)
+            let got = s.conns[i].next_sealed(mut to)
+            if got == .One {
+                s.conns[i].heard = now
+                if step == .Line { s.heard(i, to.view_of(), now) } else { s.lane_got(i, to.view_of()) }
+            }
+            s.plain = move to
+            if got == .Broken { s.conns[i].step = .Over }
+            if got != .One { return }
+        } else {
+            let Some(m) = s.conns[i].next_plain() else { return }
+            if !s.shake(i, m, now) { s.conns[i].step = .Over }
+        }
+    }
+}
+
+/// A message of the handshake or of pairing. False if it's no good.
+fn Station.shake(mut s: Station, i: u64, m: [u8], now: u64) -> bool needs { Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    match s.conns[i].step {
+        .Greeting => {
+            if vein.is_lane(m) {
+                for k in 0..s.conns.len() {
+                    if s.conns[k].step != .Line || s.conns[k].ours { continue }
+                    let Some(n) = vein.lane_of(s.conns[k].keys, m) else { continue }
+                    if s.conns[k].used.contains(n) { return false }
+                    s.conns[k].used.push(n)
+                    let keys = vein.lane(s.conns[k].keys, n, false)
+                    s.conns[i].peer = s.conns[k].peer
+                    s.conns[i].seal_with(keys)
+                    s.conns[i].step = .Lane
+                    return true
+                }
+                return false
+            }
+            if vein.is_promise(m) {
+                if s.door is .None { return false }
+                s.conns[i].e = fresh()
+                s.conns[i].said = m.to_vec()
+                s.conns[i].plain(vein.show(s.me.key, s.conns[i].e))
+                s.conns[i].step = .Shown
+                return s.conns[i].flush()
+            }
+            for p in 0..s.me.peers.len() {
+                if !vein.knows(m, s.me.peers[p].secret) { continue }
+                let c = vein.hear(s.me.key, s.me.peers[p].secret, m)
+                match move c {
+                    .None => { return false }
+                    .Some(h) => {
+                        if h.them != s.me.peers[p].key { return false }
+                        s.conns[i].peer = p.to_i64()
+                        return s.pick_up(i, move h, now)
+                    }
+                }
+            }
+            if s.door is .Some(d) {
+                let secret = vein.once(d.secret)
+                let c = vein.hear(s.me.key, secret, m)
+                match move c {
+                    .None => { return false }
+                    .Some(h) => {
+                        s.conns[i].peer = -2
+                        return s.pick_up(i, move h, now)
+                    }
+                }
+            }
+            false
+        }
+        .Calling => {
+            let c = std.mem.replace(mut s.conns[i].caller, .None)
+            let Some(caller) = move c else { return false }
+            let Some((keys, says)) = caller.hears(m) else { return false }
+            let r = vein.Slip.of(says)
+            let name = r.text()
+            if s.conns[i].peer == -2 {
+                let (key, at) = (key_of(s.conns[i].said), s.conns[i].place)
+                let n = s.befriend(if name.len() > 0 { name.clone() } else { s.conns[i].name.clone() }, key, vein.lasting(keys), .Some(at))
+                s.conns[i].peer = n.to_i64()
+            }
+            s.conns[i].seal_with(keys)
+            s.up(i, name, now)
+            true
+        }
+        .Promised => {
+            // The laptop's keys are on the table: ours too, as promised.
+            let e = s.conns[i].e
+            let Some((number, secret)) = vein.compare(s.me.key, e, m, true) else { return false }
+            s.conns[i].plain(vein.show(s.me.key, e))
+            s.conns[i].secret = secret
+            s.conns[i].said = m.to_vec()
+            s.conns[i].step = .Comparing
+            s.conns[i].since = now
+            s.news.push(.Meet { conn: s.conns[i].id, number })
+            s.conns[i].flush()
+        }
+        .Shown => {
+            if !vein.kept(s.conns[i].said, m) { return false }
+            let Some((number, secret)) = vein.compare(s.me.key, s.conns[i].e, m, false) else { return false }
+            s.conns[i].secret = secret
+            s.conns[i].said.push_bytes(m)
+            s.conns[i].step = .Comparing
+            s.conns[i].since = now
+            s.news.push(.Meet { conn: s.conns[i].id, number })
+            true
+        }
+        .Comparing => {
+            if m.len() < 17 || !std.crypto.ct_eq(vein.tag(s.conns[i].secret, if s.conns[i].ours { "agree laptop" } else { "agree phone" }, m[16..m.len()]), m[0..16]) { return false }
+            let r = vein.Slip.of(m[16..m.len()])
+            s.conns[i].name = r.text()
+            s.conns[i].theirs_ok = true
+            s.settle(i)
+            true
+        }
+        _ => false
+    }
+}
+
+/// Answers a call from someone we know, or whom the code let in.
+fn Station.pick_up(mut s: Station, i: u64, move h: vein.Called, now: u64) -> bool needs { Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let r = vein.Slip.of(h.says)
+    let name = r.text()
+    let them = h.them
+    let p = vein.Pen.new()
+    p.text(s.me.name)
+    let Some((keys, m)) = h.answer(fresh(), p.b) else { return false }
+    if s.conns[i].peer == -2 { s.conns[i].peer = s.befriend(name, them, vein.lasting(keys), .None).to_i64() }
+    s.conns[i].plain(m)
+    s.conns[i].seal_with(keys)
+    s.up(i, name, now)
+    s.conns[i].flush()
+}
+
+/// A line is up. One is enough: two that called at once keep the one that both would.
+fn Station.up(mut s: Station, i: u64, name: str, now: u64) needs { kernel.Calls, std.os.Libc } {
+    let peer = s.conns[i].peer
+    let n = peer.to_u64()
+    let had = false
+    for k in 0..s.conns.len() { if k != i && s.conns[k].peer == peer {
+        if s.conns[k].step == .Line {
+            let first = now < s.conns[k].since + 3 * SECOND && s.conns[k].ours != s.conns[i].ours
+            // The device whose key is smaller is the one that calls.
+            let me_first = smaller(std.crypto.x25519_public(s.me.key), s.me.peers[n].key)
+            if first && s.conns[i].ours != me_first {
+                s.conns[i].step = .Over
+                return
+            }
+            had = true
+            s.conns[k].step = .Over
+            s.conns[k].peer = -4
+        } else if s.conns[k].step != .Lane { s.conns[k].step = .Over }
+    } }
+    s.conns[i].step = .Line
+    s.conns[i].since = now
+    s.tries[n] = Try { at: now + 300, wait: SECOND }
+    let changed = false
+    if name.len() > 0 && s.me.peers[n].name != name {
+        s.me.peers[n].name = name.clone()
+        changed = true
+    }
+    if s.conns[i].ours && (s.me.peers[n].at.len() == 0 || s.me.peers[n].at[0] != s.conns[i].place) {
+        let p = s.conns[i].place
+        let at: Vec<Place> = [p]
+        for x in s.me.peers[n].at { if x != p && at.len() < 4 { at.push(x) } }
+        s.me.peers[n].at = move at
+        changed = true
+    }
+    if changed { s.save() }
+    if !had { s.news.push(.Up { peer: n }) }
+    s.again(n)
+}
+
+priv fn smaller(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+
+/// A message on a line.
+fn Station.heard(mut s: Station, i: u64, b: [u8], now: u64) needs { Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let Some(m) = unwrap(b) else {
+        s.conns[i].step = .Over
+        return
+    }
+    let peer = s.conns[i].peer.to_u64()
+    match m.op {
+        // Pings are answered by news of the same kind; the one who asked doesn't answer again.
+        PING => if m.id == 0 && m.kind is .News { let _ = s.put(peer, wrap(2, 0, PING, "")) }
+        FORGET => s.drop_peer(peer)
+        OFFER => s.offer_talk(peer, m)
+        STOP => s.stopped(peer, m)
+        DONE => s.load_done(peer, m)
+        LANES => s.lanes_broke(peer, m)
+        _ => s.news.push(.Heard { peer, said: move m })
+    }
+}
+
+/// Closes what's over.
+fn Station.bury(mut s: Station, now: u64) needs { Net, kernel.Calls, std.sys.Clock } {
+    let i: u64 = 0
+    while i < s.conns.len() {
+        if s.conns[i].step != .Over {
+            i += 1
+            continue
+        }
+        let c = (try s.conns.swap_remove(i)).ok()
+        if move c is .Some(c) {
+            let _ = Net.close(c.fd)
+            s.lane_gone(c)
+            let trying = false
+            for x in s.conns { if x.peer == c.peer { trying = true } }
+            if (c.peer == -2 || c.peer == -3 || c.step == .Over && c.secret != [0; 32] && c.peer == -1) && !trying { s.news.push(.Parted { conn: c.id }) }
+            if c.peer >= 0 && c.safe && c.load == 0 && !c.begun {
+                let p = c.peer.to_u64()
+                if !s.is_up(p) {
+                    s.tries[p] = Try { at: now + 200, wait: SECOND }
+                    s.news.push(.Down { peer: p })
+                }
+            }
+        }
+    }
+}

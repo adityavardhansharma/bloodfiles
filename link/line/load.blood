@@ -1,0 +1,654 @@
+/// Files on their way. The sender offers; once the other side agrees, a few lanes open, each with
+/// its own connection and keys, and take pieces until none are left: whole small files, or parts
+/// of big ones. If a lane breaks, only the pieces that didn't arrive go again.
+namespace line
+
+/// Bytes that go into one record.
+const PIECE_BYTES: u64 = 256 * 1024
+/// Files up to this long go whole, in one record with their name.
+const SMALL: u64 = 192 * 1024
+/// Big files are cut into parts this long.
+const PART: u64 = 32 * 1024 * 1024
+/// So much is sealed before the socket is asked again.
+const AHEAD: u64 = 768 * 1024
+
+const T_FILE: u8 = 1
+const T_DIR: u8 = 2
+const T_PART: u8 = 3
+const T_BYTES: u8 = 4
+const T_END: u8 = 5
+
+@derive(Copy, Eq)
+pub enum State {
+    /// The other side hasn't answered yet; or, for one that comes, our user hasn't.
+    Asked
+    Going
+    /// The line broke. It goes on when it's back.
+    Broken
+    Done, Failed, Refused, Stopped
+}
+
+struct Item { path: Vec<u8>, name: str, size: u64, mtime: i64, mode: u32, dir: bool }
+
+@derive(Copy)
+struct Todo { item: u64, from: u64, len: u64 }
+
+/// A file that comes in parts.
+struct Taking { item: u64, fd: i32, path: Vec<u8>, name: str, size: u64, mtime: i64, had: u64, parts: Vec<(u64, u64)> }
+
+pub struct Load {
+    pub id: u64, pub peer: u64
+    /// Whether we send.
+    pub ours: bool
+    pub state: State, pub title: str, pub count: u64, pub bytes: u64, pub moved: u64, pub files: u64
+    /// The question that asked for it, or 0.
+    pub pull: u64
+    /// When it began and ended (ms), and how many files went wrong.
+    pub began: u64, pub ended: u64, pub failed: u64
+    items: Vec<Item>, todo: Vec<Todo>, at: u64, lanes: u64
+    /// Where files go, and the names that had to change because there was one already.
+    pub dest: Vec<u8>, tops: Vec<(str, str)>, taking: Vec<Taking>
+    /// Which items are complete, a bit each.
+    had: Vec<u8>
+    /// How often its lanes broke while the line was fine.
+    breaks: u64
+    /// The first new thing in `dest`: what to show the user.
+    pub first: Vec<u8>
+}
+
+fn Load.new(id: u64, peer: u64, ours: bool, title: str) -> Load {
+    Load { id, peer, ours, state: .Asked, title: title.clone(), count: 0, bytes: 0, moved: 0, files: 0, pull: 0, began: 0, ended: 0, failed: 0, items: [], todo: [], at: 0, lanes: 0, dest: [], tops: [], taking: [], had: [], breaks: 0, first: [] }
+}
+
+fn Load.has(l: Load, n: u64) -> bool { n / 8 < l.had.len() && l.had[n / 8] >> (n % 8).to_u8() & 1 == 1 }
+
+fn Load.got(mut l: Load, n: u64) {
+    if n > 1 << 24 { return }
+    while l.had.len() <= n / 8 { l.had.push(0) }
+    l.had[n / 8] = l.had[n / 8] | 1u8 << (n % 8).to_u8()
+}
+
+/// An item that won't make it. It's told once, however many parts it has.
+fn Load.lost(mut l: Load, n: u64) {
+    if l.has(n) { return }
+    l.got(n)
+    l.failed += 1
+    l.files += 1
+}
+
+fn Station.load(s: Station, id: u64) -> Option<u64> {
+    for i in 0..s.loads.len() { if s.loads[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Everything in and under `path`, with names from where it starts.
+priv fn gather(path: [u8], name: str, depth: u64, mut out: Vec<Item>) needs { std.os.Libc } {
+    let Some(m) = disk.stat(path) else { return }
+    let one = Item { path: path.to_vec(), name: name.clone(), size: m.size, mtime: m.mtime, mode: m.mode & 0o777, dir: m.kind == .Dir }
+    if m.kind == .Dir {
+        one.size = 0
+        out.push(move one)
+        if depth > 60 { return }
+        let l = try disk.list_path(path, false)
+        if move l is .Ok(all) { for e in all.entries {
+            // Links could lead anywhere, so they stay here.
+            if e.kind == .Symlink { continue }
+            let n = all.name(e)
+            gather(disk.join(path, n), "$name/${std.text.from_utf8_lossy(n)}", depth + 1, mut out)
+        } }
+    } else if m.kind == .File { out.push(move one) }
+}
+
+/// Offers files and folders to a peer. `pull`: the question this answers, or 0.
+pub fn Station.send(mut s: Station, peer: u64, paths: [Vec<u8>], pull: u64) -> u64 needs { Net, std.os.Libc, std.sys.Clock } {
+    let id = s.id()
+    let l = Load.new(id, peer, true, "")
+    for p in paths {
+        let name = std.text.from_utf8_lossy(disk.name_of(p))
+        if l.title.len() == 0 { l.title = name.clone() }
+        gather(p, name, 0, mut l.items)
+    }
+    for x in l.items { l.bytes += x.size }
+    l.count = l.items.len()
+    l.pull = pull
+    l.began = now_ms()
+    if l.items.len() == 0 { l.state = .Failed }
+    s.loads.push(move l)
+    s.offer(s.loads.len() - 1)
+    id
+}
+
+fn Station.offer(mut s: Station, k: u64) needs { Net } {
+    let l: view Load = s.loads[k]
+    if l.state == .Failed { return }
+    let p = vein.Pen.new()
+    p.n(l.pull)
+    p.n(l.count)
+    p.n(l.bytes)
+    p.text(l.title)
+    let (peer, id) = (l.peer, l.id)
+    if !s.put(peer, wrap(1, id, OFFER, p.b)) { s.loads[k].state = .Broken }
+}
+
+/// Offers, and answers to ours.
+fn Station.offer_talk(mut s: Station, peer: u64, m: Said) needs { Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let r = vein.Slip.of(m.body)
+    match m.kind {
+        .Ask => {
+            let (pull, count, bytes, title) = (r.n(), r.n(), r.n(), r.text())
+            if r.bad { return }
+            // One that broke goes on where it was.
+            if s.load(m.id) is .Some(k) {
+                if s.loads[k].ours || s.loads[k].peer != peer { return }
+                match s.loads[k].state {
+                    .Broken | .Going => s.go(k)
+                    .Done => s.report(k)
+                    .Asked => {}
+                    _ => s.sorry(peer, m.id, OFFER, "over")
+                }
+                return
+            }
+            let l = Load.new(m.id, peer, false, title)
+            l.count = count
+            l.bytes = bytes
+            l.pull = pull
+            s.loads.push(move l)
+            s.news.push(.Offered { load: m.id, peer, title, count, bytes, pull })
+        }
+        .Answer => {
+            let Some(k) = s.load(m.id) else { return }
+            if !s.loads[k].ours { return }
+            s.loads[k].had = r.bytes()
+            let parts: Vec<(u64, u64, u64)> = []
+            for _ in 0..r.many() { parts.push((r.n(), r.n(), r.n())) }
+            if s.loads[k].is_over() { return }
+            s.loads[k].state = .Going
+            s.cut(m.id)
+            s.loads[k].plan(parts)
+            s.open_lanes(k)
+        }
+        .Sorry => if s.load(m.id) is .Some(k) && s.loads[k].ours && !s.loads[k].is_over() {
+            s.loads[k].state = .Refused
+            s.finish(k, false)
+        }
+        .News => {}
+    }
+}
+
+/// What is left to send, given which parts `(item, from, length)` the other side has.
+fn Load.plan(mut l: Load, parts: [(u64, u64, u64)]) {
+    l.todo = []
+    l.at = 0
+    l.moved = 0
+    l.files = 0
+    for n in 0..l.items.len() {
+        let size = l.items[n].size
+        if l.has(n) {
+            l.moved += size
+            l.files += 1
+            continue
+        }
+        let from: u64 = 0
+        loop {
+            let len = std.num.min(size - from, PART)
+            let there = false
+            for p in parts { if p.0 == n && p.1 == from && p.2 == len { there = true } }
+            if there { l.moved += len } else { l.todo.push(Todo { item: n, from, len }) }
+            from += len
+            if from >= size { break }
+        }
+    }
+}
+
+/// Takes what was offered, into the folder `dest`.
+pub fn Station.accept(mut s: Station, id: u64, dest: [u8]) needs { Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let Some(k) = s.load(id) else { return }
+    if s.loads[k].ours || s.loads[k].state != .Asked { return }
+    s.loads[k].dest = dest.to_vec()
+    s.loads[k].began = now_ms()
+    s.go(k)
+}
+
+/// Ends the lanes of a load.
+fn Station.cut(mut s: Station, id: u64) { for c in 0..s.conns.len() { if s.conns[c].load == id { s.conns[c].step = .Over } } }
+
+fn Station.go(mut s: Station, k: u64) needs { Net } {
+    s.loads[k].state = .Going
+    let old = s.loads[k].id
+    s.cut(old)
+    let l: view Load = s.loads[k]
+    let p = vein.Pen.new()
+    p.bytes(l.had)
+    let n: u64 = 0
+    for t in l.taking { n += t.parts.len() }
+    p.n(n)
+    for t in l.taking { for x in t.parts {
+        p.n(t.item)
+        p.n(x.0)
+        p.n(x.1)
+    } }
+    let (peer, id) = (l.peer, l.id)
+    s.answer(peer, id, OFFER, p.b)
+    s.open_lanes(k)
+}
+
+pub fn Station.refuse(mut s: Station, id: u64) needs { Net, kernel.Calls, std.sys.Clock } {
+    let Some(k) = s.load(id) else { return }
+    let peer = s.loads[k].peer
+    s.sorry(peer, id, OFFER, "no")
+    s.loads[k].state = .Refused
+    s.finish(k, false)
+}
+
+/// Ends a load, whoever began it.
+pub fn Station.stop(mut s: Station, id: u64) needs { Net, kernel.Calls, std.sys.Clock } {
+    let Some(k) = s.load(id) else { return }
+    if s.loads[k].is_over() { return }
+    let p = vein.Pen.new()
+    p.n(id)
+    let peer = s.loads[k].peer
+    let _ = s.say(peer, STOP, p.b)
+    s.loads[k].state = .Stopped
+    s.finish(k, false)
+}
+
+fn Station.stopped(mut s: Station, peer: u64, m: Said) needs { Net, kernel.Calls, std.sys.Clock } {
+    let r = vein.Slip.of(m.body)
+    if s.load(r.n()) is .Some(k) && s.loads[k].peer == peer && !s.loads[k].is_over() {
+        s.loads[k].state = .Stopped
+        s.finish(k, false)
+    }
+}
+
+pub fn Load.is_over(l: Load) -> bool { l.state != .Asked && l.state != .Going && l.state != .Broken }
+
+/// The one who called opens the lanes, since calls get through that way.
+fn Station.open_lanes(mut s: Station, k: u64) needs { Net } {
+    let (peer, id) = (s.loads[k].peer, s.loads[k].id)
+    let Some(i) = s.line_of(peer) else { return }
+    if !s.conns[i].ours { return }
+    // More lanes only help with a lot to carry.
+    let many: u64 = if s.loads[k].bytes < 4 << 20 && s.loads[k].count < 64 { 1 } else { 3 }
+    s.loads[k].lanes = many
+    let (place, keys, since) = (s.conns[i].place, s.conns[i].keys, s.conns[i].heard)
+    for _ in 0..many {
+        s.conns[i].lanes += 1
+        let n = s.conns[i].lanes
+        let Some(c) = s.start(place, .Dialing, since) else { continue }
+        s.conns[c].peer = peer.to_i64()
+        s.conns[c].load = id
+        s.conns[c].keys = keys
+        s.conns[c].lanes = n
+    }
+}
+
+/// Whether a lane could take more to send.
+fn Station.can_feed(s: Station, i: u64) -> bool {
+    let c: view Conn = s.conns[i]
+    if !c.begun || c.ended { return false }
+    match s.load(c.load) { .Some(k) => s.loads[k].ours && s.loads[k].state == .Going, .None => false }
+}
+
+/// Seals more pieces onto a lane whose socket took the last ones.
+fn Station.feed(mut s: Station, i: u64) needs { Net, kernel.Calls } {
+    while !s.conns[i].waits() && s.can_feed(i) {
+        let Some(k) = s.load(s.conns[i].load) else { return }
+        while s.conns[i].full - s.conns[i].sent < AHEAD && !s.conns[i].ended { s.one_more(i, k) }
+        if !s.conns[i].flush() {
+            s.conns[i].step = .Over
+            return
+        }
+    }
+}
+
+/// The next record of a lane.
+fn Station.one_more(mut s: Station, i: u64, k: u64) needs { kernel.Calls } {
+    let part = s.conns[i].part
+    if part.left > 0 {
+        let n = std.num.min(part.left, PIECE_BYTES)
+        s.raw[0] = T_BYTES
+        let r = try kernel.Calls.pread(part.fd, mut s.raw[1..(n + 1)], part.at.to_i64())
+        let got = std.num.max(r.ok() ?? 0, 0).to_u64()
+        // A file that shrank is filled up: its other end notices by the date.
+        for z in got..n { s.raw[1 + z] = 0 }
+        s.conns[i].sealed(s.raw.view_range(0, n + 1))
+        s.conns[i].part.at += n
+        s.conns[i].part.left -= n
+        s.loads[k].moved += n
+        if part.left == n {
+            let _ = kernel.Calls.close(part.fd)
+            s.conns[i].part = Part.none()
+        }
+        return
+    }
+    let p = vein.Pen.new()
+    if s.loads[k].at >= s.loads[k].todo.len() {
+        p.b.push(T_END)
+        s.conns[i].sealed(p.b)
+        s.conns[i].ended = true
+        return
+    }
+    let t = s.loads[k].todo[s.loads[k].at]
+    s.loads[k].at += 1
+    let x: view Item = s.loads[k].items[t.item]
+    p.b.push(if x.dir { T_DIR } else if x.size <= SMALL { T_FILE } else { T_PART })
+    p.n(t.item)
+    p.text(x.name)
+    p.n(x.size)
+    p.i(x.mtime)
+    p.n(x.mode.to_u64())
+    if x.dir {
+        s.conns[i].sealed(p.b)
+        s.loads[k].files += 1
+        return
+    }
+    let fd = (try kernel.Calls.openat(kernel.HERE, kernel.z(x.path), 0o2000000, 0)).ok() ?? -1
+    if x.size <= SMALL {
+        let head = p.b.len()
+        std.slice.copy_bytes(mut s.raw[0..head], p.b)
+        let got: u64 = 0
+        while fd >= 0 && got < x.size {
+            let r = std.num.max((try kernel.Calls.pread(fd, mut s.raw[(head + got)..(head + x.size)], got.to_i64())).ok() ?? 0, 0).to_u64()
+            if r == 0 { break }
+            got += r
+        }
+        // One that can't be read is told as such: with its name but the wrong length.
+        s.conns[i].sealed(s.raw.view_range(0, head + got))
+        s.loads[k].moved += x.size
+        s.loads[k].files += 1
+        if fd >= 0 { let _ = kernel.Calls.close(fd) }
+        return
+    }
+    p.n(t.from)
+    p.n(if fd >= 0 { t.len } else { 0 })
+    s.conns[i].sealed(p.b)
+    if fd >= 0 { s.conns[i].part = Part { item: t.item, fd, at: t.from, left: t.len } }
+    if t.from == 0 { s.loads[k].files += 1 }
+}
+
+/// Whether a name someone else chose stays inside the folder it's meant for.
+priv fn safe_name(n: str) -> bool {
+    if n.len() == 0 || n.len() > 4000 { return false }
+    for i in 0..n.len() { if n.byte(i) == 0 { return false } }
+    for p in n.split("/") { if p.len() == 0 || p.len() > 255 || p == "." || p == ".." { return false } }
+    true
+}
+
+/// Where `name` goes: its first part gets another name if there's something there already.
+fn Load.place(mut l: Load, name: str) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if !safe_name(name) { return .None }
+    let cut = name.len()
+    for i in 0..name.len() { if name.byte(i) == '/' && cut == name.len() { cut = i } }
+    let top = "${name[0..cut]}"
+    let to = ""
+    for t in l.tops { if t.0 == top { to = t.1.clone() } }
+    if to.len() == 0 {
+        to = top.clone()
+        let n: u64 = 2
+        while disk.exists(disk.join(l.dest, std.bytes.of_str(to))) {
+            // "photo.jpg" becomes "photo 2.jpg".
+            let dot = top.len()
+            for i in 1..top.len() { if top.byte(i) == '.' { dot = i } }
+            to = "${top[0..dot]} $n${top[dot..top.len()]}"
+            n += 1
+        }
+        l.tops.push((top, to.clone()))
+        if l.first.len() == 0 { l.first = disk.join(l.dest, std.bytes.of_str(to)) }
+    }
+    .Some(disk.join(l.dest, std.bytes.of_str("$to${name[cut..name.len()]}")))
+}
+
+/// Makes the folders `path` lies in, down from `dest`.
+priv fn make_way(path: [u8], dest: [u8]) needs { kernel.Calls } {
+    for i in dest.len() + 1..path.len() { if path[i] == '/' { let _ = try kernel.Calls.mkdirat(kernel.HERE, kernel.z(path[0..i]), 0o755) } }
+}
+
+priv fn create(path: [u8], dest: [u8]) -> i32 needs { kernel.Calls } {
+    // For writing, new, not following a link that waits there.
+    let one = try kernel.Calls.openat(kernel.HERE, kernel.z(path), 0o2000301, 0o644)
+    if one is .Ok(fd) { return fd }
+    make_way(path, dest)
+    (try kernel.Calls.openat(kernel.HERE, kernel.z(path), 0o2000301, 0o644)).ok() ?? -1
+}
+
+priv fn date(fd: i32, mtime: i64) needs { kernel.Calls } { let _ = try kernel.Calls.futimens(fd, [mtime / 1_000_000_000, mtime % 1_000_000_000, mtime / 1_000_000_000, mtime % 1_000_000_000]) }
+
+/// A record on a lane: files for us.
+fn Station.lane_got(mut s: Station, i: u64, b: [u8]) needs { Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if !s.conns[i].begun {
+        // The first one says what the lane is for.
+        let r = vein.Slip.of(b)
+        let id = r.n()
+        let ok = false
+        if s.load(id) is .Some(k) { ok = s.loads[k].peer.to_i64() == s.conns[i].peer }
+        if r.bad || !ok {
+            s.conns[i].step = .Over
+            return
+        }
+        s.conns[i].load = id
+        s.conns[i].begun = true
+        s.feed(i)
+        return
+    }
+    let Some(k) = s.load(s.conns[i].load) else {
+        s.conns[i].step = .Over
+        return
+    }
+    if s.loads[k].ours || s.loads[k].state != .Going || b.len() == 0 { return }
+    if b[0] == T_BYTES {
+        let part = s.conns[i].part
+        let n = b.len() - 1
+        if n > part.left {
+            s.conns[i].step = .Over
+            return
+        }
+        let at: u64 = 0
+        while at < n && part.fd >= 0 {
+            let w = std.num.max((try kernel.Calls.pwrite(part.fd, b[(1 + at)..(n + 1)], (part.at + at).to_i64())).ok() ?? 0, 0).to_u64()
+            if w == 0 { break }
+            at += w
+        }
+        if at < n { s.conns[i].part.item = std.u64.MAX }
+        s.conns[i].part.at += n
+        s.conns[i].part.left -= n
+        s.loads[k].moved += n
+        if part.left == n { s.part_done(i, k) }
+        return
+    }
+    if b[0] == T_END {
+        s.conns[i].step = .Over
+        s.conns[i].ended = true
+        s.check_done(k)
+        return
+    }
+    // The name and the numbers come first; a small file's bytes follow.
+    let r = vein.Slip.of(b[1..std.num.min(b.len(), 4600)])
+    let (item, name, size, mtime, mode) = (r.n(), r.text(), r.n(), r.i(), r.n())
+    if r.bad || size > 1 << 60 {
+        s.conns[i].step = .Over
+        return
+    }
+    match b[0] {
+        T_DIR => {
+            if s.loads[k].place(name) is .Some(path) {
+                make_way(path, s.loads[k].dest)
+                let _ = try kernel.Calls.mkdirat(kernel.HERE, kernel.z(path), 0o755)
+                s.loads[k].got(item)
+                s.loads[k].files += 1
+            } else { s.loads[k].lost(item) }
+        }
+        T_FILE => {
+            let from = 1 + r.used()
+            let ok = false
+            if b.len() - from == size { if s.loads[k].place(name) is .Some(path) {
+                let fd = create(path, s.loads[k].dest)
+                if fd >= 0 {
+                    ok = size == 0 || std.num.max((try kernel.Calls.pwrite(fd, b[from..b.len()], 0)).ok() ?? 0, 0).to_u64() == size
+                    if mode & 0o100 != 0 { let _ = try kernel.Calls.fchmod(fd, 0o755) }
+                    date(fd, mtime)
+                    let _ = kernel.Calls.close(fd)
+                }
+            } }
+            if ok {
+                s.loads[k].got(item)
+                s.loads[k].files += 1
+            } else { s.loads[k].lost(item) }
+            s.loads[k].moved += b.len() - from
+        }
+        T_PART => {
+            let (from, len) = (r.n(), r.n())
+            let at = s.loads[k].take(item, name, size, mtime)
+            if r.bad || len == 0 || len > size || from > size - len || from % PART != 0 || at is .None {
+                s.loads[k].lost(item)
+                s.conns[i].part = Part { item: std.u64.MAX, fd: -1, at: 0, left: len }
+                return
+            }
+            s.conns[i].part = Part { item, fd: s.loads[k].taking[at ?? 0].fd, at: from, left: len }
+        }
+        _ => s.conns[i].step = .Over
+    }
+}
+
+/// The open file for a big item.
+fn Load.take(mut l: Load, item: u64, name: str, size: u64, mtime: i64) -> Option<u64> needs { kernel.Calls, std.os.Libc } {
+    for i in 0..l.taking.len() { if l.taking[i].item == item { return .Some(i) } }
+    let path = l.place(name)?
+    let hidden = disk.join(disk.parent(path), std.bytes.of_str(".${std.text.from_utf8_lossy(disk.name_of(path))}.coming"))
+    let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(hidden), 0)
+    let fd = create(hidden, l.dest)
+    if fd < 0 { return .None }
+    l.taking.push(Taking { item, fd, path: move path, name: name.clone(), size, mtime, had: 0, parts: [] })
+    .Some(l.taking.len() - 1)
+}
+
+/// All of a part has come.
+fn Station.part_done(mut s: Station, i: u64, k: u64) needs { Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let part = s.conns[i].part
+    s.conns[i].part = Part.none()
+    let at = s.loads[k].taking.len()
+    for t in 0..s.loads[k].taking.len() { if s.loads[k].taking[t].fd == part.fd { at = t } }
+    if at == s.loads[k].taking.len() { return }
+    if part.item == std.u64.MAX {
+        // The disk is full, most likely.
+        let item = s.loads[k].taking[at].item
+        s.loads[k].lost(item)
+        return
+    }
+    let size = s.loads[k].taking[at].size
+    let from = (part.at - 1) / PART * PART
+    s.loads[k].taking[at].parts.push((from, part.at - from))
+    s.loads[k].taking[at].had += part.at - from
+    if s.loads[k].taking[at].had < size { return }
+    let t = (try s.loads[k].taking.swap_remove(at)).ok()
+    if move t is .Some(t) {
+        date(t.fd, t.mtime)
+        let _ = kernel.Calls.close(t.fd)
+        let hidden = disk.join(disk.parent(t.path), std.bytes.of_str(".${std.text.from_utf8_lossy(disk.name_of(t.path))}.coming"))
+        // Not over something that was put there meanwhile.
+        if (try kernel.Calls.renameat2(kernel.HERE, kernel.z(hidden), kernel.HERE, kernel.z(t.path), 1)) is .Err(_) { s.loads[k].lost(t.item) } else {
+            s.loads[k].got(t.item)
+            s.loads[k].files += 1
+        }
+    }
+}
+
+/// Everything there is came, when every lane ended by itself.
+fn Station.check_done(mut s: Station, k: u64) needs { Net, kernel.Calls, std.sys.Clock } {
+    let id = s.loads[k].id
+    for c in s.conns { if c.load == id && c.step != .Over { return } }
+    if s.loads[k].files < s.loads[k].count { return }
+    s.report(k)
+    s.loads[k].state = .Done
+    s.finish(k, true)
+}
+
+fn Station.report(mut s: Station, k: u64) needs { Net } {
+    let p = vein.Pen.new()
+    p.n(s.loads[k].id)
+    p.n(s.loads[k].failed)
+    let peer = s.loads[k].peer
+    let _ = s.say(peer, DONE, p.b)
+}
+
+fn Station.load_done(mut s: Station, peer: u64, m: Said) needs { Net, kernel.Calls, std.sys.Clock } {
+    let r = vein.Slip.of(m.body)
+    let id = r.n()
+    let failed = r.n()
+    if s.load(id) is .Some(k) && s.loads[k].ours && s.loads[k].peer == peer && !s.loads[k].is_over() {
+        s.loads[k].failed = failed
+        s.loads[k].state = .Done
+        s.finish(k, true)
+    }
+}
+
+/// Tidies up after a load, and tells.
+fn Station.finish(mut s: Station, k: u64, ok: bool) needs { kernel.Calls, std.sys.Clock } {
+    let id = s.loads[k].id
+    s.loads[k].ended = now_ms()
+    if ok { s.loads[k].moved = s.loads[k].bytes }
+    s.cut(id)
+    for t in std.mem.take(mut s.loads[k].taking) {
+        let _ = kernel.Calls.close(t.fd)
+        let hidden = disk.join(disk.parent(t.path), std.bytes.of_str(".${std.text.from_utf8_lossy(disk.name_of(t.path))}.coming"))
+        let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(hidden), 0)
+    }
+    s.loads[k].items = []
+    s.loads[k].todo = []
+    s.loads[k].had = []
+    let failed = s.loads[k].failed
+    s.news.push(.Ended { load: id, ok: ok && failed == 0, failed })
+    // The last few stay, for the list of what went.
+    while s.loads.len() > 200 { let _ = (try s.loads.remove(0)).ok() }
+}
+
+/// A lane closed. If its load wasn't over, that goes on later.
+fn Station.lane_gone(mut s: Station, c: Conn) needs { Net, kernel.Calls, std.sys.Clock } {
+    if c.load == 0 { return }
+    let Some(k) = s.load(c.load) else { return }
+    if s.loads[k].ours {
+        if c.part.fd >= 0 { let _ = kernel.Calls.close(c.part.fd) }
+    } else if c.part.left > 0 {
+        // What came of an unfinished part comes again.
+        s.loads[k].moved -= std.num.min(s.loads[k].moved, c.part.at % PART)
+    }
+    if c.ended || s.loads[k].state != .Going { return }
+    for x in s.conns { if x.load == c.load && x.step != .Over { return } }
+    s.mend(k)
+}
+
+/// All lanes of a load broke, but the line may be up: from the offer again.
+fn Station.mend(mut s: Station, k: u64) needs { Net, kernel.Calls, std.sys.Clock } {
+    s.loads[k].state = .Broken
+    let peer = s.loads[k].peer
+    if !s.is_up(peer) { return }
+    s.loads[k].breaks += 1
+    if s.loads[k].breaks > 40 {
+        s.loads[k].state = .Failed
+        s.finish(k, false)
+    } else if s.loads[k].ours { s.offer(k) } else {
+        let p = vein.Pen.new()
+        p.n(s.loads[k].id)
+        let _ = s.say(peer, LANES, p.b)
+    }
+}
+
+/// The one who takes our files says the lanes broke. We may not have noticed.
+fn Station.lanes_broke(mut s: Station, peer: u64, m: Said) needs { Net, kernel.Calls, std.sys.Clock } {
+    let r = vein.Slip.of(m.body)
+    if s.load(r.n()) is .Some(k) && s.loads[k].ours && s.loads[k].peer == peer && s.loads[k].state == .Going { s.mend(k) }
+}
+
+/// The line to `peer` is up again: what broke goes on.
+fn Station.again(mut s: Station, peer: u64) {
+    for k in 0..s.loads.len() {
+        if s.loads[k].peer != peer || s.loads[k].is_over() { continue }
+        let id = s.loads[k].id
+        s.cut(id)
+        if s.loads[k].ours { s.owed.push(id) } else if s.loads[k].state == .Going { s.loads[k].state = .Broken }
+    }
+}
+
+/// Offers what waited for the line.
+fn Station.pay(mut s: Station) needs { Net } {
+    for id in std.mem.take(mut s.owed) { if s.load(id) is .Some(k) { s.offer(k) } }
+}

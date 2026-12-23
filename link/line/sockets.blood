@@ -1,0 +1,192 @@
+/// Sockets. All are IPv6, which carries IPv4 too, so that there's one kind of address.
+namespace line
+
+pub shareable extern service Net {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn bind(fd: i32, at: [u8]) -> i32 fails { std.os.Errno } = "bind";
+    fn listen(fd: i32, most: i32) -> i32 fails { std.os.Errno } = "listen";
+    fn accept4(fd: i32, @ptr mut at: [u8], @ptr mut len: [u32], flags: i32) -> i32 fails { std.os.Errno } = "accept4";
+    fn connect(fd: i32, to: [u8]) -> i32 fails { std.os.Errno } = "connect";
+    fn send(fd: i32, from: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn recv(fd: i32, mut to: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn sendto(fd: i32, from: [u8], flags: i32, to: [u8]) -> i64 fails { std.os.Errno } = "sendto";
+    fn recvfrom(fd: i32, mut to: [u8], flags: i32, @ptr mut at: [u8], @ptr mut len: [u32]) -> i64 fails { std.os.Errno } = "recvfrom";
+    fn setsockopt(fd: i32, level: i32, name: i32, val: [u8]) -> i32 fails { std.os.Errno } = "setsockopt";
+    fn getsockopt(fd: i32, level: i32, name: i32, @ptr mut val: [u32], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getsockopt";
+    fn getsockname(fd: i32, @ptr mut at: [u8], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getsockname";
+    /// Pairs of a file and what is waited for (low half) and happened (high half).
+    fn poll(@ptr mut fds: [u64], n: u64, ms: i32) -> i32 = "poll";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+/// An address: sixteen bytes, a port, and which network card for addresses that need one.
+@derive(Copy, Eq)
+pub struct Place { pub ip: [u8; 16], pub port: u64, pub card: u32 }
+
+/// From four bytes or sixteen.
+pub fn Place.of(b: [u8], port: u64) -> Option<Place> {
+    let ip: [u8; 16] = [0; 16]
+    if b.len() == 16 { for i in 0..16u64 { ip[i] = b[i] } } else if b.len() == 4 {
+        ip[10] = 255
+        ip[11] = 255
+        for i in 0..4u64 { ip[12 + i] = b[i] }
+    } else { return .None }
+    .Some(Place { ip, port, card: 0 })
+}
+
+pub fn Place.is_v4(p: Place) -> bool {
+    for i in 0..10u64 { if p.ip[i] != 0 { return false } }
+    p.ip[10] == 255 && p.ip[11] == 255
+}
+
+/// The address alone, in as few bytes as it takes.
+pub fn Place.bytes(p: Place) -> Vec<u8> { if p.is_v4() { p.ip[12..16].to_vec() } else { p.ip.to_vec() } }
+
+pub fn Place.text(p: Place) -> str {
+    if p.is_v4() { return "${p.ip[12]}.${p.ip[13]}.${p.ip[14]}.${p.ip[15]}" }
+    let a: [u8; 16] = p.ip
+    let out = ""
+    for i in 0..8u64 {
+        if i > 0 { out.push(":") }
+        out.push(std.text.fmt_hex_u64(a[i * 2].to_u64() << 8 | a[i * 2 + 1].to_u64(), 1))
+    }
+    out
+}
+
+/// As someone writes it: `192.168.1.5`, `192.168.1.5:1760` or an IPv6 address.
+pub fn Place.read(s: str, port: u64) -> Option<Place> {
+    let whole = (try std.sys.SocketAddr.parse(s)).ok()
+    let a = match whole { .Some(x) => x, .None => (try std.sys.SocketAddr.parse_ip(s, port.to_u16())).ok()? }
+    let p = match a.ip() { .V4(x) => Place.of(x.octets(), a.port().to_u64())?, .V6(x) => Place.of(x.octets(), a.port().to_u64())? }
+    p.card = a.scope_id()
+    .Some(p)
+}
+
+/// The kernel's form.
+priv fn Place.raw(p: Place) -> [u8; 28] {
+    let b: [u8; 28] = [0; 28]
+    b[0] = 10
+    b[2] = (p.port >> 8 & 255).to_u8()
+    b[3] = (p.port & 255).to_u8()
+    for i in 0..16u64 { b[8 + i] = p.ip[i] }
+    std.bytes.store_u32_le_slice(mut b, 24, p.card)
+    b
+}
+
+priv fn from_raw(b: [u8; 28]) -> Place {
+    let ip: [u8; 16] = [0; 16]
+    for i in 0..16u64 { ip[i] = b[8 + i] }
+    Place { ip, port: b[2].to_u64() << 8 | b[3].to_u64(), card: std.bytes.load_u32_le(b, 24) }
+}
+
+priv fn four(v: u32) -> [u8; 4] {
+    let b: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut b, 0, v)
+    b
+}
+
+const SOCK_FLAGS: i32 = 0x800 | 0x80000
+
+priv fn set(fd: i32, level: i32, name: i32, v: u32) needs { Net } { let _ = try Net.setsockopt(fd, level, name, four(v)) }
+
+/// How a connection's socket should behave: small things leave at once, a dead peer is noticed in
+/// half a minute.
+priv fn tune(fd: i32) needs { Net } {
+    set(fd, 6, 1, 1)
+    set(fd, 1, 9, 1)
+    set(fd, 6, 4, 20)
+    set(fd, 6, 5, 5)
+    set(fd, 6, 6, 3)
+    set(fd, 6, 18, 25000)
+}
+
+/// Listens on `port`, or on any when it's taken. The socket and the port.
+fn listen_on(port: u64) -> Option<(i32, u64)> needs { Net } {
+    for p in [port, 0] {
+        let fd = (try Net.socket(10, 1 | SOCK_FLAGS, 0)).ok()?
+        set(fd, 41, 26, 0)
+        set(fd, 1, 2, 1)
+        let at = Place { ip: [0; 16], port: p, card: 0 }
+        let ok = try {
+            let _ = Net.bind(fd, at.raw())?
+            let _ = Net.listen(fd, 16)?
+            true
+        } catch { std.os.Errno { .. } => { false } }
+        if ok {
+            let raw: [u8; 28] = [0; 28]
+            let len: [u32; 1] = [28]
+            let _ = try Net.getsockname(fd, mut raw, mut len)
+            return .Some((fd, from_raw(raw).port))
+        }
+        let _ = Net.close(fd)
+    }
+    .None
+}
+
+/// A socket for calls to everyone on the network.
+fn ear_on(port: u64) -> i32 needs { Net } {
+    let made = try Net.socket(10, 2 | SOCK_FLAGS, 0)
+    let Ok(fd) = made else { return -1 }
+    set(fd, 41, 26, 0)
+    set(fd, 1, 2, 1)
+    set(fd, 1, 6, 1)
+    let at = Place { ip: [0; 16], port, card: 0 }
+    let bound = try Net.bind(fd, at.raw())
+    if bound is .Err(_) { let _ = try Net.bind(fd, Place { ip: [0; 16], port: 0, card: 0 }.raw()) }
+    fd
+}
+
+/// Starts to connect; writable once it has.
+fn dial(p: Place) -> Option<i32> needs { Net } {
+    let fd = (try Net.socket(10, 1 | SOCK_FLAGS, 0)).ok()?
+    set(fd, 41, 26, 0)
+    tune(fd)
+    let r = try Net.connect(fd, p.raw())
+    if r is .Err(e) && e.code != std.os.EINPROGRESS {
+        let _ = Net.close(fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+/// Whether a socket that became writable is connected.
+fn connected(fd: i32) -> bool needs { Net } {
+    let v: [u32; 1] = [1]
+    let len: [u32; 1] = [4]
+    let r = try Net.getsockopt(fd, 1, 4, mut v, mut len)
+    r is .Ok(_) && v[0] == 0
+}
+
+/// Someone who connected, and from where.
+fn accept(fd: i32) -> Option<(i32, Place)> needs { Net } {
+    let raw: [u8; 28] = [0; 28]
+    let len: [u32; 1] = [28]
+    let c = (try Net.accept4(fd, mut raw, mut len, SOCK_FLAGS)).ok()?
+    tune(c)
+    .Some((c, from_raw(raw)))
+}
+
+fn send_to(fd: i32, b: [u8], to: Place) needs { Net } { let _ = try Net.sendto(fd, b, 0x4000, to.raw()) }
+
+fn hear_from(fd: i32, mut b: [u8]) -> Option<(u64, Place)> needs { Net } {
+    let raw: [u8; 28] = [0; 28]
+    let len: [u32; 1] = [28]
+    let n = (try Net.recvfrom(fd, mut b, 0, mut raw, mut len)).ok()?
+    .Some((std.num.max(n, 0).to_u64(), from_raw(raw)))
+}
+
+/// The addresses this device has on its networks, those that others can reach.
+pub fn own_places(port: u64) -> Vec<Place> needs { std.os.Libc } {
+    let out: Vec<Place> = []
+    // Every IPv4 address is in the kernel's own list of local routes.
+    let table = std.text.from_utf8_lossy(disk.read(std.bytes.of_str("/proc/net/fib_trie")) ?? [])
+    let last = ""
+    for l in table.split("\n") {
+        let t = l.trim()
+        if t.starts_with("|-- ") { last = "${t[4..t.len()]}" }
+        if t.contains("/32 host LOCAL") && !last.starts_with("127.") {
+            if Place.read(last, port) is .Some(p) && !out.contains(p) { out.push(p) }
+        }
+    }
+    move out
+}

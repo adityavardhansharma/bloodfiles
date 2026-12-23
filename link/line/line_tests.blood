@@ -1,0 +1,211 @@
+namespace line
+
+/// Two devices in one test, and what happened to each.
+struct Two { a: Station, b: Station, at: Vec<Event>, bt: Vec<Event> }
+
+fn root(name: str) -> Vec<u8> needs { std.os.Libc, kernel.Calls, std.sys.Random } {
+    let r = fresh()
+    let p = std.bytes.of_str("/tmp/line_$name${std.text.fmt_hex_u64(std.bytes.load_u32_le(r, 0).to_u64(), 8)}")
+    let _ = try kernel.Calls.mkdirat(kernel.HERE, kernel.z(p), 0o700)
+    move p
+}
+
+fn under(p: [u8], n: str) -> Vec<u8> { disk.join(p, std.bytes.of_str(n)) }
+
+fn Two.new(dir: [u8]) -> Two needs { Net, kernel.Calls, std.os.Libc, std.sys.Random, std.sys.Clock } {
+    Two { a: Station.new(under(dir, "a"), "Laptop", 0), b: Station.new(under(dir, "b"), "Phone", 0), at: [], bt: [] }
+}
+
+/// Both have a turn.
+fn Two.go(mut t: Two) needs { Net, kernel.Calls, std.os.Libc, std.sys.Random, std.sys.Clock } {
+    let a = t.a.turn([], 0)
+    for e in move a { t.at.push(move e) }
+    let b = t.b.turn([], 1)
+    for e in move b { t.bt.push(move e) }
+}
+
+fn here(port: u64) -> Place { Place.of([127, 0, 0, 1], port) ?? Place { ip: [0; 16], port, card: 0 } }
+
+fn Two.until_up(mut t: Two) -> bool needs { Net, kernel.Calls, std.os.Libc, std.sys.Random, std.sys.Clock } {
+    let end = now_ms() + 8000
+    while now_ms() < end {
+        t.go()
+        if t.a.is_up(0) && t.b.is_up(0) { return true }
+    }
+    false
+}
+
+fn Two.pair(mut t: Two) -> bool needs { Net, kernel.Calls, std.os.Libc, std.sys.Random, std.sys.Clock } {
+    let secret = t.a.open_door(60000)
+    let c = t.a.card(secret)
+    c.at = [[127, 0, 0, 1]]
+    let Some(c) = vein.Card.read(c.code()) else { return false }
+    t.b.meet(c)
+    t.until_up()
+}
+
+/// Runs until load `id` is over on both sides.
+fn Two.carry(mut t: Two, id: u64, ms: u64) -> bool needs { Net, kernel.Calls, std.os.Libc, std.sys.Random, std.sys.Clock } {
+    let end = now_ms() + ms
+    while now_ms() < end {
+        t.go()
+        if t.a.load(id) is .Some(x) && t.b.load(id) is .Some(y) && t.a.loads[x].is_over() && t.b.loads[y].is_over() { return true }
+    }
+    false
+}
+
+fn write(p: [u8], n: u64, seed: u64) needs { kernel.Calls } {
+    let b = std.Vec.zeroed_u8(n)
+    let x: u64 = seed + 1
+    for i in 0..n {
+        x = (x * 1103515 + 12345) & 0xffff_ffff
+        b[i] = (x >> 16 & 255).to_u8()
+    }
+    if (try kernel.Calls.openat(kernel.HERE, kernel.z(p), 0o2001101, 0o644)) is .Ok(fd) {
+        let _ = try kernel.Calls.pwrite(fd, b, 0)
+        let _ = kernel.Calls.close(fd)
+    }
+}
+
+fn alike(a: [u8], b: [u8]) -> bool needs { std.os.Libc } {
+    let (x, y) = (disk.read(a), disk.read(b))
+    x is .Some(p) && y is .Some(q) && p == q
+}
+
+test "paired by a code, they talk, part, and find each other again" {
+    provide { Net, kernel.Calls, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = root("code")
+        let t = Two.new(dir)
+        assert t.pair()
+        assert t.a.me.peers[0].name == "Phone"
+        assert t.b.me.peers[0].name == "Laptop"
+        let id = t.b.ask(0, CLIP, "hello")
+        let ok = false
+        for _ in 0..300u64 {
+            t.go()
+            for e in std.mem.take(mut t.at) { if e is .Heard { peer, said } && said.op == CLIP {
+                assert std.text.from_utf8_lossy(said.body) == "hello"
+                t.a.answer(peer, said.id, CLIP, "you too")
+            } }
+            for e in std.mem.take(mut t.bt) { if e is .Heard { said, .. } && said.id == id { ok = std.text.from_utf8_lossy(said.body) == "you too" } }
+            if ok { break }
+        }
+        assert ok
+        // The phone's program starts anew, with only what's in its file.
+        for c in t.b.conns { let _ = Net.close(c.fd) }
+        t.b = Station.new(under(dir, "b"), "Phone", 0)
+        assert t.b.me.peers.len() == 1
+        assert t.until_up()
+        // Forgetting is mutual.
+        t.b.forget(0)
+        for _ in 0..50u64 { t.go() }
+        assert t.a.me.peers.len() == 0
+        assert t.b.me.peers.len() == 0
+    }
+}
+
+test "paired by a number both users compare" {
+    provide { Net, kernel.Calls, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Live } {
+        let t = Two.new(root("number"))
+        let _ = t.a.open_door(60000)
+        t.b.meet_at(here(t.a.port), "Laptop")
+        let (x, y): (u32, u32) = (0, 1)
+        for _ in 0..500u64 {
+            t.go()
+            for e in std.mem.take(mut t.at) { if e is .Meet { conn, number } {
+                x = number
+                t.a.agree(conn, true)
+            } }
+            for e in std.mem.take(mut t.bt) { if e is .Meet { conn, number } {
+                y = number
+                t.b.agree(conn, true)
+            } }
+            if t.a.me.peers.len() == 1 && t.b.me.peers.len() == 1 { break }
+        }
+        assert x == y
+        assert t.until_up()
+    }
+}
+
+test "a stranger isn't let in" {
+    provide { Net, kernel.Calls, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Live } {
+        let t = Two.new(root("stranger"))
+        let secret = t.a.open_door(60000)
+        let c = t.a.card(secret)
+        c.at = [[127, 0, 0, 1]]
+        c.secret[3] = c.secret[3] ^ 1
+        t.b.meet(c)
+        let parted = false
+        for _ in 0..200u64 {
+            t.go()
+            for e in std.mem.take(mut t.bt) { if e is .Parted { .. } { parted = true } }
+        }
+        assert parted
+        assert t.a.me.peers.len() == 0
+        assert t.b.me.peers.len() == 0
+    }
+}
+
+test "folders and big files arrive whole, both ways, and through broken lanes" {
+    provide { Net, kernel.Calls, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = root("files")
+        let t = Two.new(dir)
+        assert t.pair()
+        let from = under(dir, "from")
+        let to = under(dir, "to")
+        for p in [from.clone(), to.clone(), under(from, "in"), under(from, "empty"), under(from, "in/deep")] { let _ = try kernel.Calls.mkdirat(kernel.HERE, kernel.z(p), 0o755) }
+        for i in 0..150u64 { write(under(from, "in/f$i"), i * 37, i) }
+        write(under(from, "in/deep/big.bin"), (70 << 20) + 12345, 7)
+        write(under(from, "in/zero"), 0, 7)
+        // From the laptop to the phone; three times the lanes are cut on the way.
+        let id = t.a.send(0, [from.clone()], 0)
+        let cuts: u64 = 0
+        let end = now_ms() + 40000
+        while now_ms() < end {
+            t.go()
+            for e in std.mem.take(mut t.bt) { if e is .Offered { load, .. } { t.b.accept(load, to) } }
+            let Some(k) = t.b.load(id) else { continue }
+            if t.b.loads[k].is_over() { break }
+            if cuts < 3 && t.b.loads[k].moved > (cuts + 1) * (15 << 20) {
+                cuts += 1
+                // Once the whole line, else only the lanes, on one side or the other.
+                for c in 0..t.b.conns.len() { if cuts == 2 || t.b.conns[c].load != 0 { t.b.conns[c].step = .Over } }
+            }
+        }
+        assert cuts == 3
+        assert t.carry(id, 5000)
+        let k = t.b.load(id) ?? 0
+        assert t.b.loads[k].state == .Done
+        assert t.b.loads[k].failed == 0
+        let got = under(to, "from")
+        assert alike(under(from, "in/deep/big.bin"), under(got, "in/deep/big.bin"))
+        for i in 0..150u64 { assert alike(under(from, "in/f$i"), under(got, "in/f$i")) }
+        assert disk.exists(under(got, "empty"))
+        assert disk.exists(under(got, "in/zero"))
+        assert !disk.exists(under(got, "in/deep/.big.bin.coming"))
+        // Back, by the one who listens: the name is taken, so it gets another.
+        let id = t.b.send(0, [under(got, "in/f9")], 0)
+        write(under(to, "f9"), 5, 5)
+        for _ in 0..500u64 {
+            t.go()
+            for e in std.mem.take(mut t.at) { if e is .Offered { load, .. } { t.a.accept(load, to) } }
+            if t.a.load(id) is .Some(k) && t.a.loads[k].is_over() { break }
+        }
+        assert alike(under(from, "in/f9"), under(to, "f9 2"))
+        // One that's refused, and one that's stopped.
+        let id = t.a.send(0, [from.clone()], 0)
+        for _ in 0..200u64 {
+            t.go()
+            for e in std.mem.take(mut t.bt) { if e is .Offered { load, .. } { t.b.refuse(load) } }
+        }
+        let k = t.a.load(id) ?? 0
+        assert t.a.loads[k].state == .Refused
+        // The big ones needn't stay in memory.
+        for p in [under(from, "in/deep/big.bin"), under(got, "in/deep/big.bin")] { let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(p), 0) }
+    }
+}
+
+test "names that would leave the folder are turned away" {
+    for n in ["", "/etc/x", "../x", "a/../b", "a//b", ".", "a/."] { assert !safe_name(n) }
+    for n in ["a", "a/b", "..a", "a b/c.d"] { assert safe_name(n) }
+}

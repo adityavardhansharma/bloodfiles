@@ -1,0 +1,164 @@
+/// One connection: its socket, what waits to be sent, and what has come in so far.
+namespace line
+
+@derive(Copy, Eq)
+enum Step {
+    /// The socket isn't connected yet.
+    Dialing
+    /// Connected; the first bytes haven't come.
+    Greeting
+    /// We called and wait for the answer.
+    Calling
+    /// We're the phone and promised a key; we're the laptop and showed ours; both know the number.
+    Promised, Shown, Comparing
+    /// Up, for messages.
+    Line
+    /// Up, for files.
+    Lane
+    /// To be closed.
+    Over
+}
+
+struct Conn {
+    id: u64, fd: i32, step: Step, place: Place
+    /// Whether we called.
+    ours: bool
+    /// Which peer, or -1.
+    peer: i64
+    /// What came: from `at` up to `have`.
+    inb: Vec<u8>, at: u64, have: u64
+    /// What goes out, the same.
+    out: Vec<u8>, sent: u64, full: u64
+    /// Once it's sealed: our way and theirs.
+    safe: bool, me: vein.Way, them: vein.Way, keys: vein.Keys
+    caller: Option<vein.Caller>
+    /// When it began and when we last heard something (ms).
+    since: u64, heard: u64
+    /// Pairing: our key for this time, their first message, the secret, and who agreed.
+    e: [u8; 32], said: Vec<u8>, secret: [u8; 32], mine_ok: bool, theirs_ok: bool, name: str
+    /// A line's lanes so far, and those that were used.
+    lanes: u64, used: Vec<u64>
+    /// A lane's load, whether that is known, and what's under way on it.
+    load: u64, begun: bool, part: Part, ended: bool
+}
+
+/// The piece of a file that's going through a lane.
+@derive(Copy)
+struct Part { item: u64, fd: i32, at: u64, left: u64 }
+
+fn Part.none() -> Part { Part { item: 0, fd: -1, at: 0, left: 0 } }
+
+fn Conn.new(id: u64, fd: i32, step: Step, place: Place, ours: bool, now: u64) -> Conn {
+    Conn {
+        id, fd, step, place, ours, peer: -1, inb: [], at: 0, have: 0, out: [], sent: 0, full: 0, safe: false, me: vein.Way.new([0; 32]), them: vein.Way.new([0; 32]), keys: vein.Keys { mine: [0; 32], theirs: [0; 32], session: [0; 32] }, caller: .None
+        since: now, heard: now, e: [0; 32], said: [], secret: [0; 32], mine_ok: false, theirs_ok: false, name: "", lanes: 0, used: [], load: 0, begun: false, part: Part.none(), ended: false
+    }
+}
+
+/// From now on everything is sealed.
+fn Conn.seal_with(mut c: Conn, k: vein.Keys) {
+    c.keys = k
+    c.me = vein.Way.new(k.mine)
+    c.them = vein.Way.new(k.theirs)
+    c.safe = true
+}
+
+/// Whether something waits to be sent.
+fn Conn.waits(c: Conn) -> bool { c.full > c.sent }
+
+priv fn Conn.room(mut c: Conn, n: u64) {
+    if c.sent == c.full {
+        c.sent = 0
+        c.full = 0
+    }
+    if c.full + n > c.out.len() {
+        let all = std.Vec.zeroed_u8(std.num.max((c.full - c.sent + n) * 2, 16384))
+        std.slice.copy_bytes(mut all[0..(c.full - c.sent)], c.out.view_range(c.sent, c.full))
+        c.full -= c.sent
+        c.sent = 0
+        c.out = move all
+    }
+}
+
+/// Queues a message of the handshake: its length, and it.
+fn Conn.plain(mut c: Conn, b: [u8]) {
+    c.room(b.len() + 2)
+    c.out[c.full] = (b.len() & 255).to_u8()
+    c.out[c.full + 1] = (b.len() >> 8).to_u8()
+    let from = c.full + 2
+    std.slice.copy_bytes(mut c.out[from..(from + b.len())], b)
+    c.full += b.len() + 2
+}
+
+/// Queues a sealed record.
+fn Conn.sealed(mut c: Conn, b: [u8]) {
+    c.room(b.len() + vein.EXTRA)
+    let (from, end) = (c.full, c.full + b.len() + vein.EXTRA)
+    if !c.safe { return }
+    let _ = c.me.seal(b, mut c.out[from..end])
+    c.full = end
+}
+
+/// Sends what the socket takes. False if it's broken.
+fn Conn.flush(mut c: Conn) -> bool needs { Net } {
+    while c.sent < c.full {
+        let r = try Net.send(c.fd, c.out.view_range(c.sent, c.full), 0x4000)
+        match r {
+            .Ok(n) => c.sent += std.num.max(n, 0).to_u64()
+            .Err(e) => { return e.code == std.os.EAGAIN || e.code == std.os.EINTR }
+        }
+    }
+    true
+}
+
+/// Reads what has come, up to a good deal. False once the other side is gone.
+fn Conn.fill(mut c: Conn) -> bool needs { Net } {
+    if c.at == c.have {
+        c.at = 0
+        c.have = 0
+    }
+    if c.inb.len() == 0 { c.inb = std.Vec.zeroed_u8(16384) }
+    // Room for the whole record that has begun.
+    let need: u64 = 4096
+    if c.safe && c.have - c.at >= 4 { need = std.num.max(vein.long(c.inb.view_range(c.at, c.at + 4)) ?? 0, 4096) }
+    if c.at + need > c.inb.len() || c.have == c.inb.len() {
+        let all = if need * 2 > c.inb.len() { std.Vec.zeroed_u8(need * 2) } else { std.Vec.zeroed_u8(c.inb.len()) }
+        std.slice.copy_bytes(mut all[0..(c.have - c.at)], c.inb.view_range(c.at, c.have))
+        c.have -= c.at
+        c.at = 0
+        c.inb = move all
+    }
+    let end = c.inb.len()
+    let r = try Net.recv(c.fd, mut c.inb[c.have..end], 0)
+    match r {
+        .Ok(n) => {
+            c.have += std.num.max(n, 0).to_u64()
+            n > 0
+        }
+        .Err(e) => e.code == std.os.EAGAIN || e.code == std.os.EINTR
+    }
+}
+
+/// The next message of the handshake, if all of it is there.
+fn Conn.next_plain(mut c: Conn) -> Option<Vec<u8>> {
+    if c.have - c.at < 2 { return .None }
+    let n = c.inb[c.at].to_u64() | c.inb[c.at + 1].to_u64() << 8
+    if c.have - c.at < n + 2 { return .None }
+    let b = c.inb.view_range(c.at + 2, c.at + 2 + n).to_vec()
+    c.at += n + 2
+    .Some(move b)
+}
+
+@derive(Copy, Eq)
+enum Got { Nothing, One, Broken }
+
+/// Opens the next record into `to`, which is emptied first.
+fn Conn.next_sealed(mut c: Conn, mut to: std.bytes.Bytes) -> Got {
+    if c.have - c.at < 4 { return .Nothing }
+    let Some(n) = vein.long(c.inb.view_range(c.at, c.at + 4)) else { return .Broken }
+    if c.have - c.at < n { return .Nothing }
+    to.clear()
+    let ok = c.safe && c.them.open(c.inb.view_range(c.at, c.at + n), mut to)
+    c.at += n
+    if ok { .One } else { .Broken }
+}
