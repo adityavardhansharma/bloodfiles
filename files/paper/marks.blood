@@ -1,0 +1,125 @@
+/// The ways through a document: its list of contents, and links on its pages.
+namespace paper
+
+/// A line in the list of contents. `down`: how far from the top of the page, in points.
+pub struct Mark { name: str, level: u32, page: u64, down: f64 }
+
+/// A link: where it is on its page, in points from the top left, and where it leads: to a page, or,
+/// when that is `NOWHERE`, to an address.
+pub struct Link { x: f64, y: f64, w: f64, h: f64, page: u64, down: f64, to: Vec<u8> }
+
+pub const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn Doc.contents(mut doc: Doc) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let ids = doc.numbers()
+    let root = doc.top(b"Root")
+    let o = doc.at(root, b"Outlines")
+    let seen: Vec<u64> = []
+    doc.branch(o, 1, ids, mut seen, mut out)
+    move out
+}
+
+/// Which page has which number in the file.
+priv fn Doc.numbers(doc: Doc) -> Map<u64, u64> {
+    let m = Map.new<u64, u64>()
+    for i in 0..doc.pages.len() { let _ = m.insert(doc.pages[i].id, i) }
+    move m
+}
+
+priv fn Doc.branch(mut doc: Doc, o: Obj, level: u32, ids: Map<u64, u64>, mut seen: Vec<u64>, mut out: Vec<Mark>) {
+    if level > 12 { return }
+    let next = o.raw(b"First")
+    while next is .Ref { id } {
+        if seen.len() > 20000 { return }
+        for s in seen { if s == id { return } }
+        seen.push(id)
+        let x = doc.solve(next.clone())
+        let name = words(doc.at(x, b"Title").bytes())
+        let (page, down) = doc.goal(x, ids)
+        out.push(Mark { name: move name, level, page: if page == NOWHERE { 0 } else { page }, down })
+        doc.branch(x, level + 1, ids, mut seen, mut out)
+        next = x.raw(b"Next")
+    }
+}
+
+/// Where something with `Dest` or an action `A` leads.
+priv fn Doc.goal(mut doc: Doc, x: Obj, ids: Map<u64, u64>) -> (u64, f64) {
+    let d = doc.at(x, b"Dest")
+    if d.is_nil() {
+        let a = doc.at(x, b"A")
+        d = doc.at(a, b"D")
+    }
+    // A name stands for a place written elsewhere.
+    match d { .Name { n } | .Text { b: n } => { d = doc.named_place(n.clone()) }, _ => {} }
+    if d is .Dict { .. } { d = doc.at(d, b"D") }
+    let l = d.list()
+    if l.len() == 0 { return (NOWHERE, 0.0) }
+    let page = match l[0] { .Ref { id } => ids.get(id) ?? NOWHERE, .Num { x: n } => if n >= 0.0 && n.to_u64() < doc.pages.len() { n.to_u64() } else { NOWHERE }, _ => NOWHERE }
+    if page == NOWHERE { return (NOWHERE, 0.0) }
+    let y: f64 = -1.0
+    if l.len() > 3 && l[1].is_name(b"XYZ") { y = l[3].num(-1.0) } else if l.len() > 2 && (l[1].is_name(b"FitH") || l[1].is_name(b"FitBH")) { y = l[2].num(-1.0) } else if l.len() > 5 && l[1].is_name(b"FitR") { y = l[5].num(-1.0) }
+    let p: view Page = doc.pages[page]
+    (page, if y < 0.0 || p.turn != 0 { 0.0 } else { std.num.max(std.num.min(p.y + p.h - y, p.h), 0.0) })
+}
+
+priv fn Doc.named_place(mut doc: Doc, name: Vec<u8>) -> Obj {
+    let root = doc.top(b"Root")
+    let old = doc.at(root, b"Dests")
+    let o = doc.at(old, name)
+    if !o.is_nil() { return o }
+    let names = doc.at(root, b"Names")
+    let node = doc.at(names, b"Dests")
+    // A tree sorted by name.
+    for _ in 0..40 {
+        let l = doc.at(node, b"Names").list()
+        let i: u64 = 0
+        while i + 1 < l.len() {
+            if doc.solve(l[i].clone()).bytes() == name { return doc.solve(l[i + 1].clone()) }
+            i += 2
+        }
+        let kids = doc.at(node, b"Kids").list()
+        let found = false
+        for k in kids {
+            let kid = doc.solve(k.clone())
+            let lim = doc.at(kid, b"Limits").list()
+            if lim.len() == 2 {
+                let (a, b) = (doc.solve(lim[0].clone()).bytes(), doc.solve(lim[1].clone()).bytes())
+                if before(name, a) || before(b, name) { continue }
+            }
+            node = move kid
+            found = true
+            break
+        }
+        if !found { break }
+    }
+    .Nil
+}
+
+priv fn before(a: Vec<u8>, b: Vec<u8>) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+/// The links on page `n`.
+pub fn Doc.links(mut doc: Doc, n: u64) -> Vec<Link> {
+    let out: Vec<Link> = []
+    if n >= doc.pages.len() { return move out }
+    let dict = doc.pages[n].dict.clone()
+    let ids: Map<u64, u64> = Map.new()
+    for o in doc.at(dict, b"Annots").list() {
+        let a = doc.solve(o.clone())
+        if !doc.at(a, b"Subtype").is_name(b"Link") { continue }
+        if ids.len() == 0 { ids = doc.numbers() }
+        let r = a.raw(b"Rect")
+        let (rx, ry, w, h) = doc.area(move r)
+        let p: view Page = doc.pages[n]
+        let (x, y) = (rx - p.x, ry - p.y)
+        let (x, y, w, h) = match p.turn { 0 => (x, p.h - y - h, w, h), 1 => (y, x, h, w), 2 => (p.w - x - w, y, w, h), _ => (p.h - y - h, p.w - x - w, h, w) }
+        let act = doc.at(a, b"A")
+        let to = doc.at(act, b"URI").bytes()
+        let (page, down) = if to.len() > 0 { (NOWHERE, 0.0f64) } else { doc.goal(a, ids) }
+        if to.len() > 0 || page != NOWHERE { out.push(Link { x, y, w, h, page, down, to: move to }) }
+    }
+    move out
+}
