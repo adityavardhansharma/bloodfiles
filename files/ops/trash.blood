@@ -1,0 +1,182 @@
+/// The Trash, where the desktop's rules put it: one in the home folder, and one on every other
+/// disk.
+namespace ops
+
+/// A `files`/`info` pair.
+priv fn trash_home(home: [u8]) -> Vec<u8> { disk.join(home, ".local/share/Trash") }
+
+/// The Trash on the disk `path` lies on, made if it isn't there. And the folder paths in it are
+/// relative to; empty for the one at home.
+fn trash_for(path: [u8], home: [u8]) -> Option<(Vec<u8>, Vec<u8>)> needs { kernel.Calls, std.os.Libc } {
+    let dir = disk.parent(path)
+    let dev = (disk.lstat(dir)?).dev
+    let base = trash_home(home)
+    let top: Vec<u8> = []
+    let at_home = match disk.lstat(home) { .Some(h) => h.dev == dev, .None => false }
+    if !at_home {
+        // The highest folder that is still on this disk.
+        let t = dir.to_vec()
+        while t.len() > 1 {
+            let up = disk.parent(t).to_vec()
+            let same = match disk.lstat(up) { .Some(m) => m.dev == dev, .None => false }
+            if !same { break }
+            t = move up
+        }
+        base = disk.join(t, std.bytes.of_str(".Trash-${kernel.Calls.geteuid()}"))
+        top = move t
+    }
+    if !disk.is_dir(disk.join(base, "files")) || !disk.is_dir(disk.join(base, "info")) {
+        make_folders(disk.join(base, "files"))
+        make_folders(disk.join(base, "info"))
+        if !disk.is_dir(disk.join(base, "info")) { return .None }
+    }
+    .Some((move base, move top))
+}
+
+/// `path`, and what's missing above it.
+pub fn make_folders(path: [u8]) needs { kernel.Calls, std.os.Libc } {
+    if path.len() < 2 || disk.is_dir(path) { return }
+    make_folders(disk.parent(path))
+    let _ = try kernel.Calls.mkdirat(kernel.HERE, kernel.z(path), 0o700)
+}
+
+priv fn hex(n: u8) -> u8 { if n < 10 { '0' + n } else { 'A' + n - 10 } }
+
+/// A path as it's written in an info file.
+priv fn escape(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in path {
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '/' || c == '-' || c == '_' || c == '.' || c == '~'
+        if plain { out.push(c) } else {
+            out.push('%')
+            out.push(hex(c >> 4))
+            out.push(hex(c & 15))
+        }
+    }
+    move out
+}
+
+priv fn unhex(c: u8) -> Option<u8> { if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None } }
+
+pub fn unescape(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '%' && i + 2 < s.len() + 0 {
+            if unhex(s[i + 1]) is .Some(a) { if unhex(s[i + 2]) is .Some(b) {
+                out.push(a << 4 | b)
+                i += 3
+                continue
+            } }
+        }
+        out.push(s[i])
+        i += 1
+    }
+    move out
+}
+
+/// Moves one thing to the Trash.
+pub fn trash_one(path: [u8], home: [u8]) -> std.Result<Deed, i32> needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if !disk.exists(path) { return .Err(2) }
+    let Some((base, top)) = trash_for(path, home) else { return .Err(13) }
+    // Its own Trash can't go in itself.
+    if disk.is_under(base, path) || base.view_of() == path { return .Err(22) }
+    let said = if top.len() > 0 { escape(disk.below(path, top)) } else { escape(path) }
+    let now = std.time.Timestamp { ns: std.time.wall_ns() }
+    let local = (try std.time.local(now)).ok() ?? std.time.utc(now)
+    let text = std.bytes.of_str("[Trash Info]\nPath=${std.text.from_utf8_lossy(said)}\nDeletionDate=${std.time.format_civil(local, "%FT%T")}\n")
+    let name = disk.name_of(path).to_vec()
+    let n: u64 = 1
+    loop {
+        let info = disk.join(base, std.bytes.of_str("info/${std.text.from_utf8_lossy(name)}.trashinfo"))
+        // Whoever makes the info file has the name.
+        let made = try kernel.Calls.openat(kernel.HERE, kernel.z(info), FRESH, 0o600)
+        match made {
+            .Ok(fd) => {
+                let _ = try std.os.Libc.write(fd, text)
+                let _ = kernel.Calls.close(fd)
+                let kept = disk.join(disk.join(base, "files"), name)
+                // 1: never over something.
+                let moved = try kernel.Calls.renameat2(kernel.HERE, kernel.z(path), kernel.HERE, kernel.z(kept), 1)
+                match moved {
+                    .Ok(_) => { return .Ok(.Trashed { from: path.to_vec(), kept: move kept }) }
+                    .Err(e) => {
+                        let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(info), 0)
+                        if e.code != 17 { return .Err(e.code) }
+                    }
+                }
+            }
+            .Err(e) => { if e.code != 17 { return .Err(e.code) } }
+        }
+        n += 1
+        name = disk.name_of(path).to_vec()
+        name.push_bytes(std.bytes.of_str(".$n"))
+    }
+}
+
+pub fn trash(paths: Vec<Vec<u8>>, meter: Meter, home: [u8]) -> Report needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let out = Report.new()
+    meter.all_things.store(paths.len(), .Relaxed)
+    for p in paths {
+        if meter.stopped() { break }
+        match trash_one(p, home) { .Ok(d) => out.deeds.push(move d), .Err(c) => out.blame(p, c) }
+        let _ = meter.things.fetch_add(1, .Relaxed)
+    }
+    out.stopped = meter.stopped()
+    move out
+}
+
+/// Something in a Trash: where it lies, where it came from, and when it was put there ("2026-12-23T10:00:00").
+pub struct Trashed { pub kept: Vec<u8>, pub from: Vec<u8>, pub when: Vec<u8> }
+
+/// The info file that belongs to something in `files`.
+fn info_of(kept: [u8]) -> Vec<u8> {
+    let base = disk.parent(disk.parent(kept))
+    let name = disk.name_of(kept).to_vec()
+    name.push_bytes(".trashinfo")
+    disk.join(disk.join(base, "info"), name)
+}
+
+/// Where something in the Trash came from, and when.
+pub fn origin(kept: [u8]) -> Option<Trashed> needs { std.os.Libc } {
+    let text = disk.read(info_of(kept))?
+    let from: Vec<u8> = []
+    let when: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.view_of().find_byte(at, text.len(), '\n')
+        let line = text.view_range(at, end)
+        if line.len() > 5 && line[0..5] == b"Path=" { from = unescape(line[5..line.len()]) }
+        if line.len() > 13 && line[0..13] == b"DeletionDate=" { when = line[13..line.len()].to_vec() }
+        at = end + 1
+    }
+    if from.len() == 0 { return .None }
+    if from[0] != '/' { from = disk.join(disk.parent(disk.parent(disk.parent(kept))), from) }
+    .Some(Trashed { kept: kept.to_vec(), from: move from, when: move when })
+}
+
+/// Puts something from the Trash back. Under a new name if its own is taken.
+pub fn restore_one(kept: [u8], to: [u8]) -> std.Result<Deed, i32> needs { kernel.Calls, std.os.Libc } {
+    make_folders(disk.parent(to))
+    let place = free_name(to)
+    let moved = try kernel.Calls.renameat2(kernel.HERE, kernel.z(kept), kernel.HERE, kernel.z(place), 1)
+    match moved {
+        .Ok(_) => {
+            let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(info_of(kept)), 0)
+            .Ok(.Made { path: move place })
+        }
+        .Err(e) => .Err(e.code)
+    }
+}
+
+/// Every Trash there is: at home, and at the top of each of `drives`.
+pub fn trashes(home: [u8], drives: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { kernel.Calls, std.os.Libc } {
+    let out: Vec<Vec<u8>> = []
+    let mine = disk.join(trash_home(home), "files")
+    if disk.is_dir(mine) { out.push(move mine) }
+    for d in drives {
+        let t = disk.join(d, std.bytes.of_str(".Trash-${kernel.Calls.geteuid()}/files"))
+        if disk.is_dir(t) { out.push(move t) }
+    }
+    move out
+}
