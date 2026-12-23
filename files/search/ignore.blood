@@ -1,0 +1,400 @@
+/// `.gitignore`-style rules: parsing, matching, and the rule files in force in one folder.
+///
+/// Precedence, as in git, ripgrep and fd:
+/// - In one file the last matching line wins; `!` brings an entry back.
+/// - A deeper folder's file beats a shallower one of the same kind.
+/// - Kinds, strongest first: `--exclude`, `.efignore`/`.fdignore`, `.ignore`, `.gitignore`,
+///   `.git/info/exclude`, git's global excludes, `--ignore-file`s.
+/// - Git's rules count only inside a repository (unless `require_git` is off), up to its root.
+/// - Nothing below an ignored folder is visited, so nothing in it can be brought back.
+namespace search
+
+struct Rule {
+    glob: Glob
+    /// `!pattern`.
+    pub negated: bool
+    /// `pattern/`: folders only.
+    dir_only: bool
+    /// Has a `/` before its end: matched against the path from the file's folder, otherwise
+    /// against the name alone.
+    anchored: bool
+    /// Counted from 1.
+    pub line: u32
+}
+
+/// The rules of one file, or one list of `--exclude`s.
+pub struct RuleSet {
+    /// The folder patterns are relative to, absolute, without a trailing `/`.
+    dir: Vec<u8>
+    /// Where the rules came from.
+    pub source: Vec<u8>
+    pub rules: Vec<Rule>
+    /// Rules that are a plain name: name to the rules' places, ascending.
+    by_name: Map<Vec<u8>, Vec<u32>>
+    /// Places of all other rules, ascending.
+    other: Vec<u32>
+    fold_case: bool
+}
+
+pub fn Rule.pattern(r: Rule) -> str { r.glob.source.clone() }
+
+pub fn RuleSet.empty(dir: [u8], source: [u8], fold_case: bool) -> RuleSet {
+    let n = if dir.len() > 1 && dir[dir.len() - 1] == '/' { dir.len() - 1 } else { dir.len() }
+    RuleSet { dir: dir[0..n].to_vec(), source: source.to_vec(), rules: [], by_name: Map.new(), other: [], fold_case }
+}
+
+pub fn RuleSet.parse(dir: [u8], source: [u8], text: [u8], fold_case: bool) -> RuleSet {
+    let set = RuleSet.empty(dir, source, fold_case)
+    let at: u64 = 0
+    let line: u32 = 0
+    while at < text.len() {
+        let end = text.find_byte(at, text.len(), '\n')
+        line += 1
+        let stop = if end > at && text[end - 1] == '\r' { end - 1 } else { end }
+        set.add(text[at..stop], line)
+        at = end + 1
+    }
+    set
+}
+
+/// Adds one line. Blank lines, comments and patterns that can't be read add nothing.
+pub fn RuleSet.add(mut set: RuleSet, raw: [u8], line: u32) {
+    if raw.len() == 0 || raw[0] == '#' { return }
+    let a: u64 = 0
+    let b = raw.len()
+    // Trailing spaces don't count, except `\ `.
+    while b > 0 && raw[b - 1] == ' ' && !(b >= 2 && raw[b - 2] == '\\') { b -= 1 }
+    if b == 0 { return }
+    let negated = raw[0] == '!'
+    if negated || (b > 1 && raw[0] == '\\' && (raw[1] == '!' || raw[1] == '#')) { a = 1 }
+    let dir_only = b - a > 1 && raw[b - 1] == '/' && raw[b - 2] != '\\'
+    if dir_only { b -= 1 }
+    if a == b || (b - a == 1 && raw[a] == '/') { return }
+    let anchored = raw.find_byte(a, b, '/') < b
+    if raw[a] == '/' { a += 1 }
+    let p = raw[a..b]
+    let made = try Glob.new(p, GlobOptions { fold_case: set.fold_case, nonempty_tail: true })
+    match move made {
+        .Err(_) => {}
+        .Ok(glob) => {
+            let at = set.rules.len().to_u32()
+            let special = false
+            for c in p { if c == '*' || c == '?' || c == '[' || c == '\\' { special = true } }
+            if !anchored && !special && !set.fold_case {
+                let places: Vec<u32> = set.by_name.lookup(p.to_vec()) ?? []
+                places.push(at)
+                set.by_name.insert(p.to_vec(), move places)
+            } else {
+                set.other.push(at)
+            }
+            set.rules.push(Rule { glob: move glob, negated, dir_only, anchored, line })
+        }
+    }
+}
+
+/// The last rule matching `abs` (an absolute path in or below the rules' folder).
+pub fn RuleSet.matched(set: RuleSet, abs: [u8], is_dir: bool) -> Option<u32> {
+    if set.rules.len() == 0 { return .None }
+    if abs == set.dir.view_of() { return .None }
+    let rel = if disk.is_under(abs, set.dir) { disk.below(abs, set.dir) } else { abs }
+    let name = disk.name_of(rel)
+    let best: Option<u32> = .None
+    if set.by_name.len() > 0 {
+        if (try set.by_name.index_of_slice(name)) is .Ok(slot) {
+            let places: view Vec<u32> = set.by_name.values_view()[slot]
+            let i = places.len()
+            while i > 0 {
+                i -= 1
+                if !set.rules[places[i].to_u64()].dir_only || is_dir {
+                    best = .Some(places[i])
+                    break
+                }
+            }
+        }
+    }
+    let i = set.other.len()
+    while i > 0 {
+        i -= 1
+        let at = set.other[i]
+        if best is .Some(b) && b > at { break }
+        let r: view Rule = set.rules[at.to_u64()]
+        if (!r.dir_only || is_dir) && r.glob.matches(if r.anchored { rel } else { name }) { return .Some(at) }
+    }
+    best
+}
+
+/// Which rule files are read.
+@derive(Copy)
+pub struct IgnoreOptions {
+    /// `.gitignore`, `.git/info/exclude` and git's global excludes.
+    pub vcs: bool = true
+    /// `.ignore`, `.fdignore` and `.efignore`.
+    pub dot: bool = true
+    /// Those in the folders above the search root too.
+    pub parents: bool = true
+    /// Git's rules apply only inside a repository.
+    pub require_git: bool = true
+    /// fd's and our own global ignore files.
+    pub global: bool = true
+}
+
+pub fn IgnoreOptions.none() -> IgnoreOptions { IgnoreOptions { vcs: false, dot: false, parents: false, global: false } }
+
+pub fn IgnoreOptions.any(o: IgnoreOptions) -> bool { o.vcs || o.dot }
+
+/// The rule files of one folder.
+pub struct DirRules {
+    /// `.efignore`, then `.fdignore`.
+    custom: Vec<RuleSet> = []
+    dot: Vec<RuleSet> = []
+    git: Vec<RuleSet> = []
+    exclude: Vec<RuleSet> = []
+    /// The folder holds `.git`.
+    pub has_git: bool = false
+}
+
+priv fn rule_file(dir: [u8], name: [u8]) -> Vec<RuleSet> needs { std.os.Libc } {
+    let path = disk.join(dir, name)
+    let out: Vec<RuleSet> = []
+    if disk.read(path) is .Some(text) {
+        let set = RuleSet.parse(dir, path, text, false)
+        if set.rules.len() > 0 { out.push(move set) }
+    }
+    out
+}
+
+/// Which rule files a folder has.
+@derive(Copy)
+pub struct Present {
+    pub efignore: bool = false
+    pub fdignore: bool = false
+    pub ignore: bool = false
+    pub gitignore: bool = false
+    pub git: bool = false
+}
+
+/// Notes `name` if it is a rule file.
+@inline
+pub fn Present.note(mut p: Present, name: [u8]) {
+    if name.len() < 4 || name[0] != '.' { return }
+    if name == b".gitignore" { p.gitignore = true }
+    if name == b".git" { p.git = true }
+    if name == b".ignore" { p.ignore = true }
+    if name == b".fdignore" { p.fdignore = true }
+    if name == b".efignore" { p.efignore = true }
+}
+
+/// Reads the rule files `p` says `dir` has. `None` if they say nothing.
+pub fn DirRules.load(dir: [u8], p: Present, o: IgnoreOptions) -> Option<DirRules> needs { std.os.Libc } {
+    let r = DirRules { has_git: p.git }
+    if o.dot {
+        if p.efignore { r.custom = rule_file(dir, ".efignore") }
+        if p.fdignore { r.custom.append_move(rule_file(dir, ".fdignore")) }
+        if p.ignore { r.dot = rule_file(dir, ".ignore") }
+    }
+    if o.vcs {
+        if p.gitignore { r.git = rule_file(dir, ".gitignore") }
+        if p.git { r.exclude = rule_file(dir, ".git/info/exclude") }
+    }
+    if r.has_git || r.custom.len() + r.dot.len() + r.git.len() + r.exclude.len() > 0 { .Some(move r) } else { .None }
+}
+
+/// The same, looking on disk for each file.
+pub fn DirRules.find(dir: [u8], o: IgnoreOptions) -> Option<DirRules> needs { std.os.Libc } {
+    let p = Present {}
+    if o.dot {
+        p.efignore = disk.exists(disk.join(dir, ".efignore"))
+        p.fdignore = disk.exists(disk.join(dir, ".fdignore"))
+        p.ignore = disk.exists(disk.join(dir, ".ignore"))
+    }
+    if o.vcs { p.gitignore = disk.exists(disk.join(dir, ".gitignore")) }
+    p.git = disk.exists(disk.join(dir, ".git"))
+    DirRules.load(dir, p, o)
+}
+
+/// Where the user keeps settings: `$HOME` and `$XDG_CONFIG_HOME`.
+pub struct Homes { pub home: Vec<u8>, pub config: Vec<u8> }
+
+pub fn Homes.find() -> Homes needs { std.sys.Env } {
+    let home: Vec<u8> = match std.sys.Env.var("HOME") { .Some(h) => std.bytes.of_str(h), .None => std.bytes.of_str("/") }
+    let config = disk.join(home, ".config")
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(c) && c.starts_with("/") { config = std.bytes.of_str(c) }
+    Homes { home: move home, config: move config }
+}
+
+/// `~` and `~/x` as a path in `home`.
+pub fn expand_home(p: [u8], home: [u8]) -> Vec<u8> {
+    if p.len() == 1 && p[0] == '~' { return home.to_vec() }
+    if p.len() > 1 && p[0] == '~' && p[1] == '/' { return disk.join(home, p[2..p.len()]) }
+    p.to_vec()
+}
+
+/// `core.excludesFile` from git's settings, else `git/ignore` in the settings folder.
+priv fn global_git_excludes(h: Homes) -> Vec<u8> needs { std.os.Libc } {
+    let files: Vec<Vec<u8>> = [disk.join(h.home, ".gitconfig"), disk.join(h.config, "git/config")]
+    for f in files {
+        if disk.read(f) is .Some(bytes) {
+            let in_core = false
+            for raw in std.text.from_utf8_lossy(bytes).lines() {
+                let line = raw.trim()
+                if line.starts_with("[") {
+                    in_core = line.replace("[", "").replace("]", "").trim().eq_ignore_ascii_case("core")
+                } else if in_core {
+                    let cut = line.find("=") ?? line.len()
+                    if cut < line.len() && line[0..cut].trim().eq_ignore_ascii_case("excludesfile") {
+                        return expand_home(line[(cut + 1)..line.len()].trim().replace("\"", ""), h.home)
+                    }
+                }
+            }
+        }
+    }
+    disk.join(h.config, "git/ignore")
+}
+
+/// The rule files in force in one folder: a chain from it up to the search root and beyond.
+/// Chains share their upper part, so each folder *with* rule files adds one link.
+struct Link {
+    rules: DirRules
+    /// The next link up (`NO_LINK` for none).
+    up: u32
+    any_git: bool
+    above_root: bool
+}
+
+pub const NO_LINK: u32 = 0xFFFF_FFFF
+
+/// All rules of one search: those that hold everywhere, and every folder's.
+pub struct Rules {
+    pub opts: IgnoreOptions
+    /// `--exclude`, relative to the search root.
+    overrides: Vec<RuleSet>
+    git_global: Vec<RuleSet>
+    /// `--ignore-file`s and global ignore files, weakest first.
+    explicit: Vec<RuleSet>
+    links: Vec<Link>
+}
+
+/// What the rules say about an entry.
+@derive(Copy, Eq)
+pub enum Verdict { Nothing, Ignore, Keep }
+
+/// The rule behind a verdict.
+pub struct Reason { pub source: Vec<u8>, pub line: u32, pub pattern: str, pub negated: bool }
+
+priv fn file_beside(path: [u8]) -> Vec<RuleSet> needs { std.os.Libc } {
+    let out: Vec<RuleSet> = []
+    if disk.read(path) is .Some(text) {
+        let dir = match disk.real_dir(disk.parent(path)) { .Some(d) => d.clone(), .None => disk.parent(path).to_vec() }
+        out.push(RuleSet.parse(dir, path, text, false))
+    }
+    out
+}
+
+/// The rules for a search of `root`, and the link in force in the folder above it.
+pub fn Rules.new(o: IgnoreOptions, root: [u8], excludes: Vec<Vec<u8>>, ignore_files: Vec<Vec<u8>>, homes: Homes) -> (Rules, u32) needs { std.os.Libc } {
+    let r = Rules { opts: o, overrides: [], git_global: [], explicit: [], links: [] }
+    if excludes.len() > 0 {
+        let set = RuleSet.empty(root, "--exclude", false)
+        for i in 0..excludes.len() { set.add(excludes[i], i.to_u32() + 1) }
+        r.overrides.push(move set)
+    }
+    if o.global && o.dot {
+        r.explicit.append_move(file_beside(disk.join(homes.config, "fd/ignore")))
+        r.explicit.append_move(file_beside(disk.join(homes.config, "echofiles/ignore")))
+    }
+    for f in ignore_files { r.explicit.append_move(file_beside(f)) }
+    if o.vcs && o.global { r.git_global = file_beside(global_git_excludes(homes)) }
+    // Folders above the root, nearest first.
+    let above: Vec<Vec<u8>> = []
+    let p = disk.parent(root).to_vec()
+    while p.len() > 0 {
+        above.push(p.clone())
+        p = disk.parent(p).to_vec()
+    }
+    let at = NO_LINK
+    if o.parents && o.any() {
+        let i = above.len()
+        while i > 0 {
+            i -= 1
+            let found = DirRules.find(above[i], o)
+            match move found { .Some(d) => { at = r.link(at, move d, true) }, .None => {} }
+        }
+    } else if o.vcs {
+        // The rules above don't count, but whether this is a repository does.
+        for dir in above {
+            if disk.exists(disk.join(dir, ".git")) {
+                at = r.link(at, DirRules { has_git: true }, true)
+                break
+            }
+        }
+    }
+    (move r, at)
+}
+
+/// Adds a folder's rules below link `up`; returns its link.
+pub fn Rules.link(mut r: Rules, up: u32, move d: DirRules, above_root: bool) -> u32 {
+    let any_git = d.has_git || (up != NO_LINK && r.links[up.to_u64()].any_git)
+    r.links.push(Link { rules: move d, up, any_git, above_root })
+    r.links.len().to_u32() - 1
+}
+
+/// Whether any rule could apply.
+pub fn Rules.active(r: Rules) -> bool { r.opts.any() || r.overrides.len() > 0 || r.explicit.len() > 0 }
+
+/// The set and rule deciding on `abs` in a folder where link `at` is in force: first of
+/// `fresh`, a folder's rules that aren't linked yet.
+priv fn decide(r: Rules, at: u32, fresh: Option<DirRules>, abs: [u8], is_dir: bool, mut why: Option<Reason>, want_why: bool) -> Verdict {
+    for s in r.overrides { if s.matched(abs, is_dir) is .Some(i) { return verdict(s, i, mut why, want_why) } }
+    if !r.active() { return .Nothing }
+    let any_git = !r.opts.require_git
+    if at != NO_LINK { any_git = any_git || r.links[at.to_u64()].any_git }
+    if fresh is .Some(f) { any_git = any_git || f.has_git }
+    // Per kind, the nearest folder with a matching rule.
+    for kind in 0..4 {
+        if kind >= 2 && !any_git { break }
+        let next = at
+        if fresh is .Some(f) {
+            for s in kind_sets(f, kind) { if s.matched(abs, is_dir) is .Some(i) { return verdict(s, i, mut why, want_why) } }
+            if kind >= 2 && f.has_git { continue }
+        }
+        while next != NO_LINK {
+            let l: view Link = r.links[next.to_u64()]
+            if !l.above_root || r.opts.parents {
+                for s in kind_sets(l.rules, kind) { if s.matched(abs, is_dir) is .Some(i) { return verdict(s, i, mut why, want_why) } }
+            }
+            if kind >= 2 && l.rules.has_git { break }
+            next = l.up
+        }
+    }
+    if any_git { for s in r.git_global { if s.matched(abs, is_dir) is .Some(i) { return verdict(s, i, mut why, want_why) } } }
+    let i = r.explicit.len()
+    while i > 0 {
+        i -= 1
+        if r.explicit[i].matched(abs, is_dir) is .Some(k) { return verdict(r.explicit[i], k, mut why, want_why) }
+    }
+    .Nothing
+}
+
+priv fn kind_sets(d: DirRules, kind: u64) -> [RuleSet] {
+    match kind { 0 => d.custom.view_of(), 1 => d.dot.view_of(), 2 => d.git.view_of(), _ => d.exclude.view_of() }
+}
+
+priv fn verdict(s: RuleSet, i: u32, mut why: Option<Reason>, want_why: bool) -> Verdict {
+    let r: view Rule = s.rules[i.to_u64()]
+    if want_why { why = .Some(Reason { source: s.source.clone(), line: r.line, pattern: r.pattern(), negated: r.negated }) }
+    if r.negated { .Keep } else { .Ignore }
+}
+
+/// What the rules say about `abs`, an entry of a folder where link `at` is in force and
+/// whose own rules are `fresh`.
+pub fn Rules.check(r: Rules, at: u32, fresh: Option<DirRules>, abs: [u8], is_dir: bool) -> Verdict {
+    let why: Option<Reason> = .None
+    decide(r, at, fresh, abs, is_dir, mut why, false)
+}
+
+/// The rule that decides on `abs`, if one does.
+pub fn Rules.reason(r: Rules, at: u32, abs: [u8], is_dir: bool) -> Option<Reason> {
+    let why: Option<Reason> = .None
+    decide(r, at, .None, abs, is_dir, mut why, true)
+    why
+}

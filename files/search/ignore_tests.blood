@@ -1,0 +1,70 @@
+namespace search
+
+priv fn set(text: str) -> RuleSet { RuleSet.parse("/r", "/r/.gitignore", text, false) }
+
+/// 'i' ignored, 'k' kept by a `!` rule, '-' not mentioned.
+priv fn says(s: RuleSet, path: str, dir: bool) -> str {
+    match s.matched("/r/$path", dir) {
+        .None => "-"
+        .Some(i) => if s.rules[i.to_u64()].negated { "k" } else { "i" }
+    }
+}
+
+test "ignore: rule kinds" {
+    let s = set("# c\n*.log\n!keep.log\ntarget/\n/top\ndoc/*.txt\n\\#hash\n\\!bang\ntrail \\ \n**/deep/x\nabc/**\n")
+    assert says(s, "a.log", false) == "i"
+    assert says(s, "sub/a.log", false) == "i"
+    assert says(s, "keep.log", false) == "k"
+    assert says(s, "target", true) == "i"
+    assert says(s, "target", false) == "-"
+    assert says(s, "x/target", true) == "i"
+    assert says(s, "top", false) == "i"
+    assert says(s, "x/top", false) == "-"
+    assert says(s, "doc/a.txt", false) == "i"
+    assert says(s, "doc/x/a.txt", false) == "-"
+    assert says(s, "x/doc/a.txt", false) == "-"
+    assert says(s, "#hash", false) == "i"
+    assert says(s, "!bang", false) == "i"
+    assert says(s, "trail  ", false) == "i"
+    assert says(s, "deep/x", false) == "i"
+    assert says(s, "a/b/deep/x", false) == "i"
+    assert says(s, "abc", true) == "-"
+    assert says(s, "abc/d", false) == "i"
+}
+
+test "ignore: the last rule wins" {
+    assert says(set("foo\n!foo\n"), "foo", false) == "k"
+    assert says(set("!foo\nfoo\n"), "foo", false) == "i"
+    assert says(set("f*\n!foo\nfoo\n"), "foo", false) == "i"
+    assert says(set("foo\n!f*\n"), "foo", false) == "k"
+}
+
+test "ignore: files, folders and repositories" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("ignore")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/repo/.git/info")?
+        std.sys.Fs.make_dir_all("$root/repo/sub")?
+        std.sys.write_text("$root/.gitignore", "outside\n")?
+        std.sys.write_text("$root/.ignore", "everywhere\n")?
+        std.sys.write_text("$root/repo/.gitignore", "*.o\n")?
+        std.sys.write_text("$root/repo/.git/info/exclude", "private\n")?
+        std.sys.write_text("$root/repo/sub/.fdignore", "!keep.o\n")?
+        let homes = Homes { home: std.bytes.of_str("$root/nohome"), config: std.bytes.of_str("$root/nohome/.config") }
+        let (r, up) = Rules.new(IgnoreOptions {}, "$root/repo/sub", [std.bytes.of_str("secret")], [], homes)
+        let own = DirRules.find("$root/repo/sub", IgnoreOptions {})
+        assert own is .Some(_)
+        // The folder's own rules, before and after they are linked.
+        assert r.check(up, own, "$root/repo/sub/a.o", false) == Verdict.Ignore
+        assert r.check(up, own, "$root/repo/sub/keep.o", false) == Verdict.Keep
+        assert r.check(up, own, "$root/repo/sub/private", false) == Verdict.Ignore
+        assert r.check(up, own, "$root/repo/sub/everywhere", true) == Verdict.Ignore
+        assert r.check(up, own, "$root/repo/sub/secret", true) == Verdict.Ignore
+        // A .gitignore above the repository doesn't reach into it.
+        assert r.check(up, own, "$root/repo/sub/outside", false) == Verdict.Nothing
+        let at = r.link(up, own ?? DirRules {}, false)
+        assert r.check(at, .None, "$root/repo/sub/keep.o", false) == Verdict.Keep
+        assert r.reason(at, "$root/repo/sub/a.o", false) is .Some(why) && why.line == 1 && why.pattern == "*.o"
+    }
+}

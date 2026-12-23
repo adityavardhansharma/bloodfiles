@@ -1,0 +1,173 @@
+/// Files, folders and what the kernel says about them.
+namespace disk
+
+@derive(Copy, Eq, std.Show)
+pub enum Kind { File, Dir, Symlink, Socket, Fifo, Block, Char, Unknown }
+
+/// What `stat` says about an entry.
+@derive(Copy)
+pub struct Meta {
+    pub kind: Kind
+    pub size: u64
+    /// Modification time: seconds and nanoseconds since 1970.
+    pub mtime: i64
+    pub mtime_ns: i64
+    pub mode: u32
+    pub uid: u32
+    pub gid: u32
+    pub nlink: u64
+    pub dev: u64
+    pub ino: u64
+}
+
+pub fn Meta.executable(m: Meta) -> bool { m.mode & 0o111 != 0 }
+
+/// `m` was modified before the time `at` (seconds, nanoseconds).
+pub fn Meta.older_than(m: Meta, at: (i64, i64)) -> bool { m.mtime < at.0 || (m.mtime == at.0 && m.mtime_ns < at.1) }
+
+pub fn kind_of_mode(mode: u32) -> Kind {
+    match mode & 0o170000 {
+        0o100000 => .File
+        0o040000 => .Dir
+        0o120000 => .Symlink
+        0o140000 => .Socket
+        0o010000 => .Fifo
+        0o060000 => .Block
+        0o020000 => .Char
+        _ => .Unknown
+    }
+}
+
+/// The kind a folder listing reports (`d_type`).
+pub fn kind_of_dtype(t: u8) -> Kind {
+    match t {
+        8 => .File
+        4 => .Dir
+        10 => .Symlink
+        12 => .Socket
+        1 => .Fifo
+        6 => .Block
+        2 => .Char
+        _ => .Unknown
+    }
+}
+
+priv fn meta_of(st: std.sys.CStat) -> Meta {
+    let mode = std.sys.stat_mode(st).to_u32()
+    let t = std.sys.stat_mtime(st)
+    Meta {
+        kind: kind_of_mode(mode), size: std.sys.stat_size(st).to_u64(), mtime: t.sec, mtime_ns: t.nsec, mode,
+        uid: std.sys.stat_uid(st), gid: std.sys.stat_gid(st), nlink: std.sys.stat_nlink(st), dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st)
+    }
+}
+
+/// The entry itself, not what a link points to.
+pub fn lstat(path: [u8]) -> Option<Meta> needs { std.os.Libc } {
+    let st = (try std.os.lstat_bytes(path)).ok()
+    match st { .Some(s) => .Some(meta_of(s)), .None => .None }
+}
+
+/// What the path leads to, through links.
+pub fn stat(path: [u8]) -> Option<Meta> needs { std.os.Libc } {
+    let st = (try std.os.stat_bytes(path)).ok()
+    match st { .Some(s) => .Some(meta_of(s)), .None => .None }
+}
+
+/// `name` in the open folder `dir`.
+pub fn stat_at(dir: std.os.DirFd, name: [u8], follow: bool) -> Option<Meta> needs { std.os.Libc } {
+    let flags: i32 = if follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW }
+    let st = (try dir.fstatat_bytes(name, flags)).ok()
+    match st { .Some(s) => .Some(meta_of(s)), .None => .None }
+}
+
+pub fn exists(path: [u8]) -> bool needs { std.os.Libc } { lstat(path) is .Some(_) }
+
+pub fn is_dir(path: [u8]) -> bool needs { std.os.Libc } {
+    match stat(path) { .Some(m) => m.kind == .Dir, .None => false }
+}
+
+/// The start of a file, up to `max` bytes.
+pub fn read_upto(path: [u8], max: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let opened = try std.os.open_bytes(path, std.os.O_RDONLY, 0)
+    match move opened {
+        .Err(_) => .None
+        .Ok(fd) => {
+            let out: Vec<u8> = []
+            let ok = true
+            while out.len() < max {
+                let got = try out.read_from_fd_upto(fd, std.num.min(max - out.len(), 1 << 20))
+                match got {
+                    .Ok(n) => { if n == 0 { break } }
+                    .Err(_) => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            std.os.close_quiet(move fd)
+            if ok { .Some(move out) } else { .None }
+        }
+    }
+}
+
+/// A whole file.
+pub fn read(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } { read_upto(path, std.u64.MAX) }
+
+/// The folder `path` leads to with every link resolved.
+pub fn real_dir(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let opened = try std.os.DirFd.open_path_bytes(path, true)
+    match move opened {
+        .Err(_) => .None
+        .Ok(dir) => {
+            let buf: [u8; 4096] = [0; 4096]
+            let got = try std.os.readlinkat(dir, "/proc/self/fd/${dir.raw_fd()}", mut buf)
+            dir.close_quiet()
+            match got {
+                .Ok(n) => .Some(buf[0..n].to_vec())
+                .Err(_) => .None
+            }
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Entry {
+    at: u32
+    len: u32
+    pub kind: Kind
+}
+
+/// A folder's entries, in the order the disk gives them.
+pub struct Listing {
+    names: Vec<u8>
+    pub entries: Vec<Entry>
+}
+
+pub fn Listing.name(l: Listing, e: Entry) -> [u8] { l.names.view_range(e.at.to_u64(), e.at.to_u64() + e.len.to_u64()) }
+
+pub fn Listing.has(l: Listing, name: [u8]) -> bool {
+    for e in l.entries {
+        if e.len.to_u64() == name.len() && l.name(e) == name { return true }
+    }
+    false
+}
+
+/// Everything in the open folder but `.` and `..`. `buf` is scratch space to reuse.
+pub fn list(dir: std.os.DirFd, mut buf: std.bytes.Bytes) -> Listing needs { std.os.Libc } fails { std.os.Errno } {
+    let l = Listing { names: [], entries: [] }
+    let cur = std.os.DirCursor.new()
+    while cur.next(dir, mut buf, 65536)? is .Some(d) {
+        l.entries.push(Entry { at: l.names.len().to_u32(), len: d.name_len.to_u32(), kind: kind_of_dtype(d.dtype) })
+        l.names.push_bytes(buf.view_range(d.name_off, d.name_off + d.name_len))
+    }
+    l
+}
+
+/// Everything in the folder at `path`.
+pub fn list_path(path: [u8], follow: bool) -> Listing needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_path_bytes(path, follow)?
+    let buf = std.bytes.Bytes.new()
+    let got = try list(dir, mut buf)
+    dir.close_quiet()
+    match move got { .Ok(l) => l, .Err(e) => fail e }
+}

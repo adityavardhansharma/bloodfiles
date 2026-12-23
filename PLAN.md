@@ -360,6 +360,38 @@ Android can start a native activity with no Java. But services, receivers, tiles
 
 Pairing and first run, Home, Stations sheet, Clipboard, Transfers, Settings, Notification apps, Permissions, Automatic clipboard setup, Dictate, Scanner, Ring, Share sheet, Open link sheet and Forget laptop sheet. The features stay; the design is new (see section 7).
 
+### The playful side
+
+The Linux app and `efblood` are built for speed, so they stay plain and instant. **echoblood is where the personality goes.** Blood has libraries for this that contain no other language:
+
+| Library | Use in echoblood |
+|---|---|
+| `motion` | Springs with real weight: cards you can fling, sheets that overshoot and settle, a station that snaps to the laptop when it connects |
+| `shader` | Living backgrounds that react to state: calm when idle, flowing while a transfer runs |
+| `noise` | Slight irregularity in edges, waves and particles, so nothing looks stamped out |
+| `materials` | Textures such as brushed steel, felt or terrazzo as themes for the station cards |
+| `audio` | Small synthesised sounds for connect, send, receive and ring. No sound files needed |
+| `color` | Colours that shift smoothly, taken from the wallpaper or the current album art |
+
+Ideas to try first:
+
+- **Pairing:** two blobs stretch towards each other and merge when the laptop accepts.
+- **Sending a file:** flick it upwards; it leaves the screen at the speed you threw it.
+- **Transfers:** the card fills like liquid, tilting with the phone.
+- **Disconnected:** the station's material goes dull instead of showing a red error.
+- **Ring my phone:** the whole screen ripples in time with the sound.
+
+It must not make the app slower:
+
+- Drawing stays under 4 ms a frame on the S24+, half of the 8.3 ms available at 120 Hz.
+- Effects run on the GPU. Shaders and textures are prepared once, never while scrolling.
+- When nothing moves, nothing is drawn. An idle screen uses no CPU or GPU.
+- Effects never delay input or a transfer. The action happens first and the animation follows.
+- Effects drop out in battery saver, when the phone is hot, and when Android's "remove animations" is on.
+- Sounds and vibration have their own switches.
+
+`shader` describes shaders in WGSL and can only draw them on the CPU, so running them on Android's GPU needs our own WGSL to SPIR-V step in `kit/spirv`.
+
 ### Limits
 
 - Needs a real arm64 phone. The target is the Galaxy S24+.
@@ -370,6 +402,16 @@ Pairing and first run, Home, Stations sheet, Clipboard, Transfers, Settings, Not
 ---
 
 ## 10. Measurements
+
+### Speed is a requirement
+
+Everything on the laptop (the app, `efblood` and every protocol) is written for speed, not tuned afterwards:
+
+- No heap allocation per file, per row or per packet on a busy path. Buffers are reused.
+- Work is split over all cores when there is enough of it, and stays on one when there isn't.
+- Parsers read bytes in place and copy only what they keep.
+- Each search command is timed against `ef` and `fd` on the same folders when it lands. If it is slower, find out why before moving on, or write the reason here.
+- A change that makes a measured number worse doesn't go in without a reason.
 
 Measure both projects on the same machine, with the same method, at the end of every phase.
 
@@ -400,7 +442,7 @@ Sizes are relative: S, M, L, XL, XXL.
 
 ### Phase 0: Prove it's possible (L)
 
-Throwaway spikes. Order matters: the most likely to fail comes first.
+Throwaway spikes, each done just before the phase that needs it. The Android ones wait until the Linux app works.
 
 - [ ] **Android shell:** generate a DEX file with one activity and one service, sign the APK, install it on the S24+, and call Blood from both.
 - [ ] **GPU window:** show a Vulkan triangle in a Wayland window through `dma-buf`, with no `libwayland`.
@@ -485,10 +527,11 @@ Throwaway spikes. Order matters: the most likely to fail comes first.
 - [ ] DEX, binary XML, resource table, APK signing as finished tools
 - [ ] `kit` on Android: surface, touch, keyboard, TalkBack
 - [ ] All screens, the widget, tiles, share targets
+- [ ] The playful side: springs, shaders, textures and sounds, within the frame budget in section 9
 - [ ] Clipboard, notifications, texts, contacts, calls, battery, signal, media, ring
 - [ ] Files, photos, camera backup, capture, document scanning, QR reading
 
-**Gate:** works with **today's EchoFiles**, then with `blood_file`. Survives reboot, Wi-Fi changes and Samsung's battery limits.
+**Gate:** works with **today's EchoFiles**, then with `blood_file`. Survives reboot, Wi-Fi changes and Samsung's battery limits. Every effect stays within its frame budget on the S24+.
 
 ### Phase 9: Network places and Drive (XL)
 
@@ -585,4 +628,4 @@ Tests that write or delete still run in temporary folders, because they need kno
 - [ ] Agree on the boundary list in section 2
 - [ ] Measure the Rust column in section 10
 
-**First task:** the Android shell spike. It is the part most likely to fail, and nothing else in echoblood matters until it works.
+**Order of work:** `efblood` first, then the Linux app, then echoblood, because the Android app builds on the other two. The Android spikes in phase 0 move to the start of phase 8.
