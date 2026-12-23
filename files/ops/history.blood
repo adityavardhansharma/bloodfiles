@@ -1,0 +1,116 @@
+/// What was done, kept on disk: the window can undo what the command line did, and the other way
+/// around.
+namespace ops
+
+/// This many are kept of each.
+const REMEMBERED: u64 = 100
+
+/// One thing that was done: "Copied 3 things", and how to undo it.
+pub struct Past { pub file: Vec<u8>, pub name: str, pub deeds: Vec<Deed> }
+
+priv fn part(mut b: Vec<u8>, s: [u8]) {
+    b.push_bytes(s)
+    b.push(0)
+}
+
+/// `state`: `blood_file` in the user's state folder. `undone`: it's what redo would do.
+pub fn remember(state: [u8], undone: bool, name: str, deeds: Vec<Deed>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if deeds.len() == 0 { return }
+    let dir = disk.join(state, if undone { b"redo" } else { b"undo" })
+    make_folders(dir)
+    let b: Vec<u8> = []
+    part(mut b, std.bytes.of_str(name))
+    for d in deeds { match d {
+        .Moved { from, to } => {
+            part(mut b, "moved")
+            part(mut b, from)
+            part(mut b, to)
+        }
+        .Made { path } => {
+            part(mut b, "made")
+            part(mut b, path)
+            part(mut b, "")
+        }
+        .Trashed { from, kept } => {
+            part(mut b, "trashed")
+            part(mut b, from)
+            part(mut b, kept)
+        }
+    } }
+    // Names that sort by time.
+    let _ = try std.fs_ops.write_atomic("${std.text.from_utf8_lossy(dir)}/${std.time.wall_ns()}", b)
+    let kept = list_past(dir)
+    if kept.len() > REMEMBERED { for i in 0..(kept.len() - REMEMBERED) { let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(kept[i]), 0) } }
+}
+
+priv fn list_past(dir: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let read = try disk.list_path(dir, true)
+    let Ok(l) = move read else { return [] }
+    let out: Vec<Vec<u8>> = []
+    for e in l.entries { out.push(disk.join(dir, l.name(e))) }
+    out.sort_by(|a: Vec<u8>, b: Vec<u8>| -> std.Ordering { std.bytes.cmp(a, b) })
+    move out
+}
+
+/// The newest thing to undo, or to redo.
+pub fn newest(state: [u8], undone: bool) -> Option<Past> needs { std.os.Libc } {
+    let all = list_past(disk.join(state, if undone { b"redo" } else { b"undo" }))
+    if all.len() == 0 { return .None }
+    let file = all[all.len() - 1].clone()
+    let text = disk.read(file)?
+    let parts: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.view_of().find_byte(at, text.len(), 0)
+        parts.push(text.view_range(at, end).to_vec())
+        at = end + 1
+    }
+    if parts.len() == 0 { return .None }
+    let deeds: Vec<Deed> = []
+    let i: u64 = 1
+    while i + 2 < parts.len() {
+        let (a, b) = (parts[i + 1].clone(), parts[i + 2].clone())
+        if parts[i].view_of() == b"moved" { deeds.push(.Moved { from: move a, to: move b }) }
+        else if parts[i].view_of() == b"made" { deeds.push(.Made { path: move a }) }
+        else { deeds.push(.Trashed { from: move a, kept: move b }) }
+        i += 3
+    }
+    .Some(Past { file: move file, name: std.text.from_utf8_lossy(parts[0]), deeds: move deeds })
+}
+
+/// Undoes the newest thing (or does it again), and remembers the opposite.
+pub fn go_back(state: [u8], redo: bool, meter: Meter, width: u64, home: [u8]) -> Option<(str, Report)> needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let p = newest(state, redo)?
+    let r = undo(p.deeds, meter, width, home)
+    let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(p.file), 0)
+    remember(state, !redo, p.name, r.deeds)
+    .Some((p.name.clone(), move r))
+}
+
+/// Something new was done: what had been undone can't be done again.
+pub fn forget_redo(state: [u8]) needs { kernel.Calls, std.os.Libc } {
+    for f in list_past(disk.join(state, "redo")) { let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(f), 0) }
+}
+
+/// An error number, in words.
+pub fn reason(code: i32) -> str {
+    match code {
+        1 => "the system doesn't allow it"
+        2 => "it isn't there"
+        5 => "the disk couldn't read or write it"
+        13 => "you don't have permission"
+        16 => "it's in use"
+        17 => "something with that name is already there"
+        18 => "it's on another disk"
+        20 => "that isn't a folder"
+        21 => "that's a folder"
+        22 => "it can't go there"
+        26 => "it's running"
+        28 => "the disk is full"
+        30 => "the disk can only be read"
+        36 => "the name is too long"
+        39 => "the folder isn't empty"
+        95 => "it can't be copied"
+        _ => "error $code"
+    }
+}
