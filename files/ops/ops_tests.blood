@@ -1,0 +1,81 @@
+namespace ops
+
+priv fn put(path: [u8], text: [u8]) needs { std.os.Libc } { let _ = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(path), text) }
+
+/// An empty place to work in, on the disk the project is on.
+priv fn place(name: str) -> Vec<u8> needs { kernel.Calls, std.os.Libc, std.tasks.Tasks } {
+    let p = std.bytes.of_str("/tmp/blood_file_ops_$name")
+    if disk.exists(p) { let _ = delete([p.clone()], Meter.new(), 2) }
+    make_folders(p)
+    move p
+}
+
+test "a tree is copied whole, then deleted" {
+    provide { kernel.Calls, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = place("copy")
+        make_folders(disk.join(p, "a/b/c"))
+        for i in 0..50u64 { put(disk.join(p, std.bytes.of_str("a/b/f$i")), std.bytes.of_str("text $i")) }
+        put(disk.join(p, "a/x.txt"), "hello")
+        let _ = try kernel.Calls.symlinkat(kernel.z("x.txt"), kernel.HERE, kernel.z(disk.join(p, "a/link")))
+        let _ = try kernel.Calls.fchmodat(kernel.HERE, kernel.z(disk.join(p, "a/x.txt")), 0o640, 0)
+        let _ = try kernel.Calls.utimensat(kernel.HERE, kernel.z(disk.join(p, "a/b")), [1000, 0, 1000, 5], 0)
+        let r = copy([Task { from: disk.join(p, "a"), to: disk.join(p, "z"), clash: .Skip }], Meter.new(), 4, p)
+        assert r.troubles.len() == 0 && r.deeds.len() == 1
+        assert (disk.read(disk.join(p, "z/b/f49")) ?? []).view_of() == b"text 49"
+        assert (disk.lstat(disk.join(p, "z/link")) is .Some(m)) && m.kind == .Symlink
+        assert (disk.lstat(disk.join(p, "z/x.txt")) is .Some(m)) && m.mode & 0o777 == 0o640
+        assert (disk.lstat(disk.join(p, "z/b")) is .Some(m)) && m.mtime == 1000 && m.mtime_ns == 5
+        assert disk.is_dir(disk.join(p, "z/b/c"))
+        // Again, beside itself.
+        let r = copy([Task { from: disk.join(p, "a"), to: disk.join(p, "a"), clash: .Skip }], Meter.new(), 1, p)
+        assert r.deeds.len() == 1 && disk.exists(disk.join(p, "a (2)/x.txt"))
+        // Into itself: refused.
+        let r = copy([Task { from: disk.join(p, "a"), to: disk.join(p, "a/b/a"), clash: .Skip }], Meter.new(), 1, p)
+        assert r.troubles.len() == 1 && r.troubles[0].code == 22
+        let r = delete([p.clone()], Meter.new(), 4)
+        assert r.troubles.len() == 0 && !disk.exists(p)
+    }
+}
+
+test "the Trash takes things and gives them back, and undo goes both ways" {
+    provide { kernel.Calls, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = place("trash")
+        let f = disk.join(p, "ünï %.txt")
+        put(f, "one")
+        let r = trash([f.clone()], Meter.new(), p)
+        assert r.troubles.len() == 0 && !disk.exists(f)
+        let kept = disk.join(p, ".local/share/Trash/files/ünï %.txt")
+        assert disk.exists(kept)
+        assert (origin(kept) is .Some(o)) && o.from == f && o.when.len() == 19
+        let back = undo(r.deeds, Meter.new(), 1, p)
+        assert back.troubles.len() == 0 && disk.exists(f) && !disk.exists(kept)
+        let again = undo(back.deeds, Meter.new(), 1, p)
+        assert !disk.exists(f) && disk.exists(kept) && again.deeds.len() == 1
+        // Replacing keeps the old one in the Trash.
+        put(f, "new")
+        put(disk.join(p, "other"), "other")
+        let r = move_all([Task { from: disk.join(p, "other"), to: f.clone(), clash: .Replace }], Meter.new(), 1, p)
+        assert (disk.read(f) ?? []).view_of() == b"other" && r.deeds.len() == 2
+        let _ = undo(r.deeds, Meter.new(), 1, p)
+        assert (disk.read(f) ?? []).view_of() == b"new" && disk.exists(disk.join(p, "other"))
+        let _ = delete([p.clone()], Meter.new(), 2)
+    }
+}
+
+test "two folders become one, and new names stay free" {
+    provide { kernel.Calls, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = place("merge")
+        make_folders(disk.join(p, "a/in"))
+        make_folders(disk.join(p, "b/in"))
+        put(disk.join(p, "a/in/1.tar.gz"), "a")
+        put(disk.join(p, "b/in/2"), "b")
+        let r = move_all([Task { from: disk.join(p, "a"), to: disk.join(p, "b"), clash: .Replace }], Meter.new(), 1, p)
+        assert r.troubles.len() == 0 && !disk.exists(disk.join(p, "a")) && disk.exists(disk.join(p, "b/in/1.tar.gz")) && disk.exists(disk.join(p, "b/in/2"))
+        assert disk.name_of(free_name(disk.join(p, "b/in/1.tar.gz"))) == b"1 (2).tar.gz"
+        let r = make(disk.join(p, "b"), true)
+        assert r.deeds.len() == 1 && disk.is_dir(disk.join(p, "b (2)"))
+        let r = link([disk.join(p, "b")], disk.join(p, "b (2)"))
+        assert disk.exists(disk.join(p, "b (2)/b/in/2")) && r.troubles.len() == 0
+        let _ = delete([p.clone()], Meter.new(), 2)
+    }
+}

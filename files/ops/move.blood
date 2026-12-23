@@ -1,0 +1,197 @@
+/// Moving, linking, renaming, making, deleting for good, and undoing.
+namespace ops
+
+/// Renames `from` to `to`, never over something. 0, or what went wrong; 18 means another disk.
+pub fn rename(from: [u8], to: [u8]) -> i32 needs { kernel.Calls } {
+    let moved = try kernel.Calls.renameat2(kernel.HERE, kernel.z(from), kernel.HERE, kernel.z(to), 1)
+    match moved { .Ok(_) => 0, .Err(e) => e.code }
+}
+
+/// Moves everything in `tasks`: a rename each on the same disk, else a copy and then a delete.
+pub fn move_all(tasks: Vec<Task>, meter: Meter, width: u64, home: [u8]) -> Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let out = Report.new()
+    let far: Vec<Task> = []
+    for t in tasks {
+        if meter.stopped() { break }
+        if t.from.view_of() == t.to.view_of() { continue }
+        let to = t.to.clone()
+        if disk.lstat(t.to) is .Some(there) {
+            let Some(here) = disk.lstat(t.from) else {
+                out.blame(t.from, 2)
+                continue
+            }
+            match t.clash {
+                .Skip => { continue }
+                .Both => { to = free_name(t.to) }
+                .Replace => {
+                    // Two folders become one: that's work for every entry in them.
+                    if there.kind == .Dir && here.kind == .Dir {
+                        out.add(merge(t, meter, width, home))
+                        continue
+                    }
+                    match trash_one(t.to, home) {
+                        .Ok(d) => out.deeds.push(move d)
+                        .Err(c) => {
+                            out.blame(t.to, c)
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        let code = rename(t.from, to)
+        if code == 0 { out.deeds.push(.Moved { from: t.from.clone(), to: move to }) }
+        else if code == 18 { far.push(Task { from: t.from.clone(), to: move to, clash: .Skip }) }
+        else { out.blame(t.from, code) }
+    }
+    if far.len() > 0 { out.add(across(far, meter, width, home)) }
+    out.stopped = meter.stopped()
+    move out
+}
+
+/// To another disk: copies each, and deletes the original only when all of it arrived.
+priv fn across(tasks: Vec<Task>, meter: Meter, width: u64, home: [u8]) -> Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let out = Report.new()
+    for t in tasks {
+        let one: Vec<Task> = [t.clone()]
+        let r = copy(one, meter, width, home)
+        let whole = r.troubles.len() == 0 && !r.stopped
+        out.troubles.append_move(move r.troubles)
+        if whole {
+            let gone = delete([t.from.clone()], meter, width)
+            out.troubles.append_move(move gone.troubles)
+            out.deeds.push(.Moved { from: t.from.clone(), to: t.to.clone() })
+        } else {
+            // What came over so far goes again: the original is all there.
+            let _ = delete([t.to.clone()], Meter.new(), width)
+            if r.stopped { break }
+        }
+    }
+    move out
+}
+
+priv fn merge(t: Task, meter: Meter, width: u64, home: [u8]) -> Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let read = try disk.list_path(t.from, false)
+    let out = Report.new()
+    let l = match move read {
+        .Ok(l) => move l
+        .Err(e) => {
+            out.blame(t.from, e.code)
+            return move out
+        }
+    }
+    let inner: Vec<Task> = []
+    for e in l.entries { inner.push(Task { from: disk.join(t.from, l.name(e)), to: disk.join(t.to, l.name(e)), clash: .Replace }) }
+    out = move_all(inner, meter, width, home)
+    // Empty now, unless something had to stay.
+    let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(t.from), 0x200)
+    move out
+}
+
+/// Links in `dir` that lead to each of `paths`.
+pub fn link(paths: Vec<Vec<u8>>, dir: [u8]) -> Report needs { kernel.Calls, std.os.Libc } {
+    let out = Report.new()
+    for p in paths {
+        let to = free_name(disk.join(dir, disk.name_of(p)))
+        let made = try kernel.Calls.symlinkat(kernel.z(p), kernel.HERE, kernel.z(to))
+        match made { .Ok(_) => out.deeds.push(.Made { path: move to }), .Err(e) => out.blame(p, e.code) }
+    }
+    move out
+}
+
+/// A new folder, or an empty file. Under a name like it when that one is taken.
+pub fn make(path: [u8], folder: bool) -> Report needs { kernel.Calls, std.os.Libc } {
+    let out = Report.new()
+    let to = free_name(path)
+    if folder {
+        let made = try kernel.Calls.mkdirat(kernel.HERE, kernel.z(to), 0o755)
+        match made { .Ok(_) => out.deeds.push(.Made { path: move to }), .Err(e) => out.blame(path, e.code) }
+    } else {
+        let made = try kernel.Calls.openat(kernel.HERE, kernel.z(to), FRESH, 0o644)
+        match made {
+            .Ok(fd) => {
+                let _ = kernel.Calls.close(fd)
+                out.deeds.push(.Made { path: move to })
+            }
+            .Err(e) => out.blame(path, e.code)
+        }
+    }
+    move out
+}
+
+/// Deletes for good, with several threads. Links go, what they lead to stays.
+pub fn delete(paths: Vec<Vec<u8>>, meter: Meter, width: u64) -> Report needs { kernel.Calls, std.os.Libc, std.tasks.Tasks } {
+    let out = Report.new()
+    let level: Vec<Vec<u8>> = []
+    for p in paths {
+        let Some(m) = disk.lstat(p) else {
+            out.blame(p, 2)
+            continue
+        }
+        if m.kind == .Dir { level.push(p.clone()) } else { unlink(p, meter, mut out) }
+    }
+    // Level by level: the files of every folder on it, several folders at a time. Then the
+    // folders, the lowest first.
+    let folders: Vec<Vec<u8>> = []
+    while level.len() > 0 {
+        let next = std.sync.Atomic.new<u64>(0)
+        let list = level.view_of()
+        let below: Vec<Vec<u8>> = []
+        for part in move std.tasks.run_workers<(Vec<Vec<u8>>, Report)>(std.num.max(std.num.min(width, level.len()), 1), |_i: u64| -> (Vec<Vec<u8>>, Report) {
+            let found: Vec<Vec<u8>> = []
+            let r = Report.new()
+            loop {
+                let i = next.fetch_add(1, .Relaxed)
+                if i >= list.len() || meter.stopped() { break }
+                let read = try disk.list_path(list[i], false)
+                match move read {
+                    .Err(e) => r.blame(list[i], e.code)
+                    .Ok(l) => {
+                        let _ = meter.all_things.fetch_add(l.entries.len(), .Relaxed)
+                        for e in l.entries {
+                            let p = disk.join(list[i], l.name(e))
+                            let dir = e.kind == .Dir || e.kind == .Unknown && disk.lstat(p) is .Some(m) && m.kind == .Dir
+                            if dir { found.push(move p) } else { unlink(p, meter, mut r) }
+                        }
+                    }
+                }
+            }
+            (move found, move r)
+        }) {
+            let (found, r) = move part
+            below.append_move(move found)
+            out.add(move r)
+        }
+        let _ = std.sync.Atomic.into_inner(move next)
+        folders.append_move(move level)
+        level = move below
+    }
+    out.stopped = meter.stopped()
+    if out.stopped { return move out }
+    for i in 0..folders.len() {
+        let p = folders[folders.len() - 1 - i].view_of()
+        let gone = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(p), 0x200)
+        // What couldn't be emptied has been told already.
+        if gone is .Err(e) && e.code != 39 { out.blame(p, e.code) }
+    }
+    move out
+}
+
+priv fn unlink(path: [u8], meter: Meter, mut out: Report) needs { kernel.Calls } {
+    let gone = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(path), 0)
+    if gone is .Err(e) { out.blame(path, e.code) }
+    let _ = meter.things.fetch_add(1, .Relaxed)
+}
+
+/// Undoes what was done, the last first. What comes back undoes that again.
+pub fn undo(deeds: Vec<Deed>, meter: Meter, width: u64, home: [u8]) -> Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let out = Report.new()
+    for i in 0..deeds.len() {
+        match deeds[deeds.len() - 1 - i] {
+            .Moved { from, to } => out.add(move_all([Task { from: to.clone(), to: from.clone(), clash: .Both }], meter, width, home))
+            .Made { path } => match trash_one(path, home) { .Ok(d) => out.deeds.push(move d), .Err(c) => out.blame(path, c) }
+            .Trashed { from, kept } => match restore_one(kept, from) { .Ok(d) => out.deeds.push(move d), .Err(c) => out.blame(from, c) }
+        }
+    }
+    move out
+}
