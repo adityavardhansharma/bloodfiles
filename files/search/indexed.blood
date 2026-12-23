@@ -28,7 +28,6 @@ struct Climb {
     probe: Vec<u8> = []
     dents: std.bytes.Bytes = std.bytes.Bytes.new()
     listing: disk.Listing = disk.Listing.new()
-    known: Known = Known.new()
     forces: Vec<InForce> = []
     batch: Batch = Batch {}
     /// Folders to read from disk.
@@ -126,7 +125,7 @@ priv fn admit(s: Search, r: Rules, v: View, sc: Scope, mut x: Climb, id: u32) ->
     if x.steps[top].gone.len() > 0 && x.steps[top].gone.contains(id) { return false }
     if sc.p.ignoring {
         let force: view InForce = x.forces[x.steps[top].force.to_u64()]
-        let said = force.check(r, x.known.links, x.abs, name, is_dir)
+        let said = force.check(r, x.batch.known.links, x.abs, name, is_dir)
         if said == .Ignore || (hidden && !sc.p.hidden && said != .Keep) { return false }
     }
     if is_dir { for i in 0..f.ignore_contain.len() { if holds(x.abs, f.ignore_contain[i], mut x.probe) { return false } } }
@@ -188,9 +187,9 @@ priv fn look(r: Rules, v: View, sc: Scope, mut x: Climb, mut step: Step, k: u64,
     let own = DirRules.load(x.abs, present, r.opts)
     match move own {
         .Some(d) => {
-            step.link = x.known.add(r, step.link, move d)
+            step.link = x.batch.known.add(r, step.link, move d)
             step.force = x.forces.len().to_u32()
-            x.forces.push(r.in_force(x.known.links, step.link))
+            x.forces.push(r.in_force(x.batch.known.links, step.link))
         }
         .None => {}
     }
@@ -273,6 +272,39 @@ priv fn climb(s: Search, r: Rules, v: View, sc: Scope, mut x: Climb, from: u32, 
     }
 }
 
+/// Folders a worker reads itself before leaving the rest to all of them.
+const OWN_SHARE: u64 = 64
+
+/// Reads the folders the index couldn't answer for. Few of them are done at once, here; what is
+/// left of many comes back in `x.jobs`.
+priv fn read_own(s: Search, r: Rules, sc: Scope, mut x: Climb, workers: u64, found: std.sync.Atomic<u64>, board: std.sync.Mutex<Board>) needs { std.os.Libc, Taker } {
+    if x.jobs.len() == 0 { return }
+    let w = Scratch.new(workers)
+    let jobs: Vec<Job> = std.mem.replace(mut x.jobs, [])
+    for j in move jobs { x.batch.left.push_back(move j) }
+    for _i in 0..OWN_SHARE {
+        let job = x.batch.left.pop_back()
+        match move job {
+            .Some(j) => { read_dir(s, r, sc.p, j, mut w, mut x.batch, found) }
+            .None => { break }
+        }
+        if x.batch.hits.len() >= CROWD { pass_on(mut x.batch) }
+    }
+    while true {
+        let job = x.batch.left.pop_front()
+        match move job {
+            .Some(j) => {
+                if j.pin is .Some(pin) { w.pins.release(pin) }
+                j.pin = .None
+                j.rules = x.batch.known.post(j.rules, board)
+                x.jobs.push(move j)
+            }
+            .None => { break }
+        }
+    }
+    w.close()
+}
+
 /// Fewer entries than this are judged by one worker: calling others costs more.
 const SMALL: u32 = 6000
 
@@ -280,7 +312,7 @@ const SMALL: u32 = 6000
 priv fn set_out(r: Rules, v: View, sc: Scope, root: [u8], at: u32, owner: bool) -> Climb needs { std.os.Libc } {
     let x = Climb {}
     x.abs.push_bytes(root)
-    x.forces.push(r.in_force(x.known.links, at))
+    x.forces.push(r.in_force(x.batch.known.links, at))
     x.steps.push(Step { id: sc.id, end: sc.end, depth: 0, open: false, link: at, force: 0, len: 0 })
     enter(r, v, sc, mut x, sc.id, v.folder_from(sc.id), 0, true, owner)
     x
@@ -296,7 +328,7 @@ pub fn search_indexed(s: Search, v: View, id: u32, root: [u8], root_no: u16, hom
     let probe: Vec<u8> = []
     for i in 0..f.ignore_contain.len() { if holds(root, f.ignore_contain[i], mut probe) { return } }
     let (r, at) = Rules.new(s.ignore, root, s.excludes, s.ignore_files, homes)
-    let sc = Scope { p: Plan { root: root_no, root_dev: 0, fold: true, ignoring: r.active(), follow: false, hidden: f.hidden }, id, end: v.end(id), left_out: v.left_out(), literal: [] }
+    let sc = Scope { p: Plan { root: root_no, root_dev: 0, fold: f.needs_fold(), ignoring: r.active(), follow: false, hidden: f.hidden }, id, end: v.end(id), left_out: v.left_out(), literal: [] }
     for p in f.patterns { if p.literal.len() > sc.literal.len() { sc.literal = p.literal.clone() } }
     if f.exts.len() == 1 && f.exts[0].len() + 1 > sc.literal.len() && std.bytes.find_non_ascii(f.exts[0], 0, f.exts[0].len()) == f.exts[0].len() {
         sc.literal = std.bytes.of_str(".")
@@ -320,13 +352,13 @@ pub fn search_indexed(s: Search, v: View, id: u32, root: [u8], root_no: u16, hom
                 if a >= sc.end || (s.max_results > 0 && found.load(.Relaxed) >= s.max_results) { break }
                 climb(s, r, v, sc, mut x, a, std.num.min(a + size, sc.end), found)
             }
+            read_own(s, r, sc, mut x, width, found, board)
             pass_on(mut x.batch)
-            for i in 0..x.jobs.len() { x.jobs[i].rules = x.known.post(x.jobs[i].rules, board) }
             x
         })
     }
+    read_own(s, r, sc, mut first, width, found, board)
     pass_on(mut first.batch)
-    for i in 0..first.jobs.len() { first.jobs[i].rules = first.known.post(first.jobs[i].rules, board) }
     parts.push(move first)
     let jobs: Vec<Job> = []
     for x in move parts {
