@@ -68,7 +68,8 @@ priv fn start(cord: reach.Cord, c: Config, home: [u8], agent_at: str) -> Session
     p.n32(WINDOW.to_u32())
     p.n32(256 * 1024)
     let _ = o.say(p.b)
-    if i.answer(91)? != 91 { fail no("The server lets you in, but not at its files") }
+    let more: u64 = 0
+    if i.answer(91, mut more)? != 91 { fail no("The server lets you in, but not at its files") }
     let e = Eye.new(6)
     let m = i.msg.view_of()
     let there = e.n32(m)
@@ -81,12 +82,11 @@ priv fn start(cord: reach.Cord, c: Config, home: [u8], agent_at: str) -> Session
     p.byte(1)
     p.text("sftp")
     let _ = o.say(p.b)
-    let more = i.answer(99)?
-    if more != 99 { fail no("The server has SSH but no SFTP") }
+    if i.answer(99, mut more)? != 99 { fail no("The server has SSH but no SFTP") }
     let hello = Pen.of(1)
     hello.n32(3)
     let s = Session {
-        cord, talk: std.sync.Mutex.new(move t), known: move known, inn: std.sync.Mutex.new(move i), out: std.sync.Mutex.new(move o), there, longest, room: std.sync.Semaphore.new(room)
+        cord, talk: std.sync.Mutex.new(move t), known: move known, inn: std.sync.Mutex.new(move i), out: std.sync.Mutex.new(move o), there, longest, room: std.sync.Semaphore.new(room + more)
         owed: std.sync.Atomic.new(0u64), count: std.sync.Atomic.new(0u64), alive: std.sync.Atomic.new(1u32), bells: [], boxes: std.sync.Mutex.new<Vec<Vec<Vec<u8>>>>([]), can: [], reads: 32768, writes: 32768, home: []
     }
     for _ in 0..reach.CALLERS {
@@ -115,6 +115,8 @@ pub fn Session.end(move s: Session) {
 priv fn Session.meet(mut s: Session, hello: Pen) needs { line.Net, std.sys.Random, reach.Doorman, std.os.Libc, kernel.Calls } fails { reach.Unreached } {
     let first = Pen.new()
     first.bytes(hello.b)
+    let none = Heap { head: [], now: [], left: 0 }
+    while s.room.available_permits() < 4096 { if !s.inn.with(|mut i: In| -> bool { s.hear(mut i, mut none) }) { fail no("The server hung up") } }
     s.send(first.b)
     // Nobody listens yet, so these answers are fetched here.
     let v = s.fetch()?
@@ -151,11 +153,16 @@ priv fn Session.meet(mut s: Session, hello: Pen) needs { line.Net, std.sys.Rando
 }
 
 /// Waits for an answer to a question about the channel: `want`, or a no.
-priv fn In.answer(mut i: In, want: u8) -> u8 needs { line.Net } fails { reach.Unreached } {
+priv fn In.answer(mut i: In, want: u8, mut room: u64) -> u8 needs { line.Net } fails { reach.Unreached } {
     loop {
         if !i.next() { fail no("The server hung up") }
         let k = i.kind()
         if k == 1 { fail parting(i) }
+        // Room for what we send may come before the answer.
+        if k == 93 {
+            let e = Eye.new(6)
+            room += e.n32(i.msg.view_of()).to_u64()
+        }
         if k == want || k == 92 || k == 100 { return k }
     }
 }
@@ -583,3 +590,30 @@ pub fn Session.listen(s: Session) needs { line.Net, std.sys.Random, reach.Doorma
 pub fn Session.leave(s: Session) needs { line.Net } { s.over() }
 
 pub fn Session.alive(s: Session) -> bool { s.alive.load(.Acquire) != 0 }
+
+pub fn Session.home(s: Session) -> Vec<u8> { s.home.clone() }
+
+priv fn let_go(move s: std.sync.Shared<Session>) { std.sync.Shared.release_with(move s) { move x => x.end() } }
+
+/// It as any server.
+pub layer Far.Ssh(move s: std.sync.Shared<Session>): reach.Far needs { line.Net, std.sys.Random, reach.Doorman, std.os.Libc, kernel.Calls } {
+    defer let_go(move s)
+    fn list(k: u64, path: [u8]) -> Vec<reach.Thing> fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<Vec<reach.Thing>, std.os.Errno> { try x.list(k, path) }))? }
+    fn look(k: u64, path: [u8]) -> reach.Look fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<reach.Look, std.os.Errno> { try x.look(k, path) }))? }
+    fn open(k: u64, path: [u8], how: reach.How) -> Vec<u8> fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<Vec<u8>, std.os.Errno> { try x.open(k, path, how) }))? }
+    fn read(k: u64, file: [u8], at: u64, mut out: [u8]) -> u64 fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<u64, std.os.Errno> { try x.read(k, file, at, mut out) }))? }
+    fn write(k: u64, file: [u8], at: u64, data: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.write(k, file, at, data) }))? }
+    fn settle(k: u64, file: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.settle(k, file) }))? }
+    fn shut(k: u64, file: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.shut(k, file) }))? }
+    fn make_dir(k: u64, path: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.make_dir(k, path) }))? }
+    fn remove(k: u64, path: [u8], dir: bool) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.remove(k, path, dir) }))? }
+    fn rename(k: u64, from: [u8], to: [u8], over: bool) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.rename(k, from, to, over) }))? }
+    fn change(k: u64, path: [u8], to: reach.Change) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.change(k, path, to) }))? }
+    fn link(k: u64, path: [u8], to: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.link(k, path, to) }))? }
+    fn target(k: u64, path: [u8]) -> Vec<u8> fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<Vec<u8>, std.os.Errno> { try x.target(k, path) }))? }
+    fn room(k: u64) -> Option<reach.Room> { s.with(|x: Session| -> Option<reach.Room> { x.room(k) }) }
+    fn listen() { s.with(|x: Session| -> () { x.listen() }) }
+    fn leave() { s.with(|x: Session| -> () { x.leave() }) }
+    fn alive() -> bool { s.with(|x: Session| -> bool { x.alive() }) }
+    fn home() -> Vec<u8> { s.with(|x: Session| -> Vec<u8> { x.home() }) }
+}

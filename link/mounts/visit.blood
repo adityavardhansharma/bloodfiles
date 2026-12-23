@@ -1,0 +1,248 @@
+/// Connecting to a server. The program that will serve it is started right away and asks for what
+/// it needs over a socket; whoever started it asks the user.
+namespace mounts
+
+/// The first word that says a program was started to serve, before the socket and the address.
+pub const SERVE: str = "--serve-folder"
+
+/// What the program that connects has to say.
+pub enum Word {
+    /// It needs the password of someone, or of something. `again`: the last one was wrong.
+    Password { of: str, again: bool }
+    /// A server that was never seen here, and its key's fingerprint.
+    Stranger { host: str, print: str }
+    /// It's there.
+    Ready { at: Vec<u8> }
+    /// It came to nothing.
+    No { why: str }
+}
+
+@derive(Copy)
+pub struct Visit { pub fd: i32 }
+
+priv fn tell(fd: i32, kind: u8, b: [u8]) needs { std.os.Libc } {
+    let m: Vec<u8> = [kind, 0, 0, 0, 0]
+    std.bytes.store_u32_le_slice(mut m, 1, b.len().to_u32())
+    m.push_bytes(b)
+    let _ = try std.os.write_raw_all(fd, m)
+}
+
+priv fn hear(fd: i32) -> Option<(u8, Vec<u8>)> needs { kernel.Calls } {
+    let head = std.Vec.zeroed_u8(5)
+    if !fill(fd, mut head) { return .None }
+    let n = std.bytes.load_u32_le(head, 1).to_u64()
+    if n > 1 << 20 { return .None }
+    let b = std.Vec.zeroed_u8(n)
+    if !fill(fd, mut b) { return .None }
+    .Some((head[0], move b))
+}
+
+priv fn fill(fd: i32, mut b: Vec<u8>) -> bool needs { kernel.Calls } {
+    let at: u64 = 0
+    while at < b.len() {
+        let end = b.len()
+        let got = try kernel.Calls.read(fd, mut b[at..end])
+        match got {
+            .Ok(n) => {
+                if n <= 0 { return false }
+                at += n.to_u64()
+            }
+            .Err(e) => if e.code != std.os.EINTR { return false }
+        }
+    }
+    true
+}
+
+/// Starts to connect. `me`: this program, which knows what to do with [[SERVE]].
+pub fn visit(me: [u8], a: reach.Address) -> Option<Visit> needs { std.sys.Process, std.os.Libc, kernel.Calls } {
+    let ends = (try ipc.ends()).ok()?
+    let words: Vec<std.bytes.Bytes> = []
+    for w in ["setsid", "-f"] { words.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
+    words.push(std.bytes.Bytes.from_vec(me.to_vec()))
+    for w in [SERVE, "${ends.1}", a.text()] { words.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
+    let ran = try std.sys.run_raw_inherit(std.sys.RawCommand.new(move words), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })
+    let _ = kernel.Calls.close(ends.1)
+    if ran is .Err(_) {
+        let _ = kernel.Calls.close(ends.0)
+        return .None
+    }
+    .Some(Visit { fd: ends.0 })
+}
+
+/// What it says next. After `Ready` and `No` there's nothing more.
+pub fn Visit.next(v: Visit) -> Word needs { kernel.Calls } {
+    let Some((kind, b)) = hear(v.fd) else { return .No { why: "Connecting broke off" } }
+    let s = std.text.from_utf8_lossy(b.view_of()[std.num.min(1, b.len())..b.len()])
+    match kind {
+        'P' => .Password { of: s, again: b.len() > 0 && b[0] == 1 }
+        'T' => {
+            let cut = (try s.find("\n")).ok() ?? s.len()
+            .Stranger { host: "${s[0..cut]}", print: "${s[std.num.min(cut + 1, s.len())..s.len()]}" }
+        }
+        'R' => .Ready { at: b.view_of()[1..b.len()].to_vec() }
+        _ => .No { why: s }
+    }
+}
+
+/// The answer to its question: the password, or anything for trust. None is a no.
+pub fn Visit.answer(v: Visit, word: Option<str>) needs { std.os.Libc } { match word { .Some(w) => tell(v.fd, 'Y', std.bytes.of_str(w)), .None => tell(v.fd, 'N', []) } }
+
+/// Done with it, whether it's connected or not. What's not connected by then gives up.
+pub fn Visit.close(v: Visit) needs { kernel.Calls } { let _ = kernel.Calls.close(v.fd) }
+
+priv fn with_flag(flag: bool, s: str) -> Vec<u8> {
+    let b: Vec<u8> = [if flag { 1 } else { 0 }]
+    b.push_bytes(std.bytes.of_str(s))
+    move b
+}
+
+/// Asks through the socket.
+layer Doorman.Through(fd: i32): reach.Doorman needs { std.os.Libc, kernel.Calls } {
+    fn password(what: str, again: bool) -> Option<str> {
+        tell(fd, 'P', with_flag(again, what))
+        let (k, b) = hear(fd)?
+        if k == 'Y' { .Some(std.text.from_utf8_lossy(b)) } else { .None }
+    }
+    fn trust(host: str, print: str) -> bool {
+        tell(fd, 'T', with_flag(false, "$host\n$print"))
+        hear(fd) is .Some((k, _)) && k == 'Y'
+    }
+}
+
+/// Where servers are put.
+priv fn base() -> Vec<u8> needs { std.sys.Env } {
+    let run = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    std.bytes.of_str("$run/blood_file/net")
+}
+
+/// A server that's connected.
+pub struct Mount { pub address: str, pub at: Vec<u8> }
+
+priv fn octal(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 92 && i + 3 < b.len() {
+            out.push(((b[i + 1] - 48).to_u32() * 64 + (b[i + 2] - 48).to_u32() * 8 + (b[i + 3] - 48).to_u32() & 255).to_u8())
+            i += 4
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    move out
+}
+
+/// The servers that are connected now.
+pub fn mounted() -> Vec<Mount> needs { std.os.Libc } {
+    let out: Vec<Mount> = []
+    let text = std.text.from_utf8_lossy(disk.read(std.bytes.of_str("/proc/self/mounts")) ?? [])
+    for l in text.split("\n") {
+        let w: Vec<str> = []
+        for x in l.split(" ") { w.push("$x") }
+        if w.len() > 2 && w[2] == "fuse.blood_file" { out.push(Mount { address: std.text.from_utf8_lossy(octal(w[0])), at: octal(w[1]) }) }
+    }
+    move out
+}
+
+/// What two addresses of the same connection share.
+fn same(a: reach.Address) -> str { if a.share == "" { "${a.server()}/" } else { "${a.server()}/${reach.escape(std.bytes.of_str(a.share), false)}/" } }
+
+/// Where it is if it's connected already.
+pub fn there(a: reach.Address) -> Option<Vec<u8>> needs { std.os.Libc } {
+    for m in mounted() { if m.address == same(a) { return .Some(if a.path == "" { m.at.clone() } else { disk.join(m.at, std.bytes.of_str(a.path)) }) } }
+    .None
+}
+
+/// Lets go of a server; `busy`: even if something there is in use.
+pub fn leave(at: [u8], busy: bool) -> bool needs { std.sys.Process, kernel.Calls } {
+    let ok = fuse.unmount(at, busy)
+    if ok { let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(at), 0x200) }
+    ok
+}
+
+/// An empty folder for it, with a name people can read.
+priv fn place(a: reach.Address) -> Option<Vec<u8>> needs { std.sys.Env, std.os.Libc, kernel.Calls } {
+    let dir = base()
+    if (try std.os.mkdir_all(std.text.from_utf8_lossy(dir))) is .Err(_) { return .None }
+    let _ = try kernel.Calls.fchmodat(kernel.HERE, kernel.z(dir), 0o700, 0)
+    let name = a.name().replace("/", "_")
+    for n in 1..100u64 {
+        let at = disk.join(dir, std.bytes.of_str(if n == 1 { name.clone() } else { "$name $n" }))
+        // An old one that nobody serves any more goes; one that's in use can't.
+        let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(at), 0x200)
+        if (try kernel.Calls.mkdirat(kernel.HERE, kernel.z(at), 0o700)) is .Ok(_) { return .Some(move at) }
+    }
+    .None
+}
+
+/// The whole life of a program that serves one server: `rest` is what came after [[SERVE]].
+pub fn keep(rest: [Vec<u8>]) -> u8 needs { line.Net, std.sys.Host, std.os.Libc, std.tasks.Tasks, ipc.Messages, kernel.Calls } {
+    if rest.len() != 2 { return 2 }
+    let fd = ((try std.num.parse_u64(std.text.from_utf8_lossy(rest[0]))).ok() ?? 0).to_i32()
+    if fd < 3 { return 2 }
+    let _ = try std.os.Libc.fcntl(fd, 2, 1)
+    let home = std.bytes.of_str(std.sys.Env.var("HOME") ?? "/")
+    provide { Doorman.Through(fd) } {
+        let read = try reach.Address.read(std.text.from_utf8_lossy(rest[1]), .Sftp)
+        let a = match move read {
+            .Ok(a) => a
+            .Err(e) => {
+                tell(fd, 'N', with_flag(false, e.why))
+                return 1
+            }
+        }
+        match a.speech {
+            .Sftp => {
+                let made = try ssh.connect(a, home, std.sys.Env.var("USER") ?? "root", std.sys.Env.var("SSH_AUTH_SOCK") ?? "")
+                match move made {
+                    .Ok(s) => provide { ssh.Far.Ssh(std.sync.Shared.new(move s)) } { stay(fd, a) }
+                    .Err(e) => {
+                        tell(fd, 'N', with_flag(false, e.why))
+                        1
+                    }
+                }
+            }
+            _ => {
+                tell(fd, 'N', with_flag(false, "blood_file doesn't speak ${a.speech.scheme()} yet"))
+                1
+            }
+        }
+    }
+}
+
+priv fn stay(fd: i32, a: reach.Address) -> u8 needs { reach.Far, std.sys.Host, std.os.Libc, std.tasks.Tasks, ipc.Messages, kernel.Calls } {
+    let Some(at) = place(a) else {
+        tell(fd, 'N', with_flag(false, "There's no place to put the server"))
+        return 1
+    }
+    // The commas would be taken for the end of the name.
+    let Some(ask) = fuse.mount(at, same(a).replace("\\", "\\\\").replace(",", "\\,")) else {
+        tell(fd, 'N', with_flag(false, "The kernel doesn't take new folders: is fuse3 installed?"))
+        return 1
+    }
+    let start = if a.path != "" { disk.join(at, std.bytes.of_str(a.path)) } else {
+        let h = reach.Far.home()
+        if h.len() > 1 { disk.join(at, h.view_of()[1..h.len()]) } else { at.clone() }
+    }
+    scope {
+        let ears = fork {
+            reach.Far.listen()
+            // Nobody there any more: the folder goes, whatever is open in it.
+            let _ = leave(at, true)
+        }
+        let first: Vec<u8> = [0]
+        first.push_bytes(start)
+        // The kernel's first question comes before anyone may look inside.
+        let tellers = fork {
+            tell(fd, 'R', first)
+            let _ = kernel.Calls.close(fd)
+        }
+        serve(ask)
+        reach.Far.leave()
+        std.tasks.Task.join_ok(move tellers)
+        std.tasks.Task.join_ok(move ears)
+    }
+    0
+}

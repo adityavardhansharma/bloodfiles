@@ -1,0 +1,136 @@
+/// The files the kernel knows by number, and what we learned about them.
+namespace mounts
+
+struct Node {
+    up: u64
+    name: Vec<u8>
+    /// How often the kernel was told of it: it says when it forgets.
+    told: u64
+    /// Who writes to it now, and how far they've written. The server lags behind that.
+    writers: u64
+    wrote: u64
+    /// Its size and time when it was last opened: while they stay, what the kernel keeps is good.
+    was: (u64, i64)
+}
+
+/// What a folder held a moment ago. Programs look for the same names again and again, most of
+/// which aren't there.
+struct Seen { till: u64, names: Map<Vec<u8>, reach.Look> }
+
+struct Tree { nodes: Map<u64, Node>, by: Map<Vec<u8>, u64>, next: u64, seen: Map<u64, Seen> }
+
+/// For how long (ns) what we saw counts, and (s) what we told the kernel.
+const FRESH: u64 = 5_000_000_000
+const KEEP: u64 = 5
+
+fn Tree.new() -> Tree {
+    let t = Tree { nodes: Map.new(), by: Map.new(), next: 2, seen: Map.new() }
+    t.nodes.insert(1, Node { up: 0, name: [], told: 1, writers: 0, wrote: 0, was: (0, 0) })
+    t
+}
+
+priv fn key(up: u64, name: [u8]) -> Vec<u8> {
+    let k = std.Vec.zeroed_u8(8)
+    std.bytes.store_u32_le_slice(mut k, 0, (up & 0xffff_ffff).to_u32())
+    std.bytes.store_u32_le_slice(mut k, 4, (up >> 32).to_u32())
+    k.push_bytes(name)
+    move k
+}
+
+/// Where it is on the server. None when it's gone.
+fn Tree.path(t: Tree, node: u64) -> Option<Vec<u8>> {
+    let names: Vec<Vec<u8>> = []
+    let at = node
+    while at != 1 {
+        let n = t.nodes.get_view(at)?
+        if n.up == 0 || names.len() > 500 { return .None }
+        names.push(n.name.clone())
+        at = n.up
+    }
+    if names.len() == 0 { return .Some([47]) }
+    let out: Vec<u8> = []
+    for i in 0..names.len() {
+        out.push(47)
+        out.push_bytes(names[names.len() - 1 - i])
+    }
+    .Some(move out)
+}
+
+/// The number of a file in a folder, told to the kernel once more.
+fn Tree.tell(mut t: Tree, up: u64, name: [u8]) -> u64 {
+    let k = key(up, name)
+    if t.by.get_cloned(k) is .Some(n) {
+        let id = n
+        t.with(id, |mut x: Node| -> () { x.told += 1 })
+        return id
+    }
+    let id = t.next
+    t.next += 1
+    t.nodes.insert(id, Node { up, name: name.to_vec(), told: 1, writers: 0, wrote: 0, was: (0, 0) })
+    t.by.insert(move k, id)
+    id
+}
+
+/// Changes something about a file.
+fn Tree.with(mut t: Tree, node: u64, how: |mut Node| -> () from { how }) {
+    if t.nodes.index_of_opt(node) is .Some(i) { t.nodes.with_value_mut(i) { mut n => how(mut n) } }
+}
+
+fn Tree.forget(mut t: Tree, node: u64, times: u64) {
+    if node == 1 { return }
+    let left: u64 = 1
+    let k: Vec<u8> = []
+    if t.nodes.get_view(node) is .Some(n) {
+        left = n.told.saturating_sub(times)
+        k = key(n.up, n.name)
+    }
+    if left > 0 {
+        t.with(node, |mut n: Node| -> () { n.told = left })
+        return
+    }
+    let _ = t.nodes.remove(node)
+    let _ = t.seen.remove(node)
+    if t.by.get_cloned(k) is .Some(n) && n == node { let _ = t.by.remove(k) }
+}
+
+/// Something was deleted.
+fn Tree.gone(mut t: Tree, up: u64, name: [u8]) {
+    let got = t.by.remove(key(up, name))
+    if got is .Some(id) { t.with(id, |mut n: Node| -> () { n.up = 0 }) }
+    let _ = t.seen.remove(up)
+}
+
+/// Something has another name now.
+fn Tree.moved(mut t: Tree, up: u64, name: [u8], to: u64, new: [u8]) {
+    t.gone(to, new)
+    let got = t.by.remove(key(up, name))
+    if got is .Some(id) {
+        t.with(id, |mut n: Node| -> () {
+            n.up = to
+            n.name = new.to_vec()
+        })
+        t.by.insert(key(to, new), id)
+    }
+    let _ = t.seen.remove(up)
+    let _ = t.seen.remove(to)
+}
+
+/// What we saw in a folder not long ago: whether we did, and what's under that name.
+fn Tree.saw(mut t: Tree, up: u64, name: [u8], now: u64) -> (bool, Option<reach.Look>) {
+    if t.seen.get_view(up) is .Some(s) {
+        if s.till > now {
+            let l = s.names.get_cloned(name.to_vec())
+            return (true, if l is .Some(x) { .Some(x) } else { .None })
+        }
+    } else { return (false, .None) }
+    let _ = t.seen.remove(up)
+    (false, .None)
+}
+
+fn Tree.see(mut t: Tree, up: u64, all: [reach.Thing], now: u64) {
+    // A few folders at a time are enough to remember.
+    if t.seen.len() > 64 { t.seen.clear() }
+    let names: Map<Vec<u8>, reach.Look> = Map.new()
+    for x in all { names.insert(x.name.clone(), x.look) }
+    t.seen.insert(up, Seen { till: now + FRESH, names: move names })
+}

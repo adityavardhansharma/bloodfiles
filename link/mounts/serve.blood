@@ -1,0 +1,500 @@
+/// Answers the kernel.
+namespace mounts
+
+struct Server {
+    fd: i32
+    uid: u32
+    gid: u32
+    tree: std.sync.Mutex<Tree>
+    files: std.sync.Mutex<Map<u64, File>>
+    folders: std.sync.Mutex<Map<u64, Vec<(Vec<u8>, reach.Look)>>>
+    next: std.sync.Atomic<u64>
+    /// How much may wait to be written: in pieces.
+    credit: std.sync.Semaphore
+    room: std.sync.Mutex<(u64, Option<reach.Room>)>
+    jobs: std.sync.Channel<Job>
+}
+
+/// How many answer the kernel, and how many fetch and write.
+const HEARERS: u64 = 8
+const HANDS: u64 = 12
+const PIECES: u64 = 48
+
+/// Serves the folder until it's taken away or the connection is lost.
+fn serve(fd: i32) needs { reach.Far, std.os.Libc, kernel.Calls, std.sys.Clock, std.tasks.Tasks } {
+    let me = kernel.Calls.geteuid()
+    let s = Server {
+        fd, uid: me, gid: me, tree: std.sync.Mutex.new(Tree.new()), files: std.sync.Mutex.new<Map<u64, File>>(Map.new()), folders: std.sync.Mutex.new<Map<u64, Vec<(Vec<u8>, reach.Look)>>>(Map.new())
+        next: std.sync.Atomic.new(1u64), credit: std.sync.Semaphore.new(PIECES), room: std.sync.Mutex.new<(u64, Option<reach.Room>)>((0, .None)), jobs: std.sync.Channel.unbounded<Job>()
+    }
+    let _ = std.tasks.run_workers<u8>(HEARERS + HANDS, |k: u64| -> u8 {
+        if k < HEARERS { s.hear(k) } else { s.toil(k) }
+        0
+    })
+    let Server { tree, files, folders, room, jobs, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move tree)
+    let _ = std.sync.Mutex.into_inner(move files)
+    let _ = std.sync.Mutex.into_inner(move folders)
+    let _ = std.sync.Mutex.into_inner(move room)
+    std.sync.Channel.release(move jobs)
+}
+
+priv fn Server.hear(s: Server, k: u64) needs { reach.Far, std.os.Libc, kernel.Calls, std.sys.Clock } {
+    let b = std.Vec.zeroed_u8(fuse.REQUEST)
+    loop {
+        let got = try kernel.Calls.read(s.fd, mut b)
+        match got {
+            .Ok(n) => {
+                if n <= 0 { break }
+                let m = b.view_of()[0..n.to_u64()]
+                if fuse.ask_of(m) is .Some(a) {
+                    if a.what == fuse.DESTROY { break }
+                    let went = try s.answer(k, a, fuse.body(m))
+                    if went is .Err(e) { fuse.say(s.fd, a.id, e.code) }
+                }
+            }
+            // Taken away: ENODEV. Anything but an interruption or a question taken back ends it.
+            .Err(e) => if e.code != std.os.EINTR && e.code != 2 && e.code != std.os.EAGAIN { break }
+        }
+    }
+    std.sync.Channel.close(s.jobs)
+}
+
+priv fn no(code: i32) -> std.os.Errno { std.os.Errno { code } }
+
+priv fn Server.path(s: Server, node: u64) -> Vec<u8> fails { std.os.Errno } {
+    let p = s.tree.with(|mut t: Tree| -> Option<Vec<u8>> { t.path(node) })
+    match move p { .Some(x) => x, .None => fail no(116) }
+}
+
+priv fn Server.below(s: Server, node: u64, name: [u8]) -> Vec<u8> fails { std.os.Errno } {
+    // Nothing the kernel sends has a slash in a name, but the path goes to a server.
+    if name.len() == 0 || name.find_byte(0, name.len(), 47) < name.len() { fail no(22) }
+    disk.join(s.path(node)?, name)
+}
+
+priv fn Server.about(s: Server, node: u64, l: reach.Look) -> fuse.About {
+    let bits: u32 = match l.kind { .Dir => 0o040000, .Symlink => 0o120000, .Fifo => 0o010000, .Socket => 0o140000, .Block => 0o060000, .Char => 0o020000, _ => 0o100000 }
+    let mode = if l.kind == .Symlink { 0o777 } else if l.mode != 0 { l.mode } else if l.kind == .Dir { 0o755 } else { 0o644 }
+    fuse.About { node, size: l.size, mode: bits | mode, changed: l.changed, used: l.used, uid: s.uid, gid: s.gid }
+}
+
+/// Tells of a file that was found or made.
+priv fn Server.found(s: Server, id: u64, up: u64, name: [u8], l: reach.Look) -> (u64, fuse.Pen) {
+    let node = s.tree.with(|mut t: Tree| -> u64 { t.tell(up, name) })
+    let p = fuse.Pen.to(id)
+    p.entry(s.about(node, s.late(node, l)), KEEP)
+    (node, move p)
+}
+
+/// A file someone writes to is at least as long as they've got.
+priv fn Server.late(s: Server, node: u64, l: reach.Look) -> reach.Look {
+    let long = s.tree.with(|mut t: Tree| -> u64 { if t.nodes.get_view(node) is .Some(n) { n.wrote } else { 0 } })
+    let out = l
+    out.size = std.num.max(l.size, long)
+    out
+}
+
+/// Another name in a folder, or one less.
+priv fn Server.changed(s: Server, up: u64) { s.tree.with(|mut t: Tree| -> () { let _ = t.seen.remove(up) }) }
+
+/// The number for a file that was opened.
+priv fn Server.opened(s: Server, node: u64, move far: Vec<u8>, l: reach.Look, writes: bool) -> (u64, bool) {
+    let id = s.next.fetch_add(1, .Relaxed)
+    s.files.with(|mut f: Map<u64, File>| -> () { f.insert(id, File { node, far: std.mem.take(mut far), size: l.size, writes, blocks: [], count: 0, wants: [], next: 0, run: 0, busy: 0, wrong: 0, ends: [], over: false }) })
+    let same = s.tree.with(|mut t: Tree| -> bool {
+        let same = false
+        t.with(node, |mut n: Node| -> () {
+            same = n.was == (l.size, l.changed) && l.changed != 0 && !writes
+            n.was = if writes { (0, 0) } else { (l.size, l.changed) }
+            if writes { n.writers += 1 }
+        })
+        same
+    })
+    (id, same)
+}
+
+/// Waits until everything of a file is written: for the few things that can't go on otherwise.
+priv fn Server.quiet(s: Server, node: u64) needs { std.sys.Clock } {
+    for _ in 0..60000u64 {
+        let busy = s.files.with(|mut f: Map<u64, File>| -> bool {
+            for x in f.values_view() { if x.node == node && x.busy > 0 { return true } }
+            false
+        })
+        if !busy { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn Server.give(s: Server, all: Vec<Job>) { for j in all { let _ = std.sync.Channel.send(s.jobs, j.clone()) } }
+
+priv fn Server.reply(s: Server, w: Want, d: [u8], wrong: i32) needs { std.os.Libc } {
+    if wrong != 0 { return fuse.say(s.fd, w.id, wrong) }
+    let p = fuse.Pen.to(w.id)
+    p.b.push_bytes(d)
+    p.go(s.fd)
+}
+
+priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far, std.os.Libc, kernel.Calls, std.sys.Clock } fails { std.os.Errno } {
+    match a.what {
+        fuse.INIT => fuse.greet(s.fd, a, b)
+        fuse.LOOKUP => {
+            let name = fuse.name(b, 0)
+            let path = s.below(a.node, name)?
+            let now = std.sys.Clock.now()
+            let (sure, seen) = s.tree.with(|mut t: Tree| -> (bool, Option<reach.Look>) { t.saw(a.node, name, now) })
+            if sure && seen is .None {
+                // Nothing there, and no need to ask again for a while.
+                let p = fuse.Pen.to(a.id)
+                p.entry(fuse.About { node: 0, size: 0, mode: 0, changed: 0, used: 0, uid: 0, gid: 0 }, KEEP)
+                return p.go(s.fd)
+            }
+            let l = match seen { .Some(l) => l, .None => reach.Far.look(k, path)? }
+            let (_, p) = s.found(a.id, a.node, name, l)
+            let p = move p
+            p.go(s.fd)
+        }
+        fuse.FORGET => s.tree.with(|mut t: Tree| -> () { t.forget(a.node, fuse.n64(b, 0)) })
+        fuse.FORGETS => s.tree.with(|mut t: Tree| -> () { for i in 0..std.num.min(fuse.n32(b, 0).to_u64(), b.len() / 16) { t.forget(fuse.n64(b, 8 + i * 16), fuse.n64(b, 16 + i * 16)) } })
+        fuse.INTERRUPT => {}
+        fuse.GETATTR => {
+            let l = if a.node == 1 { (try reach.Far.look(k, "/")).ok() ?? reach.Look { kind: .Dir } } else { reach.Far.look(k, s.path(a.node)?)? }
+            let p = fuse.Pen.to(a.id)
+            p.attributes(s.about(a.node, s.late(a.node, l)), KEEP)
+            p.go(s.fd)
+        }
+        fuse.SETATTR => {
+            let what = fuse.n32(b, 0)
+            let path = s.path(a.node)?
+            let c = reach.Change {}
+            if what & 1 != 0 { c.mode = .Some(fuse.n32(b, 68) & 0o7777) }
+            let now = std.sys.Clock.wall().ns / 1_000_000_000
+            if what & 8 != 0 {
+                s.quiet(a.node)
+                c.size = .Some(fuse.n64(b, 16))
+                s.tree.with(|mut t: Tree| -> () { t.with(a.node, |mut n: Node| -> () { n.wrote = std.num.min(n.wrote, fuse.n64(b, 16)) }) })
+                s.files.with(|mut f: Map<u64, File>| -> () { each(mut f, a.node, |mut x: File| -> () {
+                    x.stale()
+                    x.size = fuse.n64(b, 16)
+                }) })
+            }
+            if what & 32 != 0 { c.changed = .Some(if what & 256 != 0 { now } else { fuse.n64(b, 40).to_i64() }) }
+            if what & 16 != 0 { c.used = .Some(if what & 128 != 0 { now } else { fuse.n64(b, 32).to_i64() }) }
+            // Who owns it stays as it is; saying no would stop programs that copy.
+            if c.size is .Some(_) || c.mode is .Some(_) || c.changed is .Some(_) {
+                if c.changed is .Some(_) { s.quiet(a.node) }
+                reach.Far.change(k, path, c)?
+            }
+            let l = reach.Far.look(k, path)?
+            s.changed(s.up(a.node))
+            let p = fuse.Pen.to(a.id)
+            p.attributes(s.about(a.node, s.late(a.node, l)), KEEP)
+            p.go(s.fd)
+        }
+        fuse.READLINK => {
+            let p = fuse.Pen.to(a.id)
+            p.b.push_bytes(reach.Far.target(k, s.path(a.node)?)?)
+            p.go(s.fd)
+        }
+        fuse.SYMLINK => {
+            let name = fuse.name(b, 0)
+            let path = s.below(a.node, name)?
+            reach.Far.link(k, path, fuse.name(b, name.len() + 1))?
+            s.changed(a.node)
+            let (_, p) = s.found(a.id, a.node, name, reach.Far.look(k, path)?)
+            let p = move p
+            p.go(s.fd)
+        }
+        fuse.MKDIR => {
+            let name = fuse.name(b, 8)
+            let path = s.below(a.node, name)?
+            reach.Far.make_dir(k, path)?
+            s.changed(a.node)
+            let (_, p) = s.found(a.id, a.node, name, reach.Far.look(k, path)?)
+            let p = move p
+            p.go(s.fd)
+        }
+        fuse.UNLINK | fuse.RMDIR => {
+            let name = fuse.name(b, 0)
+            reach.Far.remove(k, s.below(a.node, name)?, a.what == fuse.RMDIR)?
+            s.tree.with(|mut t: Tree| -> () { t.gone(a.node, name) })
+            fuse.say(s.fd, a.id, 0)
+        }
+        fuse.RENAME | fuse.RENAME2 => {
+            let more = a.what == fuse.RENAME2
+            let to = fuse.n64(b, 0)
+            let how = if more { fuse.n32(b, 8) } else { 0 }
+            // Trading places is beyond most servers.
+            if how & 2 != 0 { fail no(22) }
+            let from: u64 = if more { 16 } else { 8 }
+            let name = fuse.name(b, from)
+            let new = fuse.name(b, from + name.len() + 1)
+            let old = s.below(a.node, name)?
+            let path = s.below(to, new)?
+            // The answer to "not over something" has to be right, and a server's may not be.
+            if how & 1 != 0 && (try reach.Far.look(k, path)) is .Ok(_) { fail no(17) }
+            reach.Far.rename(k, old, path, how & 1 == 0)?
+            s.tree.with(|mut t: Tree| -> () { t.moved(a.node, name, to, new) })
+            fuse.say(s.fd, a.id, 0)
+        }
+        fuse.OPEN => {
+            let flags = fuse.n32(b, 0)
+            let path = s.path(a.node)?
+            let writes = flags & 3 != 0
+            s.quiet_if(a.node)
+            let file = reach.Far.open(k, path, reach.How { read: flags & 3 != 1, write: writes, empty: flags & 0o1000 != 0 })?
+            let l = if flags & 0o1000 != 0 { reach.Look { kind: .File } } else { (try reach.Far.look(k, path)).ok() ?? reach.Look { kind: .File } }
+            let (id, same) = s.opened(a.node, move file, l, writes)
+            let p = fuse.Pen.to(a.id)
+            p.opened(id, same)
+            p.go(s.fd)
+        }
+        fuse.CREATE => {
+            let flags = fuse.n32(b, 0)
+            let mode = fuse.n32(b, 4) & 0o7777 & ~fuse.n32(b, 8)
+            let name = fuse.name(b, 16)
+            let path = s.below(a.node, name)?
+            let file = reach.Far.open(k, path, reach.How { read: flags & 3 != 1, write: true, make: true, only_new: flags & 0o200 != 0, empty: flags & 0o1000 != 0 })?
+            s.changed(a.node)
+            // Most files are to be as they're made anyway.
+            if mode != 0o644 { let _ = try reach.Far.change(k, path, reach.Change { mode: .Some(mode) }) }
+            let l = (try reach.Far.look(k, path)).ok() ?? reach.Look { kind: .File, mode }
+            let (node, p) = s.found(a.id, a.node, name, l)
+            let p = move p
+            let (id, _) = s.opened(node, move file, l, true)
+            p.opened(id, false)
+            p.go(s.fd)
+        }
+        fuse.READ => {
+            let w = Want { id: a.id, at: fuse.n64(b, 8), long: std.num.min(fuse.n32(b, 16).to_u64(), fuse.MOST) }
+            let file = fuse.n64(b, 0)
+            s.quiet_if(a.node)
+            let jobs: Vec<Job> = []
+            let got: Option<(Vec<u8>, i32)> = .None
+            let there = s.files.with(|mut f: Map<u64, File>| -> bool { with(mut f, file, |mut x: File| -> () { got = x.read(file, w, mut jobs) }) })
+            if !there { fail no(9) }
+            s.give(jobs)
+            if got is .Some((d, e)) { s.reply(w, d, e) }
+        }
+        fuse.WRITE => {
+            let file = fuse.n64(b, 0)
+            let at = fuse.n64(b, 8)
+            let long = std.num.min(fuse.n32(b, 16).to_u64(), b.len() - 40)
+            s.credit.acquire(1)
+            let wrong: i32 = 0
+            // Reads that are under way get what was there before.
+            for _ in 0..100000u64 {
+                let reads = false
+                s.files.with(|mut f: Map<u64, File>| -> () { each(mut f, a.node, |mut x: File| -> () { if x.wants.len() > 0 { reads = true } }) })
+                if !reads { break }
+                std.sys.Clock.sleep(std.time.nanos(200000))
+            }
+            s.files.with(|mut f: Map<u64, File>| -> () { each(mut f, a.node, |mut x: File| -> () { x.stale() }) })
+            let there = s.files.with(|mut f: Map<u64, File>| -> bool { with(mut f, file, |mut x: File| -> () {
+                if x.wrong != 0 {
+                    wrong = x.wrong
+                    x.wrong = 0
+                } else {
+                    x.busy += 1
+                    x.size = std.num.max(x.size, at + long)
+                }
+            }) })
+            if !there || wrong != 0 {
+                s.credit.release(1)
+                fail no(if there { wrong } else { 9 })
+            }
+            s.tree.with(|mut t: Tree| -> () { t.with(a.node, |mut n: Node| -> () { n.wrote = std.num.max(n.wrote, at + long) }) })
+            let _ = std.sync.Channel.send(s.jobs, .Store { file, at, data: b[40..(40 + long)].to_vec() })
+            let p = fuse.Pen.to(a.id)
+            p.n32(long.to_u32())
+            p.n32(0)
+            p.go(s.fd)
+        }
+        fuse.FLUSH | fuse.FSYNC => {
+            let file = fuse.n64(b, 0)
+            let safe = a.what == fuse.FSYNC
+            let wrong: i32 = 0
+            let later = false
+            let there = s.files.with(|mut f: Map<u64, File>| -> bool { with(mut f, file, |mut x: File| -> () {
+                if x.busy > 0 {
+                    x.ends.push(Done { id: a.id, safe })
+                    later = true
+                } else {
+                    wrong = x.wrong
+                    x.wrong = 0
+                }
+            }) })
+            if !there { fail no(9) }
+            if later { return }
+            if safe && wrong == 0 { let _ = std.sync.Channel.send(s.jobs, .Safe { file, id: a.id }) } else { fuse.say(s.fd, a.id, wrong) }
+        }
+        fuse.RELEASE => {
+            let file = fuse.n64(b, 0)
+            let now = false
+            s.files.with(|mut f: Map<u64, File>| -> () { let _ = with(mut f, file, |mut x: File| -> () {
+                x.over = true
+                now = x.busy == 0
+            }) })
+            if now { let _ = std.sync.Channel.send(s.jobs, .Shut { file }) }
+            fuse.say(s.fd, a.id, 0)
+        }
+        fuse.OPENDIR => {
+            let all = reach.Far.list(k, s.path(a.node)?)?
+            let now = std.sys.Clock.now()
+            s.tree.with(|mut t: Tree| -> () { t.see(a.node, all, now) })
+            let lines: Vec<(Vec<u8>, reach.Look)> = []
+            for x in all { lines.push((x.name.clone(), x.look)) }
+            let id = s.next.fetch_add(1, .Relaxed)
+            s.folders.with(|mut f: Map<u64, Vec<(Vec<u8>, reach.Look)>>| -> () { f.insert(id, std.mem.take(mut lines)) })
+            let p = fuse.Pen.to(a.id)
+            p.opened(id, false)
+            p.go(s.fd)
+        }
+        fuse.READDIRPLUS => {
+            let from = fuse.n64(b, 8)
+            let most = fuse.n32(b, 16).to_u64()
+            let folder = fuse.n64(b, 0)
+            let p = fuse.Pen.to(a.id)
+            s.folders.with(|mut f: Map<u64, Vec<(Vec<u8>, reach.Look)>>| -> () { s.tree.with(|mut t: Tree| -> () {
+                if f.get_view(folder) is .Some(all) {
+                    let i = from
+                    while i < all.len() + 2 {
+                        if i < 2 {
+                            let dots: [u8] = if i == 0 { b"." } else { b".." }
+                            if p.b.len() - 16 + fuse.line_size(dots.len()) > most { return }
+                            p.line(fuse.About { node: 0, size: 0, mode: 0o040755, changed: 0, used: 0, uid: 0, gid: 0 }, i + 1, dots, 0)
+                        } else {
+                            let (name, look) = all[i - 2]
+                            if p.b.len() - 16 + fuse.line_size(name.len()) > most { return }
+                            let node = t.tell(a.node, name)
+                            let l = look
+                            if t.nodes.get_view(node) is .Some(n) { l.size = std.num.max(l.size, n.wrote) }
+                            p.line(s.about(node, l), i + 1, name, KEEP)
+                        }
+                        i += 1
+                    }
+                }
+            }) })
+            p.go(s.fd)
+        }
+        fuse.RELEASEDIR => {
+            s.folders.with(|mut f: Map<u64, Vec<(Vec<u8>, reach.Look)>>| -> () { let _ = f.remove(fuse.n64(b, 0)) })
+            fuse.say(s.fd, a.id, 0)
+        }
+        fuse.STATFS => {
+            let now = std.sys.Clock.now()
+            let had = s.room.with(|mut r: (u64, Option<reach.Room>)| -> (u64, Option<reach.Room>) { r })
+            let room = if had.0 > now { had.1 } else {
+                let r = reach.Far.room(k)
+                s.room.with(|mut x: (u64, Option<reach.Room>)| -> () { x = (now + 15_000_000_000, r) })
+                r
+            }
+            // A server that doesn't say has room enough, as far as we know.
+            let r = room ?? reach.Room { all: 1 << 50, free: 1 << 50 }
+            let p = fuse.Pen.to(a.id)
+            p.n64(r.all / 4096)
+            p.n64(r.free / 4096)
+            p.n64(r.free / 4096)
+            p.n64(0)
+            p.n64(0)
+            p.n32(4096)
+            p.n32(255)
+            p.n32(4096)
+            for _ in 0..7u64 { p.n32(0) }
+            p.go(s.fd)
+        }
+        // What we can't do; the kernel doesn't ask for it again.
+        _ => fail no(38)
+    }
+}
+
+/// The folder something is in.
+priv fn Server.up(s: Server, node: u64) -> u64 { s.tree.with(|mut t: Tree| -> u64 { if t.nodes.get_view(node) is .Some(n) { n.up } else { 0 } }) }
+
+/// Reading what's still being written has to wait for it.
+priv fn Server.quiet_if(s: Server, node: u64) needs { std.sys.Clock } {
+    let writes = s.tree.with(|mut t: Tree| -> bool { if t.nodes.get_view(node) is .Some(n) { n.wrote > 0 } else { false } })
+    if writes { s.quiet(node) }
+}
+
+/// Does something with one open file; whether there is one.
+priv fn with(mut f: Map<u64, File>, id: u64, how: |mut File| -> () from { how }) -> bool {
+    let Some(i) = f.index_of_opt(id) else { return false }
+    f.with_value_mut(i) { mut x => how(mut x) }
+    true
+}
+
+/// And with all of the same file.
+priv fn each(mut f: Map<u64, File>, node: u64, how: |mut File| -> () from { how }) {
+    for i in 0..f.len() { f.with_value_mut(i) { mut x => if x.node == node { how(mut x) } } }
+}
+
+priv fn Server.far(s: Server, file: u64) -> Option<Vec<u8>> { s.files.with(|mut f: Map<u64, File>| -> Option<Vec<u8>> { if f.get_view(file) is .Some(x) { .Some(x.far.clone()) } else { .None } }) }
+
+/// Fetches and writes, one job after another.
+priv fn Server.toil(s: Server, k: u64) needs { reach.Far, std.os.Libc } {
+    loop {
+        let got = try std.sync.Channel.recv(s.jobs)
+        let Ok(job) = move got else { return }
+        match move job {
+            .Fetch { file, n: piece, at, long } => {
+                let Some(far) = s.far(file) else { continue }
+                let out = std.Vec.zeroed_u8(long)
+                let went = try reach.Far.read(k, far, at, mut out)
+                let (n, wrong) = match went { .Ok(n) => (n, 0i32), .Err(e) => (0u64, e.code) }
+                out.truncate(n)
+                let all = s.files.with(|mut f: Map<u64, File>| -> Vec<(Want, Vec<u8>, i32)> {
+                    let ready: Vec<(Want, Vec<u8>, i32)> = []
+                    let _ = with(mut f, file, |mut x: File| -> () { ready = x.came(piece, std.mem.take(mut out), wrong) })
+                    move ready
+                })
+                for (w, d, e) in all { s.reply(w, d, e) }
+            }
+            .Store { file, at, data } => {
+                let wrong: i32 = 9
+                if s.far(file) is .Some(far) {
+                    let went = try reach.Far.write(k, far, at, data)
+                    wrong = if went is .Err(e) { e.code } else { 0 }
+                }
+                s.credit.release(1)
+                s.stored(file, wrong)
+            }
+            .Safe { file, id } => {
+                let wrong: i32 = 0
+                if s.far(file) is .Some(far) { if (try reach.Far.settle(k, far)) is .Err(e) { wrong = e.code } }
+                fuse.say(s.fd, id, wrong)
+            }
+            .Shut { file } => {
+                let gone = s.files.with(|mut f: Map<u64, File>| -> Option<File> { f.remove(file) })
+                if move gone is .Some(x) {
+                    let _ = try reach.Far.shut(k, x.far)
+                    if x.writes { s.tree.with(|mut t: Tree| -> () { t.with(x.node, |mut n: Node| -> () {
+                        n.writers = n.writers.saturating_sub(1)
+                        if n.writers == 0 { n.wrote = 0 }
+                    }) }) }
+                }
+            }
+        }
+    }
+}
+
+/// A piece is written, or not: whoever waited for the last one gets their answer.
+priv fn Server.stored(s: Server, file: u64, wrong: i32) needs { std.os.Libc } {
+    let ends: Vec<Done> = []
+    let bad: i32 = 0
+    let shut = false
+    s.files.with(|mut f: Map<u64, File>| -> () { let _ = with(mut f, file, |mut x: File| -> () {
+        x.busy -= 1
+        if wrong != 0 && x.wrong == 0 { x.wrong = wrong }
+        if x.busy == 0 {
+            ends = std.mem.take(mut x.ends)
+            shut = x.over
+            if ends.len() > 0 {
+                bad = x.wrong
+                x.wrong = 0
+            }
+        }
+    }) })
+    for e in ends { if e.safe && bad == 0 { let _ = std.sync.Channel.send(s.jobs, .Safe { file, id: e.id }) } else { fuse.say(s.fd, e.id, bad) } }
+    if shut { let _ = std.sync.Channel.send(s.jobs, .Shut { file }) }
+}
