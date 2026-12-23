@@ -109,6 +109,28 @@ Read from the Blood repository at commit `5c5e48d`. "Pure" means its manifest an
 | Springs and easing, audio resampling, FLAC | `motion`, `audio`, `flac` |
 | Property tests and model checking | `verify` |
 
+Checked again on 23 December 2026, package by package. These also fit, and are Blood throughout:
+
+| Need | Blood package |
+|---|---|
+| Command-line parsing, help and shell completions | `std.cli` (help and completions; our own parser stays, because it must refuse exactly what fd refuses) |
+| Reading Git repositories: status, history | `git` |
+| Settings files | `config`, `toml` |
+| Comparing files | `diff` |
+| Terminal screens | `tui`, `terminal` |
+| Dates, calendars, repeating jobs | `time`, `schedule` |
+| Thumbnails: photos, vector images, video frames kept as FFV1 | `image`, `svg`, `ffv1` |
+| Diagrams and formulas in previews | `mermaid`, `math.tex` |
+| Playful drawing | `materials`, `noise`, `motion`, `timeline`, `shader`, `gpu` |
+| Many small reads at once | `std.sys.Uring` |
+
+**When we write our own anyway.** The official package is the default. We replace one only when ours is measurably better or the official one contains C. So far:
+
+| Ours | Instead of | Why |
+|---|---|---|
+| `files/search` (walker and ignore rules) | `walk` | Same speed, but gives fd's exact results: 60 of 61 option sets match, and the last differs only in where long commands are split. `bfd`, built on `walk`, differed in 5 |
+| `droid`, the window host | C hosts of `ui` | No C |
+
 ### Can't use, because they contain or need other languages
 
 | Package | Problem | Our replacement |
@@ -124,7 +146,7 @@ Read from the Blood repository at commit `5c5e48d`. "Pure" means its manifest an
 |---|---|
 | `tls` is TLS 1.3 only, with **no client certificates, resumption or 0-RTT** | The phone link needs certificates on both sides |
 | No D-Bus, mDNS, FUSE, SMB, SSH or FTP | Drives, discovery, phone folder, network places |
-| I found no file-descriptor passing (`SCM_RIGHTS`) in `std` or the packages | Wayland, D-Bus and BlueZ all need it |
+| No file-descriptor passing (`SCM_RIGHTS`) in `std` or the packages; `std/os/ktls.blood` shows how to call `sendmsg` | Wayland, D-Bus and BlueZ all need it |
 | No Wayland client, Vulkan bindings, SPIR-V output, font rasteriser or text shaping | The whole desktop UI |
 | No Opus, TIFF, HEIC, AVIF or video decoding | Thumbnails and dictation |
 | `pdf` reads and splits PDFs but I found no page renderer | PDF thumbnails |
@@ -405,6 +427,10 @@ It must not make the app slower:
 
 ## 10. Measurements
 
+### The bar: beat EchoFiles and `ef` everywhere
+
+Set on 23 December 2026: on every benchmark we can run, `blood_file` must beat EchoFiles and `efblood` must beat `ef`. A tie is not a win. The table at the end of this section is the scoreboard, and a row that we lose is open work.
+
 ### Speed is a requirement
 
 Everything on the laptop (the app, `efblood` and every protocol) is written for speed, not tuned afterwards:
@@ -429,6 +455,15 @@ Measure both projects on the same machine, with the same method, at the end of e
 | Memory at 100,000 files | 221 MB | | Under 300 MB |
 | Search 1 million names | target was 30 ms | | Under 60 ms |
 | APK size | about 71 MiB (debug) | | Under 20 MB |
+
+**Scoreboard for `efblood`.** Mean wall time in milliseconds on this laptop, files already in memory, 23 December 2026. `ef` was answering through the running EchoFiles app.
+
+| Search | `efblood` | `ef` | `fd` | Won? |
+|---|---:|---:|---:|---|
+| Everything in Projects, no rules (`fd -u .`) | 82 | 105 | 119 | Yes |
+| Projects with ignore rules (`fd .`) | 20 | 27 | 35 | Yes |
+| Home with ignore rules (`fd .`) | 10 | to measure | 21 | |
+| Best matches for a word in Projects (`find readme`) | needs the index | 6 | | Not yet |
 
 The 638 ms and 221 MB figures come from the EchoFiles README. The Blood goals are starting targets, chosen before we have any large Blood build.
 
