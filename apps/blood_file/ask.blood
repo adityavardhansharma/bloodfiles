@@ -1,0 +1,95 @@
+/// The thread that reads documents. It has one open at a time; the window asks for its pages as
+/// they come into sight, and between two answers it goes on looking for what's searched.
+namespace blood_file
+
+enum Ask {
+    /// Opens a file.
+    Read { ticket: u64, path: Vec<u8>, secret: Vec<u8> }
+    /// Lays it out `w` pixels wide, with `k` pixels to a point.
+    Lay { lay: u64, w: f32, k: f32 }
+    Sheet { lay: u64, n: u64 }
+    Find { what: str }
+    /// The text from one letter to another, for the clipboard.
+    Copy { from: (u64, u64), to: (u64, u64) }
+    Shut
+}
+
+/// What the thread says back.
+enum Told {
+    Open { ticket: u64, is: book.Is, title: str, broad: bool, size: (u32, u32) }
+    Refused { ticket: u64, no: book.No }
+    Laid { lay: u64, w: f32, sheets: Vec<(f32, f32)>, gap: f32, places: Vec<book.Place> }
+    Sheet { lay: u64, n: u64, leaf: book.Leaf, links: Vec<book.Link> }
+    /// Found on the sheets before `seen`.
+    Found { what: str, hits: Vec<book.Hit>, seen: u64 }
+    Text { text: Vec<u8> }
+}
+
+/// Looks this long before it asks whether there's something more urgent.
+const PATIENCE: u64 = 8_000_000
+
+fn Desk.read(d: Desk, asks: std.sync.Channel<Ask>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let open: Vec<book.Book> = []
+    let what = ""
+    let at: u64 = 0
+    loop {
+        let searching = what.len() > 0 && open.len() > 0 && at < open[0].sheets.len()
+        let next = if searching { asks.try_recv().ok() } else {
+            let got = try asks.recv()
+            let Ok(x) = move got else { break }
+            Option<Ask>.Some(move x)
+        }
+        let Some(ask) = move next else {
+            let till = std.sys.Clock.now() + PATIENCE
+            let hits: Vec<book.Hit> = []
+            while at < open[0].sheets.len() && std.sys.Clock.now() < till {
+                for h in open[0].find(what, at) { hits.push(h) }
+                at += 1
+            }
+            d.tell(.Told { told: .Found { what: what.clone(), hits: move hits, seen: at } })
+            continue
+        }
+        match move ask {
+            .Shut => {
+                open.clear()
+                what = ""
+            }
+            .Read { ticket, path, secret } => {
+                open.clear()
+                what = ""
+                let got = try book.open(path, secret)
+                match move got {
+                    .Err(e) => d.tell(.Told { told: .Refused { ticket, no: e } })
+                    .Ok(b) => {
+                        d.tell(.Told { told: .Open { ticket, is: b.is, title: b.title.clone(), broad: b.broad(), size: b.size() } })
+                        open.push(move b)
+                    }
+                }
+            }
+            .Lay { lay, w, k } => {
+                if open.len() == 0 { continue }
+                open[0].fit(w, k)
+                at = 0
+                let places = open[0].places()
+                d.tell(.Told { told: .Laid { lay, w, sheets: open[0].sheets.clone(), gap: open[0].gap, places: move places } })
+            }
+            .Sheet { lay, n } => {
+                if open.len() == 0 { continue }
+                let leaf = open[0].leaf(n)
+                let links = open[0].links(n)
+                d.tell(.Told { told: .Sheet { lay, n, leaf: move leaf, links: move links } })
+            }
+            .Find { what: w } => {
+                what = move w
+                at = 0
+            }
+            .Copy { from, to } => {
+                if open.len() == 0 { continue }
+                let text: Vec<u8> = []
+                for n in from.0..std.num.min(to.0 + 1, open[0].sheets.len()) { open[0].text(n, if n == from.0 { from.1 } else { 0 }, if n == to.0 { to.1 } else { 1 << 40 }, mut text) }
+                while text.len() > 0 && text[text.len() - 1] == 10 { text.truncate(text.len() - 1) }
+                d.tell(.Told { told: .Text { text: move text } })
+            }
+        }
+    }
+}

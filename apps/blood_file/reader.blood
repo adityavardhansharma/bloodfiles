@@ -1,0 +1,669 @@
+/// Looking inside a file without leaving the folder: what's open, how far down it is, what's
+/// selected and what was searched for. The thread in `ask.blood` does the reading.
+namespace blood_file
+
+/// A sheet that's drawn. `id`: its picture.
+struct Leaf { n: u64, lay: u64, id: u32, letters: Vec<book.Letter>, links: Vec<book.Link>, bytes: u64 }
+
+@derive(Copy, Eq, Show)
+enum State { Shut, Opening, Open, Locked, Not }
+
+struct Reader {
+    state: State
+    path: Vec<u8>
+    kind: kinds.Is
+    ticket: u64
+    asks: Vec<Ask>
+    is: book.Is
+    title: str
+    broad: bool
+    /// How large a picture is, in pixels.
+    size: (u32, u32)
+    /// The newest layout that was asked for, and the one that's shown.
+    lay: u64
+    laid: u64
+    /// How many points a pixel of the layout takes; not what it was made for while a new one is on
+    /// its way.
+    by: f32
+    made: f32
+    sheets: Vec<(f32, f32)>
+    /// Where each sheet starts, in points, and where the last one ends.
+    starts: Vec<f32>
+    high: f32
+    wide: f32
+    gap: f32
+    places: Vec<book.Place>
+    leaves: Vec<Leaf>
+    asked: Vec<u64>
+    top: f64
+    cut: u64
+    left: f32
+    zoom: f32
+    /// Whether the contents show beside it.
+    rail: bool
+    /// Selected: from one letter of a sheet to another, the end not included; and where it began.
+    from: (u64, u64)
+    to: (u64, u64)
+    held: Option<(u64, u64)>
+    /// Where the button went down, to tell a click from a drag.
+    pressed: (f32, f32)
+    drag: bool
+    what: str
+    hits: Vec<book.Hit>
+    hit: u64
+    seen: u64
+    secret: str
+    wrong: bool
+    /// How far down files were left, as a share of the whole.
+    places_left: Map<Vec<u8>, (f64, f32)>
+    note: str
+}
+
+fn Reader.new() -> Reader {
+    Reader {
+        state: .Shut, path: [], kind: .Other, ticket: 0, asks: [], is: .Lines, title: "", broad: false, size: (0u32, 0u32), lay: 0, laid: 0, by: 1.0, made: 1.0, sheets: [], starts: [], high: 0.0, wide: 0.0, gap: 0.0
+        places: [], leaves: [], asked: [], top: 0.0, cut: 0, left: 0.0, zoom: 1.0, rail: true, from: (0u64, 0u64), to: (0u64, 0u64), held: .None, pressed: (0.0f32, 0.0f32), drag: false, what: "", hits: [], hit: 0, seen: 0
+        secret: "", wrong: false, places_left: Map.new(), note: ""
+    }
+}
+
+/// The head of the reader, and the space around a document.
+const CROWN: f32 = 56.0
+const EDGE: f32 = 28.0
+/// Wider than this isn't comfortable to read.
+const COLUMN: f32 = 700.0
+const PAGE: f32 = 860.0
+/// More pixels than this across aren't drawn: the rest is stretched.
+const FINE: f32 = 3400.0
+
+fn App.reading(a: App) -> bool { a.reader.state != .Shut }
+
+fn App.rail_on(a: App) -> bool { a.reader.rail && a.reader.places.len() > 1 && a.w > 700.0 }
+
+/// How much room a document has.
+fn App.page_w(a: App) -> f32 { a.w - 2.0 * GAP - (if a.rail_on() { SIDE + 40.0 + GAP } else { 0.0 }) }
+fn App.page_h(a: App) -> f32 { a.h - 2.0 * GAP - CROWN }
+
+/// How wide a document is laid out, in points.
+priv fn App.column(a: App) -> f32 {
+    let r: view Reader = a.reader
+    let w = a.page_w()
+    match r.is {
+        .Pages => std.num.min(w - 2.0 * EDGE, PAGE) * r.zoom
+        .Flowing => if r.broad { w - 2.0 * EDGE } else { std.num.min(w - 2.0 * EDGE, COLUMN * std.num.max(r.zoom, 1.0)) }
+        .Lines => w - 2.0 * EDGE
+        .Picture => {
+            let (x, y) = (std.num.max(r.size.0.to_f32(), 1.0), std.num.max(r.size.1.to_f32(), 1.0))
+            // Whole, and no larger than it is; a drawing is always as large as it fits.
+            let most: f32 = if kinds.ending(r.path) == b"svg" { 1.0e6 } else { 1.0 / a.scale }
+            x * std.num.min(std.num.min((w - 2.0 * EDGE) / x, (a.page_h() - 2.0 * EDGE) / y), most) * r.zoom
+        }
+    }
+}
+
+/// Opens what the cursor is on; a second time it shuts.
+fn App.look_into(mut a: App) {
+    let p: view Pane = a.pane()
+    if p.cursor >= p.len() { return }
+    let i = p.entry(p.cursor)
+    if p.folder.is_dir(i) { return }
+    let path = p.folder.path_of(i)
+    let kind = kinds.of(p.folder.name(i), false, p.folder.modes[i] & 0o111 != 0)
+    a.read(path, kind, "")
+}
+
+fn App.read(mut a: App, move path: Vec<u8>, kind: kinds.Is, secret: str) {
+    a.reader.leave()
+    let ticket = a.ticket()
+    for id in a.reader.clear() { a.shots.gone.push(id) }
+    a.reader.state = .Opening
+    a.reader.path = path.clone()
+    a.reader.kind = kind
+    a.reader.ticket = ticket
+    a.reader.zoom = 1.0
+    a.reader.what = ""
+    a.reader.note = ""
+    a.reader.wrong = secret.len() > 0
+    a.reader.secret = ""
+    match kind {
+        // Nothing in here can play these yet.
+        .Video | .Audio | .Disc | .App => {
+            a.reader.asks.push(.Shut)
+            a.reader.state = .Not
+            return
+        }
+        _ => {}
+    }
+    a.reader.asks.push(.Read { ticket, path: move path, secret: std.bytes.of_str(secret) })
+}
+
+/// Remembers how far down it was.
+priv fn Reader.leave(mut r: Reader) {
+    if r.state == .Open && r.high > 0.0 && r.is != .Picture { let _ = r.places_left.insert(r.path.clone(), (r.top / r.high.to_f64(), r.zoom)) }
+}
+
+/// Lets go of everything drawn; the pictures that aren't needed any more.
+priv fn Reader.clear(mut r: Reader) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for l in r.leaves { if l.id != 0 { ids.push(l.id) } }
+    r.leaves.clear()
+    r.asked.clear()
+    r.sheets.clear()
+    r.starts.clear()
+    r.places.clear()
+    r.hits.clear()
+    r.high = 0.0
+    r.top = 0.0
+    r.left = 0.0
+    r.cut += 1
+    r.seen = 0
+    r.hit = 0
+    r.from = (0u64, 0u64)
+    r.to = (0u64, 0u64)
+    r.held = .None
+    r.drag = false
+    move ids
+}
+
+fn App.shut_reader(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    a.reader.leave()
+    for id in a.reader.clear() { a.shots.gone.push(id) }
+    a.reader.state = .Shut
+    a.reader.asks.push(.Shut)
+    a.stop_typing(mut cmds)
+}
+
+/// Asks for a new layout when the room for it isn't what it was. Until it's here, the old one is
+/// stretched.
+fn App.settle_page(mut a: App) {
+    if a.reader.state != .Open { return }
+    let w = a.column()
+    let px = std.num.min((w * a.scale).round(), FINE)
+    let key = if a.reader.is == .Flowing || a.reader.is == .Lines { px + a.reader.zoom * 100000.0 } else { px }
+    if a.reader.wide == w && a.reader.made == key { return }
+    // Pages only get larger or smaller: that can be shown at once.
+    if a.reader.sheets.len() > 0 && (a.reader.is == .Pages || a.reader.is == .Picture) {
+        let was = a.reader.high
+        a.reader.by = a.reader.by * w / a.reader.wide
+        a.reader.stack()
+        if was > 0.0 {
+            let mid = a.page_h().to_f64() / 2.0
+            a.reader.top = (a.reader.top + mid) * (a.reader.high / was).to_f64() - mid
+            a.reader.cut += 1
+        }
+    }
+    a.reader.wide = w
+    if a.reader.made != key {
+        a.reader.made = key
+        a.reader.lay += 1
+        a.reader.asked.clear()
+        a.reader.asks.push(.Lay { lay: a.reader.lay, w: px, k: a.scale * a.reader.zoom })
+    }
+    a.hold_page()
+}
+
+/// Puts the sheets under each other.
+priv fn Reader.stack(mut r: Reader) {
+    r.starts.clear()
+    let y: f32 = 0.0
+    for i in 0..r.sheets.len() {
+        r.starts.push(y)
+        y += r.sheets[i].1 * r.by
+        if i + 1 < r.sheets.len() { y += r.gap * r.by }
+    }
+    r.high = y
+}
+
+/// The space above and below the sheets.
+fn App.margin(a: App) -> f32 {
+    let h = a.page_h()
+    if a.reader.is == .Picture { std.num.max((h - a.reader.high) / 2.0, 0.0) } else { EDGE }
+}
+
+fn App.page_bottom(a: App) -> f64 { std.num.max((a.reader.high + 2.0 * a.margin() - a.page_h()).to_f64(), 0.0) }
+
+/// Keeps it within its ends.
+priv fn App.hold_page(mut a: App) {
+    a.reader.top = std.num.max(std.num.min(a.reader.top, a.page_bottom()), 0.0)
+    let over = std.num.max((a.reader.wide - a.page_w() + 2.0 * EDGE) / 2.0, 0.0)
+    a.reader.left = std.num.max(std.num.min(a.reader.left, over), -over)
+}
+
+/// The sheets in sight: the first, and the one after the last.
+fn App.sheets_in(a: App, top: f32) -> (u64, u64) {
+    let r: view Reader = a.reader
+    let (from, to) = (top - a.margin(), top - a.margin() + a.page_h())
+    let first: u64 = 0
+    while first + 1 < r.starts.len() && r.starts[first + 1] <= from { first += 1 }
+    let end = first
+    while end < r.starts.len() && r.starts[end] < to { end += 1 }
+    (first, end)
+}
+
+/// So many bytes of drawn sheets are kept.
+const SHEETS: u64 = 160 << 20
+
+/// Asks for the sheets in sight and the ones beside them, the nearest first.
+fn App.fetch_page(mut a: App) {
+    if a.reader.state != .Open || a.reader.laid != a.reader.lay || a.reader.sheets.len() == 0 { return }
+    let (first, end) = a.sheets_in(a.reader.top.to_f32())
+    let want: Vec<u64> = []
+    for n in first..end { want.push(n) }
+    if end < a.reader.sheets.len() { want.push(end) }
+    if first > 0 { want.push(first - 1) }
+    for n in want {
+        if a.reader.asked.len() >= 3 { break }
+        let has = false
+        for l in a.reader.leaves { if l.n == n && l.lay == a.reader.lay { has = true } }
+        for x in a.reader.asked { if x == n { has = true } }
+        if has { continue }
+        a.reader.asked.push(n)
+        a.reader.asks.push(.Sheet { lay: a.reader.lay, n })
+    }
+}
+
+/// Takes what the reading thread says.
+fn App.told(mut a: App, move t: Told) {
+    match move t {
+        .Open { ticket, is, title, broad, size } => {
+            if ticket != a.reader.ticket || a.reader.state != .Opening { return }
+            a.reader.state = .Open
+            a.reader.is = is
+            a.reader.title = move title
+            a.reader.broad = broad
+            a.reader.size = size
+            a.reader.made = 0.0
+            a.reader.wide = 0.0
+            a.reader.by = 1.0 / a.scale
+            if is != .Picture { if a.reader.places_left.lookup(a.reader.path) is .Some(x) { a.reader.zoom = x.1 } }
+        }
+        .Refused { ticket, no } => {
+            if ticket != a.reader.ticket || a.reader.state != .Opening { return }
+            a.reader.state = if no == .Locked { .Locked } else { .Not }
+        }
+        .Laid { lay, w, sheets, gap, places } => {
+            if lay != a.reader.lay || a.reader.state != .Open { return }
+            let first = a.reader.sheets.len() == 0
+            let share = if a.reader.high > 0.0 { a.reader.top / a.reader.high.to_f64() } else { 0.0 }
+            a.reader.sheets = move sheets
+            a.reader.gap = gap
+            a.reader.by = a.reader.wide / w
+            a.reader.laid = lay
+            a.reader.places = move places
+            a.reader.stack()
+            if first {
+                if a.reader.places_left.lookup(a.reader.path) is .Some(x) { a.reader.top = x.0 * a.reader.high.to_f64() }
+                a.reader.cut += 1
+            } else if a.reader.is == .Flowing || a.reader.is == .Lines {
+                a.reader.top = share * a.reader.high.to_f64()
+                a.reader.cut += 1
+                // Its letters aren't where they were.
+                a.reader.from = (0u64, 0u64)
+                a.reader.to = (0u64, 0u64)
+                for id in a.reader.drop_old(true) { a.shots.gone.push(id) }
+            }
+            a.hold_page()
+            if a.reader.what.len() > 0 { a.seek_again() }
+        }
+        .Sheet { lay, n, leaf, links } => {
+            a.reader.asked.retain(|x: u64| x != n)
+            if lay != a.reader.lay || a.reader.state != .Open { return }
+            let leaf = move leaf
+            let id: u32 = 0
+            let bytes = leaf.px.len()
+            if leaf.w > 0 && leaf.h > 0 {
+                id = a.shots.next
+                a.shots.next += 1
+                a.shots.fresh.push((id, thumbs.Shot { w: leaf.w, h: leaf.h, full_w: leaf.w, full_h: leaf.h, px: std.mem.take(mut leaf.px) }))
+            }
+            // The one it takes the place of.
+            for i in 0..a.reader.leaves.len() { if a.reader.leaves[i].n == n {
+                if a.reader.leaves[i].id != 0 { a.shots.gone.push(a.reader.leaves[i].id) }
+                let _ = (try a.reader.leaves.remove(i)).ok()
+                break
+            } }
+            a.reader.leaves.push(Leaf { n, lay, id, letters: std.mem.take(mut leaf.letters), links: move links, bytes })
+            for id in a.reader.drop_old(false) { a.shots.gone.push(id) }
+        }
+        .Found { what, hits, seen } => {
+            if what != a.reader.what { return }
+            let none = a.reader.hits.len() == 0
+            for h in hits { a.reader.hits.push(h) }
+            a.reader.seen = seen
+            if none && a.reader.hits.len() > 0 {
+                // The first one from here on.
+                let (first, _) = a.sheets_in(a.reader.top.to_f32())
+                a.reader.hit = 0
+                for i in 0..a.reader.hits.len() { if a.reader.hits[i].sheet >= first {
+                    a.reader.hit = i
+                    break
+                } }
+                a.to_hit()
+            }
+        }
+        .Text { text } => {
+            if text.len() == 0 { return }
+            let n: u64 = 0
+            for c in text { if c & 0xC0 != 0x80 { n += 1 } }
+            a.note = "Copied ${kinds.count(n)} ${if n == 1 { "letter" } else { "letters" }}"
+            a.bad = false
+            a.undoable = false
+            a.clip = Clip { paths: [], cut: false, plain: true, text: move text }
+            a.share = true
+        }
+    }
+}
+
+/// Forgets the sheets drawn first when there are too many, or all of an older layout.
+priv fn Reader.drop_old(mut r: Reader, all: bool) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let bytes: u64 = 0
+    for l in r.leaves { bytes += l.bytes }
+    while r.leaves.len() > (if all { 0 } else { 6 }) && (all && r.leaves[0].lay != r.lay || bytes > SHEETS) {
+        bytes -= r.leaves[0].bytes
+        if r.leaves[0].id != 0 { ids.push(r.leaves[0].id) }
+        let _ = (try r.leaves.remove(0)).ok()
+    }
+    move ids
+}
+
+/// Starts looking for what's typed.
+fn App.seek(mut a: App, what: str) {
+    a.reader.what = what.clone()
+    a.seek_again()
+}
+
+priv fn App.seek_again(mut a: App) {
+    a.reader.hits.clear()
+    a.reader.seen = 0
+    a.reader.hit = 0
+    a.reader.asks.push(.Find { what: a.reader.what.clone() })
+}
+
+/// Goes to the hit that's next.
+priv fn App.to_hit(mut a: App) {
+    if a.reader.hit >= a.reader.hits.len() { return }
+    let h = a.reader.hits[a.reader.hit]
+    a.go_down(h.sheet, h.y - 120.0 * a.scale)
+}
+
+/// Scrolls to a place on a sheet, `y` pixels down.
+fn App.go_down(mut a: App, sheet: u64, y: f32) {
+    if sheet >= a.reader.starts.len() { return }
+    let was = a.reader.top
+    a.reader.top = (a.reader.starts[sheet] + y * a.reader.by).to_f64() + (if sheet == 0 && y <= 0.0 { 0.0 } else { a.margin().to_f64() - 12.0 })
+    a.hold_page()
+    // Far jumps aren't glided through.
+    if (a.reader.top - was).abs() > a.page_h().to_f64() * 3.0 { a.reader.cut += 1 }
+}
+
+fn App.next_hit(mut a: App, back: bool) {
+    let n = a.reader.hits.len()
+    if n == 0 { return }
+    a.reader.hit = if back { (a.reader.hit + n - 1) % n } else { (a.reader.hit + 1) % n }
+    a.to_hit()
+}
+
+fn App.zoom_by(mut a: App, by: f32) {
+    let most: f32 = if a.reader.is == .Picture { 32.0 } else if a.reader.is == .Pages { 5.0 } else { 3.0 }
+    let z = a.reader.zoom * by
+    // One hundred percent isn't jumped over.
+    if (z - 1.0).abs() < 0.06 { z = 1.0 }
+    a.reader.zoom = std.num.max(std.num.min(z, most), if a.reader.is == .Picture { 0.1 } else { 0.5 })
+}
+
+/// The file before or after this one that can be looked into.
+priv fn App.turn_page(mut a: App, back: bool) {
+    let p: view Pane = a.pane()
+    let n = p.len()
+    let k = p.cursor
+    loop {
+        if back && k == 0 || !back && k + 1 >= n { return }
+        k = if back { k - 1 } else { k + 1 }
+        if !p.folder.is_dir(p.entry(k)) { break }
+    }
+    let t = a.at
+    a.tabs[t].panes[a.tabs[t].at].go(k, false)
+    a.reveal()
+    a.look_into()
+}
+
+/// Whether anything is selected.
+fn Reader.marked(r: Reader) -> bool { r.from.0 < r.to.0 || r.from.0 == r.to.0 && r.from.1 < r.to.1 }
+
+/// Keys while a document is open. What isn't for it is nobody's.
+fn App.press_reader(mut a: App, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let ctrl = mods.cmd || mods.ctrl
+    a.note = ""
+    if a.reader.state == .Locked {
+        match key {
+            .Enter => {
+                let (path, kind, secret) = (a.reader.path.clone(), a.reader.kind, a.reader.secret.clone())
+                if secret.len() > 0 { a.read(move path, kind, secret) }
+                return
+            }
+            .Backspace => {
+                let b = std.bytes.of_str(a.reader.secret)
+                while b.len() > 0 && b[b.len() - 1] & 0xC0 == 0x80 { b.truncate(b.len() - 1) }
+                if b.len() > 0 { b.truncate(b.len() - 1) }
+                a.reader.secret = std.text.from_utf8_lossy(b)
+                return
+            }
+            _ => {}
+        }
+    }
+    let page = a.page_h().to_f64()
+    match key {
+        .Escape => if a.reader.what.len() > 0 { a.seek("") } else if a.reader.marked() { a.reader.to = a.reader.from } else { a.shut_reader(mut cmds) }
+        .Backspace => a.shut_reader(mut cmds)
+        .Enter => if a.reader.what.len() > 0 { a.next_hit(mods.shift) } else { a.act(.Open, mut cmds) }
+        .Left | .Right => a.turn_page(key == .Left)
+        .Up => a.reader.top -= 60.0
+        .Down => a.reader.top += 60.0
+        .PageUp => a.reader.top -= page * 0.9
+        .PageDown => a.reader.top += page * 0.9
+        .Home => {
+            a.reader.top = 0.0
+            a.reader.cut += 1
+        }
+        .End => {
+            a.reader.top = a.page_bottom()
+            a.reader.cut += 1
+        }
+        .F { n } => match n { 3 => a.next_hit(mods.shift), 1 => a.act(.Keys, mut cmds), 2 => {}, _ => {} }
+        .Char { ch } => {
+            if !ctrl { return }
+            let c = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+            if c > 127 { return }
+            match c.to_u8() {
+                'f' => a.start_seek(mut cmds)
+                'g' => a.next_hit(mods.shift)
+                'a' => if a.reader.sheets.len() > 0 {
+                    a.reader.from = (0u64, 0u64)
+                    a.reader.to = (a.reader.sheets.len(), 0u64)
+                }
+                'c' => if a.reader.marked() { a.reader.asks.push(.Copy { from: a.reader.from, to: a.reader.to }) } else { a.act(.Copy, mut cmds) }
+                '=' | '+' => a.zoom_by(1.2)
+                '-' => a.zoom_by(1.0 / 1.2)
+                '0' => a.reader.zoom = 1.0
+                'b' => a.reader.rail = !a.reader.rail
+                'w' => a.shut_reader(mut cmds)
+                'q' => cmds.quit()
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    a.hold_page()
+}
+
+fn App.letters_reader(mut a: App, text: str, mut cmds: ui.Cmds<Msg>) {
+    if a.reader.state == .Locked {
+        a.reader.secret.push(text)
+        a.reader.wrong = false
+        return
+    }
+    match text { " " => a.shut_reader(mut cmds), "+" | "=" => a.zoom_by(1.2), "-" => a.zoom_by(1.0 / 1.2), "0" => a.reader.zoom = 1.0, "/" => a.start_seek(mut cmds), "n" => a.next_hit(false), "N" => a.next_hit(true), _ => {} }
+}
+
+fn App.start_seek(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    if a.reader.state != .Open || a.reader.is == .Picture { return }
+    a.typing = .Seek
+    a.line = ui.TextField { value: a.reader.what.clone() }
+    a.line.select(0, a.reader.what.len())
+    cmds.focus(ui.key("root").child("reader").child("sheet").child("main").child("crown").child("seek").child("line"))
+}
+
+/// Scrolls it, or with Ctrl makes it larger.
+fn App.wheel_reader(mut a: App, dx: f32, dy: f32, exact: bool, mods: ui.Mods) {
+    if mods.cmd || mods.ctrl {
+        a.zoom_by(if dy < 0.0 { 1.1 } else { 1.0 / 1.1 })
+        return
+    }
+    a.reader.top += dy.to_f64()
+    a.reader.left += dx
+    if exact { a.reader.cut += 1 }
+    a.hold_page()
+}
+
+/// The sheet and the point on it, in its pixels, that lie at `x`, `y` of the room for the document.
+priv fn App.under_page(a: App, x: f32, y: f32) -> Option<(u64, f32, f32)> {
+    let r: view Reader = a.reader
+    if r.sheets.len() == 0 { return .None }
+    let down = y + r.top.to_f32() - a.margin()
+    let n: u64 = 0
+    while n + 1 < r.starts.len() && r.starts[n + 1] <= down { n += 1 }
+    let w = r.sheets[n].0 * r.by
+    let left = (a.page_w() - w) / 2.0 - r.left
+    .Some((n, (x - left) / r.by, (down - r.starts[n]) / r.by))
+}
+
+/// The letter closest to a point: the line first, then the place on it.
+priv fn Reader.closest(r: Reader, n: u64, x: f32, y: f32) -> Option<(u64, bool)> {
+    for l in r.leaves { if l.n == n && l.lay == r.laid {
+        let best: f32 = 1.0e12
+        let at: u64 = 0
+        let after = false
+        for i in 0..l.letters.len() {
+            let c = l.letters[i]
+            let dy = if y < c.y { c.y - y } else if y > c.y + c.h { y - c.y - c.h } else { 0.0 }
+            let dx = if x < c.x { c.x - x } else if x > c.x + c.w { x - c.x - c.w } else { 0.0 }
+            let far = dy * 30.0 + dx
+            if far < best {
+                best = far
+                at = i
+                after = x > c.x + c.w / 2.0
+            }
+        }
+        return if l.letters.len() == 0 { .None } else { .Some((at, after)) }
+    } }
+    .None
+}
+
+fn Reader.leaf(r: Reader, n: u64) -> Option<u64> {
+    for i in 0..r.leaves.len() { if r.leaves[i].n == n { return .Some(i) } }
+    .None
+}
+
+/// The button goes down on the document.
+fn App.press_page(mut a: App, x: f32, y: f32, button: ui.Button, clicks: u32, mut cmds: ui.Cmds<Msg>) {
+    if a.typing == .Seek { a.stop_typing(mut cmds) }
+    a.note = ""
+    if button != .Left { return }
+    a.reader.drag = true
+    a.reader.pressed = (x, y)
+    a.reader.held = .None
+    a.reader.to = a.reader.from
+    if a.reader.is == .Picture {
+        if clicks == 2 { a.reader.zoom = if a.reader.zoom == 1.0 { a.natural() } else { 1.0 } }
+        return
+    }
+    let Some((n, px, py)) = a.under_page(x, y) else { return }
+    let Some((at, after)) = a.reader.closest(n, px, py) else { return }
+    let place = (n, if after { at + 1 } else { at })
+    a.reader.held = .Some(place)
+    a.reader.from = place
+    a.reader.to = place
+    if clicks > 1 {
+        let (from, to) = a.reader.around(n, at, clicks > 2)
+        a.reader.from = (n, from)
+        a.reader.to = (n, to)
+        a.reader.held = .None
+    }
+}
+
+/// The zoom at which each of its pixels is one of the screen's.
+priv fn App.natural(a: App) -> f32 {
+    let one = a.reader.wide / a.reader.zoom
+    let z = a.reader.size.0.to_f32() / a.scale / std.num.max(one, 1.0)
+    if (z - 1.0).abs() < 0.05 { 2.0 } else { z }
+}
+
+/// The word around a letter, or the whole line.
+priv fn Reader.around(r: Reader, n: u64, at: u64, line: bool) -> (u64, u64) {
+    let Some(k) = r.leaf(n) else { return (at, at) }
+    let l: view Vec<book.Letter> = r.leaves[k].letters
+    let from = at
+    while from > 0 && l[from - 1].c != 10 && (if line { (l[from - 1].y - l[at].y).abs() < l[at].h } else { wordy(l[from - 1].c) == wordy(l[at].c) && l[from].x - l[from - 1].x - l[from - 1].w < l[at].h * 0.2 && (l[from - 1].y - l[at].y).abs() < l[at].h }) { from -= 1 }
+    let to = at + 1
+    while to < l.len() && l[to].c != 10 && (if line { (l[to].y - l[at].y).abs() < l[at].h } else { wordy(l[to].c) == wordy(l[at].c) && l[to].x - l[to - 1].x - l[to - 1].w < l[at].h * 0.2 && (l[to].y - l[at].y).abs() < l[at].h }) { to += 1 }
+    (from, to)
+}
+
+priv fn wordy(c: u32) -> bool { c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' || c >= 0xC0 }
+
+/// The pointer moves with the button down.
+fn App.drag_page(mut a: App, x: f32, y: f32) {
+    if !a.reader.drag { return }
+    if a.reader.is == .Picture {
+        a.reader.left -= x - a.reader.pressed.0
+        a.reader.top -= (y - a.reader.pressed.1).to_f64()
+        a.reader.cut += 1
+        a.reader.pressed = (x, y)
+        a.hold_page()
+        return
+    }
+    let Some(held) = a.reader.held else { return }
+    // Beyond the edge it scrolls on.
+    if y < 0.0 { a.reader.top += (y * 0.3).to_f64() } else if y > a.page_h() { a.reader.top += ((y - a.page_h()) * 0.3).to_f64() }
+    a.hold_page()
+    let Some((n, px, py)) = a.under_page(x, y) else { return }
+    let Some((at, after)) = a.reader.closest(n, px, py) else { return }
+    let place = (n, if after { at + 1 } else { at })
+    let before = place.0 < held.0 || place.0 == held.0 && place.1 < held.1
+    a.reader.from = if before { place } else { held }
+    a.reader.to = if before { held } else { place }
+}
+
+/// It goes up again: on a link that wasn't dragged from, that's a click on it.
+fn App.release_page(mut a: App, x: f32, y: f32, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls } {
+    let held = a.reader.drag
+    a.reader.drag = false
+    if !held || a.reader.marked() || a.reader.is == .Picture || (x - a.reader.pressed.0).abs() + (y - a.reader.pressed.1).abs() > 4.0 { return }
+    let Some((n, px, py)) = a.under_page(x, y) else { return }
+    let Some(k) = a.reader.leaf(n) else { return }
+    for l in a.reader.leaves[k].links { if px >= l.x && px <= l.x + l.w && py >= l.y && py <= l.y + l.h {
+        let to = l.to.clone()
+        let (sheet, down) = (l.sheet, l.down)
+        if to.len() == 0 { return a.go_down(sheet, down) }
+        return a.follow(to)
+    } }
+}
+
+/// Goes where a link leads: the web in the browser, a file beside this one in here.
+priv fn App.follow(mut a: App, to: str) {
+    let t = std.bytes.of_str(to)
+    let far = t.view_of().find_byte(0, t.len(), ':') < t.len()
+    if far {
+        // Only what a browser or a mail program opens: a document can't start programs.
+        if t.view_of().starts_with(b"http://") || t.view_of().starts_with(b"https://") || t.view_of().starts_with(b"mailto:") { a.hands.push(.Work { work: .Launch { paths: [move t] } }) } else {
+            a.note = "That link leads nowhere this can go"
+            a.bad = true
+        }
+        return
+    }
+    let end = std.num.min(t.view_of().find_byte(0, t.len(), '#'), t.len())
+    let path = disk.absolute(t.view_range(0, end), disk.parent(a.reader.path))
+    let kind = kinds.of(disk.name_of(path), false, false)
+    a.read(move path, kind, "")
+}
