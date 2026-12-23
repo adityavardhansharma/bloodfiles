@@ -1,0 +1,276 @@
+/// What makes an entry a result: patterns, extension, type, size, time, owner and depth.
+/// Cheap checks run first, and an entry is `stat`ed only when a filter needs it, once.
+namespace search
+
+/// Wanted types (`-t`). None set means any.
+@derive(Copy, Eq)
+pub struct Types {
+    pub file: bool = false
+    pub dir: bool = false
+    pub symlink: bool = false
+    pub socket: bool = false
+    pub fifo: bool = false
+    pub block: bool = false
+    pub char: bool = false
+    /// Only executables.
+    pub executable: bool = false
+    /// Only empty files and folders.
+    pub empty: bool = false
+    /// Anything but folders.
+    pub not_dir: bool = false
+}
+
+pub fn Types.any(t: Types) -> bool { t == Types {} }
+
+/// Adds one `-t` value, by letter or name.
+pub fn Types.add(mut t: Types, v: str) fails { BadValue } {
+    match v {
+        "f" | "file" => { t.file = true }
+        "d" | "dir" | "directory" => { t.dir = true }
+        "l" | "symlink" => { t.symlink = true }
+        "s" | "socket" => { t.socket = true }
+        "p" | "pipe" => { t.fifo = true }
+        "b" | "block-device" => { t.block = true }
+        "c" | "char-device" => { t.char = true }
+        "x" | "executable" => {
+            t.executable = true
+            t.file = true
+        }
+        "e" | "empty" => { t.empty = true }
+        _ => { fail BadValue { why: "unknown type '$v' (use f, d, l, s, p, b, c, x or e)" } }
+    }
+}
+
+/// `-t e` alone means empty files and folders.
+pub fn Types.finish(mut t: Types) {
+    if t.empty && !t.file && !t.dir {
+        t.file = true
+        t.dir = true
+    }
+}
+
+@inline
+priv fn kind_wanted(t: Types, k: disk.Kind) -> bool {
+    if t.not_dir { return k != .Dir }
+    match k {
+        .File => t.file
+        .Dir => t.dir
+        .Symlink => t.symlink
+        .Socket => t.socket
+        .Fifo => t.fifo
+        .Block => t.block
+        .Char => t.char
+        .Unknown => false
+    }
+}
+
+pub struct Filters {
+    /// All must match.
+    pub patterns: Vec<Pattern> = []
+    /// Any of these extensions, lowercase, without the dot.
+    pub exts: Vec<Vec<u8>> = []
+    /// fd's rule: `-e rs` matches a file named just `.rs`. Ours: it doesn't.
+    pub bare_ext: bool = false
+    pub types: Types = Types {}
+    pub sizes: Vec<SizeRule> = []
+    /// Modified at or after this.
+    pub newer: Option<Time> = .None
+    /// Modified before this.
+    pub older: Option<Time> = .None
+    pub owner: Option<OwnerRule> = .None
+    pub min_depth: u32 = 0
+    pub max_depth: u32 = 0xFFFF_FFFF
+    pub hidden: bool = false
+    pub follow: bool = false
+    pub prune: bool = false
+    pub one_fs: bool = false
+    /// Skip folders holding an entry with one of these names.
+    pub ignore_contain: Vec<Vec<u8>> = []
+    /// Keep metadata on every hit.
+    pub want_meta: bool = false
+}
+
+pub fn Filters.needs_stat(f: Filters) -> bool {
+    f.want_meta || f.sizes.len() > 0 || f.newer is .Some(_) || f.older is .Some(_) || f.owner is .Some(_) || f.types.executable || f.types.empty || f.follow
+}
+
+pub fn Filters.needs_path(f: Filters) -> bool {
+    for p in f.patterns { if p.full_path { return true } }
+    false
+}
+
+/// Whether anything reads the folded name.
+pub fn Filters.needs_fold(f: Filters) -> bool {
+    for p in f.patterns { if p.wants_fold() { return true } }
+    false
+}
+
+@inline
+priv fn has_ext(name: [u8], ext: [u8], bare: bool) -> bool {
+    let n = ext.len() + 1
+    if name.len() < n || (name.len() == n && !bare) { return false }
+    let at = name.len() - n
+    if name[at] != '.' { return false }
+    for i in 0..ext.len() { if std.text.ascii_lower(name[at + 1 + i]) != ext[i] { return false } }
+    true
+}
+
+/// Patterns and extension. `abs` may be empty unless a pattern wants the path, `folded`
+/// unless one wants it.
+pub fn Filters.name_ok(f: Filters, name: [u8], folded: [u8], abs: [u8]) -> bool {
+    if f.exts.len() > 0 {
+        let ok = false
+        for i in 0..f.exts.len() { if has_ext(name, f.exts[i], f.bare_ext) { ok = true } }
+        if !ok { return false }
+    }
+    for p in f.patterns {
+        if p.full_path {
+            let path_fold: Vec<u8> = if p.wants_fold() { fold.fold(abs) } else { [] }
+            if !p.matches(abs, path_fold) { return false }
+        } else if !p.matches(name, folded) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Filters.rank(f: Filters, name: [u8], folded: [u8]) -> u64 { if f.patterns.len() > 0 { f.patterns[0].rank(name, folded) } else { 0 } }
+
+/// Where an entry can be `stat`ed, each way at most once.
+pub struct Probe {
+    own: Option<disk.Meta> = .None
+    own_done: bool = false
+    led: Option<disk.Meta> = .None
+    led_done: bool = false
+}
+
+/// The entry itself.
+pub fn Probe.lstat(mut p: Probe, abs: [u8]) -> Option<disk.Meta> needs { std.os.Libc } {
+    if !p.own_done {
+        p.own = disk.lstat(abs)
+        p.own_done = true
+    }
+    p.own
+}
+
+/// What it leads to; a broken link is itself.
+pub fn Probe.stat(mut p: Probe, abs: [u8]) -> Option<disk.Meta> needs { std.os.Libc } {
+    if !p.led_done {
+        p.led = disk.stat(abs)
+        if p.led is .None { p.led = p.lstat(abs) }
+        p.led_done = true
+    }
+    p.led
+}
+
+/// What passed: the entry's final kind, and its metadata if wanted.
+@derive(Copy)
+pub struct Passed { pub kind: disk.Kind, pub meta: Option<disk.Meta> }
+
+priv fn empty_dir(abs: [u8]) -> bool needs { std.os.Libc } {
+    let l = try disk.list_path(abs, true)
+    match l { .Ok(x) => x.entries.len() == 0, .Err(_) => false }
+}
+
+/// The checks after the name. `listed` is the kind the folder listing or index gave.
+pub fn Filters.rest_ok(f: Filters, listed: disk.Kind, mut p: Probe, abs: [u8]) -> Option<Passed> needs { std.os.Libc } {
+    let k = listed
+    if k == .Unknown && p.lstat(abs) is .Some(m) { k = m.kind }
+    if f.follow && k == .Symlink && p.stat(abs) is .Some(m) { k = m.kind }
+    if !f.types.any() {
+        if !kind_wanted(f.types, k) { return .None }
+        if f.types.executable {
+            let m = f.meta(mut p, abs)?
+            if !m.executable() { return .None }
+        }
+        if f.types.empty {
+            let empty = false
+            if k == .File && f.meta(mut p, abs) is .Some(m) { empty = m.size == 0 }
+            if k == .Dir { empty = empty_dir(abs) }
+            if !empty { return .None }
+        }
+    }
+    if f.owner is .Some(o) {
+        let m = f.meta(mut p, abs)?
+        if !o.accepts(m.uid, m.gid) { return .None }
+    }
+    if f.sizes.len() > 0 {
+        // Only regular files have a size, seen through links.
+        let led = p.stat(abs)?
+        if led.kind != .File { return .None }
+        let m = f.meta(mut p, abs)?
+        for i in 0..f.sizes.len() { if !f.sizes[i].accepts(m.size) { return .None } }
+    }
+    if f.newer is .Some(t) {
+        let m = f.meta(mut p, abs)?
+        if m.older_than((t.s, t.ns)) { return .None }
+    }
+    if f.older is .Some(t) {
+        let m = f.meta(mut p, abs)?
+        if !m.older_than((t.s, t.ns)) { return .None }
+    }
+    .Some(Passed { kind: k, meta: if f.want_meta { f.meta(mut p, abs) } else { .None } })
+}
+
+priv fn Filters.meta(f: Filters, mut p: Probe, abs: [u8]) -> Option<disk.Meta> needs { std.os.Libc } { if f.follow { p.stat(abs) } else { p.lstat(abs) } }
+
+/// One result. Its path is in [`Hits`].
+@derive(Copy)
+pub struct Hit {
+    at: u64
+    len: u32
+    /// Where the name starts in the path.
+    name: u32
+    pub depth: u32
+    /// Which search root it came from.
+    pub root: u16
+    pub kind: disk.Kind
+    /// Its place in `Hits.metas`, or `NO_META`.
+    meta: u32
+    pub rank: u64
+}
+
+const NO_META: u32 = 0xFFFF_FFFF
+
+/// Results, their paths in one buffer.
+pub struct Hits {
+    text: Vec<u8> = []
+    pub rows: Vec<Hit> = []
+    metas: Vec<disk.Meta> = []
+}
+
+pub fn Hits.len(h: Hits) -> u64 { h.rows.len() }
+pub fn Hits.path(h: Hits, r: Hit) -> [u8] { h.text.view_range(r.at, r.at + r.len.to_u64()) }
+pub fn Hits.name(h: Hits, r: Hit) -> [u8] { h.text.view_range(r.at + r.name.to_u64(), r.at + r.len.to_u64()) }
+pub fn Hits.meta(h: Hits, r: Hit) -> Option<disk.Meta> { if r.meta == NO_META { .None } else { .Some(h.metas[r.meta.to_u64()]) } }
+
+pub fn Hits.set_meta(mut h: Hits, i: u64, m: disk.Meta) {
+    h.rows[i].meta = h.metas.len().to_u32()
+    h.metas.push(m)
+}
+
+pub fn Hits.push(mut h: Hits, path: [u8], depth: u32, root: u16, p: Passed, rank: u64) {
+    let slash = path.rfind_byte('/')
+    let name: u64 = match slash { .Some(i) => if i + 1 < path.len() { i + 1 } else { 0 }, .None => 0 }
+    let meta = NO_META
+    if p.meta is .Some(m) {
+        meta = h.metas.len().to_u32()
+        h.metas.push(m)
+    }
+    h.rows.push(Hit { at: h.text.len(), len: path.len().to_u32(), name: name.to_u32(), depth, root, kind: p.kind, meta, rank })
+    h.text.push_bytes(path)
+}
+
+/// Moves `more` to the end of `h`.
+pub fn Hits.append(mut h: Hits, move more: Hits) {
+    if h.rows.len() == 0 {
+        h = move more
+        return
+    }
+    let at = h.text.len()
+    let metas = h.metas.len().to_u32()
+    h.rows.reserve(more.rows.len())
+    for r in more.rows { h.rows.push(Hit { at: r.at + at, meta: if r.meta == NO_META { NO_META } else { r.meta + metas }, ..r }) }
+    h.text.push_bytes(more.text)
+    h.metas.append_copy(more.metas)
+}

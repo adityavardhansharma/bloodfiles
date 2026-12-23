@@ -262,6 +262,13 @@ struct Link {
 }
 
 pub const NO_LINK: u32 = 0xFFFF_FFFF
+/// Set in the number of a link that only one worker has, in its own `Links`.
+const OWN: u32 = 0x8000_0000
+
+/// Links a worker added while others read the shared ones.
+pub struct Links { all: Vec<Link> }
+
+pub fn Links.new() -> Links { Links { all: [] } }
 
 /// All rules of one search: those that hold everywhere, and every folder's.
 pub struct Rules {
@@ -338,27 +345,45 @@ pub fn Rules.link(mut r: Rules, up: u32, move d: DirRules, above_root: bool) -> 
     r.links.len().to_u32() - 1
 }
 
+@inline
+priv fn link_at(r: Rules, own: Links, at: u32) -> view Link from { r, own } {
+    if at & OWN != 0 { own.all[(at ^ OWN).to_u64()] } else { r.links[at.to_u64()] }
+}
+
+/// The same, into a worker's own links.
+pub fn Rules.link_own(r: Rules, mut own: Links, up: u32, move d: DirRules) -> u32 {
+    let any_git = d.has_git || (up != NO_LINK && link_at(r, own, up).any_git)
+    own.all.push(Link { rules: move d, up, any_git, above_root: false })
+    (own.all.len().to_u32() - 1) | OWN
+}
+
+/// Shares a worker's links; its link `n` is then `n` without `OWN`, plus the result.
+pub fn Rules.adopt(mut r: Rules, move own: Links) -> u32 {
+    let base = r.links.len().to_u32()
+    for l in move own.all {
+        let up = shared(l.up, base)
+        r.links.push(Link { rules: move l.rules, up, any_git: l.any_git, above_root: l.above_root })
+    }
+    base
+}
+
+/// Link `at` after its owner's links were adopted at `base`.
+pub fn shared(at: u32, base: u32) -> u32 { if at != NO_LINK && at & OWN != 0 { (at ^ OWN) + base } else { at } }
+
 /// Whether any rule could apply.
 pub fn Rules.active(r: Rules) -> bool { r.opts.any() || r.overrides.len() > 0 || r.explicit.len() > 0 }
 
-/// The set and rule deciding on `abs` in a folder where link `at` is in force: first of
-/// `fresh`, a folder's rules that aren't linked yet.
-priv fn decide(r: Rules, at: u32, fresh: Option<DirRules>, abs: [u8], is_dir: bool, mut why: Option<Reason>, want_why: bool) -> Verdict {
+/// The set and rule deciding on `abs` in a folder where link `at` is in force.
+priv fn decide(r: Rules, own: Links, at: u32, abs: [u8], is_dir: bool, mut why: Option<Reason>, want_why: bool) -> Verdict {
     for s in r.overrides { if s.matched(abs, is_dir) is .Some(i) { return verdict(s, i, mut why, want_why) } }
     if !r.active() { return .Nothing }
-    let any_git = !r.opts.require_git
-    if at != NO_LINK { any_git = any_git || r.links[at.to_u64()].any_git }
-    if fresh is .Some(f) { any_git = any_git || f.has_git }
+    let any_git = !r.opts.require_git || (at != NO_LINK && link_at(r, own, at).any_git)
     // Per kind, the nearest folder with a matching rule.
     for kind in 0..4 {
         if kind >= 2 && !any_git { break }
         let next = at
-        if fresh is .Some(f) {
-            for s in kind_sets(f, kind) { if s.matched(abs, is_dir) is .Some(i) { return verdict(s, i, mut why, want_why) } }
-            if kind >= 2 && f.has_git { continue }
-        }
         while next != NO_LINK {
-            let l: view Link = r.links[next.to_u64()]
+            let l = link_at(r, own, next)
             if !l.above_root || r.opts.parents {
                 for s in kind_sets(l.rules, kind) { if s.matched(abs, is_dir) is .Some(i) { return verdict(s, i, mut why, want_why) } }
             }
@@ -385,16 +410,15 @@ priv fn verdict(s: RuleSet, i: u32, mut why: Option<Reason>, want_why: bool) -> 
     if r.negated { .Keep } else { .Ignore }
 }
 
-/// What the rules say about `abs`, an entry of a folder where link `at` is in force and
-/// whose own rules are `fresh`.
-pub fn Rules.check(r: Rules, at: u32, fresh: Option<DirRules>, abs: [u8], is_dir: bool) -> Verdict {
+/// What the rules say about `abs`, an entry of a folder where link `at` is in force.
+pub fn Rules.check(r: Rules, own: Links, at: u32, abs: [u8], is_dir: bool) -> Verdict {
     let why: Option<Reason> = .None
-    decide(r, at, fresh, abs, is_dir, mut why, false)
+    decide(r, own, at, abs, is_dir, mut why, false)
 }
 
 /// The rule that decides on `abs`, if one does.
-pub fn Rules.reason(r: Rules, at: u32, abs: [u8], is_dir: bool) -> Option<Reason> {
+pub fn Rules.reason(r: Rules, own: Links, at: u32, abs: [u8], is_dir: bool) -> Option<Reason> {
     let why: Option<Reason> = .None
-    decide(r, at, .None, abs, is_dir, mut why, true)
+    decide(r, own, at, abs, is_dir, mut why, true)
     why
 }
