@@ -1,0 +1,77 @@
+/// Sending open files over a Unix socket (`SCM_RIGHTS`), as the kernel's 64-bit structures.
+namespace ipc
+
+@derive(Copy) @repr(C)
+pub struct Message { name: u64, name_len: u32, pad0: u32, spans: u64, span_count: u64, control: u64, control_len: u64, flags: i32, pad1: i32 }
+
+/// The most files one message carries here.
+pub const MOST: u64 = 28
+/// Room for a control message with that many: length, level and kind, then the files' numbers.
+const CONTROL: u64 = 128
+
+const SOCKET_LEVEL: u32 = 1
+const RIGHTS: u32 = 1
+/// Don't kill the program when the other side is gone.
+const NO_SIGNAL: i32 = 0x4000
+/// Files that arrive aren't passed on to programs we start.
+const CLOSE_ON_EXEC: i32 = 0x4000_0000
+
+/// Provided once, where the program starts.
+pub shareable extern service Messages {
+    fn sendmsg(fd: i32, msg: Message, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    fn recvmsg(fd: i32, mut msg: Message, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    /// Fills `n` bytes and returns where `s` lies. With no bytes to fill, only that. (A slice is
+    /// two arguments to C: its place, then its length, which is the byte to fill with here.)
+    fn memset(s: [u8], n: u64) -> u64 = "memset";
+}
+
+/// Where `s` lies in memory, which must stay where it is while that number is in use.
+priv fn place(s: [u8]) -> u64 needs { Messages } { Messages.memset(s, 0) }
+
+priv fn put32(mut b: [u8], at: u64, v: u32) { for i in 0..4u32 { b[at + i.to_u64()] = (v >> (8 * i) & 0xFF).to_u8() } }
+
+priv fn put64(mut b: [u8], at: u64, v: u64) {
+    put32(mut b, at, (v & 0xFFFF_FFFF).to_u32())
+    put32(mut b, at + 4, (v >> 32).to_u32())
+}
+
+priv fn message(span: [u8], control: [u8], control_len: u64) -> Message needs { Messages } {
+    Message { name: 0, name_len: 0, pad0: 0, spans: place(span), span_count: 1, control: if control_len > 0 { place(control) } else { 0 }, control_len, flags: 0, pad1: 0 }
+}
+
+/// Sends `bytes` with `files` attached to their first byte; how many bytes went. `extra`:
+/// flags such as `MSG_DONTWAIT`.
+pub fn send(sock: i32, bytes: [u8], files: [i32], extra: i32) -> u64 needs { Messages } fails { std.os.Errno } {
+    if files.len() > MOST || bytes.len() == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    let span: [u8; 16] = [0; 16]
+    put64(mut span, 0, place(bytes))
+    put64(mut span, 8, bytes.len())
+    let control: [u8; 128] = [0; 128]
+    put64(mut control, 0, 16 + 4 * files.len())
+    put32(mut control, 8, SOCKET_LEVEL)
+    put32(mut control, 12, RIGHTS)
+    for i in 0..files.len() { put32(mut control, 16 + 4 * i, files[i].to_u32()) }
+    let m = message(span, control, if files.len() > 0 { (16 + 4 * files.len() + 7) / 8 * 8 } else { 0 })
+    std.num.max(Messages.sendmsg(sock, m, NO_SIGNAL | extra)?, 0).to_u64()
+}
+
+/// Reads up to `buf.len()` bytes and adds the files that came along to `files`; how many bytes
+/// came, 0 at the end. Whoever gets the files closes them.
+pub fn receive(sock: i32, mut buf: [u8], mut files: Vec<i32>, extra: i32) -> u64 needs { Messages } fails { std.os.Errno } {
+    if buf.len() == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    let span: [u8; 16] = [0; 16]
+    put64(mut span, 0, place(buf))
+    put64(mut span, 8, buf.len())
+    let control: [u8; 128] = [0; 128]
+    let m = message(span, control, CONTROL)
+    let n = Messages.recvmsg(sock, mut m, CLOSE_ON_EXEC | extra)?
+    let len = std.bytes.load_u64_le(control, 0)
+    if m.control_len >= 16 && std.bytes.load_u32_le(control, 8) == SOCKET_LEVEL && std.bytes.load_u32_le(control, 12) == RIGHTS {
+        let at: u64 = 16
+        while at + 4 <= std.num.min(len, CONTROL) {
+            files.push(std.bytes.load_u32_le(control, at).to_i32())
+            at += 4
+        }
+    }
+    std.num.max(n, 0).to_u64()
+}
