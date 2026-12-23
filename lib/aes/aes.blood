@@ -1,0 +1,206 @@
+/// AES with 128, 192 and 256 bit keys. A round is sixteen table look-ups, a column at a time.
+///
+/// The tables are read at places that depend on the key, so this is for files that are opened
+/// here, not for answering strangers: what goes over the network uses `vein`.
+namespace aes
+
+@inline
+priv fn twice(x: u8) -> u8 { if x & 128 != 0 { (x << 1) ^ 0x1b } else { x << 1 } }
+
+@inline
+priv fn four(a: u8, b: u8, c: u8, d: u8) -> u32 { a.to_u32() << 24 | b.to_u32() << 16 | c.to_u32() << 8 | d.to_u32() }
+
+@inline
+priv fn turned(x: u32, by: u32) -> u32 { x >> by | x << (32 - by) }
+
+/// The bytes of a number the other way round.
+@inline
+priv fn flipped(x: u32) -> u32 { x << 24 | (x & 0xff00) << 8 | x >> 8 & 0xff00 | x >> 24 }
+
+pub struct Key {
+    box: [u8; 256]
+    back: [u8; 256]
+    /// What a byte does to its column, mixing included; one table for each of its four places.
+    to0: [u32; 256]
+    to1: [u32; 256]
+    to2: [u32; 256]
+    to3: [u32; 256]
+    of0: [u32; 256]
+    of1: [u32; 256]
+    of2: [u32; 256]
+    of3: [u32; 256]
+    /// The round keys, and the same ones for the way back.
+    keys: [u32; 60]
+    undo: [u32; 60]
+    rounds: u64
+}
+
+/// A key of 16, 24 or 32 bytes.
+@overflow(wrap)
+pub fn Key.new(key: [u8]) -> Key {
+    let none: [u32; 256] = [0; 256]
+    let k = Key { box: [0; 256], back: [0; 256], to0: none, to1: none, to2: none, to3: none, of0: none, of1: none, of2: none, of3: none, keys: [0; 60], undo: [0; 60], rounds: key.len() / 4 + 6 }
+    // The inverse of every number, by walking the powers of 3 both ways, and then bits mixed.
+    let p: u8 = 1
+    let q: u8 = 1
+    for _ in 0..255 {
+        p = p ^ twice(p)
+        q = q ^ (q << 1)
+        q = q ^ (q << 2)
+        q = q ^ (q << 4)
+        if q & 128 != 0 { q = q ^ 9 }
+        let x = q ^ (q << 1 | q >> 7) ^ (q << 2 | q >> 6) ^ (q << 3 | q >> 5) ^ (q << 4 | q >> 4)
+        k.box[p.to_u64()] = x ^ 0x63
+    }
+    k.box[0] = 0x63
+    for i in 0..256u64 {
+        let s = k.box[i]
+        k.back[s.to_u64()] = i.to_u8()
+        let t = four(twice(s), s, s, twice(s) ^ s)
+        k.to0[i] = t
+        k.to1[i] = turned(t, 8)
+        k.to2[i] = turned(t, 16)
+        k.to3[i] = turned(t, 24)
+    }
+    for i in 0..256u64 {
+        let s = k.back[i]
+        let (b, d) = (twice(s), twice(twice(s)))
+        let h = twice(d)
+        let t = four(h ^ d ^ b, h ^ s, h ^ d ^ s, h ^ b ^ s)
+        k.of0[i] = t
+        k.of1[i] = turned(t, 8)
+        k.of2[i] = turned(t, 16)
+        k.of3[i] = turned(t, 24)
+    }
+    let n = key.len() / 4
+    for i in 0..n { k.keys[i] = std.bytes.load_u32_be(key, 4 * i) }
+    let turn: u8 = 1
+    for i in n..(4 * (k.rounds + 1)) {
+        let t = k.keys[i - 1]
+        if i % n == 0 {
+            t = k.boxed(turned(t, 24)) ^ turn.to_u32() << 24
+            turn = twice(turn)
+        } else if n > 6 && i % n == 4 { t = k.boxed(t) }
+        k.keys[i] = k.keys[i - n] ^ t
+    }
+    let last = 4 * k.rounds
+    for i in 0..(last + 4) {
+        let w = k.keys[last - i / 4 * 4 + i % 4]
+        k.undo[i] = if i < 4 || i >= last { w } else {
+            k.of0[k.box[(w >> 24).to_u64()].to_u64()] ^ k.of1[k.box[(w >> 16 & 255).to_u64()].to_u64()] ^ k.of2[k.box[(w >> 8 & 255).to_u64()].to_u64()] ^ k.of3[k.box[(w & 255).to_u64()].to_u64()]
+        }
+    }
+    k
+}
+
+priv fn Key.boxed(k: Key, w: u32) -> u32 {
+    four(k.box[(w >> 24).to_u64()], k.box[(w >> 16 & 255).to_u64()], k.box[(w >> 8 & 255).to_u64()], k.box[(w & 255).to_u64()])
+}
+
+@derive(Copy)
+pub struct Block { a: u32, b: u32, c: u32, d: u32 }
+
+@inline
+pub fn Block.of(b: [u8], at: u64) -> Block { Block { a: std.bytes.load_u32_be(b, at), b: std.bytes.load_u32_be(b, at + 4), c: std.bytes.load_u32_be(b, at + 8), d: std.bytes.load_u32_be(b, at + 12) } }
+
+@inline
+priv fn Block.with(x: Block, y: Block) -> Block { Block { a: x.a ^ y.a, b: x.b ^ y.b, c: x.c ^ y.c, d: x.d ^ y.d } }
+
+@inline
+pub fn Block.put(x: Block, mut b: [u8], at: u64) {
+    std.bytes.store_u32_be_slice(mut b, at, x.a)
+    std.bytes.store_u32_be_slice(mut b, at + 4, x.b)
+    std.bytes.store_u32_be_slice(mut b, at + 8, x.c)
+    std.bytes.store_u32_be_slice(mut b, at + 12, x.d)
+}
+
+/// One block, locked.
+@inline
+pub fn Key.lock(k: Key, x: Block) -> Block {
+    let (a, b, c, d) = (x.a ^ k.keys[0], x.b ^ k.keys[1], x.c ^ k.keys[2], x.d ^ k.keys[3])
+    let i: u64 = 4
+    let last = std.num.min(4 * k.rounds, 56)
+    while i < last {
+        let e = k.to0[(a >> 24).to_u64()] ^ k.to1[(b >> 16 & 255).to_u64()] ^ k.to2[(c >> 8 & 255).to_u64()] ^ k.to3[(d & 255).to_u64()] ^ k.keys[i]
+        let f = k.to0[(b >> 24).to_u64()] ^ k.to1[(c >> 16 & 255).to_u64()] ^ k.to2[(d >> 8 & 255).to_u64()] ^ k.to3[(a & 255).to_u64()] ^ k.keys[i + 1]
+        let g = k.to0[(c >> 24).to_u64()] ^ k.to1[(d >> 16 & 255).to_u64()] ^ k.to2[(a >> 8 & 255).to_u64()] ^ k.to3[(b & 255).to_u64()] ^ k.keys[i + 2]
+        let h = k.to0[(d >> 24).to_u64()] ^ k.to1[(a >> 16 & 255).to_u64()] ^ k.to2[(b >> 8 & 255).to_u64()] ^ k.to3[(c & 255).to_u64()] ^ k.keys[i + 3]
+        a = e
+        b = f
+        c = g
+        d = h
+        i += 4
+    }
+    Block {
+        a: four(k.box[(a >> 24).to_u64()], k.box[(b >> 16 & 255).to_u64()], k.box[(c >> 8 & 255).to_u64()], k.box[(d & 255).to_u64()]) ^ k.keys[last]
+        b: four(k.box[(b >> 24).to_u64()], k.box[(c >> 16 & 255).to_u64()], k.box[(d >> 8 & 255).to_u64()], k.box[(a & 255).to_u64()]) ^ k.keys[last + 1]
+        c: four(k.box[(c >> 24).to_u64()], k.box[(d >> 16 & 255).to_u64()], k.box[(a >> 8 & 255).to_u64()], k.box[(b & 255).to_u64()]) ^ k.keys[last + 2]
+        d: four(k.box[(d >> 24).to_u64()], k.box[(a >> 16 & 255).to_u64()], k.box[(b >> 8 & 255).to_u64()], k.box[(c & 255).to_u64()]) ^ k.keys[last + 3]
+    }
+}
+
+/// One block, unlocked.
+@inline
+pub fn Key.open(k: Key, x: Block) -> Block {
+    let (a, b, c, d) = (x.a ^ k.undo[0], x.b ^ k.undo[1], x.c ^ k.undo[2], x.d ^ k.undo[3])
+    let i: u64 = 4
+    let last = std.num.min(4 * k.rounds, 56)
+    while i < last {
+        let e = k.of0[(a >> 24).to_u64()] ^ k.of1[(d >> 16 & 255).to_u64()] ^ k.of2[(c >> 8 & 255).to_u64()] ^ k.of3[(b & 255).to_u64()] ^ k.undo[i]
+        let f = k.of0[(b >> 24).to_u64()] ^ k.of1[(a >> 16 & 255).to_u64()] ^ k.of2[(d >> 8 & 255).to_u64()] ^ k.of3[(c & 255).to_u64()] ^ k.undo[i + 1]
+        let g = k.of0[(c >> 24).to_u64()] ^ k.of1[(b >> 16 & 255).to_u64()] ^ k.of2[(a >> 8 & 255).to_u64()] ^ k.of3[(d & 255).to_u64()] ^ k.undo[i + 2]
+        let h = k.of0[(d >> 24).to_u64()] ^ k.of1[(c >> 16 & 255).to_u64()] ^ k.of2[(b >> 8 & 255).to_u64()] ^ k.of3[(a & 255).to_u64()] ^ k.undo[i + 3]
+        a = e
+        b = f
+        c = g
+        d = h
+        i += 4
+    }
+    Block {
+        a: four(k.back[(a >> 24).to_u64()], k.back[(d >> 16 & 255).to_u64()], k.back[(c >> 8 & 255).to_u64()], k.back[(b & 255).to_u64()]) ^ k.undo[last]
+        b: four(k.back[(b >> 24).to_u64()], k.back[(a >> 16 & 255).to_u64()], k.back[(d >> 8 & 255).to_u64()], k.back[(c & 255).to_u64()]) ^ k.undo[last + 1]
+        c: four(k.back[(c >> 24).to_u64()], k.back[(b >> 16 & 255).to_u64()], k.back[(a >> 8 & 255).to_u64()], k.back[(d & 255).to_u64()]) ^ k.undo[last + 2]
+        d: four(k.back[(d >> 24).to_u64()], k.back[(c >> 16 & 255).to_u64()], k.back[(b >> 8 & 255).to_u64()], k.back[(a & 255).to_u64()]) ^ k.undo[last + 3]
+    }
+}
+
+/// Unlocks whole blocks in place, each chained to the one before. `chain` is what the first hangs
+/// on, and then what the next piece hangs on. Bytes after the last whole block stay as they are.
+pub fn Key.open_chain(k: Key, mut chain: Block, mut d: [u8]) {
+    let at: u64 = 0
+    while at + 16 <= d.len() {
+        let x = Block.of(d, at)
+        k.open(x).with(chain).put(mut d, at)
+        chain = x
+        at += 16
+    }
+}
+
+/// Locks whole blocks in place.
+pub fn Key.lock_chain(k: Key, mut chain: Block, mut d: [u8]) {
+    let at: u64 = 0
+    while at + 16 <= d.len() {
+        chain = k.lock(Block.of(d, at).with(chain))
+        chain.put(mut d, at)
+        at += 16
+    }
+}
+
+/// Locks or unlocks `d` with a counter that starts at `n` and has its lowest byte first, the way
+/// zip does it. Every piece but the last must be whole blocks. The next piece starts at the answer.
+@overflow(wrap)
+pub fn Key.count(k: Key, n: u64, mut d: [u8]) -> u64 {
+    let n = n
+    let at: u64 = 0
+    while at < d.len() {
+        let m = k.lock(Block { a: flipped((n & 0xffff_ffff).to_u32()), b: flipped((n >> 32).to_u32()), c: 0, d: 0 })
+        if at + 16 <= d.len() { Block.of(d, at).with(m).put(mut d, at) } else {
+            let s: [u8; 16] = [0; 16]
+            m.put(mut s, 0)
+            for i in at..d.len() { d[i] = d[i] ^ s[i - at] }
+        }
+        at += 16
+        n += 1
+    }
+    n
+}
