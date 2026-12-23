@@ -1,0 +1,91 @@
+namespace drives
+
+const WHO: str = "org.freedesktop.UDisks2"
+
+struct One { name: str, kind: str, label: str, gigabytes: u64, guid: str, drive: str, at: str, clear: str, busy: bool }
+
+priv fn path_of(name: str) -> str { "/org/freedesktop/UDisks2/block_devices/$name" }
+
+priv fn zeroed(s: str) -> bus.Value {
+    let out: Vec<bus.Value> = []
+    for b in std.bytes.of_str(s) { out.push(.Byte(b)) }
+    out.push(.Byte(0))
+    .List { of: "y", items: move out }
+}
+
+priv fn object(path: str, move faces: Vec<bus.Value>) -> bus.Value { .Group { pair: true, items: [.Path(path.clone()), .List { of: "{sa{sv}}", items: move faces }] } }
+priv fn face(name: str, move items: Vec<bus.Value>) -> bus.Value { .Group { pair: true, items: [bus.text("$WHO.$name"), bus.dict(move items)] } }
+
+priv fn faces(x: One) -> Vec<bus.Value> {
+    let out: Vec<bus.Value> = [face("Block", [
+        bus.entry("Device", zeroed("/dev/${x.name}")), bus.entry("IdType", bus.text(x.kind)), bus.entry("IdLabel", bus.text(x.label)), bus.entry("IdUUID", bus.text("uuid-${x.name}")), bus.entry("Size", .U64(x.gigabytes * 1_000_000_000))
+        bus.entry("Drive", .Path(if x.drive == "" { "/" } else { "/org/freedesktop/UDisks2/drives/${x.drive}" })), bus.entry("HintIgnore", .Bool(false)), bus.entry("HintSystem", .Bool(x.guid != "")), bus.entry("CryptoBackingDevice", .Path(if x.name == "inside" { path_of("sdc1") } else { "/" }))
+    ])]
+    if x.kind == "crypto_LUKS" { out.push(face("Encrypted", [bus.entry("CleartextDevice", .Path(if x.clear == "" { "/" } else { path_of(x.clear) }))])) } else {
+        out.push(face("Filesystem", [bus.entry("MountPoints", .List { of: "ay", items: if x.at == "" { [] } else { [zeroed(x.at)] } })]))
+    }
+    if x.guid != "" { out.push(face("Partition", [bus.entry("UUID", bus.text(x.guid)), bus.entry("Name", bus.text("Basic data partition"))])) }
+    move out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ipc.Messages, kernel.Calls } {
+        let root = std.sys.Env.arg(0) ?? "/tmp"
+        let all: Vec<One> = [
+            One { name: "sdb1", kind: "vfat", label: "HOLIDAY", gigabytes: 32, guid: "", drive: "Stick", at: "", clear: "", busy: false }
+            One { name: "sdc1", kind: "crypto_LUKS", label: "", gigabytes: 500, guid: "", drive: "Backup", at: "", clear: "", busy: false }
+            One { name: "sdd1", kind: "ext4", label: "Films", gigabytes: 2000, guid: "", drive: "Films", at: "$root/Films", clear: "", busy: true }
+            One { name: "nvme0n1p3", kind: "ntfs", label: "", gigabytes: 400, guid: "00112233-4455-6677-8899-aabbccddeeff", drive: "Inside", at: "", clear: "", busy: false }
+            One { name: "nvme0n1p4", kind: "ntfs", label: "Games", gigabytes: 200, guid: "10112233-4455-6677-8899-aabbccddeeff", drive: "Inside", at: "", clear: "", busy: false }
+        ]
+        ops.make_folders(std.bytes.of_str("$root/Films"))
+        let Some(b) = bus.Bus.open(true) else { return 1 }
+        let b = move b
+        if !b.own(WHO) { return 2 }
+        while b.fd >= 0 {
+            for m in b.news() {
+                if m.kind != 1 { continue }
+                let why = ""
+                let say: Vec<bus.Value> = []
+                let changed = true
+                let i: u64 = all.len()
+                for k in 0..all.len() { if path_of(all[k].name) == m.path { i = k } }
+                std.sys.Stdio.eprintln("${m.name} ${m.path} ${m.arg(0).str()} ${((m.arg(0).at("options") ?? .Byte(0)).str())}")
+                match m.name {
+                    "GetManagedObjects" => {
+                        changed = false
+                        let objects: Vec<bus.Value> = []
+                        for x in all { objects.push(object(path_of(x.name), faces(x))) }
+                        for d in ["Stick", "Backup", "Films"] { objects.push(object("/org/freedesktop/UDisks2/drives/$d", [face("Drive", [bus.entry("Removable", .Bool(true)), bus.entry("Ejectable", .Bool(d == "Stick")), bus.entry("CanPowerOff", .Bool(true))])])) }
+                        say.push(.List { of: "{oa{sa{sv}}}", items: move objects })
+                    }
+                    "Mount" if i < all.len() => {
+                        // As if Windows were asleep on this one.
+                        if all[i].name == "nvme0n1p4" && !(m.arg(0).at("options") ?? .Byte(0)).str().contains(",ro") { why = "Error mounting /dev/nvme0n1p4: wrong fs type, bad option" } else {
+                            all[i].at = "$root/${if all[i].label == "" { all[i].name } else { all[i].label }}"
+                            ops.make_folders(std.bytes.of_str(all[i].at))
+                            say.push(bus.text(all[i].at))
+                        }
+                    }
+                    "Unmount" if i < all.len() => if all[i].busy { why = "Error unmounting /dev/${all[i].name}: target is busy" } else { all[i].at = "" }
+                    "Unlock" if i < all.len() => if m.arg(0).str() != "right" { why = "Error unlocking /dev/sdc1: Failed to activate device: Incorrect passphrase" } else {
+                        all[i].clear = "inside"
+                        all.push(One { name: "inside", kind: "btrfs", label: "Backup", gigabytes: 500, guid: "", drive: "", at: "", clear: "", busy: false })
+                        say.push(.Path(path_of("inside")))
+                    }
+                    "Lock" if i < all.len() => {
+                        all[i].clear = ""
+                        all.retain(|x: One| x.name != "inside")
+                    }
+                    "Eject" | "PowerOff" => all.retain(|x: One| !m.path.ends_with("/${x.drive}"))
+                    _ => why = "No such method"
+                }
+                if why != "" { let _ = b.send(bus.Message { kind: 3, answers: m.serial, to: m.from_who.clone(), trouble: "$WHO.Error.Failed", body: [bus.text(why)] }) } else { b.answer(m, move say) }
+                if why == "" && changed { let _ = b.send(bus.Message { kind: 4, path: "/org/freedesktop/UDisks2", face: "org.freedesktop.DBus.ObjectManager", name: "InterfacesAdded" }) }
+            }
+            let p = std.os.poll_batch(b.fd, std.os.POLLIN)
+            let _ = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), 60_000)
+        }
+        0
+    }
+}
