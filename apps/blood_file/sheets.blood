@@ -14,15 +14,18 @@ struct Paper {
     touched: u32
     weight: Option<ops.Weight>
     programs: Vec<programs.Program>
+    /// What NTFS marks the first as, and which marks were touched.
+    marks: Option<u32>
+    marked: u32
     waiting: bool
     always: bool
     /// Which answer the sheet waits for; 0 is none.
     ticket: u64
 }
 
-fn Paper.none() -> Paper { Paper { paths: [], names: [], dir: false, meta: .None, owner: "", group: "", mode: 0, touched: 0, weight: .None, programs: [], waiting: false, always: false, ticket: 0 } }
+fn Paper.none() -> Paper { Paper { paths: [], names: [], dir: false, meta: .None, owner: "", group: "", mode: 0, touched: 0, marks: .None, marked: 0, weight: .None, programs: [], waiting: false, always: false, ticket: 0 } }
 
-enum PaperIt { Go, Always, Bit { bit: u32 }, Pick { n: u64 } }
+enum PaperIt { Go, Always, Bit { bit: u32 }, Mark { bit: u32 }, Pick { n: u64 } }
 
 /// So many names, and programs, a sheet shows.
 const PREVIEW: u64 = 8
@@ -46,7 +49,7 @@ fn App.ask_rule(mut a: App, mut cmds: ui.Cmds<Msg>) {
     a.start_typing(.Rule, "* ##", mut cmds)
 }
 
-fn App.ask_facts(mut a: App) needs { std.os.Libc } {
+fn App.ask_facts(mut a: App) needs { kernel.Calls, std.os.Libc } {
     if !a.take_paper() { return }
     a.over = .Facts
     if disk.lstat(a.paper.paths[0]) is .Some(m) {
@@ -56,6 +59,7 @@ fn App.ask_facts(mut a: App) needs { std.os.Libc } {
         a.paper.dir = m.kind == .Dir
         a.paper.meta = .Some(m)
     }
+    a.paper.marks = ops.marks_of(a.paper.paths[0])
     a.paper.ticket = a.ticket()
     a.peeks.push(.Weigh { ticket: a.paper.ticket, paths: a.paper.paths.clone() })
 }
@@ -85,6 +89,11 @@ fn App.paper_do(mut a: App, do: PaperIt, mut cmds: ui.Cmds<Msg>) {
             // Enter saves; it doesn't press the box again.
             cmds.focus(ui.key("root").child("over"))
         }
+        .Mark { bit } => {
+            if a.paper.marks is .Some(m) { a.paper.marks = .Some(m ^ bit) }
+            a.paper.marked |= bit
+            cmds.focus(ui.key("root").child("over"))
+        }
         .Always => {
             a.paper.always = !a.paper.always
             cmds.focus(ui.key("root").child("over"))
@@ -104,6 +113,7 @@ fn App.paper_do(mut a: App, do: PaperIt, mut cmds: ui.Cmds<Msg>) {
                 }
                 .Facts => {
                     let (set, mask) = (a.paper.mode, a.paper.touched)
+                    if a.paper.marked != 0 && a.paper.marks is .Some(set) { a.work("Changing", .Marks { paths: paths.clone(), set, mask: a.paper.marked }) }
                     a.close_over(mut cmds)
                     if mask != 0 { a.work("Changing", .Mode { paths: move paths, set, mask }) }
                 }
@@ -162,6 +172,7 @@ priv fn known(mut v: ui.View<Msg>, what: str, is: str, k: Looks) {
 }
 
 const WHO: [str; 3] = ["You", "Group", "Others"]
+const MARKS: [str; 3] = ["Read-only", "Hidden", "System"]
 const MAY: [str; 3] = ["Read", "Write", "Run"]
 
 fn facts_sheet(a: App, k: Looks, mut v: ui.View<Msg>) {
@@ -170,7 +181,7 @@ fn facts_sheet(a: App, k: Looks, mut v: ui.View<Msg>) {
     v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
         v.col("facts", ui.Box { w: .Fixed(std.num.min(460.0, a.w - 24.0)), h: .Hug, pad: ui.Insets.all(20.0), style: k.panel }) { mut v =>
             v.row("top", ui.Box { h: .Fixed(44.0), align: .Center, gap: 14.0 }) { mut v =>
-                emblem.draw(mut v, 44.0, x.names[0], kinds.of(x.names[0], x.dir, false), false, k.marks)
+                art(a, mut v, 44.0, x.paths[0], x.names[0], kinds.of(x.names[0], x.dir, false), false, k)
                 v.col("n", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
                     v.text_box("t", x.title(""), .Fill, .Fixed(22.0), k.heading)
                     v.text_box("w", if one { kinds.what(x.names[0], kinds.of(x.names[0], x.dir, false)) } else { "Chosen together" }, .Fill, .Fixed(17.0), k.about)
@@ -180,8 +191,10 @@ fn facts_sheet(a: App, k: Looks, mut v: ui.View<Msg>) {
             known(mut v, "Size", match x.weight {
                 .None => "Adding up…"
                 .Some(w) => {
-                    let inside = if w.folders > 0 { ", ${kinds.count(w.files)} files in ${kinds.count(w.folders)} folders" } else { "" }
-                    "${kinds.size(w.bytes)}$inside"
+                    let own: u64 = if one && x.dir { 1 } else { 0 }
+                    let folders = w.folders - std.num.min(own, w.folders)
+                    let files = "${kinds.count(w.files)} ${if w.files == 1 { "file" } else { "files" }}"
+                    if x.dir && one && w.files + folders == 0 { "Nothing in it" } else if folders > 0 { "${kinds.size(w.bytes)}, $files in ${kinds.count(folders)} ${if folders == 1 { "folder" } else { "folders" }}" } else if w.folders > 0 { "${kinds.size(w.bytes)}, $files" } else { kinds.size(w.bytes) }
                 }
             }, k)
             known(mut v, "Where", a.tilde(disk.parent(x.paths[0])), k)
@@ -207,11 +220,24 @@ fn facts_sheet(a: App, k: Looks, mut v: ui.View<Msg>) {
                     }
                 }
             }
+            if x.marks is .Some(m) { v.row("ntfs", ui.Box { h: .Fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
+                v.text_box("l", "Windows", .Fixed(90.0), .Fixed(17.0), k.word)
+                for b in 0..3u64 {
+                    let bit = (1u32) << b.to_u32()
+                    let on = m & bit != 0
+                    v.row_ix(b, ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0, style: k.item }) { mut v =>
+                        tick(mut v, on)
+                        v.text("t", MARKS[b], if on { k.foot_on } else { k.about })
+                    }
+                    v.on_click(.Paper { do: .Mark { bit } })
+                }
+            } }
             v.spacer("g4", .Fill, .Fixed(14.0))
             v.row("foot", ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
                 v.text_box("m", "${kinds.access(x.mode)}   ${octal(x.mode & 0o777)}", .Fill, .Fixed(17.0), k.code)
-                if x.touched != 0 { press(mut v, 0, "Cancel", false, .Away, k) }
-                press(mut v, 1, if x.touched != 0 { "Save" } else { "Done" }, x.touched != 0, .Paper { do: .Go }, k)
+                let new = x.touched | x.marked != 0
+                if new { press(mut v, 0, "Cancel", false, .Away, k) }
+                press(mut v, 1, if new { "Save" } else { "Done" }, new, .Paper { do: .Go }, k)
             }
         }
     }
