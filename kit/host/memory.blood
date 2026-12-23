@@ -1,0 +1,81 @@
+/// Memory the compositor can see too, and drawing a scene into it.
+namespace host
+
+/// Provided once, where the program starts.
+pub shareable extern service Raw {
+    fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn munmap(at: u64, len: u64) -> i32 = "munmap";
+    fn ftruncate(fd: i32, len: i64) -> i32 = "ftruncate";
+    fn close(fd: i32) -> i32 = "close";
+    fn pread(fd: i32, mut to: [u8], off: i64) -> i64 = "pread";
+    /// Copies `from` to a place in shared memory. (A slice is two arguments to C: where it lies,
+    /// and how long it is.)
+    fn memcpy(to: u64, from: [u8]) -> u64 = "memcpy";
+}
+
+/// `size` bytes of shared memory: the file that stands for it and where it is mapped.
+@derive(Copy)
+struct Shared { fd: i32, at: u64, size: u64 }
+
+fn Shared.new(size: u64) -> Option<Shared> needs { Raw, ipc.Messages, std.os.Libc } {
+    let made = try ipc.Messages.memfd_create(b"blood\0")
+    let Ok(fd) = made else { return .None }
+    if Raw.ftruncate(fd, size.to_i64()) != 0 { return .None }
+    // Read and write, shared with whoever else maps it.
+    let at = Raw.mmap(0, size, 3, 1, fd, 0)
+    if at == 0 || at == 0xFFFF_FFFF_FFFF_FFFF { return .None }
+    .Some(Shared { fd, at, size })
+}
+
+fn Shared.close(m: Shared) needs { Raw } {
+    let _ = Raw.munmap(m.at, m.size)
+    let _ = Raw.close(m.fd)
+}
+
+/// A picture in shared memory, and which tiles it holds.
+struct Canvas { pub mem: Shared, pub w: u32, pub h: u32, looks: Vec<u64>, pub busy: bool }
+
+fn Canvas.new(w: u32, h: u32) -> Option<Canvas> needs { Raw, ipc.Messages, std.os.Libc } {
+    let Some(mem) = Shared.new(w.to_u64() * h.to_u64() * 4) else { return .None }
+    .Some(Canvas { mem, w, h, looks: [], busy: false })
+}
+
+/// The fewest tiles for which it's worth waking other threads.
+const FEW: u64 = 6
+
+/// Draws what differs from the picture; which tiles those were.
+fn Scene.render(s: Scene, t: Text, images: [Image], b: Tables, mut c: Canvas, width: u64) -> Vec<u32> needs { Raw, std.tasks.Tasks } {
+    let todo: Vec<u32> = []
+    for i in 0..s.looks.len() { if c.looks.len() != s.looks.len() || c.looks[i] != s.looks[i] { todo.push(i.to_u32()) } }
+    let at = c.mem.at
+    if todo.len() <= FEW || width < 2 {
+        let slate = Slate.new()
+        for n in todo { s.tile(t, images, b, at, n.to_u64(), mut slate) }
+    } else {
+        let next = std.sync.Atomic.new<u64>(0)
+        let list = todo.view_of()
+        let _ = std.tasks.run_workers<u64>(std.num.min(width, todo.len() / 2), |_i: u64| -> u64 {
+            let slate = Slate.new()
+            loop {
+                let i = next.fetch_add(1, .Relaxed)
+                if i >= list.len() { break }
+                s.tile(t, images, b, at, list[i].to_u64(), mut slate)
+            }
+            0
+        })
+        let _ = std.sync.Atomic.into_inner(move next)
+    }
+    c.looks = s.looks.clone()
+    move todo
+}
+
+priv fn Scene.tile(s: Scene, t: Text, images: [Image], b: Tables, at: u64, n: u64, mut slate: Slate) needs { Raw } {
+    let tx = n % s.across
+    let ty = n / s.across
+    s.draw(t, images, b, tx, ty, mut slate)
+    let row = s.w.to_u64() * 4
+    let wide = std.num.min(TILE, s.w.to_u64() - tx * TILE) * 4
+    for y in 0..std.num.min(TILE, s.h.to_u64() - ty * TILE) {
+        let _ = Raw.memcpy(at + (ty * TILE + y) * row + tx * TILE * 4, slate.out[(y * TILE * 4)..(y * TILE * 4 + wide)])
+    }
+}

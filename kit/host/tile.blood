@@ -1,0 +1,287 @@
+/// Draws one tile of a scene.
+namespace host
+
+const CLEAR: f32 = 0.008023192
+
+/// What a worker draws into: colours in linear light, then the bytes for the screen.
+struct Slate { px: Vec<simd<f32, 4>>, out: Vec<u8> }
+
+fn Slate.new() -> Slate { Slate { px: std.Vec.filled<simd<f32, 4>>(TILE * TILE, std.simd.f32x4.splat(0.0)), out: std.Vec.zeroed_u8(TILE * TILE * 4) } }
+
+@inline
+priv fn over(under: simd<f32, 4>, c: simd<f32, 4>) -> simd<f32, 4> { c + under * std.simd.f32x4.splat(1.0 - lane(c, 3)) }
+
+/// Draws tile (tx, ty); `slate.out` then holds its pixels, `TILE` in each row.
+fn Scene.draw(s: Scene, t: Text, images: [Image], b: Tables, tx: u64, ty: u64, mut slate: Slate) {
+    let n = ty * s.across + tx
+    let me = Area { x0: (tx * TILE).to_i32(), y0: (ty * TILE).to_i32(), x1: ((tx + 1) * TILE).to_i32(), y1: ((ty + 1) * TILE).to_i32() }
+    let seen = me.meet(Area { x0: 0, y0: 0, x1: s.w.to_i32(), y1: s.h.to_i32() })
+    let from = s.starts[n].to_u64()
+    let to = s.starts[n + 1].to_u64()
+    let base = rgba(CLEAR, CLEAR, CLEAR * 1.14, 1.0)
+    // Nothing under the last box that hides the whole tile can be seen.
+    let i = to
+    while i > from {
+        let o = s.ops[s.lists[i - 1].to_u64()]
+        if o.kind == QUAD && o.round == NO_ROUND {
+            let q = s.quads[o.ix.to_u64()]
+            if q.opaque && q.plain.holds(seen) && o.area.holds(seen) {
+                base = q.fill
+                break
+            }
+        }
+        i -= 1
+    }
+    if i == to {
+        let p = b.pixel(base)
+        for k in 0..(TILE * TILE) { std.bytes.store_u32_le_slice(mut slate.out, k * 4, p) }
+        return
+    }
+    for k in 0..(TILE * TILE) { slate.px[k] = base }
+    while i < to {
+        let o = s.ops[s.lists[i].to_u64()]
+        let a = o.area.meet(seen)
+        i += 1
+        let ix = o.ix.to_u64()
+        let round: Option<Round> = if o.round == NO_ROUND { .None } else { s.rounds[o.round.to_u64()].near(a) }
+        if o.kind == QUAD { s.quads[ix].paint(a, me, round, mut slate.px) }
+        else if o.kind == RUN || o.kind == ICON { s.write(t, s.runs[ix], a, me, round, mut slate.px) }
+        else if o.kind == IMAGE { s.shown[ix].paint(images[s.shown[ix].image.to_u64()], b, a, me, round, mut slate.px) }
+        else if o.kind == STROKE { s.strokes[ix].paint(s.scale, a, me, round, mut slate.px) }
+        else { s.tris[ix].paint(a, me, round, mut slate.px) }
+    }
+    for k in 0..(TILE * TILE) { std.bytes.store_u32_le_slice(mut slate.out, k * 4, b.pixel(slate.px[k])) }
+}
+
+/// The clip if it cuts anything off `a`.
+priv fn Round.near(c: Round, a: Area) -> Option<Round> {
+    let m = std.num.max(std.num.max(c.r[0], c.r[1]), std.num.max(c.r[2], c.r[3]))
+    let x0 = a.x0.to_f32()
+    let x1 = a.x1.to_f32()
+    let y0 = a.y0.to_f32()
+    let y1 = a.y1.to_f32()
+    if (x0 >= c.x0 + m && x1 <= c.x1 - m) || (y0 >= c.y0 + m && y1 <= c.y1 - m) { .None } else { .Some(c) }
+}
+
+@inline
+priv fn cut(round: Option<Round>, x: f32, y: f32) -> f32 { if round is .Some(c) { c.cover(x, y, 0.5) } else { 1.0 } }
+
+@inline
+priv fn place_of(me: Area, x: i32, y: i32) -> u64 { ((y - me.y0) * TILE.to_i32() + x - me.x0).to_u64() }
+
+/// Lays one colour over `x0..x1` of row `y`.
+priv fn lay(mut px: [simd<f32, 4>], me: Area, y: i32, x0: i32, x1: i32, c: simd<f32, 4>, opaque: bool) {
+    if x1 <= x0 { return }
+    let i = place_of(me, x0, y)
+    let end = i + (x1 - x0).to_u64()
+    if opaque {
+        for k in i..end { px[k] = c }
+    } else {
+        let left = std.simd.f32x4.splat(1.0 - lane(c, 3))
+        for k in i..end { px[k] = c + px[k] * left }
+    }
+}
+
+priv fn Quad.paint(q: Quad, a: Area, me: Area, round: Option<Round>, mut px: [simd<f32, 4>]) {
+    for y in a.y0..a.y1 {
+        let from = a.x1
+        let to = a.x1
+        if round is .None {
+            if y >= q.plain.y0 && y < q.plain.y1 {
+                from = std.num.min(std.num.max(a.x0, q.plain.x0), a.x1)
+                to = std.num.max(std.num.min(a.x1, q.plain.x1), from)
+            } else if q.kind == 0 && q.sigma <= 0.0 && q.inner(y) {
+                // Beside a corner.
+                let r = q.box.most.ceil()
+                from = std.num.min(std.num.max(a.x0, (q.x0 + r).ceil().to_i32()), a.x1)
+                to = std.num.max(std.num.min(a.x1, (q.x1 - r).floor().to_i32()), from)
+            }
+            if to > from { lay(mut px, me, y, from, to, q.fill, q.opaque) }
+        }
+        let x = a.x0
+        while x < a.x1 {
+            if x == from && to > from {
+                x = to
+                continue
+            }
+            let fx = x.to_f32() + 0.5
+            let fy = y.to_f32() + 0.5
+            let c = q.colour(fx, fy)
+            if round is .Some(r) { c = c * std.simd.f32x4.splat(r.cover(fx, fy, 0.5)) }
+            if lane(c, 3) > 0.0005 {
+                let i = place_of(me, x, y)
+                px[i] = over(px[i], c)
+            }
+            x += 1
+        }
+    }
+}
+
+/// Whether the middle of row `y` is plain, clear of the top and bottom edges.
+priv fn Quad.inner(q: Quad, y: i32) -> bool {
+    let room = if q.border > 0.01 { q.border + 1.0 } else { 1.0 }
+    y.to_f32() >= q.y0 + room && y.to_f32() + 1.0 <= q.y1 - room
+}
+
+priv fn Quad.colour(q: Quad, x: f32, y: f32) -> simd<f32, 4> {
+    let none = std.simd.f32x4.splat(0.0)
+    let px = x - q.x0 - q.box.hx
+    let py = y - q.y0 - q.box.hy
+    if q.kind == 4 {
+        let ux = px / std.num.max(q.box.hx, 0.0001)
+        let uy = py / std.num.max(q.box.hy, 0.0001)
+        let d2 = ux * ux + uy * uy
+        if d2 >= 1.0 { return none }
+        let sigma = if q.sigma > 0.01 { q.sigma } else { 0.45 }
+        let k = 0.5 / (sigma * sigma)
+        let edge = (-k).exp()
+        let fall = unit(((-k * d2).exp() - edge) / std.num.max(1.0 - edge, 0.00001)) * (1.0 - d2)
+        return dithered(q.fill * std.simd.f32x4.splat(fall), x, y)
+    }
+    let d = q.box.distance(px, py)
+    let cover: f32 = if q.box.most <= 0.01 { if px.abs() <= q.box.hx && py.abs() <= q.box.hy { 1.0 } else { 0.0 } } else { unit(0.5 - d) }
+    if q.kind == 5 {
+        if cover <= 0.0005 { return none }
+        let t = if q.sigma > 0.5 { unit((y - q.y0) / std.num.max(q.y1 - q.y0, 1.0)) } else { unit((x - q.x0) / std.num.max(q.x1 - q.x0, 1.0)) }
+        let ra: f32 = if q.border > 0.01 && q.dy > 0.001 { unit(q.dy * unit(cover - unit(0.5 - d - q.border))) } else { 0.0 }
+        let c = q.fill + (q.ink - q.fill) * std.simd.f32x4.splat(t)
+        return dithered(std.simd.f32x4.splat(ra) + c * std.simd.f32x4.splat(std.num.max(cover - ra, 0.0)), x, y)
+    }
+    if q.kind != 0 {
+        // Glass: its fill and a rim that catches light at the top.
+        if q.kind == 1 || cover <= 0.0005 { return none }
+        let ring = unit(cover - unit(0.5 - d - std.num.max(q.border, 0.5)))
+        let light = 0.45 + 0.55 * unit(-py / std.num.max(q.box.hy, 1.0))
+        return over(q.fill * std.simd.f32x4.splat(cover), q.ink * std.simd.f32x4.splat(ring * light))
+    }
+    let bc = none
+    if q.border > 0.01 { bc = q.ink * std.simd.f32x4.splat(unit(cover - unit(0.5 - d - q.border))) }
+    let c = bc + q.fill * std.simd.f32x4.splat(std.num.max(cover - lane(bc, 3), 0.0))
+    if q.sigma <= 0.0 || lane(c, 3) >= 0.999 { return c }
+    dithered(over(rgba(0.0, 0.0, 0.0, q.box.shadow(px, py - q.dy, q.sigma) * q.alpha), c), x, y)
+}
+
+priv fn Scene.write(s: Scene, t: Text, r: Run, a: Area, me: Area, round: Option<Round>, mut px: [simd<f32, 4>]) {
+    let curve = s.curves[r.curve.to_u64()..(r.curve.to_u64() + 256)]
+    for g in r.from.to_u64()..r.to.to_u64() {
+        let p = s.placed[g]
+        let q = t.sprites[p.sprite.to_u64()]
+        let left = p.x.floor()
+        let top = p.y.floor()
+        let gx = left.to_i32()
+        let gy = top.to_i32()
+        let w = q.w.to_i32()
+        let h = q.h.to_i32()
+        let more = if r.moved { 1 } else { 0 }
+        let x0 = std.num.max(gx, a.x0)
+        let x1 = std.num.min(gx + w + more, a.x1)
+        let y0 = std.num.max(gy, a.y0)
+        let y1 = std.num.min(gy + h + more, a.y1)
+        if x1 <= x0 || y1 <= y0 { continue }
+        let bits = t.pool[q.at..(q.at + q.w.to_u64() * q.h.to_u64())]
+        let fx = p.x - left
+        let fy = p.y - top
+        for y in y0..y1 {
+            let soft: f32 = 1.0
+            if r.fade > 0.0 { soft = unit(std.num.min(y.to_f32() + 0.5 - r.top, r.bottom - y.to_f32() - 0.5) / r.fade) }
+            let i = place_of(me, x0, y)
+            for x in x0..x1 {
+                let c: f32 = 0.0
+                if r.moved {
+                    let u = x - gx
+                    let v = y - gy
+                    c = mix(mix(texel(bits, w, h, u, v), texel(bits, w, h, u - 1, v), fx), mix(texel(bits, w, h, u, v - 1), texel(bits, w, h, u - 1, v - 1), fx), fy)
+                    c = curve[(c + 0.5).to_u64()]
+                } else {
+                    let v = bits[((y - gy) * w + x - gx).to_u64()]
+                    if v == 0 {
+                        i += 1
+                        continue
+                    }
+                    c = curve[v.to_u64()]
+                }
+                if round is .Some(o) { c *= o.cover(x.to_f32() + 0.5, y.to_f32() + 0.5, 0.5) }
+                px[i] = over(px[i], r.ink * std.simd.f32x4.splat(c * soft))
+                i += 1
+            }
+        }
+    }
+}
+
+@inline
+priv fn texel(b: [u8], w: i32, h: i32, x: i32, y: i32) -> f32 { if x < 0 || y < 0 || x >= w || y >= h { 0.0 } else { b[(y * w + x).to_u64()].to_f32() } }
+
+@inline
+priv fn Image.at(m: Image, b: Tables, x: i32, y: i32) -> simd<f32, 4> {
+    let u = std.num.max(std.num.min(x, m.w.to_i32() - 1), 0).to_u64()
+    let v = std.num.max(std.num.min(y, m.h.to_i32() - 1), 0).to_u64()
+    let i = (v * m.w.to_u64() + u) * 4
+    let a = m.px[i + 3].to_f32() / 255.0
+    rgba(b.linear[m.px[i].to_u64()] * a, b.linear[m.px[i + 1].to_u64()] * a, b.linear[m.px[i + 2].to_u64()] * a, a)
+}
+
+priv fn Shown.paint(m: Shown, im: Image, b: Tables, a: Area, me: Area, round: Option<Round>, mut px: [simd<f32, 4>]) {
+    let same = (m.du - 1.0).abs() < 0.0001 && (m.dv - 1.0).abs() < 0.0001
+    for y in a.y0..a.y1 {
+        let v = m.v0 + (y.to_f32() + 0.5 - m.y0) * m.dv - 0.5
+        let i = place_of(me, a.x0, y)
+        for x in a.x0..a.x1 {
+            let u = m.u0 + (x.to_f32() + 0.5 - m.x0) * m.du - 0.5
+            let c = std.simd.f32x4.splat(0.0)
+            if same { c = im.at(b, (u + 0.5).floor().to_i32(), (v + 0.5).floor().to_i32()) } else {
+                let ux = u.floor()
+                let vy = v.floor()
+                let iu = ux.to_i32()
+                let iv = vy.to_i32()
+                let fu = std.simd.f32x4.splat(u - ux)
+                let fv = std.simd.f32x4.splat(v - vy)
+                let c0 = im.at(b, iu, iv)
+                let c1 = im.at(b, iu, iv + 1)
+                let top = c0 + (im.at(b, iu + 1, iv) - c0) * fu
+                let low = c1 + (im.at(b, iu + 1, iv + 1) - c1) * fu
+                c = top + (low - top) * fv
+            }
+            c = c * m.tint
+            if round is .Some(_) { c = c * std.simd.f32x4.splat(cut(round, x.to_f32() + 0.5, y.to_f32() + 0.5)) }
+            px[i] = over(px[i], c)
+            i += 1
+        }
+    }
+}
+
+priv fn Stroke.paint(s: Stroke, scale: f32, a: Area, me: Area, round: Option<Round>, mut px: [simd<f32, 4>]) {
+    let k = 1.0 / scale
+    for y in a.y0..a.y1 {
+        for x in a.x0..a.x1 {
+            let fx = x.to_f32() + 0.5
+            let fy = y.to_f32() + 0.5
+            if s.colour(fx * k, fy * k, scale) is .Some(c) {
+                let i = place_of(me, x, y)
+                px[i] = over(px[i], c * std.simd.f32x4.splat(cut(round, fx, fy)))
+            }
+        }
+    }
+}
+
+/// Triangles that share an edge share no pixel: one exactly on it belongs to one of the two.
+priv fn Tri.paint(t: Tri, a: Area, me: Area, round: Option<Round>, mut px: [simd<f32, 4>]) {
+    let area = (t.x[1] - t.x[0]) * (t.y[2] - t.y[0]) - (t.x[2] - t.x[0]) * (t.y[1] - t.y[0])
+    if area.abs() < 0.0001 { return }
+    let inv = 1.0 / area
+    for y in a.y0..a.y1 {
+        for x in a.x0..a.x1 {
+            let fx = x.to_f32() + 0.5
+            let fy = y.to_f32() + 0.5
+            let w0 = ((t.x[1] - fx) * (t.y[2] - fy) - (t.x[2] - fx) * (t.y[1] - fy)) * inv
+            let w1 = ((t.x[2] - fx) * (t.y[0] - fy) - (t.x[0] - fx) * (t.y[2] - fy)) * inv
+            let w2 = 1.0 - w0 - w1
+            if !(inside(w0, t.x[1], t.y[1], t.x[2], t.y[2]) && inside(w1, t.x[2], t.y[2], t.x[0], t.y[0]) && inside(w2, t.x[0], t.y[0], t.x[1], t.y[1])) { continue }
+            let c = t.a * std.simd.f32x4.splat(w0) + t.b * std.simd.f32x4.splat(w1) + t.c * std.simd.f32x4.splat(w2)
+            let i = place_of(me, x, y)
+            px[i] = over(px[i], c * std.simd.f32x4.splat(cut(round, fx, fy)))
+        }
+    }
+}
+
+@inline
+priv fn inside(w: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> bool { w > 0.0 || (w == 0.0 && (y1 > y0 || (y1 == y0 && x1 < x0))) }
