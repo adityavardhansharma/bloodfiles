@@ -3,101 +3,121 @@
 /// program reads as one.
 namespace packs
 
-/// A pressed file being unpressed, a stretch at a time.
-struct Stream { map: std.ReadMap, flow: Flow }
-
-fn Stream.over(s: Stream) -> bool { s.flow.over }
-
-fn Stream.open(path: [u8], form: Form) -> std.Result<Stream, i32> needs { std.os.Libc } {
-    let m = try std.os.mmap_ro_bytes(path)
-    let map = match move m { .Ok(m) => move m, .Err(e) => { return .Err(e.code) } }
-    let len = map.view_of().len()
-    let flow: Option<Flow> = match form {
-        .TarXz | .Xz => Flow.xz(map.view_of())
-        .TarBz2 | .Bz2 => Flow.bz2(map.view_of(), 0, len)
-        .TarLzma | .Lzma => Flow.alone(map.view_of())
-        .TarGz | .Gz => .Some(Flow.new(.Gzip, 0, len))
-        .TarZst | .Zst => .Some(Flow.new(.Zstd, 0, len))
-        _ => .Some(Flow.new(.Copy, 0, len))
-    }
-    let Some(flow) = move flow else {
-        let _ = try map.close()
-        return .Err(BROKEN)
-    }
-    .Ok(Stream { map: move map, flow: move flow })
-}
-
-fn Stream.next(mut s: Stream, width: u64, mut out: Vec<u8>) -> i32 needs { std.tasks.Tasks } { s.flow.next(s.map.view_of(), width, mut out) }
-
-fn Stream.close(move s: Stream) needs { std.os.Libc } {
-    let Stream { map, .. } = move s
-    let _ = try map.close()
-}
-
 priv fn reader() -> tar.Reader {
     // Names are made safe here, whatever they are.
     tar.Reader.with_options(tar.Options { validate_paths: false, fold_ascii_case: false, skip_root_entry: false, max_tracked_paths: std.u64.MAX, max_tracked_path_bytes: std.u64.MAX })
 }
 
-/// Takes a tar apart into the sink; everything in it gets `within` before its name.
-fn feed_tar(d: [u8], move flow: Flow, within: str, mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
-    let done = meter.all.load(.Relaxed)
-    let _ = meter.all.fetch_add(flow.end, .Relaxed)
-    let r = reader()
-    let buf: Vec<u8> = []
+/// Stretches on their way from who unpresses to who uses them, and the empty ones back.
+struct Tube { full: std.sync.Channel<Vec<u8>>, empty: std.sync.Channel<Vec<u8>> }
+
+fn Tube.new() -> Tube { Tube { full: std.sync.Channel.new<Vec<u8>>(3), empty: std.sync.Channel.unbounded<Vec<u8>>() } }
+
+fn Tube.release(move t: Tube) {
+    let Tube { full, empty } = move t
+    std.sync.Channel.release(move full)
+    std.sync.Channel.release(move empty)
+}
+
+/// Unpresses into the tube until all is through or nobody takes it any more. 0, or what's wrong.
+fn fill(d: [u8], width: u64, t: Tube, meter: ops.Meter, done: u64) -> i32 needs { std.sys.Clock, std.tasks.Tasks } {
+    let Some(flow) = flow_of(d, sniff(d)) else {
+        std.sync.Channel.close(t.full)
+        return BROKEN
+    }
     let code: i32 = 0
     while !flow.over && code == 0 && meter.goes() {
-        lines.wait()
+        let buf = t.empty.try_recv().ok() ?? []
         buf.clear()
         code = flow.next(d, width, mut buf)
         meter.bytes.store(done + flow.come(), .Relaxed)
-        if code == 0 { r.push(buf) }
-        while code == 0 {
-            let step = try r.next()
-            let x = match move step {
-                .Ok(x) => move x
-                .Err(_) => {
-                    code = BROKEN
-                    break
-                }
-            }
-            match move x {
-                .Entry { header: h } => {
-                    let kind: Sort = match h.kind { .Directory => .Dir, .Symlink => .Link, .Hardlink => .Same, .Regular => .File }
-                    let name = std.bytes.of_str(within)
-                    name.push_bytes(std.bytes.of_str(h.path))
-                    to.begin(Thing { name: move name, kind, size: h.size, mode: h.mode, time: h.mtime, link: if kind == .Link || kind == .Same { std.bytes.of_str(h.link) } else { [] } }, lines)
-                }
-                .Data { at, len } => code = to.data(r.buffer()[at..(at + len)])
-                .EntryEnd => to.end(lines, meter)
-                .End | .NeedMore => break
-            }
-        }
+        if code == 0 && t.full.send(move buf) is .Err(_) { break }
     }
+    std.sync.Channel.close(t.full)
     code
 }
 
+/// Takes a tar apart into the sink; everything in it gets `within` before its name. One core
+/// unpresses while another does this.
+fn feed_tar(d: [u8], within: str, mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let done = meter.all.load(.Relaxed)
+    let _ = meter.all.fetch_add(d.len(), .Relaxed)
+    let r = reader()
+    let code: i32 = 0
+    let t = Tube.new()
+    scope {
+        let h = fork { fill(d, width, t, meter, done) }
+        while code == 0 {
+            lines.wait()
+            let got = try t.full.recv()
+            let Ok(buf) = move got else { break }
+            r.push(buf)
+            let _ = t.empty.try_send(move buf)
+            code = pieces(mut r, within, mut to, lines, meter)
+        }
+        std.sync.Channel.close(t.full)
+        let filled = std.tasks.Task.join_ok(move h)
+        if code == 0 { code = filled }
+    }
+    t.release()
+    code
+}
+
+/// What the reader has complete.
+priv fn pieces(mut r: tar.Reader, within: str, mut to: Sink, lines: Lines, meter: ops.Meter) -> i32 needs { kernel.Calls, std.os.Libc } {
+    loop {
+        let step = try r.next()
+        let Ok(x) = move step else { return BROKEN }
+        match move x {
+            .Entry { header: h } => {
+                let kind: Sort = match h.kind { .Directory => .Dir, .Symlink => .Link, .Hardlink => .Same, .Regular => .File }
+                let name = std.bytes.of_str(within)
+                name.push_bytes(std.bytes.of_str(h.path))
+                to.begin(Thing { name: move name, kind, size: h.size, mode: h.mode, time: h.mtime, link: if kind == .Link || kind == .Same { std.bytes.of_str(h.link) } else { [] } }, lines)
+            }
+            .Data { at, len } => {
+                let code = to.data(r.buffer()[at..(at + len)])
+                if code != 0 { return code }
+            }
+            .EntryEnd => to.end(lines, meter)
+            .End | .NeedMore => { return 0 }
+        }
+    }
+}
+
 /// One pressed file without a tar in it.
-fn single(path: [u8], form: Form, to: [u8], meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+fn single(path: [u8], to: [u8], meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let m = match disk.stat(path) { .Some(m) => move m, .None => { return 2 } }
     meter.all.store(m.size, .Relaxed)
     let out = match make_file(to) { .Ok(fd) => fd, .Err(c) => { return c } }
-    let s = match Stream.open(path, form) {
-        .Ok(s) => move s
+    let map = match move mapped(path) {
+        .Ok(m) => move m
         .Err(c) => {
             let _ = kernel.Calls.close(out)
             return c
         }
     }
-    let buf: Vec<u8> = []
     let code: i32 = 0
-    while !s.over() && code == 0 && meter.goes() {
-        buf.clear()
-        code = s.next(width, mut buf)
-        if code == 0 { code = write_all(out, buf) }
-        meter.bytes.store(s.flow.come(), .Relaxed)
+    {
+        let d = map.view_of()
+        // Something else that only has its name.
+        if sniff(d) == .Copy { code = BROKEN }
+        let t = Tube.new()
+        scope {
+            let h = fork { fill(d, width, t, meter, 0) }
+            while code == 0 {
+                let got = try t.full.recv()
+                let Ok(buf) = move got else { break }
+                code = write_all(out, buf)
+                let _ = t.empty.try_send(move buf)
+            }
+            std.sync.Channel.close(t.full)
+            let filled = std.tasks.Task.join_ok(move h)
+            if code == 0 { code = filled }
+        }
+        t.release()
     }
-    s.close()
+    let _ = try map.close()
     seal(out, m.mode, m.mtime)
     code
 }

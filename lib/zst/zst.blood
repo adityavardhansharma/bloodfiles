@@ -17,6 +17,7 @@ pub struct Reader {
     sum: std.hash.Xxh64
     tree: Option<Lump>
     tables: [Option<Lump>; 3]
+    ready: Option<Ready>
     pub over: bool
 }
 
@@ -27,7 +28,7 @@ const SMALL: u64 = 8 << 20
 /// So far back a match may reach at most.
 const REACH: u64 = 1 << 31
 
-pub fn Reader.new() -> Reader { Reader { at: 0, past: [], given: 0, window: 0, last: [1, 4, 8], inside: false, size: .None, done: 0, summed: false, sum: std.hash.Xxh64.new(0), tree: .None, tables: [.None, .None, .None], over: false } }
+pub fn Reader.new() -> Reader { Reader { at: 0, past: [], given: 0, window: 0, last: [1, 4, 8], inside: false, size: .None, done: 0, summed: false, sum: std.hash.Xxh64.new(0), tree: .None, tables: [.None, .None, .None], ready: .None, over: false } }
 
 /// How many of the pressed bytes have been read.
 pub fn Reader.come(r: Reader) -> u64 { r.at }
@@ -117,14 +118,36 @@ pub fn Reader.next(mut r: Reader, src: [u8], width: u64, mut out: Vec<u8>) -> bo
             return true
         }
     }
-    let (all, first, last) = match r.lumps(src, if width > 1 { BATCH } else { 1 }) { .Some(x) => move x, .None => { return false } }
-    let n = all.len() - first
-    let blocks = all.view_of()
-    // Neighbours together, so that there aren't more tasks than are worth it.
-    let made: Vec<Said> = if width > 1 && n > 1 { std.tasks.run_workers<Said>(n, |i: u64| -> Said { if blocks[first + i].kind == 2 { say(src, blocks, first + i) } else { NOTHING() } }) } else { [if blocks[first].kind == 2 { say(src, blocks, first) } else { NOTHING() }] }
-    for i in 0..n { if !r.carry_out(src, all[first + i], made[i]) { return false } }
+    let most = if width > 1 { BATCH } else { 1 }
+    let now = match std.mem.replace(mut r.ready, .None) {
+        .Some(x) => move x
+        .None => {
+            let Some(l) = r.lumps(src, most) else { return false }
+            let made = said(src, l.all, l.first, width)
+            Ready { lumps: move l, made: move made }
+        }
+    }
+    let Ready { lumps, made } = move now
+    let good = true
+    if lumps.last || width <= 1 { good = r.carry_all(src, lumps, mut made) } else {
+        // While these are carried out, the next are read.
+        let Some(l) = r.lumps(src, most) else { return false }
+        let next: Vec<Said> = []
+        scope {
+            let h = fork { said(src, l.all, l.first, width) }
+            good = r.carry_all(src, lumps, mut made)
+            next = std.tasks.Task.join_ok(move h)
+        }
+        r.ready = .Some(Ready { lumps: move l, made: move next })
+    }
+    if !good { return false }
     r.give(mut out)
-    if last { return r.finish(src) }
+    if lumps.last { return r.finish(src) }
+    true
+}
+
+fn Reader.carry_all(mut r: Reader, src: [u8], l: Lumps, mut made: Vec<Said>) -> bool {
+    for i in 0..made.len() { if !r.carry_out(src, l.all[l.first + i], mut made[i]) { return false } }
     true
 }
 
@@ -134,11 +157,11 @@ priv fn alone(src: [u8]) -> Option<Vec<u8>> {
     if !r.begin(src) { return .None }
     let out: Vec<u8> = []
     while r.inside {
-        let Some(x) = r.lumps(src, 1) else { return .None }
-        let (all, first, last) = move x
-        let said = if all[first].kind == 2 { say(src, all, first) } else { NOTHING() }
-        if !r.carry_out(src, all[first], said) { return .None }
-        if last {
+        let Some(l) = r.lumps(src, 1) else { return .None }
+        let k = l.first
+        let x = if l.all[k].kind == 2 { say(src, l.all, k) } else { NOTHING() }
+        if !r.carry_out(src, l.all[k], mut x) { return .None }
+        if l.last {
             r.give(mut out)
             if !r.finish(src) { return .None }
         }
@@ -146,7 +169,7 @@ priv fn alone(src: [u8]) -> Option<Vec<u8>> {
     .Some(move out)
 }
 
-priv fn Reader.begin(mut r: Reader, src: [u8]) -> bool {
+fn Reader.begin(mut r: Reader, src: [u8]) -> bool {
     let Some(h) = head(src, r.at) else { return false }
     r.at += h.len
     if h.skip { return true }
@@ -165,9 +188,14 @@ priv fn Reader.begin(mut r: Reader, src: [u8]) -> bool {
     true
 }
 
-/// The next blocks, with those before that they take tables from in front; from where on they're
+/// Blocks in a row, with those before that they take tables from in front; from where on they're
 /// new; and whether the frame ends with them.
-priv fn Reader.lumps(mut r: Reader, src: [u8], most: u64) -> Option<(Vec<Lump>, u64, bool)> {
+struct Lumps { all: Vec<Lump>, first: u64, last: bool }
+
+/// Blocks that have been read already.
+struct Ready { lumps: Lumps, made: Vec<Said> }
+
+fn Reader.lumps(mut r: Reader, src: [u8], most: u64) -> Option<Lumps> {
     let all: Vec<Lump> = []
     let tree: Option<u64> = .None
     let tables: [Option<u64>; 3] = [.None, .None, .None]
@@ -207,97 +235,107 @@ priv fn Reader.lumps(mut r: Reader, src: [u8], most: u64) -> Option<(Vec<Lump>, 
         }
         all.push(l)
     }
-    .Some((move all, first, last))
+    .Some(Lumps { all: move all, first, last })
 }
 
 /// Room before the block's end so that short copies can take sixteen bytes at a time.
 const SPARE: u64 = 32
 
+/// Copies `len` bytes in `d` from `back` to `to`, which may be within them. Up to 31 bytes
+/// behind them are overwritten.
+@inline(always)
+@overflow(wrap)
+priv fn repeat(mut d: [u8], to: u64, back: u64, len: u64) {
+    let far = to - back
+    if far >= 32 {
+        std.simd.u8x32.store(std.simd.u8x32.load(d, back), mut d, to)
+        if len <= 32 { return }
+        let k: u64 = 32
+        while k < len {
+            std.simd.u8x32.store(std.simd.u8x32.load(d, back + k), mut d, to + k)
+            k += 32
+        }
+        return
+    }
+    closely(mut d, to, back, len)
+}
+
+/// Where the copy begins less than 32 bytes after what's copied.
+@inline(never)
+@overflow(wrap)
+priv fn closely(mut d: [u8], to: u64, back: u64, len: u64) {
+    let k: u64 = 0
+    if to - back >= 16 {
+        while k < len {
+            std.simd.u8x16.store(std.simd.u8x16.load(d, back + k), mut d, to + k)
+            k += 16
+        }
+    } else if to - back >= 8 {
+        while k < len {
+            std.bytes.store_u64_le_slice(mut d, to + k, std.bytes.load_u64_le(d, back + k))
+            k += 8
+        }
+    } else { for i in 0..len { d[to + i] = d[back + i] } }
+}
+
+/// Copies `len` bytes from `a` at `from`, 32 at a time where there's room.
+@inline(always)
+@overflow(wrap)
+priv fn plainly(mut d: [u8], to: u64, a: [u8], from: u64, len: u64) {
+    if len <= 32 && from + 32 <= a.len() { std.simd.u8x32.store(std.simd.u8x32.load(a, from), mut d, to) } else { fully(mut d[to..(to + len)], a[from..(from + len)]) }
+}
+
+@inline(never)
+priv fn fully(mut d: [u8], a: [u8]) { let _ = std.slice.copy_bytes(mut d, a) }
+
+priv fn Reader.simple(mut r: Reader, src: [u8], l: Lump) {
+    if l.kind == 0 { r.past.push_bytes(src[l.from..l.end]) } else { r.past.push_bytes(Vec.filled<u8>(l.size, src[l.from])) }
+    r.done += l.size
+}
+
 /// Puts a block's bytes and matches after what came before.
 @overflow(wrap)
-priv fn Reader.carry_out(mut r: Reader, src: [u8], l: Lump, s: Said) -> bool {
-    let at = r.past.len()
-    if l.kind == 0 {
-        r.past.push_bytes(src[l.from..l.end])
-        r.done += l.size
-        return true
-    }
-    if l.kind == 1 {
-        r.past.push_bytes(Vec.filled<u8>(l.size, src[l.from]))
-        r.done += l.size
+fn Reader.carry_out(mut r: Reader, src: [u8], l: Lump, mut s: Said) -> bool {
+    if l.kind != 2 {
+        r.simple(src, l)
         return true
     }
     if !s.good { return false }
+    let Some(last) = s.settle(r.last) else { return false }
+    r.last = last
+    let at = r.past.len()
     let lits: [u8] = if s.raw is .Some(from) { src[from..(from + s.size)] } else { s.bytes.view_of() }
-    let most: u64 = 1 << 17
-    r.past.resize_u8(at + most + SPARE, 0)
-    let d = r.past.items.slice_u8_mut(0, at + most + SPARE)
-    let stop = at + most
-    let (rep0, rep1, rep2) = (r.last[0], r.last[1], r.last[2])
+    r.past.resize_u8(at + s.whole + SPARE, 0)
+    let d = r.past.items.slice_u8_mut(0, at + s.whole + SPARE)
     let (to, from) = (at, 0u64)
-    let whole = lits.len()
     for x in s.steps {
-        let (plain, len, v) = (x.plain.to_u64(), x.len.to_u64(), x.back.to_u64())
-        if plain > whole - from || plain + len > stop - to { return false }
-        // Bytes as they are.
-        if plain <= 16 && from + 16 <= whole {
-            std.bytes.store_u64_le_slice(mut d, to, std.bytes.load_u64_le(lits, from))
-            std.bytes.store_u64_le_slice(mut d, to + 8, std.bytes.load_u64_le(lits, from + 8))
-        } else { let _ = std.slice.copy_bytes(mut d[to..(to + plain)], lits[from..(from + plain)]) }
+        let (plain, len, far) = (x.plain.to_u64(), x.len.to_u64(), x.back.to_u64())
+        plainly(mut d, to, lits, from, plain)
         to += plain
         from += plain
-        let far: u64 = 0
-        if v > 3 {
-            far = v - 3
-            rep2 = rep1
-            rep1 = rep0
-            rep0 = far
-        } else {
-            let k = if plain == 0 { v } else { v - 1 }
-            if k == 0 { far = rep0 } else if k == 1 {
-                far = rep1
-                rep1 = rep0
-                rep0 = far
-            } else {
-                far = if k == 2 { rep2 } else { rep0 - 1 }
-                rep2 = rep1
-                rep1 = rep0
-                rep0 = far
-            }
-        }
-        if far == 0 || far > to || far > r.window + most { return false }
-        let back = to - far
-        if far >= 16 && len <= 32 {
-            std.bytes.store_u64_le_slice(mut d, to, std.bytes.load_u64_le(d, back))
-            std.bytes.store_u64_le_slice(mut d, to + 8, std.bytes.load_u64_le(d, back + 8))
-            if len > 16 {
-                std.bytes.store_u64_le_slice(mut d, to + 16, std.bytes.load_u64_le(d, back + 16))
-                std.bytes.store_u64_le_slice(mut d, to + 24, std.bytes.load_u64_le(d, back + 24))
-            }
-        } else if far >= len { std.slice.copy_within(mut d, to, back, len) } else {
-            // It repeats itself.
-            std.slice.copy_within(mut d, to, back, far)
-            let have = far
-            while have < len {
-                let n = std.num.min(have, len - have)
-                std.slice.copy_within(mut d, to + have, to, n)
-                have += n
-            }
-        }
+        if far - 1 >= to { return false }
+        repeat(mut d, to, to - far, len)
         to += len
     }
-    let rest = whole - from
-    if rest > stop - to { return false }
-    let _ = std.slice.copy_bytes(mut d[to..(to + rest)], lits[from..whole])
-    to += rest
-    r.past.truncate(to)
-    r.last = [rep0, rep1, rep2]
-    r.done += to - at
+    let _ = std.slice.copy_bytes(mut d[to..(to + lits.len() - from)], lits[from..lits.len()])
+    r.past.truncate(at + s.whole)
+    r.done += s.whole
     true
 }
 
+/// Reads what the blocks from `first` on say, on `width` cores.
+fn said(src: [u8], all: [Lump], first: u64, width: u64) -> Vec<Said> needs { std.tasks.Tasks } {
+    let n = all.len() - first
+    if width <= 1 || n < 2 {
+        let out: Vec<Said> = []
+        for i in first..all.len() { out.push(if all[i].kind == 2 { say(src, all, i) } else { NOTHING() }) }
+        return move out
+    }
+    std.tasks.run_workers<Said>(n, |i: u64| -> Said { if all[first + i].kind == 2 { say(src, all, first + i) } else { NOTHING() } })
+}
+
 /// Hands over what's new, and forgets what no match can reach.
-priv fn Reader.give(mut r: Reader, mut out: Vec<u8>) {
+fn Reader.give(mut r: Reader, mut out: Vec<u8>) {
     let len = r.past.len()
     let new = r.past.view_range(r.given, len)
     if r.summed { r.sum.update(new) }
@@ -311,7 +349,7 @@ priv fn Reader.give(mut r: Reader, mut out: Vec<u8>) {
     }
 }
 
-priv fn Reader.finish(mut r: Reader, src: [u8]) -> bool {
+fn Reader.finish(mut r: Reader, src: [u8]) -> bool {
     r.inside = false
     if r.size is .Some(n) { if n != r.done { return false } }
     if r.summed {
