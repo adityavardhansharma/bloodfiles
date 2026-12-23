@@ -1,0 +1,337 @@
+/// Search through a saved index: as exact as reading the disk, for a fraction of the work.
+///
+/// The names are scanned where they lie. Every folder the search would enter is checked against
+/// the change time the index has for it: the same time means the same entries. What the index
+/// can't answer for (a changed folder's new entries, folders whose contents were left out) is
+/// read from disk by the ordinary walk, with the rules in force there.
+namespace search
+
+/// A folder on the way down to the entry being judged.
+struct Step {
+    id: u32
+    end: u32
+    depth: u32
+    /// Whether what's in it counts.
+    open: bool
+    link: u32
+    force: u32
+    /// Length of its path in `Climb.abs`.
+    len: u64
+    /// Entries that were in it but aren't now.
+    gone: Vec<u32> = []
+}
+
+/// One worker's way through the index.
+struct Climb {
+    steps: Vec<Step> = []
+    abs: Vec<u8> = []
+    probe: Vec<u8> = []
+    known: Known = Known.new()
+    forces: Vec<InForce> = []
+    batch: Batch = Batch {}
+    /// Folders to read from disk.
+    jobs: Vec<Job> = []
+}
+
+/// What one indexed search looks at.
+struct Scope { p: Plan, id: u32, end: u32, left_out: LeaveOut, literal: Vec<u8> }
+
+/// The entries `from..to` worth looking at: folders, and names with the literal in them.
+struct Candidates { at: u32, to: u32, folder: u64, scan: u64, found: u32 }
+
+priv fn Candidates.over(v: View, from: u32, to: u32, literal: [u8]) -> Candidates {
+    let c = Candidates { at: from, to, folder: v.folder_from(from), scan: v.start(from).to_u64(), found: from }
+    if literal.len() > 0 { c.scan_on(v, literal) }
+    c
+}
+
+/// Moves `found` to the next entry at or after it with the literal in its name.
+priv fn Candidates.scan_on(mut c: Candidates, v: View, literal: [u8]) {
+    let base = v.l.folded
+    let stop = base + v.start(c.to).to_u64()
+    let hit = v.d.find(base + c.scan, stop, literal)
+    if hit >= stop {
+        c.found = NONE
+        return
+    }
+    let at = (hit - base).to_u32()
+    // Hits are often close together: double the step until past it, then halve.
+    let lo = c.found
+    let step: u32 = 1
+    while lo + step < c.to && v.start(lo + step) <= at {
+        lo += step
+        step *= 2
+    }
+    let hi = std.num.min(lo + step, c.to)
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if v.start(mid) <= at { lo = mid } else { hi = mid }
+    }
+    c.found = lo
+}
+
+/// The next one, and whether its name can match.
+@inline
+priv fn Candidates.next(mut c: Candidates, v: View, literal: [u8]) -> Option<(u32, bool)> {
+    if literal.len() == 0 {
+        if c.at >= c.to { return .None }
+        c.at += 1
+        return .Some((c.at - 1, true))
+    }
+    let dir = if c.folder < v.l.folders { v.folder(c.folder) } else { NONE }
+    if dir >= c.to { dir = NONE }
+    if dir == NONE && c.found == NONE { return .None }
+    if dir < c.found {
+        c.folder += 1
+        return .Some((dir, false))
+    }
+    let id = c.found
+    if dir == id { c.folder += 1 }
+    c.found = id + 1
+    c.scan = v.start(id + 1).to_u64()
+    if c.found >= c.to { c.found = NONE } else { c.scan_on(v, literal) }
+    .Some((id, true))
+}
+
+/// Goes on from `id`: everything before it is inside a folder that doesn't count.
+priv fn Candidates.jump(mut c: Candidates, v: View, id: u32, literal: [u8]) {
+    if id >= c.to {
+        c.at = c.to
+        c.found = NONE
+        c.folder = v.l.folders
+        return
+    }
+    c.at = std.num.max(c.at, id)
+    c.folder = std.num.max(c.folder, v.folder_from(id))
+    if c.found < id {
+        c.found = id
+        c.scan = v.start(id).to_u64()
+        c.scan_on(v, literal)
+    }
+}
+
+/// Puts entry `id`'s path in `x.abs` and decides whether hidden names and rules let it in.
+priv fn admit(s: Search, r: Rules, v: View, sc: Scope, mut x: Climb, id: u32) -> bool needs { std.os.Libc } {
+    let top = x.steps.len() - 1
+    let name = v.name(id)
+    let f = s.filters
+    let is_dir = v.is_dir(id)
+    let hidden = name[0] == '.'
+    if hidden && !sc.p.hidden && !sc.p.ignoring { return false }
+    x.abs.truncate(x.steps[top].len)
+    if x.abs[x.abs.len() - 1] != '/' { x.abs.push('/') }
+    x.abs.push_bytes(name)
+    if x.steps[top].gone.len() > 0 && x.steps[top].gone.contains(id) { return false }
+    if sc.p.ignoring {
+        let force: view InForce = x.forces[x.steps[top].force.to_u64()]
+        let said = force.check(r, x.known.links, x.abs, name, is_dir)
+        if said == .Ignore || (hidden && !sc.p.hidden && said != .Keep) { return false }
+    }
+    if is_dir { for i in 0..f.ignore_contain.len() { if holds(x.abs, f.ignore_contain[i], mut x.probe) { return false } } }
+    true
+}
+
+/// The filters after [`admit`]: a hit, if entry `id` at `depth` passes them.
+priv fn judge(s: Search, v: View, x: Climb, id: u32, depth: u32) -> Option<Passed> needs { std.os.Libc } {
+    if depth < s.filters.min_depth || !s.filters.name_ok(v.name(id), v.folded(id), x.abs) { return .None }
+    let probe = Probe {}
+    s.filters.rest_ok(kind_of_flags(v.flags(id)), mut probe, x.abs)
+}
+
+/// Goes into folder `id`, whose path is in `x.abs`. `owner`: this worker is the one that sends
+/// what the index doesn't know about it to be read from disk.
+priv fn enter(r: Rules, v: View, sc: Scope, mut x: Climb, id: u32, k: u64, depth: u32, open: bool, owner: bool) needs { std.os.Libc } {
+    let above = x.steps.len()
+    let link = if above > 0 { x.steps[above - 1].link } else { NO_LINK }
+    let force: u32 = if above > 0 { x.steps[above - 1].force } else { 0 }
+    let step = Step { id, end: v.end(id), depth, open, link, force, len: x.abs.len() }
+    if open { look(r, v, sc, mut x, mut step, k, owner) }
+    x.steps.push(move step)
+}
+
+priv fn look(r: Rules, v: View, sc: Scope, mut x: Climb, mut step: Step, k: u64, owner: bool) needs { std.os.Libc } {
+    let id = step.id
+    let was = v.changed(k)
+    if was == UNREAD {
+        step.open = false
+        if owner { x.jobs.push(Job.inside(x.abs, step.depth, step.link, id == sc.id, [])) }
+        return
+    }
+    let same = was != 0 && disk.changed_at_path(x.abs, id == sc.id) == was
+    // What was left out by path isn't in the index at all.
+    for i in 0..sc.left_out.paths.len() { if disk.parent(sc.left_out.paths[i]) == x.abs.view_of() { same = false } }
+    let present = Present {}
+    if same {
+        if v.flags(id) & HAS_RULES == 0 || !r.opts.any() { return }
+        let c = id + 1
+        while c < step.end {
+            present.note(v.name(c))
+            c = v.end(c)
+        }
+    } else {
+        let got = try disk.list_path(x.abs, id == sc.id)
+        match move got {
+            .Err(e) => {
+                step.open = false
+                if owner { x.batch.errors.push(WalkError { path: x.abs.clone(), why: e.message() }) }
+                return
+            }
+            .Ok(l) => {
+                for e in l.entries { present.note(l.name(e)) }
+                compare(v, mut x, mut step, l, owner, id == sc.id)
+            }
+        }
+    }
+    if !r.opts.any() { return }
+    let own = DirRules.load(x.abs, present, r.opts)
+    match move own {
+        .Some(d) => {
+            step.link = x.known.add(r, step.link, move d)
+            step.force = x.forces.len().to_u32()
+            x.forces.push(r.in_force(x.known.links, step.link))
+        }
+        .None => {}
+    }
+}
+
+/// Sorts out a changed folder: which of its entries are gone, and whether there are new ones.
+priv fn compare(v: View, mut x: Climb, mut step: Step, l: disk.Listing, owner: bool, is_root: bool) needs { std.os.Libc } {
+    let now: Map<Vec<u8>, u8> = Map.new()
+    for e in l.entries {
+        let kind = e.kind
+        if kind == .Unknown && disk.lstat(disk.join(x.abs, l.name(e))) is .Some(m) { kind = m.kind }
+        now.insert(l.name(e).to_vec(), kind_bits(kind))
+    }
+    let known: Vec<Vec<u8>> = []
+    let c = step.id + 1
+    while c < step.end {
+        let name = v.name(c).to_vec()
+        if now.lookup(name) == .Some(v.flags(c) & 3) { known.push(move name) } else { step.gone.push(c) }
+        c = v.end(c)
+    }
+    if !owner || known.len() == l.entries.len() { return }
+    known.sort_unstable_by(|a: Vec<u8>, b: Vec<u8>| -> std.Ordering { std.bytes.cmp(a, b) })
+    x.jobs.push(Job.inside(x.abs, step.depth, step.link, is_root, move known))
+}
+
+/// Judges the entries `from..to`.
+priv fn climb(s: Search, r: Rules, v: View, sc: Scope, mut x: Climb, from: u32, to: u32, found: std.sync.Atomic<u64>) needs { std.os.Libc, Taker } {
+    let f = s.filters
+    let cands = Candidates.over(v, from, to, sc.literal)
+    let chain: Vec<u32> = []
+    while cands.next(v, sc.literal) is .Some((c, may)) {
+        while x.steps[x.steps.len() - 1].end <= c { x.steps.truncate(x.steps.len() - 1) }
+        // The folders between the innermost one accepted so far and this entry.
+        let top = x.steps[x.steps.len() - 1].id
+        chain.clear()
+        let up = v.parent(c)
+        while up != top {
+            chain.push(up)
+            up = v.parent(up)
+        }
+        let past: u32 = 0
+        let i = chain.len()
+        while i > 0 && past == 0 {
+            i -= 1
+            let a = chain[i]
+            let on = x.steps.len() - 1
+            if !x.steps[on].open {
+                past = x.steps[on].end
+            } else if !admit(s, r, v, sc, mut x, a) {
+                past = v.end(a)
+            } else {
+                let depth = x.steps[on].depth + 1
+                let open = depth < f.max_depth && !(f.prune && judge(s, v, x, a, depth) is .Some(_))
+                enter(r, v, sc, mut x, a, v.folder_from(a), depth, open, false)
+            }
+        }
+        let on = x.steps.len() - 1
+        if past == 0 && !x.steps[on].open { past = x.steps[on].end }
+        if past != 0 {
+            cands.jump(v, past, sc.literal)
+            continue
+        }
+        if !admit(s, r, v, sc, mut x, c) {
+            if v.end(c) > c + 1 { cands.jump(v, v.end(c), sc.literal) }
+            continue
+        }
+        let depth = x.steps[on].depth + 1
+        let matched = false
+        if may && judge(s, v, x, c, depth) is .Some(ok) {
+            matched = true
+            if s.max_results > 0 && found.fetch_add(1, .Relaxed) >= s.max_results { return }
+            x.batch.hits.push(x.abs, depth, sc.p.root, ok, if s.rank { f.rank(v.name(c), v.folded(c)) } else { 0 })
+            if x.batch.hits.len() >= CROWD { pass_on(mut x.batch) }
+        }
+        if v.is_dir(c) {
+            // The candidate list has just stepped past this folder.
+            let k = if sc.literal.len() > 0 { cands.folder - 1 } else { v.folder_from(c) }
+            enter(r, v, sc, mut x, c, k, depth, depth < f.max_depth && !(f.prune && matched), true)
+        }
+    }
+}
+
+/// Fewer entries than this are judged by one worker: calling others costs more.
+const SMALL: u32 = 6000
+
+/// Puts a worker's climb at the search root.
+priv fn set_out(r: Rules, v: View, sc: Scope, root: [u8], at: u32, owner: bool) -> Climb needs { std.os.Libc } {
+    let x = Climb {}
+    x.abs.push_bytes(root)
+    x.forces.push(r.in_force(x.known.links, at))
+    x.steps.push(Step { id: sc.id, end: sc.end, depth: 0, open: false, link: at, force: 0, len: 0 })
+    enter(r, v, sc, mut x, sc.id, v.folder_from(sc.id), 0, true, owner)
+    x
+}
+
+/// Whether an index can answer this search at all.
+pub fn Search.fits_index(s: Search) -> bool { !s.filters.follow && !s.filters.one_fs }
+
+/// Searches the folder that is entry `id` of the index `v` and is walked as `root`.
+pub fn search_indexed(s: Search, v: View, id: u32, root: [u8], root_no: u16, homes: Homes, found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks, Taker } {
+    let f = s.filters
+    if f.max_depth == 0 { return }
+    let probe: Vec<u8> = []
+    for i in 0..f.ignore_contain.len() { if holds(root, f.ignore_contain[i], mut probe) { return } }
+    let (r, at) = Rules.new(s.ignore, root, s.excludes, s.ignore_files, homes)
+    let sc = Scope { p: Plan { root: root_no, root_dev: 0, fold: true, ignoring: r.active(), follow: false, hidden: f.hidden }, id, end: v.end(id), left_out: v.left_out(), literal: [] }
+    for p in f.patterns { if p.literal.len() > sc.literal.len() { sc.literal = p.literal.clone() } }
+    if f.exts.len() == 1 && f.exts[0].len() + 1 > sc.literal.len() && std.bytes.find_non_ascii(f.exts[0], 0, f.exts[0].len()) == f.exts[0].len() {
+        sc.literal = std.bytes.of_str(".")
+        sc.literal.push_bytes(f.exts[0])
+    }
+    let board = std.sync.Mutex.new(Board.new())
+    let first = set_out(r, v, sc, root, at, true)
+    let from = id + 1
+    let span = sc.end - from
+    let width = std.tasks.Tasks.width()
+    let parts: Vec<Climb> = []
+    if span < SMALL || width == 1 {
+        if span > 0 { climb(s, r, v, sc, mut first, from, sc.end, found) }
+    } else {
+        let size = std.num.max(1024, span / (width.to_u32() * 8) + 1)
+        let next = std.sync.Atomic.new<u32>(from)
+        parts = std.tasks.run_workers<Climb>(width, |_i: u64| -> Climb {
+            let x = set_out(r, v, sc, root, at, false)
+            while true {
+                let a = next.fetch_add(size, .Relaxed)
+                if a >= sc.end || (s.max_results > 0 && found.load(.Relaxed) >= s.max_results) { break }
+                climb(s, r, v, sc, mut x, a, std.num.min(a + size, sc.end), found)
+                x.steps.truncate(2)
+            }
+            pass_on(mut x.batch)
+            for i in 0..x.jobs.len() { x.jobs[i].rules = x.known.post(x.jobs[i].rules, board) }
+            x
+        })
+    }
+    pass_on(mut first.batch)
+    for i in 0..first.jobs.len() { first.jobs[i].rules = first.known.post(first.jobs[i].rules, board) }
+    parts.push(move first)
+    let jobs: Vec<Job> = []
+    for x in move parts {
+        jobs.append_move(move x.jobs)
+        out.parts.append_move(move x.batch.parts)
+        out.errors.append_move(move x.batch.errors)
+    }
+    walk(s, r, root, root_no, move jobs, std.sync.Mutex.into_inner(move board), found, mut out)
+}
