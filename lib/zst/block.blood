@@ -1,0 +1,272 @@
+namespace zst
+
+/// A block as it lies in the stream: `from..end`. `kind`: 0 as it is, 1 one byte repeated, 2
+/// pressed. `size`: what it unpacks to, where that's told.
+@derive(Copy)
+struct Lump { from: u64, end: u64, kind: u64, size: u64, tree: Option<u64>, tables: [Option<u64>; 3] }
+
+/// How the bytes of a block are written, and where the matches begin.
+@derive(Copy)
+struct Bytes { kind: u64, size: u64, packed: u64, four: bool, from: u64 }
+
+fn bytes_of(b: [u8]) -> Option<Bytes> {
+    if b.len() == 0 { return .None }
+    let kind = (b[0] & 3).to_u64()
+    let form = (b[0] >> 2 & 3).to_u64()
+    let v: u64 = 0
+    for i in 0..std.num.min(b.len(), 5) { v = v | b[i].to_u64() << (8 * i) }
+    let r = if kind < 2 {
+        let (size, from) = if form & 1 == 0 { ((v & 255) >> 3, 1u64) } else if form == 1 { ((v & 0xffff) >> 4, 2u64) } else { ((v & 0xff_ffff) >> 4, 3u64) }
+        Bytes { kind, size, packed: if kind == 0 { size } else { 1 }, four: false, from }
+    } else {
+        let (n, from) = if form < 2 { (10u64, 3u64) } else if form == 2 { (14u64, 4u64) } else { (18u64, 5u64) }
+        let mask = (1u64 << n) - 1
+        Bytes { kind, size: v >> 4 & mask, packed: v >> (4 + n) & mask, four: form != 0, from }
+    }
+    if r.from + r.packed > b.len() || r.size > 1 << 17 { return .None }
+    .Some(r)
+}
+
+/// How many matches, how their codes are told, and where that begins.
+@derive(Copy)
+struct Rules { n: u64, modes: u8, from: u64 }
+
+fn rules_of(b: [u8]) -> Option<Rules> {
+    if b.len() == 0 { return .None }
+    let x = b[0].to_u64()
+    if x == 0 { return if b.len() == 1 { .Some(Rules { n: 0, modes: 0, from: 1 }) } else { .None } }
+    let (n, from) = if x < 128 { (x, 1u64) } else if x < 255 {
+        if b.len() < 2 { return .None }
+        ((x - 128) << 8 | b[1].to_u64(), 2u64)
+    } else {
+        if b.len() < 3 { return .None }
+        ((b[1].to_u64() | b[2].to_u64() << 8) + 0x7f00, 3u64)
+    }
+    if b.len() <= from || b[from] & 3 != 0 { return .None }
+    .Some(Rules { n, modes: b[from], from: from + 1 })
+}
+
+/// So many bytes as they are, and then `len` from `back` before; `back` still in the way it was
+/// written.
+@derive(Copy)
+struct Step { plain: u32, len: u32, back: u32 }
+
+/// What a block says. An empty `bytes` with `size`: they lie at `raw` in the stream.
+struct Said { bytes: Vec<u8>, steps: Vec<Step>, size: u64, raw: Option<u64>, good: bool }
+
+fn NOTHING() -> Said { Said { bytes: [], steps: [], size: 0, raw: .None, good: false } }
+
+/// One of the three tables of a block, at the front of `b`; how many bytes it took.
+priv fn table(b: [u8], mode: u8, sort: Sort, mut t: Table) -> Option<u64> {
+    match mode {
+        0 => {
+            t.usual(sort)
+            .Some(0)
+        }
+        1 => {
+            if b.len() == 0 || !t.only(b[0].to_u64(), sort) { return .None }
+            .Some(1)
+        }
+        2 => {
+            let (log, most) = match sort { .Literals => (9u64, 35u64), .Offsets => (8u64, 31u64), .Matches => (9u64, 52u64) }
+            let Some(c) = counts(b, log, most) else { return .None }
+            if !t.make(c.norm[0..c.n], c.log, sort) { return .None }
+            .Some(c.at)
+        }
+        _ => .Some(0)
+    }
+}
+
+/// The table `which` as the block `l` has it: those before it have to be passed over.
+priv fn table_from(src: [u8], l: Lump, which: u64, mut t: Table) -> bool {
+    let b = src[l.from..l.end]
+    let Some(y) = bytes_of(b) else { return false }
+    let at = y.from + y.packed
+    let Some(r) = rules_of(b[at..b.len()]) else { return false }
+    at += r.from
+    for k in 0..which + 1 {
+        let sort: Sort = match k { 0 => .Literals, 1 => .Offsets, _ => .Matches }
+        let mode = (r.modes.to_u64() >> (6 - 2 * k) & 3).to_u8()
+        if mode == 3 && k == which { return false }
+        let Some(n) = table(b[at..b.len()], mode, sort, mut t) else { return false }
+        at += n
+    }
+    t.good
+}
+
+/// Unpacks what the block `ix` says. Others are only looked at for tables that it takes from
+/// them.
+fn say(src: [u8], all: [Lump], ix: u64) -> Said {
+    let l = all[ix]
+    let out = NOTHING()
+    let b = src[l.from..l.end]
+    let Some(y) = bytes_of(b) else { return move out }
+    let body = b[y.from..(y.from + y.packed)]
+    out.size = y.size
+    match y.kind {
+        0 => out.raw = .Some(l.from + y.from)
+        1 => out.bytes = Vec.filled<u8>(y.size, body[0])
+        _ => {
+            let t = NO_TREE
+            let at: u64 = 0
+            if y.kind == 2 {
+                let Some(n) = t.read(body) else { return move out }
+                at = n
+            } else {
+                let Some(k) = l.tree else { return move out }
+                let o = src[all[k].from..all[k].end]
+                let Some(z) = bytes_of(o) else { return move out }
+                if t.read(o[z.from..(z.from + z.packed)]) is .None { return move out }
+            }
+            if !letters(body[at..body.len()], t, y.four, y.size, mut out.bytes) { return move out }
+        }
+    }
+    let rest = b[(y.from + y.packed)..b.len()]
+    let Some(r) = rules_of(rest) else { return move out }
+    if r.n == 0 {
+        out.good = true
+        return move out
+    }
+    let t = [NO_TABLE, NO_TABLE, NO_TABLE]
+    let at = r.from
+    for k in 0..3u64 {
+        let sort: Sort = match k { 0 => .Literals, 1 => .Offsets, _ => .Matches }
+        let mode = (r.modes.to_u64() >> (6 - 2 * k) & 3).to_u8()
+        let x = NO_TABLE
+        let Some(n) = table(rest[at..rest.len()], mode, sort, mut x) else { return move out }
+        at += n
+        if mode == 3 {
+            let Some(from) = l.tables[k] else { return move out }
+            if !table_from(src, all[from], k, mut x) { return move out }
+        }
+        t[k] = x
+    }
+    out.good = matches(rest[at..rest.len()], t[0], t[1], t[2], r.n, mut out.steps)
+    move out
+}
+
+priv fn padded(b: [u8]) -> Vec<u8> {
+    let s: Vec<u8> = Vec.with_capacity(b.len() + 16)
+    s.push_bytes([0, 0, 0, 0, 0, 0, 0, 0])
+    s.push_bytes(b)
+    s.push_bytes([0, 0, 0, 0, 0, 0, 0, 0])
+    move s
+}
+
+/// Bytes by their codes, in one stream or in four that are read side by side.
+@overflow(wrap)
+priv fn letters(b: [u8], t: Tree, four: bool, size: u64, mut out: Vec<u8>) -> bool {
+    out.resize_u8(size, 0)
+    let s = padded(b)
+    let len = s.len() - 8
+    let log = t.log
+    let mask = (1u64 << log) - 1
+    if !four {
+        let at = top(s, 8, len)
+        return at != 0 && single(s, t, 64, at, mut out.items.slice_u8_mut(0, size))
+    }
+    if b.len() < 10 || size < 4 { return false }
+    let part = (size + 3) / 4
+    if 3 * part > size { return false }
+    let ends: [u64; 4] = [0; 4]
+    let p: [u64; 4] = [0; 4]
+    let from: u64 = 14
+    for i in 0..3u64 {
+        from += b[2 * i].to_u64() | b[2 * i + 1].to_u64() << 8
+        ends[i] = from
+        if from > len { return false }
+    }
+    ends[3] = len
+    for i in 0..4u64 {
+        p[i] = top(s, if i == 0 { 14 } else { ends[i - 1] }, ends[i])
+        if p[i] == 0 { return false }
+    }
+    let d = out.items.slice_u8_mut(0, size)
+    let (a, bb, c, e) = (p[0], p[1], p[2], p[3])
+    let i: u64 = 0
+    let last = size - 3 * part
+    // Five codes to a look: 57 bits are certain.
+    let (fa, fb, fc, fe) = (14u64 * 8 + 64, ends[0] * 8 + 64, ends[1] * 8 + 64, ends[2] * 8 + 64)
+    while i + 5 <= last && a >= fa && bb >= fb && c >= fc && e >= fe {
+        let (va, vb, vc, ve) = (back(s, a - 56), back(s, bb - 56), back(s, c - 56), back(s, e - 56))
+        let (na, nb, nc, ne) = (56u64, 56u64, 56u64, 56u64)
+        for k in 0..5u64 {
+            let x = t.cells[va >> (na - log) & mask & 2047]
+            d[i + k] = (x >> 8).to_u8()
+            na -= (x & 15).to_u64()
+            let x = t.cells[vb >> (nb - log) & mask & 2047]
+            d[part + i + k] = (x >> 8).to_u8()
+            nb -= (x & 15).to_u64()
+            let x = t.cells[vc >> (nc - log) & mask & 2047]
+            d[2 * part + i + k] = (x >> 8).to_u8()
+            nc -= (x & 15).to_u64()
+            let x = t.cells[ve >> (ne - log) & mask & 2047]
+            d[3 * part + i + k] = (x >> 8).to_u8()
+            ne -= (x & 15).to_u64()
+        }
+        a -= 56 - na
+        bb -= 56 - nb
+        c -= 56 - nc
+        e -= 56 - ne
+        i += 5
+    }
+    single(s, t, 14 * 8, a, mut d[i..part]) && single(s, t, 8 * ends[0], bb, mut d[(part + i)..(2 * part)]) && single(s, t, 8 * ends[1], c, mut d[(2 * part + i)..(3 * part)]) && single(s, t, 8 * ends[2], e, mut d[(3 * part + i)..size])
+}
+
+/// Codes from `at` down to `first`, which has to come out even.
+@overflow(wrap)
+priv fn single(s: [u8], t: Tree, first: u64, at: u64, mut out: [u8]) -> bool {
+    let log = t.log
+    let mask = (1u64 << log) - 1
+    let at = at
+    for i in 0..out.len() {
+        // What's before the first bit counts as zeros.
+        let v = if at >= first + log { back(s, at - log) & mask } else {
+            if at <= first { return false }
+            let have = at - first
+            (back(s, first) & (1u64 << have) - 1) << (log - have)
+        }
+        let x = t.cells[v & 2047]
+        out[i] = (x >> 8).to_u8()
+        at -= (x & 15).to_u64()
+    }
+    at == first
+}
+
+@overflow(wrap)
+priv fn matches(b: [u8], ll: Table, of: Table, ml: Table, n: u64, mut out: Vec<Step>) -> bool {
+    let s = padded(b)
+    let at = top(s, 8, s.len() - 8)
+    if at < 64 + ll.log + of.log + ml.log { return false }
+    at -= ll.log
+    let l = back(s, at) & (1u64 << ll.log) - 1
+    at -= of.log
+    let o = back(s, at) & (1u64 << of.log) - 1
+    at -= ml.log
+    let m = back(s, at) & (1u64 << ml.log) - 1
+    out = Vec.with_capacity(n)
+    for i in 0..n {
+        let (x, y, z) = (ll.cells[l & 511], of.cells[o & 511], ml.cells[m & 511])
+        // Up to 31 + 16 + 16 bits of values, and then up to 26 of states.
+        let k = y >> 24 & 255
+        if at < 64 + k { return false }
+        at -= k
+        let far = (y >> 32) + (back(s, at) & (1u64 << k) - 1)
+        let (km, kl) = (z >> 24 & 255, x >> 24 & 255)
+        if at < 64 + km + kl { return false }
+        at -= km + kl
+        let v = back(s, at)
+        let len = (z >> 32) + (v >> kl & (1u64 << km) - 1)
+        let plain = (x >> 32) + (v & (1u64 << kl) - 1)
+        out.push(Step { plain: plain.to_u32(), len: len.to_u32(), back: far.to_u32() })
+        if i + 1 == n { break }
+        let (kl, km, ko) = (x >> 16 & 255, z >> 16 & 255, y >> 16 & 255)
+        if at < 64 + kl + km + ko { return false }
+        at -= kl + km + ko
+        let v = back(s, at)
+        o = (y & 0xffff) + (v & (1u64 << ko) - 1)
+        m = (z & 0xffff) + (v >> ko & (1u64 << km) - 1)
+        l = (x & 0xffff) + (v >> (ko + km) & (1u64 << kl) - 1)
+    }
+    at == 64
+}

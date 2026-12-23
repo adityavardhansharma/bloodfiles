@@ -1,0 +1,323 @@
+namespace zst
+
+/// A stream being unpacked, over bytes that all lie in memory.
+pub struct Reader {
+    /// Where the next header is.
+    at: u64
+    /// What came out, as far as matches can reach back, and how much of it was given.
+    past: Vec<u8>
+    given: u64
+    window: u64
+    last: [u64; 3]
+    inside: bool
+    /// The frame's own size, if told, and what has come of it.
+    size: Option<u64>
+    done: u64
+    summed: bool
+    sum: std.hash.Xxh64
+    tree: Option<Lump>
+    tables: [Option<Lump>; 3]
+    pub over: bool
+}
+
+/// Blocks that are read at once.
+const BATCH: u64 = 64
+/// Frames up to this many bytes are unpacked whole, side by side.
+const SMALL: u64 = 8 << 20
+/// So far back a match may reach at most.
+const REACH: u64 = 1 << 31
+
+pub fn Reader.new() -> Reader { Reader { at: 0, past: [], given: 0, window: 0, last: [1, 4, 8], inside: false, size: .None, done: 0, summed: false, sum: std.hash.Xxh64.new(0), tree: .None, tables: [.None, .None, .None], over: false } }
+
+/// How many of the pressed bytes have been read.
+pub fn Reader.come(r: Reader) -> u64 { r.at }
+
+@derive(Copy)
+priv struct Head { len: u64, window: u64, size: Option<u64>, summed: bool, skip: bool }
+
+priv fn head(src: [u8], at: u64) -> Option<Head> {
+    if at + 5 > src.len() { return .None }
+    let magic = std.bytes.load_u32_le(src, at)
+    if magic & 0xffff_fff0 == 0x184d2a50 {
+        if at + 8 > src.len() { return .None }
+        let n = std.bytes.load_u32_le(src, at + 4).to_u64()
+        if n > src.len() - at - 8 { return .None }
+        return .Some(Head { len: 8 + n, window: 0, size: .None, summed: false, skip: true })
+    }
+    if magic != 0xfd2fb528 { return .None }
+    let how = src[at + 4]
+    let one = how & 32 != 0
+    if how & 8 != 0 { return .None }
+    let k = at + 5
+    let window: u64 = 0
+    if !one {
+        if k >= src.len() { return .None }
+        let base: u64 = 1 << (10 + (src[k] >> 3).to_u64())
+        window = base + base / 8 * (src[k] & 7).to_u64()
+        k += 1
+    }
+    let ids = [0u64, 1, 2, 4]
+    let id = ids[(how & 3).to_u64()]
+    let n: u64 = match how >> 6 { 0 => if one { 1 } else { 0 }, 1 => 2, 2 => 4, _ => 8 }
+    if k + id + n > src.len() { return .None }
+    // Something pressed with a dictionary needs that.
+    for i in 0..id { if src[k + i] != 0 { return .None } }
+    k += id
+    let size: u64 = 0
+    for i in 0..n { size = size | src[k + i].to_u64() << (8 * i) }
+    if n == 2 { size += 256 }
+    if one { window = size }
+    .Some(Head { len: k + n - at, window: std.num.max(window, 1024), size: if n > 0 { .Some(size) } else { .None }, summed: how & 4 != 0, skip: false })
+}
+
+/// Where a frame ends, going from block to block; when it's no longer than `most`.
+priv fn frame_end(src: [u8], at: u64, h: Head, most: u64) -> Option<u64> {
+    let k = at + h.len
+    loop {
+        if k + 3 > src.len() || k - at > most { return .None }
+        let v = src[k].to_u64() | src[k + 1].to_u64() << 8 | src[k + 2].to_u64() << 16
+        k += 3 + (if v >> 1 & 3 == 1 { 1 } else { v >> 3 })
+        if v & 1 == 1 { break }
+    }
+    if h.summed { k += 4 }
+    if k > src.len() { .None } else { .Some(k) }
+}
+
+/// The next stretch, added to `out`; false when the stream is damaged.
+pub fn Reader.next(mut r: Reader, src: [u8], width: u64, mut out: Vec<u8>) -> bool needs { std.tasks.Tasks } {
+    if !r.inside {
+        if r.at >= src.len() {
+            r.over = true
+            return true
+        }
+        if width > 1 {
+            // Several small frames in a row.
+            let parts: Vec<(u64, u64)> = []
+            let (at, sum) = (r.at, 0u64)
+            while parts.len() < std.num.min(2 * width, 64) && sum < 32 * SMALL {
+                let Some(h) = head(src, at) else { break }
+                let Some(size) = h.size else { break }
+                if size > SMALL { break }
+                let Some(end) = frame_end(src, at, h, SMALL) else { break }
+                parts.push((at, end))
+                sum += size
+                at = end
+            }
+            if parts.len() > 1 {
+                let made = std.tasks.run_workers<Option<Vec<u8>>>(parts.len(), |i: u64| -> Option<Vec<u8>> { alone(src[parts[i].0..parts[i].1]) })
+                for m in made { match m { .Some(b) => out.push_bytes(b), .None => { return false } } }
+                r.at = at
+                r.over = at >= src.len()
+                return true
+            }
+        }
+        if !r.begin(src) { return false }
+        if !r.inside {
+            r.over = r.at >= src.len()
+            return true
+        }
+    }
+    let (all, first, last) = match r.lumps(src, if width > 1 { BATCH } else { 1 }) { .Some(x) => move x, .None => { return false } }
+    let n = all.len() - first
+    let blocks = all.view_of()
+    // Neighbours together, so that there aren't more tasks than are worth it.
+    let made: Vec<Said> = if width > 1 && n > 1 { std.tasks.run_workers<Said>(n, |i: u64| -> Said { if blocks[first + i].kind == 2 { say(src, blocks, first + i) } else { NOTHING() } }) } else { [if blocks[first].kind == 2 { say(src, blocks, first) } else { NOTHING() }] }
+    for i in 0..n { if !r.carry_out(src, all[first + i], made[i]) { return false } }
+    r.give(mut out)
+    if last { return r.finish(src) }
+    true
+}
+
+/// A whole frame, on one core.
+priv fn alone(src: [u8]) -> Option<Vec<u8>> {
+    let r = Reader.new()
+    if !r.begin(src) { return .None }
+    let out: Vec<u8> = []
+    while r.inside {
+        let Some(x) = r.lumps(src, 1) else { return .None }
+        let (all, first, last) = move x
+        let said = if all[first].kind == 2 { say(src, all, first) } else { NOTHING() }
+        if !r.carry_out(src, all[first], said) { return .None }
+        if last {
+            r.give(mut out)
+            if !r.finish(src) { return .None }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn Reader.begin(mut r: Reader, src: [u8]) -> bool {
+    let Some(h) = head(src, r.at) else { return false }
+    r.at += h.len
+    if h.skip { return true }
+    if h.window > REACH { return false }
+    r.past.clear()
+    r.given = 0
+    r.window = h.window
+    r.last = [1, 4, 8]
+    r.size = h.size
+    r.done = 0
+    r.summed = h.summed
+    r.sum = std.hash.Xxh64.new(0)
+    r.tree = .None
+    r.tables = [.None, .None, .None]
+    r.inside = true
+    true
+}
+
+/// The next blocks, with those before that they take tables from in front; from where on they're
+/// new; and whether the frame ends with them.
+priv fn Reader.lumps(mut r: Reader, src: [u8], most: u64) -> Option<(Vec<Lump>, u64, bool)> {
+    let all: Vec<Lump> = []
+    let tree: Option<u64> = .None
+    let tables: [Option<u64>; 3] = [.None, .None, .None]
+    if r.tree is .Some(l) {
+        tree = .Some(all.len())
+        all.push(l)
+    }
+    for k in 0..3u64 { if r.tables[k] is .Some(l) {
+        tables[k] = .Some(all.len())
+        all.push(l)
+    } }
+    let first = all.len()
+    let last = false
+    while !last && all.len() - first < most {
+        if r.at + 3 > src.len() { return .None }
+        let v = src[r.at].to_u64() | src[r.at + 1].to_u64() << 8 | src[r.at + 2].to_u64() << 16
+        r.at += 3
+        last = v & 1 == 1
+        let (kind, size) = (v >> 1 & 3, v >> 3)
+        let len = if kind == 1 { 1 } else { size }
+        if kind == 3 || len > src.len() - r.at || size > 1 << 17 { return .None }
+        let l = Lump { from: r.at, end: r.at + len, kind, size, tree, tables }
+        r.at += len
+        if kind == 2 {
+            // What later blocks may refer to.
+            let b = src[l.from..l.end]
+            let Some(y) = bytes_of(b) else { return .None }
+            let Some(m) = rules_of(b[(y.from + y.packed)..b.len()]) else { return .None }
+            if y.kind == 2 {
+                tree = .Some(all.len())
+                r.tree = .Some(l)
+            }
+            if m.n > 0 { for k in 0..3u64 { if m.modes.to_u64() >> (6 - 2 * k) & 3 != 3 {
+                tables[k] = .Some(all.len())
+                r.tables[k] = .Some(l)
+            } } }
+        }
+        all.push(l)
+    }
+    .Some((move all, first, last))
+}
+
+/// Room before the block's end so that short copies can take sixteen bytes at a time.
+const SPARE: u64 = 32
+
+/// Puts a block's bytes and matches after what came before.
+@overflow(wrap)
+priv fn Reader.carry_out(mut r: Reader, src: [u8], l: Lump, s: Said) -> bool {
+    let at = r.past.len()
+    if l.kind == 0 {
+        r.past.push_bytes(src[l.from..l.end])
+        r.done += l.size
+        return true
+    }
+    if l.kind == 1 {
+        r.past.push_bytes(Vec.filled<u8>(l.size, src[l.from]))
+        r.done += l.size
+        return true
+    }
+    if !s.good { return false }
+    let lits: [u8] = if s.raw is .Some(from) { src[from..(from + s.size)] } else { s.bytes.view_of() }
+    let most: u64 = 1 << 17
+    r.past.resize_u8(at + most + SPARE, 0)
+    let d = r.past.items.slice_u8_mut(0, at + most + SPARE)
+    let stop = at + most
+    let (rep0, rep1, rep2) = (r.last[0], r.last[1], r.last[2])
+    let (to, from) = (at, 0u64)
+    let whole = lits.len()
+    for x in s.steps {
+        let (plain, len, v) = (x.plain.to_u64(), x.len.to_u64(), x.back.to_u64())
+        if plain > whole - from || plain + len > stop - to { return false }
+        // Bytes as they are.
+        if plain <= 16 && from + 16 <= whole {
+            std.bytes.store_u64_le_slice(mut d, to, std.bytes.load_u64_le(lits, from))
+            std.bytes.store_u64_le_slice(mut d, to + 8, std.bytes.load_u64_le(lits, from + 8))
+        } else { let _ = std.slice.copy_bytes(mut d[to..(to + plain)], lits[from..(from + plain)]) }
+        to += plain
+        from += plain
+        let far: u64 = 0
+        if v > 3 {
+            far = v - 3
+            rep2 = rep1
+            rep1 = rep0
+            rep0 = far
+        } else {
+            let k = if plain == 0 { v } else { v - 1 }
+            if k == 0 { far = rep0 } else if k == 1 {
+                far = rep1
+                rep1 = rep0
+                rep0 = far
+            } else {
+                far = if k == 2 { rep2 } else { rep0 - 1 }
+                rep2 = rep1
+                rep1 = rep0
+                rep0 = far
+            }
+        }
+        if far == 0 || far > to || far > r.window + most { return false }
+        let back = to - far
+        if far >= 16 && len <= 32 {
+            std.bytes.store_u64_le_slice(mut d, to, std.bytes.load_u64_le(d, back))
+            std.bytes.store_u64_le_slice(mut d, to + 8, std.bytes.load_u64_le(d, back + 8))
+            if len > 16 {
+                std.bytes.store_u64_le_slice(mut d, to + 16, std.bytes.load_u64_le(d, back + 16))
+                std.bytes.store_u64_le_slice(mut d, to + 24, std.bytes.load_u64_le(d, back + 24))
+            }
+        } else if far >= len { std.slice.copy_within(mut d, to, back, len) } else {
+            // It repeats itself.
+            std.slice.copy_within(mut d, to, back, far)
+            let have = far
+            while have < len {
+                let n = std.num.min(have, len - have)
+                std.slice.copy_within(mut d, to + have, to, n)
+                have += n
+            }
+        }
+        to += len
+    }
+    let rest = whole - from
+    if rest > stop - to { return false }
+    let _ = std.slice.copy_bytes(mut d[to..(to + rest)], lits[from..whole])
+    to += rest
+    r.past.truncate(to)
+    r.last = [rep0, rep1, rep2]
+    r.done += to - at
+    true
+}
+
+/// Hands over what's new, and forgets what no match can reach.
+priv fn Reader.give(mut r: Reader, mut out: Vec<u8>) {
+    let len = r.past.len()
+    let new = r.past.view_range(r.given, len)
+    if r.summed { r.sum.update(new) }
+    out.push_bytes(new)
+    r.given = len
+    if len > 2 * r.window + (32 << 20) {
+        let cut = len - r.window
+        std.slice.copy_within(mut r.past.items.slice_u8_mut(0, len), 0, cut, r.window)
+        r.past.truncate(r.window)
+        r.given = r.window
+    }
+}
+
+priv fn Reader.finish(mut r: Reader, src: [u8]) -> bool {
+    r.inside = false
+    if r.size is .Some(n) { if n != r.done { return false } }
+    if r.summed {
+        if r.at + 4 > src.len() || std.bytes.load_u32_le(src, r.at).to_u64() != r.sum.finish() & 0xffff_ffff { return false }
+        r.at += 4
+    }
+    r.over = r.at >= src.len()
+    true
+}

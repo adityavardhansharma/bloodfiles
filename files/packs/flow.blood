@@ -30,7 +30,7 @@ struct Flow {
     looked: u64
     bit: u64
     gz: std.compress.gzip.Decoder
-    zst: std.compress.zstd.Decoder
+    zst: zst.Reader
     turns: Vec<Turn>
     model: Option<ppmd.Model>
     over: bool
@@ -44,7 +44,7 @@ fn Flow.new(how: Pressed, at: u64, end: u64) -> Flow {
     Flow {
         how, at, end, prop: 0, window: .None, units: [], unit: 0, marks: [], looked: at, bit: 0, turns: [], model: .None, over: false
         gz: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
-        zst: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: 1 << 31 })
+        zst: zst.Reader.new()
     }
 }
 
@@ -102,6 +102,11 @@ fn Flow.next(mut f: Flow, data: [u8], width: u64, mut out: Vec<u8>) -> i32 needs
     let code = match f.how {
         .Lzma2 | .Xz if f.window is .None => f.side_by_side(data, width, mut out)
         .Lzma | .Lzma2 | .Xz => f.stretch(data, mut out)
+        .Zstd => {
+            let good = f.zst.next(data[f.at..f.end], width, mut out)
+            f.over = f.zst.over
+            if good { 0 } else { BROKEN }
+        }
         .Ppmd => f.guess(data[f.at..f.end], mut out)
         .Bz2 => f.blocks(data[f.at..f.end], width, mut out)
         _ => f.stream(data, mut out)
@@ -113,7 +118,7 @@ fn Flow.next(mut f: Flow, data: [u8], width: u64, mut out: Vec<u8>) -> i32 needs
 
 /// How many of the packed bytes have been read, roughly.
 fn Flow.come(f: Flow) -> u64 {
-    if f.over { f.end } else if f.units.len() > 0 { f.units[std.num.min(f.unit, f.units.len() - 1)].at } else if f.how == .Bz2 { f.bit / 8 } else { f.at }
+    if f.over { f.end } else if f.units.len() > 0 { f.units[std.num.min(f.unit, f.units.len() - 1)].at } else if f.how == .Bz2 { f.bit / 8 } else if f.how == .Zstd { f.at + f.zst.come() } else { f.at }
 }
 
 /// The part of the data that the window reads.
@@ -246,10 +251,6 @@ priv fn Flow.stream(mut f: Flow, data: [u8], mut out: Vec<u8>) -> i32 {
         .Gzip => {
             if (try f.gz.push_bounded(piece, 0, mut out)) is .Err(_) { return BROKEN }
             if f.over && (try f.gz.finish(mut out)) is .Err(_) { return BROKEN }
-        }
-        .Zstd => {
-            if (try f.zst.push(piece, mut out)) is .Err(_) { return BROKEN }
-            if f.over && (try f.zst.finish_reuse(mut out)) is .Err(_) { return BROKEN }
         }
         .Deflate => {
             // At once: archives that use it this way have small parts.

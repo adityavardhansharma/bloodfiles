@@ -1,0 +1,240 @@
+namespace zst
+
+const LL_USUAL: [i16; 36] = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+const ML_USUAL: [i16; 53] = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
+const OF_USUAL: [i16; 29] = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+const LL_FROM: [u32; 36] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+const LL_BITS: [u8; 36] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const ML_FROM: [u32; 21] = [35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539]
+const ML_BITS: [u8; 21] = [1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+
+/// What a table of codes is for.
+@derive(Copy, Eq)
+enum Sort { Literals, Offsets, Matches }
+
+/// Counts of symbols as they stand in the stream, from bit `at` on.
+struct Counts { norm: [i16; 256], n: u64, log: u64, at: u64 }
+
+/// Little bits from the front; beyond the end there are zeros.
+@inline
+@overflow(wrap)
+priv fn bits(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    let from = at >> 3
+    for i in 0..4u64 { if from + i < b.len() { v = v | b[from + i].to_u64() << (8 * i) } }
+    v >> (at & 7) & (1u64 << n) - 1
+}
+
+@overflow(wrap)
+fn counts(b: [u8], most_log: u64, most: u64) -> Option<Counts> {
+    let c = Counts { norm: [0; 256], n: 0, log: bits(b, 0, 4) + 5, at: 4 }
+    if c.log > most_log { return .None }
+    let left: i64 = (1i64 << c.log.to_i64()) + 1
+    let edge: i64 = 1i64 << c.log.to_i64()
+    let width = c.log + 1
+    while left > 1 {
+        if c.n > most || c.at > 8 * b.len() { return .None }
+        let max = 2 * edge - 1 - left
+        let v = bits(b, c.at, width).to_i64()
+        let count: i64 = v & (edge - 1)
+        if count < max { c.at += width - 1 } else {
+            count = v
+            if count >= edge { count -= max }
+            c.at += width
+        }
+        count -= 1
+        left -= count.abs()
+        c.norm[c.n] = count.to_i16()
+        c.n += 1
+        if count == 0 {
+            loop {
+                let r = bits(b, c.at, 2)
+                c.at += 2
+                c.n += r
+                if c.n > most + 1 { return .None }
+                if r < 3 { break }
+            }
+        }
+        while left < edge && width > 1 {
+            width -= 1
+            edge = edge >> 1
+        }
+    }
+    if left != 1 || c.n > most + 1 { return .None }
+    c.at = (c.at + 7) / 8
+    if c.at > b.len() { return .None }
+    .Some(c)
+}
+
+/// A table of codes: per state the next one's beginning (16 bits), its bits (8), the bits of the
+/// value (8) and where the value begins (32).
+struct Table { cells: [u64; 512], log: u64, good: bool }
+
+const NO_TABLE: Table = Table { cells: [0; 512], log: 0, good: false }
+
+/// The value behind a symbol.
+priv fn value(s: u64, sort: Sort) -> Option<u64> {
+    match sort {
+        .Literals => if s > 35 { .None } else { .Some(LL_FROM[s].to_u64() << 32 | LL_BITS[s].to_u64() << 24) }
+        .Matches => if s > 52 { .None } else if s < 32 { .Some((s + 3) << 32) } else { .Some(ML_FROM[s - 32].to_u64() << 32 | ML_BITS[s - 32].to_u64() << 24) }
+        .Offsets => if s > 31 { .None } else { .Some((1u64 << s) << 32 | s << 24) }
+    }
+}
+
+/// Which symbol stands in which cell, and what follows it: state's beginning and bits.
+@overflow(wrap)
+fn spread(norm: [i16], log: u64, mut to: [u64]) {
+    let size: u64 = 1 << log
+    let next: [u32; 256] = [0; 256]
+    let high = size
+    for s in 0..norm.len() {
+        if norm[s] == -1 {
+            high -= 1
+            to[high] = s
+            next[s] = 1
+        } else { next[s] = norm[s].to_u32() }
+    }
+    let step = (size >> 1) + (size >> 3) + 3
+    let at: u64 = 0
+    for s in 0..norm.len() {
+        if norm[s] <= 0 { continue }
+        for _ in 0..norm[s].to_u64() {
+            to[at] = s
+            at = at + step & size - 1
+            while at >= high { at = at + step & size - 1 }
+        }
+    }
+    for i in 0..size {
+        let s = to[i]
+        let x = next[s]
+        next[s] = x + 1
+        let n = log - (31 - x.leading_zeros()).to_u64()
+        to[i] = s << 32 | n << 16 | (x.to_u64() << n) - size
+    }
+}
+
+fn Table.make(mut t: Table, norm: [i16], log: u64, sort: Sort) -> bool {
+    spread(norm, log, mut t.cells[0..(1u64 << log)])
+    for i in 0..(1u64 << log) {
+        let c = t.cells[i]
+        let Some(v) = value(c >> 32, sort) else { return false }
+        t.cells[i] = v | c & 0xff_ffff
+    }
+    t.log = log
+    t.good = true
+    true
+}
+
+fn Table.usual(mut t: Table, sort: Sort) {
+    let _ = match sort { .Literals => t.make(LL_USUAL, 6, sort), .Offsets => t.make(OF_USUAL, 5, sort), .Matches => t.make(ML_USUAL, 6, sort) }
+}
+
+/// One symbol only.
+fn Table.only(mut t: Table, s: u64, sort: Sort) -> bool {
+    let Some(v) = value(s, sort) else { return false }
+    t.cells[0] = v
+    t.log = 0
+    t.good = true
+    true
+}
+
+/// Codes for bytes: by the next eleven bits, the byte and how many of them it took.
+struct Tree { cells: [u16; 2048], log: u64, good: bool }
+
+const NO_TREE: Tree = Tree { cells: [0; 2048], log: 0, good: false }
+
+/// Bits from the end of `b` backwards, which begin below the highest one set. `b` has eight
+/// bytes of nothing on both sides, so that a look beyond is safe.
+@inline
+@overflow(wrap)
+fn back(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at >> 3) >> (at & 7) }
+
+/// Where such bits begin; 0 when they can't.
+fn top(b: [u8], from: u64, end: u64) -> u64 {
+    if end <= from || b[end - 1] == 0 { return 0 }
+    8 * end - (b[end - 1].leading_zeros()).to_u64() - 1
+}
+
+/// Reads the tree that's written at the front of `b`; how many bytes it took.
+@overflow(wrap)
+fn Tree.read(mut t: Tree, b: [u8]) -> Option<u64> {
+    if b.len() == 0 { return .None }
+    let w: [u8; 256] = [0; 256]
+    let n: u64 = 0
+    let head = b[0].to_u64()
+    let took: u64 = 0
+    if head >= 128 {
+        n = head - 127
+        took = 1 + (n + 1) / 2
+        if took > b.len() { return .None }
+        for i in 0..n { w[i] = if i % 2 == 0 { b[1 + i / 2] >> 4 } else { b[1 + i / 2] & 15 } }
+    } else {
+        took = 1 + head
+        if took > b.len() || head < 2 { return .None }
+        let Some(c) = counts(b[1..took], 6, 12) else { return .None }
+        let cells: [u64; 64] = [0; 64]
+        spread(c.norm[0..c.n], c.log, mut cells[0..(1u64 << c.log)])
+        let s: Vec<u8> = Vec.with_capacity(head + 16)
+        s.push_bytes([0, 0, 0, 0, 0, 0, 0, 0])
+        s.push_bytes(b[(1 + c.at)..took])
+        let end = s.len()
+        s.push_bytes([0, 0, 0, 0, 0, 0, 0, 0])
+        let at = top(s, 8, end)
+        let mask = (1u64 << c.log) - 1
+        if at < 64 + 2 * c.log { return .None }
+        at -= c.log
+        let one = back(s, at) & mask
+        at -= c.log
+        let two = back(s, at) & mask
+        loop {
+            // Two states take turns; the last symbol is what's left when the bits run out.
+            if n >= 254 { return .None }
+            w[n] = (cells[one] >> 32).to_u8()
+            n += 1
+            let k = cells[one] >> 16 & 255
+            if at < 64 + k {
+                w[n] = (cells[two] >> 32).to_u8()
+                n += 1
+                break
+            }
+            at -= k
+            one = (cells[one] & 0xffff) + (back(s, at) & (1u64 << k) - 1)
+            let held = one
+            one = two
+            two = held
+        }
+    }
+    let sum: u64 = 0
+    for i in 0..n {
+        if w[i] > 12 { return .None }
+        if w[i] > 0 { sum += 1u64 << (w[i] - 1).to_u64() }
+    }
+    if sum == 0 { return .None }
+    let log = 64 - sum.leading_zeros()
+    if log > 11 { return .None }
+    let left = (1u64 << log) - sum
+    if left & left - 1 != 0 { return .None }
+    w[n] = (64 - left.leading_zeros()).to_u8()
+    n += 1
+    // Light ones first, in the order of the bytes.
+    let from: [u64; 14] = [0; 14]
+    let count: [u64; 14] = [0; 14]
+    for i in 0..n { count[w[i].to_u64()] += 1 }
+    let at: u64 = 0
+    for k in 1..13u64 {
+        from[k] = at
+        at += count[k] << (k - 1)
+    }
+    if at != 1u64 << log { return .None }
+    for i in 0..n {
+        let k = w[i].to_u64()
+        if k == 0 { continue }
+        let cell = (i << 8 | log + 1 - k).to_u16()
+        let first = from[k]
+        from[k] += 1u64 << (k - 1)
+        for j in first..from[k] { t.cells[j] = cell }
+    }
+    t.log = log
+    t.good = true
+    .Some(took)
+}
