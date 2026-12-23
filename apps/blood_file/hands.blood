@@ -37,6 +37,11 @@ enum Work {
     /// Opens files with the programs they belong to.
     Launch { paths: Vec<Vec<u8>> }
     Terminal { path: Vec<u8> }
+    /// The phone sends what `op` names; files go to it; something small is done there, and what to
+    /// say about it.
+    FromPhone { key: str, op: u64, body: Vec<u8>, into: Vec<u8>, then: Option<Then> }
+    ToPhone { key: str, paths: Vec<Vec<u8>>, into: str }
+    OnPhone { key: str, op: u64, body: Vec<u8>, good: str }
 }
 
 /// What to do with something from an archive.
@@ -53,7 +58,7 @@ enum Brake { Free, Hold, On, Stop }
 
 /// How what's on the clipboard comes in.
 @derive(Copy, Eq)
-enum Paste { No, Files, Links }
+enum Paste { No, Files, Links, Phone, Send }
 
 /// What was copied here, to offer to everyone.
 /// `text`: words from a document instead of files.
@@ -61,7 +66,7 @@ struct Clip { paths: Vec<Vec<u8>>, cut: bool, plain: bool, text: Vec<u8> }
 
 pub fn things(n: u64) -> str { if n == 1 { "1 thing" } else { "${kinds.count(n)} things" } }
 
-priv fn Desk.keep(d: Desk, move r: ops.Report, name: str, move seek: Vec<u8>, edit: bool) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+fn Desk.keep(d: Desk, move r: ops.Report, name: str, move seek: Vec<u8>, edit: bool) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
     if r.deeds.len() > 0 {
         ops.forget_redo(d.state)
         ops.remember(d.state, false, name, r.deeds)
@@ -168,6 +173,9 @@ fn Desk.labour(d: Desk, move x: Work) needs { kernel.Calls, std.os.Libc, std.sys
             if always { programs.set_usual(d.shelves(), disk.name_of(paths[0]), disk.is_dir(paths[0]), program.id) }
             d.run(programs.words(program, paths), disk.parent(paths[0]), program.terminal, program.name)
         }
+        .FromPhone { key, op, body, into, then } => d.from_phone(key, op, body, into, then)
+        .ToPhone { key, paths, into } => d.to_phone(key, paths, into)
+        .OnPhone { key, op, body, good } => d.on_phone(key, op, body, good)
         .Undo => d.back(false)
         .Redo => d.back(true)
         .Launch { paths } => { for p in paths { d.start("xdg-open", p, disk.parent(p)) } }
@@ -206,7 +214,7 @@ priv fn Desk.start(d: Desk, program: str, file: [u8], dir: [u8]) needs { std.os.
 
 fn Desk.shelves(d: Desk) -> programs.Shelves { programs.Shelves { home: d.home.clone(), config: disk.join(d.home, ".config") } }
 
-priv fn Desk.run(d: Desk, argv: Vec<Vec<u8>>, dir: [u8], terminal: bool, name: str) needs { std.os.Libc, std.sys.Process } {
+fn Desk.run(d: Desk, argv: Vec<Vec<u8>>, dir: [u8], terminal: bool, name: str) needs { std.os.Libc, std.sys.Process } {
     let words: Vec<std.bytes.Bytes> = [owned(b"setsid"), owned(b"-f")]
     if terminal { words.push(owned(b"xdg-terminal-exec")) }
     for x in argv { words.push(owned(x)) }
@@ -271,7 +279,13 @@ fn App.work(mut a: App, name: str, move w: Work) {
 /// What's in the clipboard has been read. Files come as addresses, one to a line, after "copy"
 /// or "cut" from some programs.
 fn App.pasted(mut a: App, how: Paste, text: [u8], move image: Vec<u8>) {
-    let Some(into) = a.dir_here() else { return }
+    if how == .Phone { return a.give_clip(text) }
+    let phone = where_of(a.pane().path) is .OnPhone { .. } || how == .Send
+    let into: Vec<u8> = []
+    if phone { into = if how == .Send { phone_path(a.phone.at) } else { a.pane().folder.path.clone() } } else {
+        let Some(x) = a.dir_here() else { return }
+        into = move x
+    }
     let paths: Vec<Vec<u8>> = []
     let moving = false
     let at: u64 = 0
@@ -289,14 +303,49 @@ fn App.pasted(mut a: App, how: Paste, text: [u8], move image: Vec<u8>) {
         } else if l.len() > 1 && l[0] == '/' { paths.push(l.to_vec()) }
     }
     if paths.len() == 0 {
-        if image.len() > 0 { return a.work("Saving", .Save { path: disk.join(into, "Pasted picture.png"), bytes: move image }) }
+        if image.len() > 0 && !phone { return a.work("Saving", .Save { path: disk.join(into, "Pasted picture.png"), bytes: move image }) }
         a.undoable = false
         a.note = "There are no files on the clipboard"
         return
     }
+    if phone { return a.bring(move paths, move into, false) }
     if how == .Links { return a.work("Linking", .Link { paths: move paths, into: move into }) }
     if moving { a.clip = Clip { paths: [], cut: false, plain: false, text: [] } }
+    a.bring(move paths, move into, moving)
+}
+
+/// Copies or moves things into a place, wherever they are and whatever it is.
+fn App.bring(mut a: App, move paths: Vec<Vec<u8>>, move into: Vec<u8>, moving: bool) {
+    if paths.len() == 0 { return }
+    if where_of(paths[0]) is .OnPhone { key, .. } {
+        if !real(into) { return a.sorry("That's on the phone already") }
+        let on = afar_names(paths)
+        return a.work("Copying from the phone", .FromPhone { key, op: line.PULL, body: talk.Pull { paths: move on }.body(), into: move into, then: .None })
+    }
+    if !real(into) {
+        let (key, dir): (str, str) = match where_of(into) { .Phone { key } => (key.clone(), ""), .OnPhone { key, inner } => (key.clone(), std.text.from_utf8_lossy(inner)), _ => { return a.sorry("Nothing can be put there") } }
+        return a.work("Sending to ${a.phone.name(key)}", .ToPhone { key, paths: move paths, into: dir })
+    }
     a.work(if moving { "Moving" } else { "Copying" }, .Put { put: Put { paths: move paths, into: move into, moving, clash: .None } })
+}
+
+fn App.sorry(mut a: App, why: str) {
+    a.note = why.clone()
+    a.bad = true
+    a.undoable = false
+}
+
+/// The same paths, as the phone knows them.
+fn afar_names(paths: Vec<Vec<u8>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths { if where_of(p) is .OnPhone { inner, .. } { out.push(std.text.from_utf8_lossy(inner)) } }
+    move out
+}
+
+/// What's copied here is copied on the phone too.
+fn App.give_clip(mut a: App, text: [u8]) {
+    if text.len() == 0 { return a.sorry("There are no words on the clipboard") }
+    a.hands.push(.Work { work: .OnPhone { key: a.phone.at.clone(), op: line.CLIP, body: talk.Clip { text: std.text.from_utf8_lossy(text) }.body(), good: "Copied to the phone" } })
 }
 
 /// The forms files are offered in: for file managers, for everything else, and as plain text.

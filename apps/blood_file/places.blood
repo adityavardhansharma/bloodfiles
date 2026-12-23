@@ -17,7 +17,16 @@ enum Where {
     Found { scope: Scope, base: Vec<u8>, words: str }
     Recent, Trash
     Pack { file: Vec<u8>, inner: Vec<u8> }
+    /// A phone itself, its conversations, its pictures, and a folder on it. Without a key, the
+    /// first is where one is connected.
+    Phone { key: str }
+    Texts { key: str }
+    Photos { key: str, only: u64 }
+    OnPhone { key: str, inner: Vec<u8> }
 }
+
+/// Places that are a page of their own, and no list of files.
+fn Where.is_page(w: Where) -> bool { w is .Phone { .. } || w is .Texts { .. } }
 
 fn real(path: [u8]) -> bool { path.len() == 0 || path[0] == '/' }
 
@@ -26,6 +35,16 @@ fn where_of(path: [u8]) -> Where {
     if path == b"recent:" { return .Recent }
     if path == b"trash:" { return .Trash }
     let cut = path.find_byte(0, path.len(), 0)
+    for x in [("phone:", 0u64), ("texts:", 1u64), ("photos:", 2u64)] {
+        let n = x.0.len()
+        if !path.starts_with(std.bytes.of_str(x.0)) { continue }
+        let key = std.text.from_utf8_lossy(path[n..cut])
+        return match x.1 {
+            0 => if cut < path.len() { .OnPhone { key, inner: path[(cut + 1)..path.len()].to_vec() } } else { .Phone { key } }
+            1 => .Texts { key }
+            _ => .Photos { key, only: if cut + 1 < path.len() { (path[cut + 1] - '0').to_u64() } else { 0 } }
+        }
+    }
     if path.len() < 6 || cut >= path.len() { return .Folder }
     let after = path[(cut + 1)..path.len()]
     if path.starts_with(b"pack:") { return .Pack { file: path[5..cut].to_vec(), inner: after.to_vec() } }
@@ -54,7 +73,9 @@ fn App.above(a: App, path: [u8]) -> (Vec<u8>, Vec<u8>) {
     match where_of(path) {
         .Folder => (disk.parent(path).to_vec(), disk.name_of(path).to_vec())
         .Found { scope: _, base, words: _ } => (move base, [])
-        .Recent | .Trash => (a.home.clone(), [])
+        .Recent | .Trash | .Phone { .. } => (a.home.clone(), [])
+        .Texts { key } | .Photos { key, .. } => (phone_path(key), [])
+        .OnPhone { key, inner } => if inner.len() < 2 || inner.view_of() == std.bytes.of_str(a.phone.root(key)).view_of() { (phone_path(key), []) } else { (afar(key, disk.parent(inner)), disk.name_of(inner).to_vec()) }
         .Pack { file, inner } => {
             if inner.len() < 2 { return (disk.parent(file).to_vec(), disk.name_of(file).to_vec()) }
             let up = pack_path(file)
@@ -81,6 +102,18 @@ fn Desk.open_place(d: Desk, ticket: u64, path: [u8], sort: folder.Sort, hidden: 
     f.path = path.to_vec()
     match where_of(path) {
         .Folder => {}
+        .Phone { .. } | .Texts { .. } => {
+            d.tell(.Opened { ticket, folder: move f, keys: folder.Keys.new(), shown: [], whole: true })
+            return
+        }
+        .OnPhone { key, inner } => {
+            if d.open_afar(mut f, key, inner) is .Some(why) { d.tell(.Refused { ticket, why }) } else { d.show(ticket, move f, sort, hidden, wanted) }
+            return
+        }
+        .Photos { key, only } => {
+            if d.open_photos(mut f, key, only) is .Some(why) { d.tell(.Refused { ticket, why }) } else { d.show(ticket, move f, sort, true, wanted) }
+            return
+        }
         .Found { scope, base, words } => {
             if d.post.newest.load(.Relaxed) != ticket { return }
             if scope == .Inside {
