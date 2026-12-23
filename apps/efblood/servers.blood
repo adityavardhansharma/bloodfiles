@@ -1,0 +1,72 @@
+/// `efblood connect`, `disconnect` and `servers`.
+namespace efblood
+
+/// `efblood connect` alone looks for "connect".
+pub fn is_servers(first: str, rest: [Vec<u8>]) -> bool {
+    let n = plain(rest, ["--password"]).len()
+    match first { "servers" => n == 0, "connect" | "disconnect" => n == 1, _ => false }
+}
+
+priv fn secret(what: str) -> str needs { std.sys.Stdio, kernel.Calls } {
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(what))
+    let word = kernel.secret_line()
+    let _ = try std.sys.Stdio.write_err_bytes(b"\n")
+    word
+}
+
+pub fn servers_main(first: str, argv: [Vec<u8>]) -> u8 needs { kernel.Calls, std.os.Libc, std.sys.Stdio, std.sys.Process } {
+    let all = mounts.mounted()
+    if first == "servers" {
+        for m in all { print("${m.address}  ${shown(m.at)}") }
+        return 0
+    }
+    let what = shown(plain(argv, ["--password"])[0])
+    if first == "disconnect" {
+        let went = false
+        for m in all {
+            let near = (try reach.Address.read(m.address, .Sftp)).ok()
+            let is = what == "all" || m.address == what || m.address == "$what/" || shown(m.at) == what || near is .Some(a) && (a.host == what || a.name() == what || a.where_() == what)
+            if !is { continue }
+            went = true
+            if !mounts.leave(m.at, flag(argv, "--force")) { return failed("something on ${m.address} is still in use: efblood disconnect '$what' --force") }
+        }
+        return if went { 0 } else { failed("nothing that's connected is called '$what': see efblood servers") }
+    }
+    let read = try reach.Address.read(what, .Sftp)
+    let a = match move read { .Ok(a) => a, .Err(e) => return failed(e.why) }
+    if mounts.there(a) is .Some(at) {
+        print(shown(at))
+        return 0
+    }
+    let buf = std.Vec.zeroed_u8(4096)
+    let n = std.num.max((try kernel.Calls.readlink(kernel.z("/proc/self/exe"), mut buf)).ok() ?? 0, 0).to_u64()
+    let Some(v) = mounts.visit(buf.view_of()[0..n], a) else { return failed("setsid is missing, so nothing can be started in the background") }
+    let given = value(argv, "--password")
+    let code: u8 = 1
+    loop {
+        match v.next() {
+            .Password { of, again } => {
+                if again { say("That wasn't it.") }
+                let word = if given is .Some(g) && !again { shown(g) } else { secret("The password of $of: ") }
+                v.answer(if word == "" { .None } else { .Some(word) })
+            }
+            .Stranger { host, print: seen } => {
+                say("$host was never seen here. Its key: $seen")
+                let _ = try std.sys.Stdio.write_err_bytes(b"Is that the one? (yes/no) ")
+                let line = if flag(argv, "--trust") { "yes" } else { kernel.typed_line() }
+                v.answer(if line == "yes" || line == "y" { .Some("") } else { .None })
+            }
+            .Ready { at } => {
+                print(shown(at))
+                code = 0
+                break
+            }
+            .No { why } => {
+                code = failed(why)
+                break
+            }
+        }
+    }
+    v.close()
+    code
+}

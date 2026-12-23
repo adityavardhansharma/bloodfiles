@@ -10,15 +10,15 @@ Marked `+` are things the old programs can't do.
 - [x] Grid view
 - [x] Column view
 - [x] Names first, details once they're known
-- [ ] Follows changes on disk
+- [x] Follows changes on disk
 - [x] Each folder remembers its view, sort order and icon size
 - [x] Icon size: bigger, smaller, default, Ctrl+wheel
-- [ ] Row density
-- [ ] A folder's own colour and icon
-- [ ] Peek into a folder by resting the pointer on it
+- [x] Row density
+- [x] A folder's own colour and icon
+- [x] Peek into a folder by resting the pointer on it
 - [x] Hidden files on and off
-- [ ] Filter as you type; with subfolders
-- [ ] Folder sizes
+- [x] Filter as you type; with subfolders
+- [x] Folder sizes
 - [ ] Thumbnails: pictures, videos, PDFs, fonts
 - [x] `+` How large each file is next to the largest, drawn under its size
 
@@ -31,20 +31,20 @@ Marked `+` are things the old programs can't do.
 - [ ] `~` in a typed path; addresses such as `smb://`
 - [x] Sidebar: places
 - [x] Sidebar: pinned folders, turning it off
-- [ ] Sidebar: sections that fold, dragging its edge
+- [x] Sidebar: sections that fold, dragging its edge
 - [x] Drives with the room left on them
-- [ ] Jump to a name by typing
+- [x] Jump to a name by typing
 - [x] Command palette (Ctrl+K)
 - [x] F1 sheet of shortcuts
-- [ ] Footer with the keys that matter now, and what's on the clipboard
-- [ ] 10xer keys (Yazi's)
+- [x] Footer with the keys that matter now, and what's on the clipboard
+- [x] 10xer keys (Yazi's)
 - [ ] Opens a folder given on the command line; one running program for many windows
-- [ ] Runs in the background, starts at login
+- [x] Runs in the background, starts at login
 
 ## Selecting and file work
 
-- [ ] Click, Ctrl, Shift, everything, invert, nothing; dragging a box
-- [ ] Copy, cut, paste; into a folder; as links; with other programs' clipboards
+- [x] Click, Ctrl, Shift, everything, invert, nothing; dragging a box
+- [x] Copy, cut, paste; into a folder; as links; with other programs' clipboards
 - [x] Drag and drop inside the window
 - [ ] Drag and drop with other programs
 - [x] Copy and move with progress, pause, cancel
@@ -53,21 +53,21 @@ Marked `+` are things the old programs can't do.
 - [x] Rename; new folder; new file
 - [x] Trash, restore, delete for good, empty
 - [x] Undo and redo
-- [ ] Copy path, name, address, Windows path
-- [ ] Paste a picture from the clipboard as a file
-- [ ] Fix names Windows can't hold
-- [ ] Properties: size, times, owner, mode, Windows attributes; change them
+- [x] Copy path, name, address, Windows path
+- [x] Paste a picture from the clipboard as a file
+- [x] Fix names Windows can't hold
+- [x] Properties: size, times, owner, mode, Windows attributes; change them
 - [x] Open; open with; open a terminal here
 - [x] Context menu
 - [x] Extract here
-- [ ] Extract with a password
+- [x] Extract with a password
 - [x] Compress to zip and tar.*
-- [ ] 7z, bzip2, rar; with a password
+- [x] 7z, bzip2, rar; with a password
 - [x] `+` Archives open like folders
 
 ## Preview and media
 
-- [ ] Preview pane: pictures, text, folders, facts
+- [x] Preview pane: pictures, text, folders, facts
 - [ ] `+` PDF pages, Markdown, coloured code, tables, archive contents, sound waves, video frames
 - [ ] Decoders of our own: PNG, JPEG, WebP, GIF, BMP, TIFF, SVG, AVIF, HEIC, H.264, H.265, VP9, AV1
 
@@ -75,15 +75,15 @@ Marked `+` are things the old programs can't do.
 
 - [x] An index of every name, kept current
 - [x] The search box: this folder, everywhere
-- [ ] Results: open, show in folder, act on them
+- [x] Results: open, show in folder, act on them
 - [x] The phone's files in "everywhere", on the command line
 - [ ] The phone's files in the window's search; Drive in both
-- [ ] Settings for the index: folders, exclusions, caches, drives, rebuild
+- [x] Settings for the index: folders, exclusions, caches, drives, rebuild
 
 ## Drives and Windows
 
 - [ ] Mount, unmount, eject; ask before writing to Windows drives
-- [ ] Drive letters for Windows volumes
+- [x] Drive letters for Windows volumes
 
 ## Network places
 
