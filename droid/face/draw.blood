@@ -1,0 +1,627 @@
+/// The screens.
+namespace face
+
+fn drop_tall(a: App) -> f32 { std.num.min(std.num.max(a.h * 0.27, 150.0), 250.0) }
+
+const NAV: f32 = 64.0
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let k = Looks.of(mut v)
+    v.stack("root", ui.Box { h: .Fill, style: k.root }) { mut v =>
+        v.rect("glow", ui.Box { h: .Fixed(a.h * 0.55), style: k.glow })
+        let paired = a.laptops.len() > 0
+        match a.over {
+            .Scan => scan(a, k, mut v)
+            .Browse => browse(a, k, mut v)
+            .Dictate => dictate(a, k, mut v)
+            _ => if !paired { welcome(a, k, mut v) } else {
+                v.scroll("page.${name_of(a.page)}", ui.Box { h: .Fill, style: k.page }) { mut v =>
+                    v.col("in", ui.Box { h: .Hug, pad: ui.Insets { top: a.above + 14.0, left: EDGE, right: EDGE, bottom: a.below + a.keys + NAV + 44.0 } }) { mut v =>
+                        match a.page { .Home => home(a, k, mut v), .Activity => activity(a, k, mut v), .Clip => clip(a, k, mut v), .Settings => settings(a, k, mut v) }
+                    }
+                }
+                if a.keys < 60.0 { nav(a, k, mut v) }
+            }
+        }
+        match a.over {
+            .Laptops => sheet(a, k, mut v, |mut v: ui.View<Msg>| laptops(a, k, mut v))
+            .Forget => sheet(a, k, mut v, |mut v: ui.View<Msg>| forget(a, k, mut v))
+            .Link => sheet(a, k, mut v, |mut v: ui.View<Msg>| link(a, k, mut v))
+            .Order => sheet(a, k, mut v, |mut v: ui.View<Msg>| order(a, k, mut v))
+            _ => {}
+        }
+        if a.number != "" { sheet(a, k, mut v, |mut v: ui.View<Msg>| number(a, k, mut v)) }
+        if a.note != "" {
+            v.col("say", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: a.below + a.keys + NAV + 34.0 } }) { mut v =>
+                v.row("t", ui.Box { w: .Hug, h: .Fixed(46.0), max_w: a.w - 40.0, align: .Center, style: k.toast }) { mut v => v.text("t", a.note, k.name) }
+            }
+        }
+    }
+}
+
+priv fn name_of(p: Page) -> str { match p { .Home => "home", .Activity => "activity", .Clip => "clip", .Settings => "settings" } }
+
+priv fn icon(mut v: ui.View<Msg>, name: str, size: f32, c: u32) { v.system_symbol("i", name, size, size, 1, .Color(ink(c))) }
+
+/// As much of a word as fits into `w`.
+priv fn fits(mut v: ui.View<Msg>, word: str, w: f32, font: ui.Font) -> str {
+    let b = std.bytes.of_str(word)
+    // One before what's sure not to fit, and what does.
+    let (lo, hi) = (0u64, b.len())
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if v.measure_bytes(b.view_range(0, mid), font) <= w { lo = mid } else { hi = mid }
+    }
+    // Not through the middle of a letter.
+    while lo > 0 && lo < b.len() && b[lo] & 0xC0 == 0x80 { lo -= 1 }
+    std.text.from_utf8_lossy(b.view_range(0, lo))
+}
+
+/// Text broken into lines no wider than `w`. Stops when there are more than `most`.
+priv fn broken(mut v: ui.View<Msg>, text: str, w: f32, font: ui.Font, most: u64) -> Vec<str> {
+    let lines: Vec<str> = [""]
+    let space = v.measure_text(" ", font)
+    let used: f32 = 0.0
+    for part in text.split("\n") {
+        if lines.len() > 1 || lines[0] != "" {
+            lines.push("")
+            used = 0.0
+        }
+        for word in part.split(" ") {
+            let left = word.clone()
+            loop {
+                let long = v.measure_text(left, font)
+                if used > 0.0 && used + space + long > w {
+                    lines.push("")
+                    used = 0.0
+                }
+                if long <= w {
+                    let n = lines.len() - 1
+                    lines[n] = if used > 0.0 { "${lines[n]} $left" } else { left.clone() }
+                    used += long + (if used > 0.0 { space } else { 0.0 })
+                    break
+                }
+                // A word wider than the line, such as an address.
+                let head = fits(mut v, left, w, font)
+                if head.len() == 0 { break }
+                let n = lines.len() - 1
+                lines[n] = head.clone()
+                left = std.text.from_utf8_lossy(std.bytes.of_str(left).view_range(head.len(), left.len()))
+                lines.push("")
+                used = 0.0
+                if lines.len() > most { return move lines }
+            }
+            if lines.len() > most { return move lines }
+        }
+    }
+    move lines
+}
+
+/// Text over as many lines as it takes, `most` of them.
+priv fn para(mut v: ui.View<Msg>, key: str, text: str, w: f32, font: ui.Font, high: f32, most: u64, style: ui.StyleId) {
+    let lines = broken(mut v, text, w, font, most)
+    v.col(key, ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+        for i in 0..std.num.min(lines.len(), most) { v.row_ix(i, ui.Box { h: .Fixed(high), align: .Center }) { mut v => v.text_box("t", if i + 1 == most && lines.len() > most { "${lines[i]}…" } else { lines[i].clone() }, .Fill, .Fixed(high), style) } }
+    }
+}
+
+/// A button as wide as there's room.
+priv fn wide(mut v: ui.View<Msg>, key: str, what: str, red: bool, move msg: Msg, k: Looks) {
+    v.row(key, ui.Box { h: .Fixed(54.0), align: .Center, justify: .Center, style: if red { k.key_red } else { k.key } }) { mut v => v.text("t", what, if red { k.key_red_text } else { k.key_text }) }
+    v.on_click(move msg)
+}
+
+priv fn small(mut v: ui.View<Msg>, key: str, what: str, red: bool, move msg: Msg, k: Looks) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: if red { k.key_red } else { k.key } }) { mut v => v.text("t", what, if red { k.key_red_text } else { k.key_text }) }
+    v.on_click(move msg)
+}
+
+/// A round button with nothing but a sign.
+priv fn round(mut v: ui.View<Msg>, key: str, sign: str, size: f32, c: u32, style: ui.StyleId, move msg: Msg) {
+    v.col(key, ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style }) { mut v => icon(mut v, sign, size * 0.46, c) }
+    v.on_click(move msg)
+}
+
+priv fn heading(mut v: ui.View<Msg>, key: str, what: str, k: Looks) {
+    v.row(key, ui.Box { h: .Fixed(44.0), align: .End, pad: ui.Insets { bottom: 10.0 } }) { mut v => v.text("t", what, k.group) }
+}
+
+/// The two lines of a row.
+priv fn lines(mut v: ui.View<Msg>, name: str, say: str, red: bool, k: Looks) {
+    v.col("two", ui.Box { h: .Fill, justify: .Center, gap: 2.0 }) { mut v =>
+        v.text_box("n", name, .Fill, .Fixed(21.0), k.name)
+        if say != "" { v.text_box("s", say, .Fill, .Fixed(18.0), if red { k.red } else { k.say }) }
+    }
+}
+
+/// The name of a page, and round buttons beside it.
+priv fn title(mut v: ui.View<Msg>, what: str, k: Looks) { v.row("title", ui.Box { h: .Fixed(58.0), align: .Center }) { mut v => v.text("t", what, k.big) } }
+
+/// Pages that lie over everything have a way back.
+priv fn top(mut v: ui.View<Msg>, what: str, k: Looks) {
+    v.row("top", ui.Box { h: .Fixed(58.0), align: .Center, gap: 12.0 }) { mut v =>
+        round(mut v, "back", "back", 44.0, SOFT, k.round, .Up)
+        v.text_box("t", what, .Fill, .Fixed(28.0), k.head)
+    }
+}
+
+// Home
+
+priv fn connection(l: Laptop) -> str { if !l.up { "Not in reach" } else if l.net == "" { "Connected" } else { "Connected over ${l.net}" } }
+
+priv fn home(a: App, k: Looks, mut v: ui.View<Msg>) {
+    let l: view Laptop = a.laptops[a.at]
+    v.row("mast", ui.Box { h: .Fixed(74.0), align: .Center, style: k.tool }) { mut v =>
+        v.col("who", ui.Box { h: .Hug }) { mut v =>
+            v.row("n", ui.Box { h: .Fixed(50.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.text("t", l.name, k.big)
+                if a.laptops.len() > 1 { icon(mut v, "chevron.down", 22.0, DIM) }
+            }
+            v.text_box("s", connection(l), .Fill, .Fixed(20.0), k.say)
+        }
+    }
+    v.on_click(.Show { over: .Laptops })
+    drop(a, k, mut v)
+    if l.up { tools(a, k, mut v) } else {
+        v.col("gone", ui.Box { h: .Hug, gap: 12.0, pad: ui.Insets { top: 22.0 } }) { mut v =>
+            para(mut v, "why", "It connects by itself as soon as both are on the same network and the laptop is awake.", a.w - EDGE * 2.0, ui.Font.sized(15.0, ui.FACE_REGULAR), 23.0, 4, k.code)
+            v.text_box("seen", "Last seen: ${l.seen}", .Fill, .Fixed(20.0), k.say)
+        }
+    }
+    for x in a.loads { if x.state == 0 || x.state == 3 {
+        heading(mut v, "moving", "On its way", k)
+        v.col("loads", ui.Box { h: .Hug, pad: ui.Insets.all(6.0), style: k.slab }) { mut v => for i in 0..a.loads.len() { if a.loads[i].state == 0 || a.loads[i].state == 3 { load(a.loads[i], i, k, mut v) } } }
+        break
+    } }
+    if a.playing is .Some(p) && l.up {
+        heading(mut v, "playing", "Playing on ${l.name}", k)
+        player(a, p, k, mut v)
+    }
+    if a.orders.len() > 0 && l.up {
+        heading(mut v, "orders", "Commands", k)
+        orders(a, k, mut v)
+    }
+}
+
+/// The drop, and in it how much there's left in the laptop's battery.
+priv fn drop(a: App, k: Looks, mut v: ui.View<Msg>) {
+    let (h, up) = (drop_tall(a), a.up())
+    let w = h * a.drop.w.to_f32() / a.drop.h.to_f32()
+    v.col("drop", ui.Box { h: .Fixed(h + 44.0), align: .Center, justify: .Center, pad: ui.Insets { top: 6.0 } }) { mut v =>
+        v.stack("glass", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            v.image("d", ui.Size { w, h }, ui.ImageId { raw: DROP })
+            v.col("in", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top: h * 0.50 } }) { mut v =>
+                if up && a.laptops[a.at].battery <= 100 {
+                    v.text_box("n", "${a.laptops[a.at].battery}", .Fill, .Fixed(58.0), k.level)
+                    if a.laptops[a.at].charging { v.system_symbol("bolt", "bolt", 20.0, 20.0, 1, .Color(white(0.85))) }
+                }
+            }
+        }
+        v.on_click(.Poke)
+    }
+}
+
+priv fn tools(a: App, k: Looks, mut v: ui.View<Msg>) {
+    let all: [(str, str); 8] = [("upload", "Send files"), ("paste", "Send copied"), ("folder.line", "Browse"), ("bell", if a.ringing { "Stop ringing" } else { "Ring" }), ("link", "Open a link"), ("mic", "Dictate"), ("scan", "Scan"), ("camera", "Document")]
+    let w = (a.w - EDGE * 2.0) / 4.0
+    v.col("tools", ui.Box { h: .Hug, gap: 14.0, pad: ui.Insets { top: 10.0 } }) { mut v =>
+        for r in 0..2u64 {
+            v.row_ix(r, ui.Box { h: .Fixed(86.0) }) { mut v => for i in 0..4u64 {
+                let n = r * 4 + i
+                v.col_ix(i, ui.Box { w: .Fixed(w), h: .Fill, align: .Center, gap: 8.0, style: k.tool }) { mut v =>
+                    let on = n == 3 && a.ringing
+                    v.col("c", ui.Box { w: .Fixed(58.0), h: .Fixed(58.0), align: .Center, justify: .Center, style: if on { k.round_on } else { k.round } }) { mut v => icon(mut v, all[n].0, 24.0, INK) }
+                    v.text_box("t", all[n].1, .Fill, .Fixed(17.0), k.say_mid)
+                }
+                v.on_click(match n { 0 => Msg.Do { want: .SendFiles }, 1 => .Do { want: .SendClip }, 2 => .Show { over: .Browse }, 3 => .Do { want: .Ring { on: !a.ringing } }, 4 => .Show { over: .Link }, 5 => .Show { over: .Dictate }, 6 => .Show { over: .Scan }, _ => .Do { want: .Scan { on: false } } })
+            } }
+        }
+    }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn clock(ms: u64) -> str {
+    let s = ms / 1000
+    if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${s / 60}:${two(s % 60)}" }
+}
+
+priv fn part_of(x: u64, of: u64) -> f32 { if of == 0 { 0.0 } else { std.num.min(x.to_f32() / of.to_f32(), 1.0) } }
+
+/// A line that's full up to `part`; a finger on it says where to.
+priv fn slider(mut v: ui.View<Msg>, key: str, w: f32, part: f32, style: ui.StyleId, k: Looks, to: |f32| -> Want) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
+        v.col("b", ui.Box { h: .Fill, justify: .Center }) { mut v => v.rect("r", ui.Box { h: .Fixed(4.0), style: k.bar }) }
+        v.col("f", ui.Box { h: .Fill, justify: .Center }) { mut v => v.rect("r", ui.Box { w: .Fixed(std.num.max(w * part, 4.0)), h: .Fixed(4.0), style }) }
+    }
+    v.on_drag(|e: ui.DragEvent| if e.kind == .End { .Some(Msg.Do { want: to(e.ratio_x()) }) } else { .None })
+}
+
+priv fn player(a: App, p: Playing, k: Looks, mut v: ui.View<Msg>) {
+    v.col("player", ui.Box { h: .Hug, gap: 10.0, pad: ui.Insets.all(16.0), style: k.slab }) { mut v =>
+        let w = a.w - EDGE * 2.0 - 32.0
+        v.row("what", ui.Box { h: .Fixed(56.0), align: .Center, gap: 14.0 }) { mut v =>
+            v.col("art", ui.Box { w: .Fixed(56.0), h: .Fixed(56.0), align: .Center, justify: .Center, style: k.cover }) { mut v => if p.art != 0 { v.image("i", ui.Size { w: 56.0, h: 56.0 }, ui.ImageId { raw: p.art }) } else { icon(mut v, "note", 26.0, BLUSH) } }
+            lines(mut v, p.title, if p.artist != "" { p.artist } else { p.app }, false, k)
+        }
+        if p.length > 0 {
+            v.col("time", ui.Box { h: .Hug }) { mut v =>
+                slider(mut v, "at", w, part_of(p.at, p.length), k.bar_done, k, |x: f32| .Seek { to: (x * p.length.to_f32()).to_u64() })
+                v.row("t", ui.Box { h: .Fixed(16.0) }) { mut v =>
+                    v.text_box("a", clock(p.at), .Fill, .Fixed(16.0), k.say)
+                    v.text_box("b", clock(p.length), .Fixed(80.0), .Fixed(16.0), k.say_right)
+                }
+            }
+        }
+        v.row("keys", ui.Box { h: .Fixed(60.0), align: .Center, justify: .Center, gap: 20.0 }) { mut v =>
+            round(mut v, "prev", "previous", 50.0, INK, k.bare, .Do { want: .Media { how: 2 } })
+            round(mut v, "play", if p.on { "pause" } else { "play" }, 60.0, 0xffffff, k.round_on, .Do { want: .Media { how: 0 } })
+            round(mut v, "next", "next", 50.0, INK, k.bare, .Do { want: .Media { how: 1 } })
+        }
+        v.row("loud", ui.Box { h: .Fixed(28.0), align: .Center, gap: 12.0 }) { mut v =>
+            icon(mut v, "audio", 18.0, DIM)
+            slider(mut v, "v", w - 30.0, p.volume.to_f32() / 100.0, k.bar_done, k, |x: f32| .Volume { to: (x * 100.0 + 0.5).to_u64() })
+        }
+    }
+}
+
+priv fn orders(a: App, k: Looks, mut v: ui.View<Msg>) {
+    // As many beside each other as fit.
+    let font = ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+    let rows: Vec<(u64, u64)> = []
+    let (from, used): (u64, f32) = (0, 0.0)
+    for i in 0..a.orders.len() {
+        let w = v.measure_text(a.orders[i].name, font) + 70.0
+        if used > 0.0 && used + w > a.w - EDGE * 2.0 {
+            rows.push((from, i))
+            from = i
+            used = 0.0
+        }
+        used += w
+    }
+    rows.push((from, a.orders.len()))
+    v.col("orders.", ui.Box { h: .Hug, gap: 8.0 }) { mut v => for r in 0..rows.len() {
+        v.row_ix(r, ui.Box { h: .Fixed(48.0), gap: 8.0 }) { mut v => for i in rows[r].0..rows[r].1 {
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 9.0, style: k.chip }) { mut v =>
+                icon(mut v, if a.orders[i].icon == "" { "terminal" } else { a.orders[i].icon }, 19.0, BLUSH)
+                v.text("t", a.orders[i].name, k.key_text)
+            }
+            v.on_click(.Order { at: i })
+        } }
+    } }
+}
+
+// Activity
+
+priv fn how_far(x: Load) -> str {
+    let much = if x.count > 1 { "${kinds.count(x.count)} files" } else { "" }
+    match x.state {
+        0 => {
+            let left = if x.speed > 0 { (x.total - std.num.min(x.done, x.total)) / x.speed } else { 0 }
+            let time = if x.speed == 0 { "Starting" } else if left < 60 { "$left s left" } else { "${left / 60} min left" }
+            if x.speed == 0 { time } else { "${kinds.size(x.speed)}/s · $time" }
+        }
+        1 => { let end = if x.note == "" { "" } else { " · ${x.note}" }; if much == "" { "${kinds.size(x.total)}$end" } else { "$much, ${kinds.size(x.total)}$end" } }
+        2 => if x.note == "" { "Didn't arrive" } else { x.note.clone() }
+        _ => if much == "" { kinds.size(x.total) } else { "$much, ${kinds.size(x.total)}" }
+    }
+}
+
+priv fn load(x: Load, i: u64, k: Looks, mut v: ui.View<Msg>) {
+    v.col_ix(i, ui.Box { h: .Hug, style: k.row }) { mut v =>
+        v.row("r", ui.Box { h: .Fixed(68.0), align: .Center, gap: 14.0, pad: ui.Insets { left: 12.0, right: 8.0 } }) { mut v =>
+            let b = std.bytes.of_str(x.title)
+            let dir = x.count > 1
+            emblem.draw(mut v, 40.0, b, kinds.of(b, dir, false), x.state == 2, k.marks)
+            v.col("two", ui.Box { h: .Fill, justify: .Center, gap: 2.0 }) { mut v =>
+                v.text_box("n", x.title, .Fill, .Fixed(21.0), k.name)
+                v.row("s", ui.Box { h: .Fixed(18.0), align: .Center, gap: 5.0 }) { mut v =>
+                    v.system_symbol("w", if x.coming { "down" } else { "up" }, 13.0, 13.0, 1, .Color(ink(if x.state == 2 { BLUSH } else { DIM })))
+                    v.text_box("s", how_far(x), .Fill, .Fixed(18.0), if x.state == 2 { k.red } else { k.say })
+                }
+            }
+            if x.state == 0 { round(mut v, "stop", "x", 44.0, SOFT, k.bare, .Do { want: .Stop { load: x.id } }) }
+            if x.state == 3 {
+                round(mut v, "no", "x", 44.0, SOFT, k.bare, .Do { want: .Stop { load: x.id } })
+                round(mut v, "yes", "check", 44.0, 0xffffff, k.round_on, .Do { want: .Accept { load: x.id } })
+            }
+        }
+        if x.state == 0 {
+            v.row("bar", ui.Box { h: .Fixed(14.0), pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.stack("b", ui.Box { h: .Fixed(4.0), style: k.bar }) { mut v =>
+                    let w = v.width() - EDGE * 2.0 - 36.0
+                    v.rect("f", ui.Box { w: .Fixed(std.num.max(w * part_of(x.done, x.total), 4.0)), h: .Fill, style: k.bar_full })
+                }
+            }
+        }
+    }
+    if x.state == 1 { v.on_click(.Do { want: .Open { load: x.id } }) }
+}
+
+priv fn activity(a: App, k: Looks, mut v: ui.View<Msg>) {
+    title(mut v, "Activity", k)
+    if a.loads.len() == 0 { return nothing(a, "swap", "Nothing sent yet", "Share something to echoblood from any app, or send it from the laptop. It shows up here.", k, mut v) }
+    for now in [true, false] {
+        let n: u64 = 0
+        for x in a.loads { if (x.state == 0 || x.state == 3) == now { n += 1 } }
+        if n == 0 { continue }
+        heading(mut v, if now { "h1" } else { "h2" }, if now { "On its way" } else { "Earlier" }, k)
+        v.col(if now { "now" } else { "then" }, ui.Box { h: .Hug, pad: ui.Insets.all(6.0), style: k.slab }) { mut v => for i in 0..a.loads.len() { if (a.loads[i].state == 0 || a.loads[i].state == 3) == now { load(a.loads[i], i, k, mut v) } } }
+    }
+    v.spacer("g", .Fill, .Fixed(16.0))
+    wide(mut v, "send", "Send files", false, .Do { want: .SendFiles }, k)
+}
+
+/// What a page shows that has nothing to show.
+priv fn nothing(a: App, sign: str, what: str, how: str, k: Looks, mut v: ui.View<Msg>) {
+    v.col("nothing", ui.Box { h: .Hug, gap: 10.0, pad: ui.Insets { top: a.h * 0.16 } }) { mut v =>
+        icon(mut v, sign, 40.0, RED)
+        v.text_box("w", what, .Fill, .Fixed(30.0), k.head)
+        para(mut v, "h", how, a.w - EDGE * 2.0 - 30.0, ui.Font.sized(14.5, ui.FACE_REGULAR), 22.0, 4, k.code)
+    }
+}
+
+// Clipboard
+
+priv fn clip(a: App, k: Looks, mut v: ui.View<Msg>) {
+    title(mut v, "Clipboard", k)
+    let w = a.w - EDGE * 2.0
+    v.row("write", ui.Box { h: .Fixed(54.0), align: .Center, gap: 10.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+        v.text_field("line", "Write to the laptop", a.line, ui.FieldSpec { w: .Fixed(w - 64.0), h: .Fixed(54.0), style: k.field, font: .Some(ui.Font.sized(16.0, ui.FACE_REGULAR)) }, |move c: ui.FieldChange| .Text { change: move c })
+        v.on_key(.Enter, ui.Mods {}, .Send)
+        round(mut v, "send", "send", 54.0, 0xffffff, if a.line.value == "" { k.round } else { k.round_on }, if a.line.value == "" { .Do { want: .SendClip } } else { .Send })
+    }
+    if a.clips.len() == 0 { return nothing(a, "paste", "Copy on one, paste on the other", "What you copy on the laptop appears here and is ready to paste. Send button: what's copied on this phone.", k, mut v) }
+    heading(mut v, "h1", "Latest", k)
+    v.col("last", ui.Box { h: .Hug, gap: 16.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 18.0, bottom: 16.0 }, style: k.slab }) { mut v =>
+        para(mut v, "t", a.clips[0].text, w - 40.0, ui.Font.sized(19.0, ui.FACE_REGULAR), 27.0, 6, k.words)
+        v.row("b", ui.Box { h: .Fixed(40.0), align: .Center }) { mut v =>
+            v.text_box("w", "${if a.clips[0].ours { "From here" } else { "From the laptop" }}, ${a.clips[0].when}", .Fill, .Fixed(18.0), k.say)
+            small(mut v, "copy", "Copy", false, .Do { want: .Copy { at: 0 } }, k)
+        }
+    }
+    if a.clips.len() < 2 { return }
+    heading(mut v, "h2", "Before that", k)
+    v.col("old", ui.Box { h: .Hug, pad: ui.Insets.all(6.0), style: k.slab }) { mut v => for i in 1..a.clips.len() {
+        v.row_ix(i, ui.Box { h: .Fixed(66.0), align: .Center, gap: 12.0, pad: ui.Insets { left: 14.0, right: 14.0 }, style: k.row }) { mut v =>
+            lines(mut v, a.clips[i].text, "${if a.clips[i].ours { "From here" } else { "From the laptop" }}, ${a.clips[i].when}", false, k)
+            icon(mut v, "copy", 19.0, DIM)
+        }
+        v.on_click(.Do { want: .Copy { at: i } })
+    } }
+}
+
+// Settings
+
+priv fn switch(mut v: ui.View<Msg>, on: bool, k: Looks) {
+    v.stack("switch", ui.Box { w: .Fixed(50.0), h: .Fixed(30.0), style: if on { k.on } else { k.off } }) { mut v =>
+        let x = v.spring("x", if on { 23.0 } else { 3.0 }, ui.motion.POP)
+        v.row("r", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.spacer("s", .Fixed(x), .Fill)
+            v.rect("k", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), style: if on { k.knob } else { k.knob_off } })
+        }
+    }
+}
+
+priv fn settings(a: App, k: Looks, mut v: ui.View<Msg>) {
+    title(mut v, "Settings", k)
+    heading(mut v, "h1", "Laptops", k)
+    v.col("laptops", ui.Box { h: .Hug, pad: ui.Insets.all(6.0), style: k.slab }) { mut v => computers(a, k, mut v) }
+    let missing: u64 = 0
+    for g in a.gates { if g.on && !g.can { missing += 1 } }
+    heading(mut v, "h2", "What a laptop may use", k)
+    v.col("gates", ui.Box { h: .Hug, pad: ui.Insets.all(6.0), style: k.slab }) { mut v => for i in 0..a.gates.len() {
+        let g: view Gate = a.gates[i]
+        v.row_ix(i, ui.Box { h: .Fixed(68.0), align: .Center, gap: 16.0, pad: ui.Insets { left: 14.0, right: 12.0 }, style: k.row }) { mut v =>
+            icon(mut v, g.icon, 23.0, if g.on && g.can { INK } else { DIM })
+            lines(mut v, g.name, if g.on && !g.can { "Android has to allow this. Tap." } else { g.why }, g.on && !g.can, k)
+            switch(mut v, g.on && g.can, k)
+        }
+        v.on_click(.Gate { at: i })
+    } }
+    v.row("about", ui.Box { h: .Fixed(70.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 6.0 } }) { mut v =>
+        icon(mut v, "drop", 16.0, RED)
+        v.text_box("v", "echoblood ${a.version}, all of it in Blood", .Fill, .Fixed(18.0), k.say)
+    }
+}
+
+/// The laptops, to choose from, and one more.
+priv fn computers(a: App, k: Looks, mut v: ui.View<Msg>) {
+    for i in 0..a.laptops.len() {
+        let l: view Laptop = a.laptops[i]
+        v.row_ix(i, ui.Box { h: .Fixed(68.0), align: .Center, gap: 16.0, pad: ui.Insets { left: 14.0, right: 6.0 }, style: k.row }) { mut v =>
+            icon(mut v, "laptop", 24.0, if l.up { RED } else { DIM })
+            lines(mut v, l.name, if l.up { connection(l) } else { "Last seen: ${l.seen}" }, false, k)
+            if i == a.at { round(mut v, "forget", "trash", 44.0, DIM, k.bare, .Show { over: .Forget }) }
+        }
+        v.on_click(.Laptop { at: i })
+    }
+    v.row("add", ui.Box { h: .Fixed(62.0), align: .Center, gap: 16.0, pad: ui.Insets { left: 14.0 }, style: k.row }) { mut v =>
+        icon(mut v, "plus", 24.0, SOFT)
+        v.text("t", "Pair another laptop", k.name)
+    }
+    v.on_click(.Show { over: .Scan })
+}
+
+// What lies at the bottom, over the page
+
+priv fn sheet(a: App, k: Looks, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.rect("scrim", ui.Box { h: .Fill, style: k.scrim })
+    v.on_click(.Back)
+    v.col("low", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        v.col("sheet", ui.Box { h: .Hug, align: .Center, pad: ui.Insets { top: 10.0, left: EDGE, right: EDGE, bottom: a.below + a.keys + 20.0 }, style: k.sheet }) { mut v =>
+            v.rect("grip", ui.Box { w: .Fixed(36.0), h: .Fixed(4.0), style: k.grip })
+            v.spacer("g", .Fill, .Fixed(18.0))
+            v.col("in", ui.Box { h: .Hug }) { mut v => body(mut v) }
+        }
+        v.on_click(.Nothing)
+    }
+}
+
+priv fn laptops(a: App, k: Looks, mut v: ui.View<Msg>) {
+    v.text_box("t", "Your laptops", .Fill, .Fixed(34.0), k.head)
+    v.col("all", ui.Box { h: .Hug }) { mut v => computers(a, k, mut v) }
+}
+
+priv fn asked(a: App, what: str, why: str, k: Looks, mut v: ui.View<Msg>) {
+    let w = a.w - EDGE * 2.0
+    para(mut v, "t", what, w, ui.Font.sized(22.0, ui.FACE_SEMIBOLD), 30.0, 3, k.head)
+    v.spacer("g1", .Fill, .Fixed(6.0))
+    para(mut v, "w", why, w, ui.Font.sized(14.5, ui.FACE_REGULAR), 22.0, 5, k.code)
+    v.spacer("g2", .Fill, .Fixed(24.0))
+}
+
+priv fn forget(a: App, k: Looks, mut v: ui.View<Msg>) {
+    if a.at >= a.laptops.len() { return }
+    asked(a, "Forget ${a.laptops[a.at].name}?", "It can't reach this phone any more until you pair them again. Files that were sent stay where they are.", k, mut v)
+    wide(mut v, "yes", "Forget it", true, .Do { want: .Forget { peer: a.laptops[a.at].peer } }, k)
+    v.spacer("g3", .Fill, .Fixed(10.0))
+    wide(mut v, "no", "Keep it", false, .Show { over: .Nothing }, k)
+}
+
+priv fn order(a: App, k: Looks, mut v: ui.View<Msg>) {
+    if a.order >= a.orders.len() || a.at >= a.laptops.len() { return }
+    asked(a, "${a.orders[a.order].name}?", "This runs on ${a.laptops[a.at].name} at once.", k, mut v)
+    wide(mut v, "yes", a.orders[a.order].name, true, .Do { want: .Run { id: a.orders[a.order].id } }, k)
+    v.spacer("g3", .Fill, .Fixed(10.0))
+    wide(mut v, "no", "Not now", false, .Show { over: .Nothing }, k)
+}
+
+priv fn link(a: App, k: Looks, mut v: ui.View<Msg>) {
+    asked(a, "Open on the laptop", "An address opens in its browser.", k, mut v)
+    v.text_field("line", "https://", a.line, ui.FieldSpec { h: .Fixed(54.0), style: k.field, font: .Some(ui.Font.sized(16.0, ui.FACE_REGULAR)) }, |move c: ui.FieldChange| .Text { change: move c })
+    v.on_key(.Enter, ui.Mods {}, .Send)
+    v.spacer("g3", .Fill, .Fixed(14.0))
+    wide(mut v, "yes", "Open", true, .Send, k)
+}
+
+/// Both show the same number, or someone's in between.
+priv fn number(a: App, k: Looks, mut v: ui.View<Msg>) {
+    asked(a, "Does ${a.with} show the same number?", "If it doesn't, someone else is answering. Say no and try again.", k, mut v)
+    v.text_box("n", a.number, .Fill, .Fixed(76.0), k.huge)
+    v.spacer("g3", .Fill, .Fixed(24.0))
+    wide(mut v, "yes", "Yes, pair them", true, .Do { want: .Agree { yes: true } }, k)
+    v.spacer("g4", .Fill, .Fixed(10.0))
+    wide(mut v, "no", "No", false, .Do { want: .Agree { yes: false } }, k)
+}
+
+// Before there's a laptop
+
+priv fn welcome(a: App, k: Looks, mut v: ui.View<Msg>) {
+    v.scroll("welcome", ui.Box { h: .Fill, style: k.page }) { mut v => v.col("in", ui.Box { h: .Hug, pad: ui.Insets { top: a.above + 26.0, left: EDGE, right: EDGE, bottom: a.below + 24.0 } }) { mut v =>
+        let h = drop_tall(a)
+        let dw = h * a.drop.w.to_f32() / a.drop.h.to_f32()
+        v.col("drop", ui.Box { h: .Fixed(h + 30.0), align: .Center }) { mut v =>
+            v.image("d", ui.Size { w: dw, h }, ui.ImageId { raw: DROP })
+            v.on_click(.Poke)
+        }
+        v.text_box("t", "Pair your laptop", .Fill, .Fixed(58.0), k.big)
+        para(mut v, "s", "On the laptop open blood_file and choose Phone, or type “efblood phone pair”. Then scan the code it shows.", a.w - EDGE * 2.0, ui.Font.sized(14.5, ui.FACE_REGULAR), 22.0, 4, k.code)
+        v.spacer("g", .Fill, .Fixed(22.0))
+        wide(mut v, "scan", "Scan the code", true, .Show { over: .Scan }, k)
+        heading(mut v, "h", if a.near.len() > 0 { "Or pick one nearby" } else { "Looking for laptops nearby" }, k)
+        if a.near.len() > 0 {
+            v.col("near", ui.Box { h: .Hug, pad: ui.Insets.all(6.0), style: k.slab }) { mut v => for i in 0..a.near.len() {
+                v.row_ix(i, ui.Box { h: .Fixed(68.0), align: .Center, gap: 16.0, pad: ui.Insets { left: 14.0, right: 14.0 }, style: k.row }) { mut v =>
+                    icon(mut v, "laptop", 24.0, SOFT)
+                    lines(mut v, a.near[i].name, a.near[i].at, false, k)
+                    icon(mut v, "chevron.right", 20.0, DIM)
+                }
+                v.on_click(.Do { want: .Pair { at: i } })
+            } }
+        } else { v.text_box("none", "None yet. Both have to be on the same network.", .Fill, .Fixed(20.0), k.say) }
+    } }
+}
+
+// Whole screens
+
+priv fn browse(a: App, k: Looks, mut v: ui.View<Msg>) {
+    v.col("browse", ui.Box { h: .Fill, pad: ui.Insets { top: a.above + 10.0, left: EDGE, right: EDGE }, style: k.page }) { mut v =>
+        let b = std.bytes.of_str(a.path)
+        let at = b.len()
+        while at > 0 && b[at - 1] != '/' { at -= 1 }
+        top(mut v, if a.path == "" { "Files on the laptop" } else { std.text.from_utf8_lossy(b.view_range(at, b.len())) }, k)
+        v.text_box("p", if a.path == "" { "Tap a file to get it" } else { a.path }, .Fill, .Fixed(28.0), k.say)
+        v.scroll("list.${a.path}", ui.Box { h: .Fill, style: k.page }) { mut v => v.col("in", ui.Box { h: .Hug, pad: ui.Insets { bottom: a.below + 20.0 } }) { mut v =>
+            if a.entries.len() == 0 { v.text_box("e", if a.waiting { "Asking the laptop" } else { "Nothing in here" }, .Fill, .Fixed(60.0), k.say) } else {
+                v.col("all", ui.Box { h: .Hug, pad: ui.Insets.all(6.0), style: k.slab }) { mut v => for i in 0..std.num.min(a.entries.len(), 2000) {
+                    let e: view Entry = a.entries[i]
+                    v.row_ix(i, ui.Box { h: .Fixed(62.0), align: .Center, gap: 14.0, pad: ui.Insets { left: 12.0, right: 14.0 }, style: k.row }) { mut v =>
+                        let n = std.bytes.of_str(e.name)
+                        emblem.draw(mut v, 36.0, n, kinds.of(n, e.dir, false), false, k.marks)
+                        lines(mut v, e.name, e.note, false, k)
+                        icon(mut v, if e.dir { "chevron.right" } else { "download" }, 19.0, DIM)
+                    }
+                    v.on_click(.Folder { at: i })
+                } }
+            }
+        } }
+    }
+}
+
+/// How loud it is, as something beating.
+priv fn dictate(a: App, k: Looks, mut v: ui.View<Msg>) {
+    v.col("dictate", ui.Box { h: .Fill, pad: ui.Insets { top: a.above + 10.0, left: EDGE, right: EDGE, bottom: a.below + 26.0 }, style: k.page }) { mut v =>
+        let w = a.w - EDGE * 2.0
+        top(mut v, "Dictate", k)
+        v.col("said", ui.Box { h: .Fill, pad: ui.Insets { top: 18.0 } }) { mut v =>
+            if a.heard == "" { para(mut v, "t", "Hold the button and speak. The words are typed where the laptop's cursor is.", w, ui.Font.sized(19.0, ui.FACE_REGULAR), 28.0, 4, k.code) } else { para(mut v, "t", a.heard, w, ui.Font.sized(19.0, ui.FACE_REGULAR), 28.0, 14, k.words) }
+        }
+        v.row("beat", ui.Box { h: .Fixed(120.0), align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+            let n: u64 = 52
+            for i in 0..n {
+                let has = a.loud.len() >= n - i
+                let x = if a.listening && has { a.loud[a.loud.len() - (n - i)] } else { 0.0 }
+                bar_at(mut v, i, 3.0, 3.0 + x * 100.0, if a.listening { k.beam } else { k.bar })
+            }
+        }
+        v.col("talk", ui.Box { h: .Hug, align: .Center, gap: 14.0, pad: ui.Insets { top: 20.0 } }) { mut v =>
+            v.col("key", ui.Box { w: .Fixed(96.0), h: .Fixed(96.0), align: .Center, justify: .Center, style: if a.listening { k.round_on } else { k.key } }) { mut v => icon(mut v, "mic", 38.0, 0xffffff) }
+            v.on_input(|move e: ui.InputEvent| match e.kind { .Down { button: _, clicks: _ } => .Send(.Do { want: .Dictate { on: true } }), .Up { button: _ } | .Cancel => .Send(.Do { want: .Dictate { on: false } }), _ => .Pass })
+            v.text_box("h", if a.listening { "Let go to type it" } else { "Hold to speak" }, .Fill, .Fixed(18.0), k.say_mid)
+        }
+    }
+}
+
+priv fn bar_at(mut v: ui.View<Msg>, i: u64, w: f32, h: f32, style: ui.StyleId) { v.col_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(h), style }) { mut v => v.space() } }
+
+priv fn scan(a: App, k: Looks, mut v: ui.View<Msg>) {
+    v.col("scan", ui.Box { h: .Fill, pad: ui.Insets { top: a.above + 10.0, left: EDGE, right: EDGE, bottom: a.below + 26.0 }, style: k.page }) { mut v =>
+        top(mut v, "Scan a code", k)
+        v.spacer("g", .Fill, .Fixed(12.0))
+        let w = a.w - EDGE * 2.0
+        let h = std.num.min(w * 1.25, a.h - a.above - a.below - 240.0)
+        v.stack("sight", ui.Box { w: .Fixed(w), h: .Fixed(h), style: k.sight }) { mut v =>
+            if a.sight != 0 && a.sight_w > 0 {
+                // As large as it takes to fill it all.
+                let by = std.num.max(w / a.sight_w.to_f32(), h / a.sight_h.to_f32())
+                v.image("i", ui.Size { w: a.sight_w.to_f32() * by, h: a.sight_h.to_f32() * by }, ui.ImageId { raw: a.sight })
+            }
+            v.col("frame", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.system_symbol("f", "corners", w * 0.72, w * 0.72, 1, .Color(white(0.9))) }
+        }
+        v.spacer("g2", .Fill, .Fixed(20.0))
+        para(mut v, "t", "Point it at the code on the laptop. Any other code is copied and sent over.", w, ui.Font.sized(14.5, ui.FACE_REGULAR), 22.0, 3, k.code)
+    }
+}
+
+// Where to
+
+priv fn nav(a: App, k: Looks, mut v: ui.View<Msg>) {
+    let signs = ["drop", "swap", "paste", "settings"]
+    let pages = [Page.Home, Page.Activity, Page.Clip, Page.Settings]
+    let on: u64 = match a.page { .Home => 0, .Activity => 1, .Clip => 2, .Settings => 3 }
+    v.col("fade", ui.Box { h: .Fill, justify: .End }) { mut v => v.rect("f", ui.Box { h: .Fixed(a.below + NAV + 70.0), style: k.fade }) }
+    v.col("nav", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: a.below + 14.0 } }) { mut v =>
+        v.stack("pill", ui.Box { w: .Fixed(64.0 * 4.0 + 12.0), h: .Fixed(NAV), style: k.nav }) { mut v =>
+            let x = v.spring("x", on.to_f32() * 64.0 + 6.0, ui.motion.POP)
+            v.row("back", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                v.spacer("s", .Fixed(x), .Fill)
+                v.rect("on", ui.Box { w: .Fixed(64.0), h: .Fixed(NAV - 12.0), style: k.nav_on })
+            }
+            v.row("signs", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v => for i in 0..4u64 {
+                v.col_ix(i, ui.Box { w: .Fixed(64.0), h: .Fill, align: .Center, justify: .Center }) { mut v => icon(mut v, signs[i], 24.0, if i == on { 0xff6478 } else { DIM }) }
+                v.on_click(.To { page: pages[i] })
+            } }
+        }
+    }
+}
