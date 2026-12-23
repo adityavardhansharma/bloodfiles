@@ -1,0 +1,144 @@
+/// Records, sealed one by one. AES-GCM where the server has it (chips do that by themselves),
+/// or OpenSSH's ChaCha20-Poly1305.
+namespace ssh
+
+enum Lock { Open, Gcm { key: std.crypto.AesGcmKey, fixed: [u8; 4] }, Cha { main: [u8; 32], head: [u8; 32] } }
+
+/// One direction.
+struct Way { lock: Lock, seq: u32, count: u64 }
+
+fn Way.new() -> Way { Way { lock: .Open, seq: 0, count: 0 } }
+
+/// The longest record anybody sends.
+const MOST: u64 = 300 * 1024
+
+const CIPHERS: [str; 3] = ["aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "chacha20-poly1305@openssh.com"]
+
+/// How long the key and the counter are.
+fn sizes(cipher: str) -> (u64, u64) { match cipher { "aes128-gcm@openssh.com" => (16, 12), "aes256-gcm@openssh.com" => (32, 12), _ => (64, 0) } }
+
+/// Takes a new key.
+fn Way.lock(mut w: Way, key: [u8], iv: [u8]) {
+    w.count = if iv.len() == 12 { std.bytes.load_u64_be(iv, 4) } else { 0 }
+    w.lock = lock_of(key, iv)
+}
+
+priv fn lock_of(key: [u8], iv: [u8]) -> Lock {
+    if iv.len() == 12 {
+        let made = try std.crypto.AesGcmKey.new(key)
+        let fixed: [u8; 4] = [0; 4]
+        for i in 0..4u64 { fixed[i] = iv[i] }
+        // A key of 16 or 32 bytes is always taken.
+        return match move made { .Ok(k) => .Gcm { key: move k, fixed }, .Err(_) => .Open }
+    }
+    let main: [u8; 32] = [0; 32]
+    let head: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        main[i] = key[i]
+        head[i] = key[32 + i]
+    }
+    .Cha { main, head }
+}
+
+priv fn nonce_of(fixed: [u8; 4], count: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    for i in 0..4u64 { n[i] = fixed[i] }
+    for i in 0..8u64 { n[4 + i] = (count >> (56 - 8 * i) & 255).to_u8() }
+    n
+}
+
+/// Adds a record with `a` and `b`, one after the other, to `out`.
+@overflow(wrap)
+fn Way.seal(mut w: Way, a: [u8], b: [u8], mut out: std.bytes.Bytes) {
+    let n = a.len() + b.len()
+    let open = w.lock is .Open
+    // The length counts for the padding only while nothing is sealed.
+    let step: u64 = if w.lock is .Cha { .. } { 8 } else { 16 }
+    let used = n + if open { 5 } else { 1 }
+    let pad = step - used % step
+    if pad < 4 { pad += step }
+    let len: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut len, 0, (1 + n + pad).to_u32())
+    let head: Vec<u8> = [pad.to_u8()]
+    head.push_bytes(a)
+    let tail = std.Vec.zeroed_u8(pad)
+    match w.lock {
+        .Open => {
+            out.push_bytes(len)
+            out.push_bytes(head)
+            out.push_bytes(b)
+            out.push_bytes(tail)
+        }
+        .Gcm { key, fixed } => {
+            out.push_bytes(len)
+            let _ = try key.seal_spans(nonce_of(fixed, w.count), len, head, b, tail, mut out)
+        }
+        .Cha { main, head: top } => {
+            let non = nonce_of([0; 4], w.seq.to_u64())
+            let from = out.len()
+            let _ = try std.crypto.chacha20_xor(top, 0, non, len, mut out)
+            head.push_bytes(b)
+            head.push_bytes(tail)
+            let _ = try std.crypto.chacha20_xor(main, 1, non, head, mut out)
+            let tag: [u8; 16] = [0; 16]
+            std.crypto.poly1305_mac(mac_key(main, non), out.view_of()[from..out.len()], mut tag)
+            out.push_bytes(tag)
+        }
+    }
+    w.seq += 1
+    w.count += 1
+}
+
+priv fn mac_key(main: [u8; 32], nonce: [u8; 12]) -> [u8; 32] {
+    let b: [u8; 64] = [0; 64]
+    std.crypto.chacha20_block(main, 0, nonce, mut b)
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32u64 { k[i] = b[i] }
+    k
+}
+
+/// How long the record is that starts with these four bytes, all of it; 0 when it can't be one.
+fn Way.long(w: Way, head: [u8]) -> u64 {
+    let n = match w.lock {
+        .Cha { main: _, head: top } => {
+            let b = std.bytes.Bytes.with_capacity(4)
+            let _ = try std.crypto.chacha20_xor(top, 0, nonce_of([0; 4], w.seq.to_u64()), head[0..4], mut b)
+            std.bytes.load_u32_be(b.view_of(), 0).to_u64()
+        }
+        _ => std.bytes.load_u32_be(head, 0).to_u64()
+    }
+    if n < 5 || n > MOST { 0 } else { n + 4 + if w.lock is .Open { 0 } else { 16 } }
+}
+
+/// Opens the record `r` into `out`, which it empties first: the message without its padding. False
+/// when someone meddled with it.
+@overflow(wrap)
+fn Way.open(mut w: Way, r: [u8], mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    let ok = match w.lock {
+        .Open => {
+            out.push_bytes(r[4..r.len()])
+            true
+        }
+        .Gcm { key, fixed } => {
+            let went = try key.open(nonce_of(fixed, w.count), r[0..4], r[4..r.len()], mut out)
+            went is .Ok(_)
+        }
+        .Cha { main, head: _ } => {
+            let non = nonce_of([0; 4], w.seq.to_u64())
+            let end = r.len() - 16
+            let tag: [u8; 16] = [0; 16]
+            std.crypto.poly1305_mac(mac_key(main, non), r[0..end], mut tag)
+            let same = std.crypto.ct_eq(tag, r[end..r.len()])
+            if same { let _ = try std.crypto.chacha20_xor(main, 1, non, r[4..end], mut out) }
+            same
+        }
+    }
+    w.seq += 1
+    w.count += 1
+    if !ok || out.len() < 5 { return false }
+    let pad = out.view_of()[0].to_u64()
+    if pad + 2 > out.len() { return false }
+    out.truncate(out.len() - pad)
+    true
+}

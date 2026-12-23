@@ -1,0 +1,178 @@
+/// Servers as people write them: `smb://nas/Media`, `\\nas\Media`, `me@host:/srv`,
+/// `ftp://host:2121`. And written back, never with a password.
+namespace reach
+
+@derive(Copy, Eq)
+pub enum Speech { Smb, Sftp, Ftp, Ftps, Dav, Davs }
+
+pub const SPEECHES: [Speech; 6] = [.Smb, .Sftp, .Ftp, .Ftps, .Davs, .Dav]
+
+pub fn Speech.scheme(s: Speech) -> str { match s { .Smb => "smb", .Sftp => "sftp", .Ftp => "ftp", .Ftps => "ftps", .Dav => "http", .Davs => "https" } }
+
+/// What it is, in a word or two.
+pub fn Speech.says(s: Speech) -> str { match s { .Smb => "Windows share", .Sftp => "SSH server", .Ftp => "FTP server", .Ftps => "FTP server, encrypted", .Dav => "WebDAV", .Davs => "WebDAV, encrypted" } }
+
+pub fn Speech.port(s: Speech) -> u64 { match s { .Smb => 445, .Sftp => 22, .Ftp | .Ftps => 21, .Dav => 80, .Davs => 443 } }
+
+priv fn first(s: str, x: str) -> Option<u64> { (try s.find(x)).ok() }
+priv fn last(s: str, x: str) -> Option<u64> { (try s.rfind(x)).ok() }
+
+priv fn speech(scheme: str) -> Option<Speech> {
+    match std.text.ascii_lower_str(scheme) {
+        "smb" | "cifs" | "samba" => .Some(.Smb)
+        "sftp" | "ssh" | "scp" => .Some(.Sftp)
+        "ftp" => .Some(.Ftp)
+        "ftps" | "ftpes" => .Some(.Ftps)
+        "http" | "dav" | "webdav" => .Some(.Dav)
+        "https" | "davs" | "webdavs" => .Some(.Davs)
+        _ => .None
+    }
+}
+
+@derive(Eq)
+pub struct Address {
+    pub speech: Speech
+    /// A name or a number; IPv6 without brackets.
+    pub host: str
+    /// 0 for the usual one.
+    pub port: u64 = 0
+    pub user: str = ""
+    /// Only SMB has them.
+    pub domain: str = ""
+    /// The share of an SMB server. Without one, the server shows its shares.
+    pub share: str = ""
+    /// The folder there, without a `/` around it. For WebDAV it's where the files begin.
+    pub path: str = ""
+}
+
+pub struct BadAddress { pub why: str }
+
+/// Reads what someone typed. `else_`: what's meant when it doesn't say.
+pub fn Address.read(typed: str, else_: Speech) -> Address fails { BadAddress } {
+    let s = typed.trim()
+    if s == "" { fail BadAddress { why: "Type the address of a server" } }
+    if s.starts_with("\\\\") { return parts(.Smb, "${s[2..s.len()]}".replace("\\", "/"))? }
+    if first(s, "://") is .Some(at) {
+        let scheme = "${s[0..at]}"
+        let Some(how) = speech(scheme) else { fail BadAddress { why: "$scheme:// isn't something blood_file speaks: use smb, sftp, ftp, ftps or https" } }
+        return parts(how, s[(at + 3)..s.len()])?
+    }
+    if s.starts_with("//") { return parts(.Smb, s[2..s.len()])? }
+    // As scp has it: me@host:/srv
+    if first(s, ":/") is .Some(at) {
+        let who = s[0..at]
+        if at > 0 && !who.contains("/") && !who.contains("[") && !who.contains(":") { return parts(.Sftp, "$who/${s[(at + 2)..s.len()]}")? }
+    }
+    parts(else_, s)?
+}
+
+priv fn parts(speech: Speech, rest: str) -> Address fails { BadAddress } {
+    let cut = first(rest, "/") ?? rest.len()
+    let who = rest[0..cut]
+    let path = unescape(if cut < rest.len() { rest[(cut + 1)..rest.len()] } else { "" })
+    let at = last(who, "@")
+    let (host, port) = host_port(match at { .Some(i) => who[(i + 1)..who.len()], .None => who })?
+    if host == "" { fail BadAddress { why: "The address needs the name of a server" } }
+    for c in std.bytes.of_str(host) { if c <= 32 || c == 34 || c == 60 || c == 62 || c == 63 || c == 42 || c == 124 || c == 92 { fail BadAddress { why: "$host isn't the name of a server" } } }
+    // A name that starts with a dash could be taken for something else by other programs.
+    if host.starts_with("-") { fail BadAddress { why: "$host isn't the name of a server" } }
+    let out = Address { speech, host, port }
+    if at is .Some(i) {
+        // A password in an address is dropped: addresses get written down.
+        let info = who[0..i]
+        let user = unescape(info[0..(first(info, ":") ?? info.len())])
+        if speech == .Smb {
+            let split = first(user, ";") ?? (first(user, "\\") ?? user.len())
+            if split < user.len() {
+                out.domain = "${user[0..split]}"
+                user = "${user[(split + 1)..user.len()]}"
+            }
+        }
+        out.user = user
+    }
+    for p in path.split("/") {
+        if p == "" || p == "." { continue }
+        if p == ".." { fail BadAddress { why: "An address can't have .. in it" } }
+        if speech == .Smb && out.share == "" { out.share = "$p" } else { out.path = if out.path == "" { "$p" } else { "${out.path}/$p" } }
+    }
+    out
+}
+
+priv fn host_port(s: str) -> (str, u64) fails { BadAddress } {
+    if s.starts_with("[") {
+        let Some(end) = first(s, "]") else { fail BadAddress { why: "The ] after the address is missing" } }
+        let after = s[(end + 1)..s.len()]
+        if after != "" && !after.starts_with(":") { fail BadAddress { why: "$after after the address makes no sense" } }
+        return ("${s[1..end]}", if after.len() > 1 { port_of(after[1..after.len()])? } else { 0 })
+    }
+    if last(s, ":") is .Some(i) {
+        // Several colons: an IPv6 address without brackets, and nothing else.
+        if !s[0..i].contains(":") { return ("${s[0..i]}", if i + 1 < s.len() { port_of(s[(i + 1)..s.len()])? } else { 0 }) }
+    }
+    ("$s", 0)
+}
+
+priv fn port_of(s: str) -> u64 fails { BadAddress } {
+    let n = (try std.num.parse_u64(s)).ok() ?? 0
+    if n == 0 || n > 65535 { fail BadAddress { why: "$s isn't a port: they go from 1 to 65535" } }
+    n
+}
+
+/// `%20` back into what it stands for.
+pub fn unescape(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 37 && i + 2 < b.len() && hex(b[i + 1]) is .Some(h) && hex(b[i + 2]) is .Some(l) && h * 16 + l != 0 {
+            out.push(h * 16 + l)
+            i += 3
+            continue
+        }
+        out.push(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex(c: u8) -> Option<u8> { if c >= 48 && c <= 57 { .Some(c - 48) } else if c >= 97 && c <= 102 { .Some(c - 87) } else if c >= 65 && c <= 70 { .Some(c - 55) } else { .None } }
+
+const HEX: str = "0123456789ABCDEF"
+
+/// For an address: everything but letters, digits and `-._~` as `%XX`; `/` too, unless it's `path`.
+pub fn escape(b: [u8], path: bool) -> str {
+    let out: Vec<u8> = []
+    for c in b {
+        if c >= 48 && c <= 57 || c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 45 || c == 46 || c == 95 || c == 126 || path && c == 47 { out.push(c) } else {
+            out.push(37)
+            out.push(HEX.byte((c >> 4).to_u64()))
+            out.push(HEX.byte((c & 15).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The port to connect to.
+pub fn Address.at(a: Address) -> u64 { if a.port != 0 { a.port } else { a.speech.port() } }
+
+/// `nas.local`, or `nas.local:4445` when it isn't the usual port.
+pub fn Address.where_(a: Address) -> str {
+    let host = if a.host.contains(":") { "[${a.host}]" } else { a.host.clone() }
+    if a.port != 0 && a.port != a.speech.port() { "$host:${a.port}" } else { host }
+}
+
+/// The server without a folder on it.
+pub fn Address.server(a: Address) -> str {
+    let who = if a.user == "" { "" } else if a.domain == "" { "${escape(std.bytes.of_str(a.user), false)}@" } else { "${escape(std.bytes.of_str(a.domain), false)};${escape(std.bytes.of_str(a.user), false)}@" }
+    "${a.speech.scheme()}://$who${a.where_()}"
+}
+
+/// `smb://DOMAIN;me@nas:4445/Media/Photos`.
+pub fn Address.text(a: Address) -> str {
+    let out = "${a.server()}/"
+    if a.share != "" { out = "$out${escape(std.bytes.of_str(a.share), false)}/" }
+    "$out${escape(std.bytes.of_str(a.path), true)}"
+}
+
+/// What to call it in a list: the share, or the server.
+pub fn Address.name(a: Address) -> str { if a.share != "" { "${a.share} on ${a.host}" } else if a.speech == .Sftp && a.user != "" { "${a.user} on ${a.host}" } else { a.host.clone() } }

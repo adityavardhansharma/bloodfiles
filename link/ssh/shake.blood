@@ -1,0 +1,289 @@
+/// Agreeing on keys: curve25519, and the server proves who it is.
+namespace ssh
+
+const OURS: str = "SSH-2.0-blood_file"
+
+/// What we read.
+struct In { cord: reach.Cord, buf: Vec<u8>, from: u64, to: u64, way: Way, msg: std.bytes.Bytes }
+/// What we send.
+struct Out { cord: reach.Cord, way: Way, b: std.bytes.Bytes }
+
+/// What both agreed on before.
+struct Talk {
+    theirs: str
+    /// The first exchange's hash: the connection's name.
+    session: Vec<u8>
+    strict: bool
+    /// The server's key.
+    key: Vec<u8>
+}
+
+priv fn In.new(cord: reach.Cord) -> In { In { cord, buf: std.Vec.zeroed_u8(1 << 20), from: 0, to: 0, way: Way.new(), msg: std.bytes.Bytes.new() } }
+
+/// Has at least `n` bytes ready.
+priv fn In.have(mut i: In, n: u64) -> bool needs { line.Net } {
+    if n > i.buf.len() { return false }
+    if i.from == i.to {
+        i.from = 0
+        i.to = 0
+    }
+    if i.from + n > i.buf.len() {
+        i.buf.copy_within(i.from, i.to, 0)
+        i.to -= i.from
+        i.from = 0
+    }
+    while i.to - i.from < n {
+        let got = i.cord.some_from(mut i.buf, i.to)
+        if got == 0 { return false }
+        i.to += got
+    }
+    true
+}
+
+/// The next message, in `msg` from its second byte on. False when the connection is over.
+fn In.next(mut i: In) -> bool needs { line.Net } {
+    if !i.have(4) { return false }
+    let n = i.way.long(i.buf.view_of()[i.from..(i.from + 4)])
+    if n == 0 || !i.have(n) { return false }
+    let ok = i.way.open(i.buf.view_of()[i.from..(i.from + n)], mut i.msg)
+    i.from += n
+    ok
+}
+
+/// What kind of message it is.
+fn In.kind(i: In) -> u8 { i.msg.view_of()[1] }
+
+/// Sends one message.
+fn Out.say(mut o: Out, a: [u8]) -> bool needs { line.Net } {
+    o.way.seal(a, [], mut o.b)
+    o.go()
+}
+
+/// Sends what was sealed.
+fn Out.go(mut o: Out) -> bool needs { line.Net } {
+    let ok = o.cord.send(o.b.view_of())
+    o.b.clear()
+    ok
+}
+
+fn no(move why: str) -> reach.Unreached { reach.Unreached { why } }
+
+/// The first words: which SSH they speak.
+fn greet(cord: reach.Cord) -> (In, Out, str) needs { line.Net } fails { reach.Unreached } {
+    if !cord.send(std.bytes.of_str("$OURS\r\n")) { fail no("The server hung up") }
+    let i = In.new(cord)
+    for _ in 0..50u64 {
+        let line: Vec<u8> = []
+        loop {
+            if !i.have(1) { fail no("The server hung up before it said anything") }
+            let c = i.buf[i.from]
+            i.from += 1
+            if c == 10 { break }
+            line.push(c)
+            if line.len() > 1000 { fail no("That isn't an SSH server") }
+        }
+        if line.len() > 0 && line[line.len() - 1] == 13 { let _ = (try line.pop()).ok() }
+        let s = std.text.from_utf8_lossy(line)
+        if s.starts_with("SSH-2.0-") || s.starts_with("SSH-1.99-") { return (move i, Out { cord, way: Way.new(), b: std.bytes.Bytes.new() }, s) }
+        if s.starts_with("SSH-") { fail no("The server speaks an SSH that's too old") }
+    }
+    fail no("That isn't an SSH server")
+}
+
+const PROOFS: [str; 5] = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "rsa-sha2-512", "rsa-sha2-256"]
+
+/// The kind of key a proof is made with.
+priv fn key_of(proof: str) -> str { if proof.starts_with("rsa-") { "ssh-rsa" } else { proof.clone() } }
+
+priv fn joined(l: [str]) -> str {
+    let out = ""
+    for x in l { out = if out == "" { x.clone() } else { "$out,$x" } }
+    out
+}
+
+/// Our first choice that they have too.
+priv fn choice(ours: [str], theirs: str) -> Option<str> {
+    for o in ours { for t in theirs.split(",") { if t == o { return .Some(o.clone()) } } }
+    .None
+}
+
+/// One exchange, the first or a later one. `init`: their first message when it's here already.
+fn exchange(mut i: In, mut o: Out, mut t: Talk, init: [u8], known: Known) needs { line.Net, std.sys.Random, reach.Doorman, std.os.Libc, kernel.Calls } fails { reach.Unreached } {
+    let first = t.session.len() == 0
+    let rnd = try std.sys.Random.bytes(48)
+    let Ok(dice) = move rnd else { fail no("There's no randomness to be had") }
+    // Kinds of keys we know this server by come first: with another it would look like a stranger.
+    let proofs: Vec<str> = []
+    for p in PROOFS { if known.has_kind(key_of(p)) { proofs.push(p.clone()) } }
+    for p in PROOFS { if !proofs.contains(p) { proofs.push(p.clone()) } }
+    let me = Pen.of(20)
+    me.b.push_bytes(dice.view_of()[0..16])
+    me.text("curve25519-sha256,curve25519-sha256@libssh.org${if first { ",kex-strict-c-v00@openssh.com" } else { "" }}")
+    me.text(joined(proofs))
+    let ciphers = joined(CIPHERS)
+    me.text(ciphers)
+    me.text(ciphers)
+    // The ciphers above need none, but a list has to have something.
+    me.text("hmac-sha2-256")
+    me.text("hmac-sha2-256")
+    me.text("none")
+    me.text("none")
+    me.text("")
+    me.text("")
+    me.byte(0)
+    me.n32(0)
+    if !o.say(me.b) { fail no("The server hung up") }
+    let them: Vec<u8> = init.to_vec()
+    if them.len() == 0 {
+        loop {
+            if !i.next() { fail no("The server hung up") }
+            if i.kind() == 20 { break }
+            if i.kind() == 1 { fail parting(i) }
+        }
+        them = i.msg.view_of()[1..i.msg.len()].to_vec()
+    }
+    let e = Eye.new(17)
+    let kex = e.text(them)
+    let keys = e.text(them)
+    let up = e.text(them)
+    let down = e.text(them)
+    for _ in 0..6u64 { let _ = e.bytes(them) }
+    let guessed = e.byte(them) != 0
+    if e.bad { fail no("The server makes no sense") }
+    if first { t.strict = choice(["kex-strict-s-v00@openssh.com"], kex) is .Some(_) }
+    if choice(["curve25519-sha256", "curve25519-sha256@libssh.org"], kex) is .None { fail no("The server only has ways of agreeing on keys that are out of date") }
+    let Some(proof) = choice(proofs, keys) else { fail no("The server only has kinds of keys that are out of date") }
+    let (Some(up_c), Some(down_c)) = (choice(CIPHERS, up), choice(CIPHERS, down)) else { fail no("The server only has ciphers that are out of date") }
+    let mine: [u8; 32] = [0; 32]
+    for n in 0..32u64 { mine[n] = dice[16 + n] }
+    let half = std.crypto.x25519_public(mine)
+    let ask = Pen.of(30)
+    ask.bytes(half)
+    if !o.say(ask.b) { fail no("The server hung up") }
+    // A guess of theirs that was wrong is followed by the right thing.
+    let skip = guessed && (!kex.starts_with("curve25519-sha256") || !keys.starts_with(proof))
+    loop {
+        if !i.next() { fail no("The server hung up") }
+        let k = i.kind()
+        if k == 1 { fail parting(i) }
+        if k == 31 && !skip { break }
+        if k == 31 { skip = false } else if k != 2 && k != 4 || t.strict && first { fail no("The server makes no sense") }
+    }
+    let m = i.msg.view_of()
+    let e = Eye.new(2)
+    let key = e.bytes(m).to_vec()
+    let theirs = e.bytes(m)
+    let sig = e.bytes(m)
+    if e.bad || theirs.len() != 32 { fail no("The server makes no sense") }
+    let peer: [u8; 32] = [0; 32]
+    for n in 0..32u64 { peer[n] = theirs[n] }
+    let secret = try std.crypto.x25519_shared(mine, peer)
+    let Ok(shared) = secret else { fail no("The server makes no sense") }
+    let big = Pen.new()
+    big.big(shared)
+    let all = Pen.new()
+    all.text(OURS)
+    all.text(t.theirs)
+    all.bytes(me.b)
+    all.bytes(them)
+    all.bytes(key)
+    all.bytes(half)
+    all.bytes(theirs)
+    all.b.push_bytes(big.b)
+    let hash = std.crypto.sha256(all.b)
+    if !proven(proof, key, sig, hash) { fail no("The server can't prove that it's the one it says it is") }
+    if first {
+        known.check(key)?
+        t.session = hash.to_vec()
+        t.key = move key
+    } else if t.key != key { fail no("The server turned into another one") }
+    if !o.say([21]) { fail no("The server hung up") }
+    let (n, c) = sizes(up_c)
+    o.way.lock(grown(big.b, hash, 67, t.session, n), grown(big.b, hash, 65, t.session, c))
+    if t.strict { o.way.seq = 0 }
+    loop {
+        if !i.next() { fail no("The server hung up") }
+        if i.kind() == 21 { break }
+        if i.kind() == 1 { fail parting(i) }
+    }
+    let (n, c) = sizes(down_c)
+    i.way.lock(grown(big.b, hash, 68, t.session, n), grown(big.b, hash, 66, t.session, c))
+    if t.strict { i.way.seq = 0 }
+}
+
+/// Why the server says goodbye.
+fn parting(i: In) -> reach.Unreached {
+    let e = Eye.new(6)
+    let why = e.text(i.msg.view_of())
+    no(if why == "" { "The server hung up" } else { "The server hung up: $why" })
+}
+
+/// As many bytes of a key as needed, for the purpose that `letter` stands for.
+priv fn grown(big: [u8], hash: [u8], letter: u8, session: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < n {
+        let h = std.crypto.Sha256.new()
+        h.update(big)
+        h.update(hash)
+        if out.len() == 0 {
+            h.update([letter])
+            h.update(session)
+        } else { h.update(out) }
+        out.push_bytes(h.finish())
+    }
+    out.truncate(n)
+    move out
+}
+
+/// The two numbers of an ECDSA signature as certificates write them.
+priv fn der(r: [u8], s: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for x in [r, s] {
+        let sign = x.len() == 0 || x[0] & 128 != 0
+        body.push(2)
+        body.push((x.len() + if sign { 1 } else { 0 }).to_u8())
+        if sign { body.push(0) }
+        body.push_bytes(x)
+    }
+    let out: Vec<u8> = [48, body.len().to_u8()]
+    out.push_bytes(body)
+    move out
+}
+
+/// Whether `sig` over `said` was made by whoever has `key`.
+fn proven(proof: str, key: [u8], sig: [u8], said: [u8]) -> bool {
+    let k = Eye.new(0)
+    let s = Eye.new(0)
+    if k.text(key) != key_of(proof) || s.text(sig) != proof { return false }
+    match proof {
+        "ssh-ed25519" => {
+            let p = k.bytes(key)
+            let v = s.bytes(sig)
+            if k.bad || s.bad || p.len() != 32 || v.len() != 64 { return false }
+            let pub_: [u8; 32] = [0; 32]
+            for i in 0..32u64 { pub_[i] = p[i] }
+            std.crypto.ed25519_verify_bytes(pub_, said, v) is .Valid
+        }
+        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" => {
+            let small = proof == "ecdsa-sha2-nistp256"
+            let _ = k.bytes(key)
+            let point = k.bytes(key)
+            let v = s.bytes(sig)
+            let e = Eye.new(0)
+            let (a, b) = (e.big(v), e.big(v))
+            if k.bad || s.bad || e.bad || a.len() > 48 || b.len() > 48 || point.len() != if small { 65 } else { 97 } { return false }
+            let went = if small { try tls.ecdsa_verify(.P256, point, std.crypto.sha256(said), der(a, b)) } else { try tls.ecdsa_verify(.P384, point, std.crypto.sha384(said), der(a, b)) }
+            went is .Ok(_)
+        }
+        _ => {
+            let e = k.big(key)
+            let n = k.big(key)
+            let v = s.bytes(sig)
+            if k.bad || s.bad || n.len() < 256 || v.len() > n.len() || !tls.rsa_key_ok(n, e) { return false }
+            let whole = std.Vec.zeroed_u8(n.len() - v.len())
+            whole.push_bytes(v)
+            let went = if proof == "rsa-sha2-512" { try tls.rsa_pkcs1_verify(n, e, .Sha512, std.crypto.sha512(said), whole) } else { try tls.rsa_pkcs1_verify(n, e, .Sha256, std.crypto.sha256(said), whole) }
+            went is .Ok(_)
+        }
+    }
+}

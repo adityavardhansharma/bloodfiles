@@ -1,0 +1,103 @@
+/// A connection to a server. Reading and writing wait; both can happen at the same time.
+namespace reach
+
+@derive(Copy)
+pub struct Cord { pub fd: i32 }
+
+/// Why there's no connection, as a sentence.
+pub struct Unreached { pub why: str }
+
+priv fn time(fd: i32, name: i32, ms: u64) needs { line.Net } {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u32_le_slice(mut t, 0, (ms / 1000).to_u32())
+    std.bytes.store_u32_le_slice(mut t, 8, (ms % 1000 * 1000).to_u32())
+    let _ = try line.Net.setsockopt(fd, 1, name, t)
+}
+
+priv fn number(fd: i32, level: i32, name: i32, v: u32) needs { line.Net } {
+    let b: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut b, 0, v)
+    let _ = try line.Net.setsockopt(fd, level, name, b)
+}
+
+/// Connects, trying the server's addresses one after another.
+pub fn Cord.to(host: str, port: u64) -> Cord needs { line.Net, std.sys.Dns } fails { Unreached } {
+    let all: Vec<line.Place> = []
+    if line.Place.read(host, port) is .Some(p) { all.push(p) } else {
+        let found = try std.sys.Dns.resolve(host)
+        let Ok(names) = move found else { fail Unreached { why: "There's no server called $host" } }
+        for n in names { if line.Place.read(n, port) is .Some(p) { all.push(p) } }
+    }
+    let code: i32 = 0
+    for p in all {
+        let made = try line.Net.socket(10, 1 | 0x80000, 0)
+        let Ok(fd) = made else { continue }
+        number(fd, 41, 26, 0)
+        number(fd, 6, 1, 1)
+        // It's also how long connecting may take.
+        time(fd, 21, if all.len() > 1 { 5000 } else { 10000 })
+        let raw = p
+        let went = try line.Net.connect(fd, raw.raw())
+        match went {
+            .Ok(_) => {
+                time(fd, 21, 60000)
+                // A server that's gone is noticed in a minute and a half.
+                number(fd, 1, 9, 1)
+                number(fd, 6, 4, 30)
+                number(fd, 6, 5, 15)
+                number(fd, 6, 6, 4)
+                return Cord { fd }
+            }
+            .Err(e) => {
+                code = e.code
+                let _ = line.Net.close(fd)
+            }
+        }
+    }
+    fail Unreached { why: match code { 111 => "$host is there, but nothing answers on port $port", 113 | 101 => "There's no way to $host from here", _ => "$host doesn't answer" } }
+}
+
+/// How long to wait for something to arrive, 0 for ever.
+pub fn Cord.patience(c: Cord, ms: u64) needs { line.Net } { time(c.fd, 20, ms) }
+
+pub fn Cord.send(c: Cord, b: [u8]) -> bool needs { line.Net } {
+    let at: u64 = 0
+    while at < b.len() {
+        let sent = try line.Net.send(c.fd, b[at..b.len()], 0x4000)
+        match sent {
+            .Ok(n) => { at += std.num.max(n, 0).to_u64() }
+            .Err(e) => if e.code != std.os.EINTR { return false }
+        }
+    }
+    true
+}
+
+/// What has arrived, at least one byte; 0 at the end.
+pub fn Cord.some(c: Cord, mut b: [u8]) -> u64 needs { line.Net } { c.some_from(mut b, 0) }
+
+/// What has arrived, into `b` from `at` on.
+pub fn Cord.some_from(c: Cord, mut b: [u8], at: u64) -> u64 needs { line.Net } {
+    let end = b.len()
+    loop {
+        let got = try line.Net.recv(c.fd, mut b[at..end], 0)
+        match got {
+            .Ok(n) => return std.num.max(n, 0).to_u64()
+            .Err(e) => if e.code != std.os.EINTR { return 0 }
+        }
+    }
+}
+
+/// Exactly as much as fits.
+pub fn Cord.fill(c: Cord, mut b: [u8]) -> bool needs { line.Net } {
+    let at: u64 = 0
+    while at < b.len() {
+        let n = c.some_from(mut b, at)
+        if n == 0 { return false }
+        at += n
+    }
+    true
+}
+
+/// Both sides are done; whoever waits for something wakes up.
+pub fn Cord.cut(c: Cord) needs { line.Net } { let _ = try line.Net.shutdown(c.fd, 2) }
+pub fn Cord.close(c: Cord) needs { line.Net } { let _ = line.Net.close(c.fd) }

@@ -1,0 +1,179 @@
+/// The user's keys: in the agent, or in files that need no password. A key with a password is
+/// used once `ssh-add` gave it to the agent.
+namespace ssh
+
+/// A number as big as it takes.
+priv fn number(b: [u8]) -> std.bigint.BigInt {
+    let hex = "0"
+    for x in b { hex.push(std.text.fmt_hex_u64(x.to_u64(), 2)) }
+    (try std.bigint.BigInt.parse_radix(hex, 16)).ok() ?? std.bigint.BigInt.zero()
+}
+
+/// It in exactly `n` bytes.
+priv fn bytes_of(x: std.bigint.BigInt, n: u64) -> Vec<u8> {
+    let hex = std.bytes.of_str(x.to_str_radix(16))
+    let out = std.Vec.zeroed_u8(n)
+    let at = n * 2
+    let i = hex.len()
+    while i > 0 && at > 0 {
+        i -= 1
+        at -= 1
+        let v = if hex[i] >= 97 { hex[i] - 87 } else { hex[i] - 48 }
+        out[at / 2] |= if at % 2 == 1 { v } else { v << 4 }
+    }
+    move out
+}
+
+priv fn power(base: std.bigint.BigInt, e: [u8], n: std.bigint.BigInt) -> std.bigint.BigInt {
+    let r = std.bigint.BigInt.one()
+    for b in e { for i in 0..8u64 {
+        r = (try r.mul(r).rem(n)).ok() ?? std.bigint.BigInt.zero()
+        if b >> (7 - i).to_u8() & 1 != 0 { r = (try r.mul(base).rem(n)).ok() ?? std.bigint.BigInt.zero() }
+    } }
+    r
+}
+
+enum Secret { Agent, Ed { seed: [u8; 32] }, Ec { d: [u8; 32] }, Rsa { n: Vec<u8>, d: Vec<u8> } }
+
+struct Key { blob: Vec<u8>, secret: Secret }
+
+/// The names of what it signs with.
+fn Key.proof(k: Key) -> str {
+    let e = Eye.new(0)
+    let t = e.text(k.blob)
+    if t == "ssh-rsa" { "rsa-sha2-512" } else { t }
+}
+
+/// From a file as `ssh-keygen` writes it. None when it has a password, or is of another kind.
+fn key_in(text: str) -> Option<Key> {
+    if !text.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") { return .None }
+    let inner = ""
+    for l in text.split("\n") { if !l.starts_with("-----") { inner.push(l.trim()) } }
+    let b = (try std.enc.base64_decode_vec(std.bytes.of_str(inner), .Standard)).ok() ?? []
+    if !b.view_of().starts_with(b"openssh-key-v1\0") { return .None }
+    let e = Eye.new(15)
+    let cipher = e.text(b)
+    let _ = e.bytes(b)
+    let _ = e.bytes(b)
+    if cipher != "none" || e.n32(b) != 1 { return .None }
+    let blob = e.bytes(b).to_vec()
+    let s = e.bytes(b)
+    let p = Eye.new(8)
+    let kind = p.text(s)
+    let secret: Secret = match kind {
+        "ssh-ed25519" => {
+            let _ = p.bytes(s)
+            let k = p.bytes(s)
+            if k.len() != 64 { return .None }
+            let seed: [u8; 32] = [0; 32]
+            for i in 0..32u64 { seed[i] = k[i] }
+            .Ed { seed }
+        }
+        "ecdsa-sha2-nistp256" => {
+            let _ = p.bytes(s)
+            let _ = p.bytes(s)
+            let k = p.big(s)
+            if k.len() > 32 { return .None }
+            let d: [u8; 32] = [0; 32]
+            for i in 0..k.len() { d[32 - k.len() + i] = k[i] }
+            .Ec { d }
+        }
+        "ssh-rsa" => {
+            let n = p.big(s).to_vec()
+            let _ = p.big(s)
+            .Rsa { n: move n, d: p.big(s).to_vec() }
+        }
+        _ => return .None
+    }
+    if e.bad || p.bad { return .None }
+    .Some(Key { blob: move blob, secret: move secret })
+}
+
+/// A question to the agent, and its answer.
+priv fn agent(path: str, ask: [u8]) -> Option<Vec<u8>> needs { line.Net } {
+    let at: Vec<u8> = [1, 0]
+    at.push_bytes(std.bytes.of_str(path))
+    at.push(0)
+    if path == "" || at.len() > 110 { return .None }
+    let fd = (try line.Net.socket(1, 1 | 0x80000, 0)).ok()?
+    let c = reach.Cord { fd }
+    let went = try line.Net.connect(fd, at)
+    let out: Option<Vec<u8>> = .None
+    if went is .Ok(_) {
+        // Some agents ask their user first.
+        c.patience(60000)
+        let p = Pen.new()
+        p.bytes(ask)
+        let head = std.Vec.zeroed_u8(4)
+        if c.send(p.b) && c.fill(mut head) {
+            let n = std.bytes.load_u32_be(head, 0).to_u64()
+            if n > 0 && n < 1 << 20 {
+                let b = std.Vec.zeroed_u8(n)
+                if c.fill(mut b) { out = .Some(move b) }
+            }
+        }
+    }
+    c.close()
+    out
+}
+
+/// The keys to try, those of files first.
+fn keys(files: Vec<Vec<u8>>, agent_at: str) -> Vec<Key> needs { line.Net, std.os.Libc } {
+    let out: Vec<Key> = []
+    for f in files {
+        if disk.read_upto(f, 1 << 16) is .Some(t) { if key_in(std.text.from_utf8_lossy(t)) is .Some(k) { out.push(move k) } }
+    }
+    if agent(agent_at, [11]) is .Some(b) {
+        let e = Eye.new(1)
+        let n = e.n32(b)
+        if b[0] == 12 { for _ in 0..std.num.min(n, 64) {
+            let blob = e.bytes(b).to_vec()
+            let _ = e.bytes(b)
+            let twice = false
+            for k in out { if k.blob == blob { twice = true } }
+            if !e.bad && !twice { out.push(Key { blob: move blob, secret: .Agent }) }
+        } }
+    }
+    move out
+}
+
+/// Signs `said`; the signature as the protocol has it.
+fn Key.sign(k: Key, said: [u8], agent_at: str) -> Option<Vec<u8>> needs { line.Net } {
+    let p = Pen.new()
+    match k.secret {
+        .Agent => {
+            let ask = Pen.of(13)
+            ask.bytes(k.blob)
+            ask.bytes(said)
+            ask.n32(if k.proof() == "rsa-sha2-512" { 4 } else { 0 })
+            let b = agent(agent_at, ask.b)?
+            if b[0] != 14 { return .None }
+            let e = Eye.new(1)
+            return .Some(e.bytes(b).to_vec())
+        }
+        .Ed { seed } => {
+            p.text("ssh-ed25519")
+            p.bytes(std.crypto.ed25519_sign_bytes(seed, said))
+        }
+        .Ec { d } => {
+            // The two numbers, out of how certificates write them: 48 n 2 n r 2 n s.
+            let v = tls.ecdsa_p256_sign(d, std.crypto.sha256(said))
+            let a = v[3].to_u64()
+            let two = Pen.new()
+            two.big(v.view_of()[4..(4 + a)])
+            two.big(v.view_of()[(6 + a)..v.len()])
+            p.text("ecdsa-sha2-nistp256")
+            p.bytes(two.b)
+        }
+        .Rsa { n, d } => {
+            if n.len() < 128 { return .None }
+            let block: Vec<u8> = [0, 1]
+            for _ in 0..(n.len() - 86) { block.push(255) }
+            block.push_bytes([0u8, 0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40])
+            block.push_bytes(std.crypto.sha512(said))
+            p.text("rsa-sha2-512")
+            p.bytes(bytes_of(power(number(block), d, number(n)), n.len()))
+        }
+    }
+    .Some(move p.b)
+}

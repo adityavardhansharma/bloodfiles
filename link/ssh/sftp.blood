@@ -1,0 +1,585 @@
+/// SFTP, version 3 with OpenSSH's additions, for many callers at the same time.
+///
+/// A caller sends its questions and waits at its own bell; whoever runs [[Session.listen]]
+/// puts the answers into that caller's box and rings. A question's number says whose it is.
+namespace ssh
+
+/// How much the server may send before we say go on.
+const WINDOW: u64 = 64 << 20
+
+pub struct Session {
+    cord: reach.Cord
+    talk: std.sync.Mutex<Talk>
+    known: Known
+    inn: std.sync.Mutex<In>
+    out: std.sync.Mutex<Out>
+    /// Their name for our channel, and the longest message it takes.
+    there: u32
+    longest: u64
+    /// How many bytes we may send.
+    room: std.sync.Semaphore
+    /// Bytes we took and didn't say so yet.
+    owed: std.sync.Atomic<u64>
+    count: std.sync.Atomic<u64>
+    alive: std.sync.Atomic<u32>
+    bells: Vec<std.sync.Semaphore>
+    boxes: std.sync.Mutex<Vec<Vec<Vec<u8>>>>
+    /// What the server says it can do.
+    can: Vec<str>
+    /// The most one question reads or writes.
+    reads: u64
+    writes: u64
+    /// Where the user's files begin.
+    pub home: Vec<u8>
+}
+
+/// Connects and logs in.
+pub fn connect(a: reach.Address, home: [u8], me: str, agent_at: str) -> Session needs { line.Net, kernel.Calls, std.sys.Dns, std.sys.Random, std.os.Libc, reach.Doorman } fails { reach.Unreached } {
+    let c = Config.of(std.text.from_utf8_lossy(disk.read_upto(disk.join(home, ".ssh/config"), 1 << 20) ?? []), home, a.host, a.port, a.user, me)
+    let cord = reach.Cord.to(c.host, c.port)?
+    cord.patience(20000)
+    let made = try start(cord, c, home, agent_at)
+    match move made {
+        .Ok(s) => {
+            cord.patience(0)
+            s
+        }
+        .Err(e) => {
+            cord.close()
+            fail e
+        }
+    }
+}
+
+priv fn start(cord: reach.Cord, c: Config, home: [u8], agent_at: str) -> Session needs { line.Net, kernel.Calls, std.sys.Random, std.os.Libc, reach.Doorman } fails { reach.Unreached } {
+    let (i, o, theirs) = greet(cord)?
+    let i = move i
+    let o = move o
+    let t = Talk { theirs, session: [], strict: false, key: [] }
+    let known = Known.load(home, c.host, c.port)
+    exchange(mut i, mut o, mut t, [], known)?
+    // Someone may take their time with a password; the server decides how long.
+    cord.patience(0)
+    enter(mut i, mut o, t, c, agent_at)?
+    cord.patience(20000)
+    let p = Pen.of(90)
+    p.text("session")
+    p.n32(0)
+    p.n32(WINDOW.to_u32())
+    p.n32(256 * 1024)
+    let _ = o.say(p.b)
+    if i.answer(91)? != 91 { fail no("The server lets you in, but not at its files") }
+    let e = Eye.new(6)
+    let m = i.msg.view_of()
+    let there = e.n32(m)
+    let room = e.n32(m).to_u64()
+    let longest = std.num.min(e.n32(m).to_u64(), 256 * 1024)
+    if e.bad || longest < 1024 { fail no("The server makes no sense") }
+    let p = Pen.of(98)
+    p.n32(there)
+    p.text("subsystem")
+    p.byte(1)
+    p.text("sftp")
+    let _ = o.say(p.b)
+    let more = i.answer(99)?
+    if more != 99 { fail no("The server has SSH but no SFTP") }
+    let hello = Pen.of(1)
+    hello.n32(3)
+    let s = Session {
+        cord, talk: std.sync.Mutex.new(move t), known: move known, inn: std.sync.Mutex.new(move i), out: std.sync.Mutex.new(move o), there, longest, room: std.sync.Semaphore.new(room)
+        owed: std.sync.Atomic.new(0u64), count: std.sync.Atomic.new(0u64), alive: std.sync.Atomic.new(1u32), bells: [], boxes: std.sync.Mutex.new<Vec<Vec<Vec<u8>>>>([]), can: [], reads: 32768, writes: 32768, home: []
+    }
+    for _ in 0..reach.CALLERS {
+        s.bells.push(std.sync.Semaphore.new(0))
+        s.boxes.with(|mut b: Vec<Vec<Vec<u8>>>| -> () { b.push([]) })
+    }
+    let went = try s.meet(hello)
+    if went is .Err(e) {
+        let why = e.why.clone()
+        s.end()
+        fail no(why)
+    }
+    s
+}
+
+/// For a session nobody uses any more.
+pub fn Session.end(move s: Session) {
+    let Session { talk, inn, out, boxes, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move talk)
+    let _ = std.sync.Mutex.into_inner(move inn)
+    let _ = std.sync.Mutex.into_inner(move out)
+    let _ = std.sync.Mutex.into_inner(move boxes)
+}
+
+/// Learns what the server can do, and where the user's files are.
+priv fn Session.meet(mut s: Session, hello: Pen) needs { line.Net, std.sys.Random, reach.Doorman, std.os.Libc, kernel.Calls } fails { reach.Unreached } {
+    let first = Pen.new()
+    first.bytes(hello.b)
+    s.send(first.b)
+    // Nobody listens yet, so these answers are fetched here.
+    let v = s.fetch()?
+    let e = Eye.new(1)
+    if v[0] != 2 || e.n32(v) < 3 { fail no("The server's SFTP is too old") }
+    while e.at < v.len() && !e.bad {
+        s.can.push(e.text(v))
+        let _ = e.bytes(v)
+    }
+    if s.can.contains("limits@openssh.com") {
+        let p = Pen.of(200)
+        p.n32(0)
+        p.text("limits@openssh.com")
+        s.post([move p])
+        let v = s.fetch()?
+        if v[0] == 201 {
+            let e = Eye.new(5)
+            let _ = e.n64(v)
+            let r = e.n64(v)
+            let w = e.n64(v)
+            if !e.bad {
+                if r > 0 { s.reads = std.num.clamp(r, 4096, 255 * 1024) }
+                if w > 0 { s.writes = std.num.clamp(w, 4096, 255 * 1024) }
+            }
+        }
+    }
+    let p = Pen.of(16)
+    p.n32(0)
+    p.text(".")
+    s.post([move p])
+    let v = s.fetch()?
+    let e = Eye.new(9)
+    s.home = if v[0] == 104 { e.bytes(v).to_vec() } else { [47] }
+}
+
+/// Waits for an answer to a question about the channel: `want`, or a no.
+priv fn In.answer(mut i: In, want: u8) -> u8 needs { line.Net } fails { reach.Unreached } {
+    loop {
+        if !i.next() { fail no("The server hung up") }
+        let k = i.kind()
+        if k == 1 { fail parting(i) }
+        if k == want || k == 92 || k == 100 { return k }
+    }
+}
+
+/// Sends bytes of the SFTP conversation, in as many messages as it takes. One caller's stay together.
+priv fn Session.send(s: Session, b: [u8]) needs { line.Net } {
+    let at: u64 = 0
+    // Room first: waiting for it while holding the line would keep others from telling the server to go on.
+    while at < b.len() {
+        let end = std.num.min(at + 256 * 1024, b.len())
+        s.room.acquire(end - at)
+        at = end
+        if s.alive.load(.Acquire) == 0 { return }
+    }
+    let there = s.there
+    let longest = s.longest
+    let ok = s.out.with(|mut o: Out| -> bool {
+        let at: u64 = 0
+        let fine = true
+        while at < b.len() && fine {
+            let end = std.num.min(at + longest, b.len())
+            let p = Pen.of(94)
+            p.n32(there)
+            p.n32((end - at).to_u32())
+            o.way.seal(p.b, b[at..end], mut o.b)
+            at = end
+            if o.b.len() > 512 * 1024 { fine = o.go() }
+        }
+        fine && o.go()
+    })
+    if !ok { s.over() }
+}
+
+/// The connection is gone: everyone who waits gets to know.
+priv fn Session.over(s: Session) needs { line.Net } {
+    s.alive.store(0, .Release)
+    s.cord.cut()
+    for i in 0..s.bells.len() { s.bells[i].release(1 << 32) }
+    s.room.release(1 << 40)
+}
+
+/// Sends messages that lack only their length.
+priv fn Session.post(s: Session, all: Vec<Pen>) needs { line.Net } {
+    let p = Pen.new()
+    for a in all { p.bytes(a.b) }
+    s.send(p.b)
+}
+
+/// A question of caller `k`: its number is in it already.
+priv fn Session.pen(s: Session, k: u64, kind: u8) -> Pen {
+    let p = Pen.of(kind)
+    p.n32((s.count.fetch_add(1, .Relaxed) % (1 << 26) * 32 + k).to_u32())
+    p
+}
+
+/// The next answer for caller `k`, whichever question it is to.
+priv fn Session.wait(s: Session, k: u64) -> Vec<u8> fails { std.os.Errno } {
+    s.bells[k].acquire(1)
+    let got = s.boxes.with(|mut b: Vec<Vec<Vec<u8>>>| -> Option<Vec<u8>> { if b[k].len() > 0 { (try b[k].remove(0)).ok() } else { .None } })
+    match move got { .Some(v) => v, .None => fail std.os.Errno { code: 107 } }
+}
+
+/// One question, one answer.
+priv fn Session.ask(s: Session, k: u64, move p: Pen) -> Vec<u8> needs { line.Net } fails { std.os.Errno } {
+    if s.alive.load(.Acquire) == 0 { fail std.os.Errno { code: 107 } }
+    s.post([move p])
+    s.wait(k)?
+}
+
+/// What an answer that only says how it went means. `vague`: what a mere "it failed" stands for.
+priv fn told(v: [u8], vague: i32) fails { std.os.Errno } {
+    if v[0] != 101 { fail std.os.Errno { code: 71 } }
+    let e = Eye.new(5)
+    let code = match e.n32(v) { 0 => { return }, 1 => 61, 2 | 10 => 2, 3 | 12 => 13, 6 | 7 => 107, 8 => 95, 11 => 17, 14 => 28, 15 => 122, 18 => 39, _ => vague }
+    fail std.os.Errno { code }
+}
+
+/// What the server sends after a file's name.
+priv fn look_of(mut e: Eye, b: [u8]) -> reach.Look {
+    let l = reach.Look { kind: .File }
+    let has = e.n32(b)
+    if has & 1 != 0 { l.size = e.n64(b) }
+    if has & 2 != 0 { let _ = e.n64(b) }
+    if has & 4 != 0 {
+        let m = e.n32(b)
+        l.mode = m & 0o7777
+        l.kind = disk.kind_of_mode(m)
+    }
+    if has & 8 != 0 {
+        l.used = e.n32(b).to_i64()
+        l.changed = e.n32(b).to_i64()
+    }
+    if has & 0x8000_0000 != 0 { for _ in 0..std.num.min(e.n32(b), 64) {
+        let _ = e.bytes(b)
+        let _ = e.bytes(b)
+    } }
+    l
+}
+
+/// Where the data of the SFTP conversation comes together to messages again.
+struct Heap { head: Vec<u8>, now: Vec<u8>, left: u64 }
+
+/// Takes some of it; whole answers go to whoever asked.
+priv fn Session.sort_in(s: Session, mut h: Heap, b: [u8]) -> bool {
+    let at: u64 = 0
+    while at < b.len() {
+        if h.left == 0 {
+            h.head.push(b[at])
+            at += 1
+            if h.head.len() == 4 {
+                h.left = std.bytes.load_u32_be(h.head, 0).to_u64()
+                h.head.clear()
+                if h.left < 5 || h.left > 1 << 24 { return false }
+                h.now = std.Vec.with_capacity(h.left)
+            }
+            continue
+        }
+        let n = std.num.min(h.left, b.len() - at)
+        h.now.push_bytes(b[at..(at + n)])
+        h.left -= n
+        at += n
+        if h.left == 0 {
+            let whole = std.mem.take(mut h.now)
+            // The first answer of all, their version, has no number.
+            let k = if whole[0] == 2 { 0 } else { std.bytes.load_u32_be(whole, 1).to_u64() % 32 }
+            if k < reach.CALLERS {
+                s.boxes.with(|mut x: Vec<Vec<Vec<u8>>>| -> () { x[k].push(std.mem.take(mut whole)) })
+                s.bells[k].release(1)
+            }
+        }
+    }
+    true
+}
+
+/// Deals with one message; false when it was the last.
+priv fn Session.hear(s: Session, mut i: In, mut h: Heap) -> bool needs { line.Net, std.sys.Random, reach.Doorman, std.os.Libc, kernel.Calls } {
+    if !i.next() { return false }
+    match i.kind() {
+        94 => {
+            let e = Eye.new(6)
+            let n = e.bytes(i.msg.view_of()).len()
+            if e.bad || !s.sort_in(mut h, i.msg.view_of()[10..(10 + n)]) { return false }
+            let owed = s.owed.fetch_add(n, .AcqRel) + n
+            if owed > WINDOW / 4 {
+                let _ = s.owed.fetch_sub(owed, .AcqRel)
+                let p = Pen.of(93)
+                p.n32(s.there)
+                p.n32(owed.to_u32())
+                return s.out.with(|mut o: Out| -> bool { o.say(p.b) })
+            }
+        }
+        93 => {
+            let e = Eye.new(6)
+            s.room.release(e.n32(i.msg.view_of()).to_u64())
+        }
+        1 | 96 | 97 => return false
+        80 => {
+            // Whatever it wants of us, no; but it may only want to know that we're here.
+            let e = Eye.new(2)
+            let _ = e.bytes(i.msg.view_of())
+            if e.byte(i.msg.view_of()) != 0 { return s.out.with(|mut o: Out| -> bool { o.say([82]) }) }
+        }
+        20 => {
+            // New keys. Nobody sends anything meanwhile.
+            let init = i.msg.view_of()[1..i.msg.len()].to_vec()
+            let known = Known { host: s.known.host.clone(), file: [], keys: [], bad: [] }
+            return s.talk.with(|mut t: Talk| -> bool { s.out.with(|mut o: Out| -> bool { (try exchange(mut i, mut o, mut t, init, known)) is .Ok(_) }) })
+        }
+        _ => {}
+    }
+    true
+}
+
+/// The next answer to caller 0 while nobody listens.
+priv fn Session.fetch(s: Session) -> Vec<u8> needs { line.Net, std.sys.Random, reach.Doorman, std.os.Libc, kernel.Calls } fails { reach.Unreached } {
+    let h = Heap { head: [], now: [], left: 0 }
+    loop {
+        if s.boxes.with(|mut b: Vec<Vec<Vec<u8>>>| -> bool { b[0].len() > 0 }) { break }
+        if !s.inn.with(|mut i: In| -> bool { s.hear(mut i, mut h) }) { fail no("The server hung up") }
+    }
+    let got = try s.wait(0)
+    match move got { .Ok(v) => v, .Err(_) => fail no("The server hung up") }
+}
+
+priv fn Pen.attributes(mut p: Pen, c: reach.Change) {
+    p.n32((if c.size is .Some(_) { 1u32 } else { 0 }) | (if c.mode is .Some(_) { 4u32 } else { 0 }) | (if c.changed is .Some(_) { 8u32 } else { 0 }))
+    if c.size is .Some(v) { p.n64(v) }
+    if c.mode is .Some(v) { p.n32(v) }
+    // Both or none.
+    if c.changed is .Some(v) {
+        p.n32(std.num.clamp(c.used ?? v, 0, 0xffff_ffff).to_u32())
+        p.n32(std.num.clamp(v, 0, 0xffff_ffff).to_u32())
+    }
+}
+
+pub fn Session.list(s: Session, k: u64, path: [u8]) -> Vec<reach.Thing> needs { line.Net } fails { std.os.Errno } {
+    let p = s.pen(k, 11)
+    p.bytes(path)
+    let v = s.ask(k, move p)?
+    if v[0] != 102 { told(v, 5)? }
+    let e = Eye.new(5)
+    let handle = e.bytes(v).to_vec()
+    let out: Vec<reach.Thing> = []
+    // A server hands out a hundred names or so at a time. Asking for several lots at once saves
+    // a long way there and back for each.
+    let lots: u64 = 1
+    let done = false
+    let wrong: Option<std.os.Errno> = .None
+    while !done {
+        let all: Vec<Pen> = []
+        for _ in 0..lots {
+            let p = s.pen(k, 12)
+            p.bytes(handle)
+            all.push(move p)
+        }
+        s.post(all)
+        // Lots can't come in a wrong order, but the end can be told more than once.
+        for _ in 0..lots {
+            let v = s.wait(k)?
+            if v[0] != 104 {
+                done = true
+                if (try told(v, 5)) is .Err(x) && x.code != 61 { wrong = .Some(x) }
+                continue
+            }
+            let e = Eye.new(5)
+            for _ in 0..e.n32(v) {
+                let name = e.bytes(v).to_vec()
+                let _ = e.bytes(v)
+                let look = look_of(mut e, v)
+                if e.bad { break }
+                if name.len() == 0 || name == [46u8] || name == [46u8, 46] || name.contains(47) { continue }
+                out.push(reach.Thing { name: move name, look })
+            }
+        }
+        lots = std.num.min(lots * 4, 16)
+    }
+    let p = s.pen(k, 4)
+    p.bytes(handle)
+    let _ = s.ask(k, move p)?
+    if wrong is .Some(x) { fail x }
+    move out
+}
+
+pub fn Session.look(s: Session, k: u64, path: [u8]) -> reach.Look needs { line.Net } fails { std.os.Errno } {
+    let p = s.pen(k, 7)
+    p.bytes(path)
+    let v = s.ask(k, move p)?
+    if v[0] != 105 { told(v, 5)? }
+    let e = Eye.new(5)
+    look_of(mut e, v)
+}
+
+pub fn Session.open(s: Session, k: u64, path: [u8], how: reach.How) -> Vec<u8> needs { line.Net } fails { std.os.Errno } {
+    let p = s.pen(k, 3)
+    p.bytes(path)
+    p.n32((if how.read { 1u32 } else { 0 }) | (if how.write { 2u32 } else { 0 }) | (if how.make { 8u32 } else { 0 }) | (if how.empty { 16u32 } else { 0 }) | (if how.only_new { 32u32 } else { 0 }))
+    p.n32(0)
+    let v = s.ask(k, move p)?
+    if v[0] != 102 { told(v, if how.only_new { 17 } else { 5 })? }
+    let e = Eye.new(5)
+    e.bytes(v).to_vec()
+}
+
+pub fn Session.read(s: Session, k: u64, file: [u8], at: u64, mut out: [u8]) -> u64 needs { line.Net } fails { std.os.Errno } {
+    // Everything at once, and the answers as they come. What an answer lacks is asked for again.
+    let most = s.reads
+    let n = out.len()
+    let all: Vec<Pen> = []
+    let open: Vec<(u32, u64, u64)> = []
+    let from: u64 = 0
+    while from < n {
+        let long = std.num.min(most, n - from)
+        let p = s.pen(k, 5)
+        open.push((std.bytes.load_u32_be(p.b, 1), from, long))
+        p.bytes(file)
+        p.n64(at + from)
+        p.n32(long.to_u32())
+        all.push(move p)
+        from += long
+    }
+    if s.alive.load(.Acquire) == 0 { fail std.os.Errno { code: 107 } }
+    s.post(all)
+    let end = n
+    let wrong: Option<std.os.Errno> = .None
+    while open.len() > 0 {
+        let v = s.wait(k)?
+        let id = std.bytes.load_u32_be(v, 1)
+        let i: u64 = 0
+        while i < open.len() && open[i].0 != id { i += 1 }
+        if i == open.len() { continue }
+        let (_, from, long) = open[i]
+        let _ = try open.remove(i)
+        if v[0] != 103 {
+            if (try told(v, 5)) is .Err(x) && x.code != 61 { wrong = .Some(x) }
+            end = std.num.min(end, from)
+            continue
+        }
+        let e = Eye.new(5)
+        let d = e.bytes(v)
+        if e.bad || d.len() > long || d.len() == 0 {
+            wrong = .Some(std.os.Errno { code: 71 })
+            continue
+        }
+        let _ = std.slice.copy_bytes(mut out[from..(from + d.len())], d)
+        if d.len() < long && from < end {
+            let p = s.pen(k, 5)
+            open.push((std.bytes.load_u32_be(p.b, 1), from + d.len(), long - d.len()))
+            p.bytes(file)
+            p.n64(at + from + d.len())
+            p.n32((long - d.len()).to_u32())
+            s.post([move p])
+        }
+    }
+    if wrong is .Some(x) { fail x }
+    end
+}
+
+pub fn Session.write(s: Session, k: u64, file: [u8], at: u64, data: [u8]) needs { line.Net } fails { std.os.Errno } {
+    if s.alive.load(.Acquire) == 0 { fail std.os.Errno { code: 107 } }
+    let from: u64 = 0
+    let n: u64 = 0
+    while from < data.len() {
+        let long = std.num.min(s.writes, data.len() - from)
+        let p = s.pen(k, 6)
+        p.bytes(file)
+        p.n64(at + from)
+        p.bytes(data[from..(from + long)])
+        s.post([move p])
+        from += long
+        n += 1
+    }
+    let wrong: Option<std.os.Errno> = .None
+    for _ in 0..n {
+        let v = s.wait(k)?
+        if (try told(v, 5)) is .Err(x) { wrong = .Some(x) }
+    }
+    if wrong is .Some(x) { fail x }
+}
+
+pub fn Session.settle(s: Session, k: u64, file: [u8]) needs { line.Net } fails { std.os.Errno } {
+    if !s.can.contains("fsync@openssh.com") { return }
+    let p = s.pen(k, 200)
+    p.text("fsync@openssh.com")
+    p.bytes(file)
+    told(s.ask(k, move p)?, 5)?
+}
+
+pub fn Session.shut(s: Session, k: u64, file: [u8]) needs { line.Net } fails { std.os.Errno } {
+    let p = s.pen(k, 4)
+    p.bytes(file)
+    told(s.ask(k, move p)?, 5)?
+}
+
+pub fn Session.make_dir(s: Session, k: u64, path: [u8]) needs { line.Net } fails { std.os.Errno } {
+    let p = s.pen(k, 14)
+    p.bytes(path)
+    p.n32(0)
+    told(s.ask(k, move p)?, 17)?
+}
+
+pub fn Session.remove(s: Session, k: u64, path: [u8], dir: bool) needs { line.Net } fails { std.os.Errno } {
+    let p = s.pen(k, if dir { 15 } else { 13 })
+    p.bytes(path)
+    told(s.ask(k, move p)?, if dir { 39 } else { 5 })?
+}
+
+pub fn Session.rename(s: Session, k: u64, from: [u8], to: [u8], over: bool) needs { line.Net } fails { std.os.Errno } {
+    let p = if over && s.can.contains("posix-rename@openssh.com") {
+        let p = s.pen(k, 200)
+        p.text("posix-rename@openssh.com")
+        p
+    } else { s.pen(k, 18) }
+    p.bytes(from)
+    p.bytes(to)
+    told(s.ask(k, move p)?, if over { 5 } else { 17 })?
+}
+
+pub fn Session.change(s: Session, k: u64, path: [u8], to: reach.Change) needs { line.Net } fails { std.os.Errno } {
+    let p = s.pen(k, 9)
+    p.bytes(path)
+    p.attributes(to)
+    told(s.ask(k, move p)?, 5)?
+}
+
+pub fn Session.link(s: Session, k: u64, path: [u8], to: [u8]) needs { line.Net } fails { std.os.Errno } {
+    // OpenSSH has the two the other way round than the standard, and so has everyone since.
+    let p = s.pen(k, 20)
+    p.bytes(to)
+    p.bytes(path)
+    told(s.ask(k, move p)?, 17)?
+}
+
+pub fn Session.target(s: Session, k: u64, path: [u8]) -> Vec<u8> needs { line.Net } fails { std.os.Errno } {
+    let p = s.pen(k, 19)
+    p.bytes(path)
+    let v = s.ask(k, move p)?
+    if v[0] != 104 { told(v, 22)? }
+    let e = Eye.new(9)
+    e.bytes(v).to_vec()
+}
+
+pub fn Session.room(s: Session, k: u64) -> Option<reach.Room> needs { line.Net } {
+    if !s.can.contains("statvfs@openssh.com") { return .None }
+    let p = s.pen(k, 200)
+    p.text("statvfs@openssh.com")
+    p.bytes(s.home)
+    let v = (try s.ask(k, move p)).ok()?
+    if v[0] != 201 { return .None }
+    let e = Eye.new(5)
+    let _ = e.n64(v)
+    let unit = e.n64(v)
+    let all = e.n64(v)
+    let _ = e.n64(v)
+    let free = e.n64(v)
+    if e.bad { return .None }
+    .Some(reach.Room { all: all.saturating_mul(unit), free: free.saturating_mul(unit) })
+}
+
+pub fn Session.listen(s: Session) needs { line.Net, std.sys.Random, reach.Doorman, std.os.Libc, kernel.Calls } {
+    let h = Heap { head: [], now: [], left: 0 }
+    s.inn.with(|mut i: In| -> () { while s.alive.load(.Acquire) != 0 && s.hear(mut i, mut h) {} })
+    s.over()
+}
+
+pub fn Session.leave(s: Session) needs { line.Net } { s.over() }
+
+pub fn Session.alive(s: Session) -> bool { s.alive.load(.Acquire) != 0 }

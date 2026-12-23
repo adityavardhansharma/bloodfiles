@@ -1,0 +1,104 @@
+/// Logging in: with a key if one fits, else with a password.
+namespace ssh
+
+/// The next message that isn't small talk.
+priv fn In.heard(mut i: In) -> u8 needs { line.Net } fails { reach.Unreached } {
+    loop {
+        if !i.next() { fail no("The server hung up") }
+        match i.kind() {
+            1 => fail parting(i)
+            2 | 4 | 7 | 53 => {}
+            k => return k
+        }
+    }
+}
+
+priv fn trying(user: str, how: str) -> Pen {
+    let p = Pen.of(50)
+    p.text(user)
+    p.text("ssh-connection")
+    p.text(how)
+    p
+}
+
+/// The ways that are left after a refusal.
+priv fn left(i: In) -> str {
+    let e = Eye.new(2)
+    e.text(i.msg.view_of())
+}
+
+fn enter(mut i: In, mut o: Out, t: Talk, c: Config, agent_at: str) needs { line.Net, std.os.Libc, reach.Doorman } fails { reach.Unreached } {
+    let p = Pen.of(5)
+    p.text("ssh-userauth")
+    let _ = o.say(p.b)
+    if i.heard()? != 6 { fail no("The server doesn't let anyone in") }
+    let _ = o.say(trying(c.user, "none").b)
+    if i.heard()? == 52 { return }
+    let ways = left(i)
+    if ways.contains("publickey") {
+        for k in keys(c.files, agent_at) {
+            let ask = trying(c.user, "publickey")
+            ask.byte(0)
+            ask.text(k.proof())
+            ask.bytes(k.blob)
+            let _ = o.say(ask.b)
+            if i.heard()? != 60 { continue }
+            let body = trying(c.user, "publickey")
+            body.byte(1)
+            body.text(k.proof())
+            body.bytes(k.blob)
+            let said = Pen.new()
+            said.bytes(t.session)
+            said.b.push_bytes(body.b)
+            let Some(sig) = k.sign(said.b, agent_at) else { continue }
+            body.bytes(sig)
+            let _ = o.say(body.b)
+            if i.heard()? == 52 { return }
+            ways = left(i)
+        }
+    }
+    let who = "${c.user} on ${c.host}"
+    if ways.contains("password") {
+        for n in 0..3u64 {
+            let Some(word) = reach.Doorman.password(who, n > 0) else { fail no("$who needs a password") }
+            let p = trying(c.user, "password")
+            p.byte(0)
+            p.text(word)
+            let _ = o.say(p.b)
+            let k = i.heard()?
+            if k == 52 { return }
+            if k == 60 { fail no("The password of $who has run out: change it with ssh") }
+        }
+        fail no("That isn't the password of $who")
+    }
+    if ways.contains("keyboard-interactive") {
+        for n in 0..3u64 {
+            let p = trying(c.user, "keyboard-interactive")
+            p.text("")
+            p.text("")
+            let _ = o.say(p.b)
+            loop {
+                let k = i.heard()?
+                if k == 52 { return }
+                if k != 60 { break }
+                let m = i.msg.view_of()
+                let e = Eye.new(2)
+                for _ in 0..3u64 { let _ = e.bytes(m) }
+                let count = std.num.min(e.n32(m), 16)
+                let back = Pen.of(61)
+                back.n32(count)
+                for _ in 0..count {
+                    let what = e.text(m).trim()
+                    let _ = e.byte(m)
+                    // The usual question is for the password; anything else, a code say, is asked as it is.
+                    let usual = std.text.ascii_lower_str(what).contains("password")
+                    let Some(word) = reach.Doorman.password(if usual { who.clone() } else { "$who: $what" }, n > 0 && usual) else { fail no("$who needs a password") }
+                    back.text(word)
+                }
+                let _ = o.say(back.b)
+            }
+        }
+        fail no("That isn't the password of $who")
+    }
+    fail no("${c.host} only lets ${c.user} in with a key that isn't here. If yours has a password, give it to the agent first: ssh-add")
+}
