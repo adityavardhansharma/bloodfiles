@@ -1,0 +1,87 @@
+/// `efblood batch`: several commands in one go, answered in order.
+namespace efblood
+
+/// Splits a line as a shell would: quotes and backslashes, nothing else.
+pub fn shell_words(line: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    let any = false
+    let quote: u8 = 0
+    let b = std.bytes.of_str(line)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == '\\' && quote != '\'' && i < b.len() {
+            cur.push(b[i])
+            any = true
+            i += 1
+        } else if quote != 0 {
+            if c == quote { quote = 0 } else { cur.push(c) }
+        } else if c == '"' || c == '\'' {
+            quote = c
+            any = true
+        } else if c <= ' ' {
+            if any || cur.len() > 0 { out.push(std.mem.replace(mut cur, [])) }
+            any = false
+        } else {
+            cur.push(c)
+        }
+    }
+    if any || cur.len() > 0 { out.push(move cur) }
+    out
+}
+
+/// What a command writes, kept: stderr after stdout.
+pub shareable service Kept {
+    fn all() -> Vec<u8>;
+}
+
+pub layer Keeping: std.sys.Stdio, Kept {
+    let out: std.sync.Shared<std.sync.Mutex<Vec<u8>>> = std.sync.Shared.new_mutex<Vec<u8>>([])
+    let err: std.sync.Shared<std.sync.Mutex<Vec<u8>>> = std.sync.Shared.new_mutex<Vec<u8>>([])
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(b: [u8]) fails { std.sys.IoError } { std.sync.Shared.with_mutex<Vec<u8>, ()>(out, |mut v: Vec<u8>| { v.push_bytes(b) }) }
+    fn write_err_bytes(b: [u8]) fails { std.sys.IoError } { std.sync.Shared.with_mutex<Vec<u8>, ()>(err, |mut v: Vec<u8>| { v.push_bytes(b) }) }
+    fn eprintln(s: str) { std.sync.Shared.with_mutex<Vec<u8>, ()>(err, |mut v: Vec<u8>| { v.push_bytes("$s\n") }) }
+    fn is_tty(_fd: i32) -> bool { false }
+    fn all() -> Vec<u8> {
+        let a = std.sync.Shared.with_mutex<Vec<u8>, Vec<u8>>(out, |mut v: Vec<u8>| -> Vec<u8> { std.mem.take(mut v) })
+        a.append_move(std.sync.Shared.with_mutex<Vec<u8>, Vec<u8>>(err, |mut v: Vec<u8>| -> Vec<u8> { std.mem.take(mut v) }))
+        a
+    }
+}
+
+priv fn lines_of(argv: [Vec<u8>]) -> Vec<str> needs { std.sys.Stdio } {
+    let out: Vec<str> = []
+    for i in 0..argv.len() { if argv[i] == std.bytes.of_str("-c") && i + 1 < argv.len() { out.push(shown(argv[i + 1])) } }
+    if out.len() > 0 { return out }
+    let all = std.bytes.Bytes.new()
+    while (try std.sys.Stdio.read_in(mut all)) is .Ok(n) && n > 0 {}
+    for l in shown(all.view_of()).lines() { if !l.trim().is_empty() && !l.trim().starts_with("#") { out.push(l.trim().clone()) } }
+    out
+}
+
+pub fn batch_main(argv: [Vec<u8>], at: Place) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    let inner = at.clone()
+    inner.tty = false
+    inner.no_color = true
+    let code: u8 = 0
+    for l in lines_of(argv) {
+        let words = shell_words(l)
+        let w: [Vec<u8>] = words.view_of()
+        if w.len() > 0 && (w[0] == std.bytes.of_str("efblood") || w[0] == std.bytes.of_str("ef")) { w = w[1..w.len()] }
+        let text = std.bytes.of_str("### $l\n")
+        if w.len() > 0 && w[0] == std.bytes.of_str("batch") {
+            text.push_bytes("efblood: a batch can't hold another one\n")
+            code = 1
+        } else {
+            provide { Keeping } {
+                if run(w, inner) != 0 { code = 1 }
+                text.append_move(Kept.all())
+            }
+        }
+        let _ = try std.sys.Stdio.write_out(text)
+    }
+    code
+}
