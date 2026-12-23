@@ -1,0 +1,179 @@
+/// Keeps indexes in memory and has the kernel say which folders change, so that a search only
+/// looks at those.
+///
+/// The kernel queues its news before the change returns to whoever made it. Reading the queue at
+/// the start of a search therefore covers every change made before it: answers are as exact as
+/// reading the disk.
+namespace search
+
+/// Entries made, removed or moved, the folder itself removed or moved; folders only, links not
+/// followed, nothing from files that were already deleted.
+const NEWS: u32 = 0x100 | 0x200 | 0x40 | 0x80 | 0x400 | 0x800 | 0x0100_0000 | 0x0200_0000 | 0x0400_0000
+const MISSED_SOME: u32 = 0x4000
+
+/// How the folders of one index are watched.
+struct Watching {
+    /// By the kernel's number for a watch: the folder's place plus one.
+    place: Vec<u32> = []
+    /// Folders that aren't as the index says.
+    stale: u64 = 0
+    leave: LeaveOut = LeaveOut {}
+    /// When it was made and how long that took, and when it was last saved (ns).
+    made: u64 = 0
+    took: u64 = 0
+    saved: u64 = 0
+}
+
+pub struct Keeper {
+    /// The indexes, for [`search_folder`].
+    pub shelf: Vec<Kept> = []
+    watching: Vec<Watching> = []
+    h: std.sys.LinuxWatchHandles
+    cache: Vec<u8>
+    /// `/proc/self/mountinfo`: a new mount hides what was in its folder without any news.
+    mounts: i32
+    news: Vec<u8> = []
+}
+
+pub fn Keeper.new(cache: [u8]) -> Keeper needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let mounts = std.os.into_raw(std.os.open_bytes("/proc/self/mountinfo", std.os.O_RDONLY, 0)?)
+    let k = Keeper { h: std.sys.pal_watch_linux_open()?, cache: cache.to_vec(), mounts }
+    for _ in 0..262_144u64 { k.news.push(0) }
+    k
+}
+
+/// What to wait on for news: the watches, and changes to what is mounted.
+pub fn Keeper.watches(k: Keeper) -> i32 { k.h.ifd }
+pub fn Keeper.mounts(k: Keeper) -> i32 { k.mounts }
+
+/// Takes in the folder `root` (links resolved), from its saved index if that leaves out the same.
+pub fn Keeper.add(mut k: Keeper, root: [u8], leave: LeaveOut) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let w = Watching { leave: leave.clone() }
+    let image: Vec<u8> = []
+    if disk.read(index_file(k.cache, root)) is .Some(b) && View.of(b) is .Some(v) && v.root() == root {
+        let old = v.left_out()
+        if old.names == leave.names && old.paths == leave.paths && old.cache_tagged == leave.cache_tagged { image = b.clone() }
+    }
+    if image.len() == 0 { image = build_index(root, leave) }
+    k.watching.push(move w)
+    k.shelf.push(Kept { root: root.to_vec(), image: move image, fresh: [] })
+    k.watch(k.shelf.len() - 1)
+}
+
+struct Placed { wd: i32, k: u32, same: bool }
+
+/// The path of entry `id`.
+priv fn path_of(v: View, id: u32, mut out: Vec<u8>) {
+    if id == 0 {
+        out.push_bytes(v.root())
+        return
+    }
+    path_of(v, v.parent(id), mut out)
+    if out[out.len() - 1] != '/' { out.push('/') }
+    out.push_bytes(v.name(id))
+}
+
+/// Watches every folder of index `i` and only then checks it, so no change can fall between.
+priv fn Keeper.watch(mut k: Keeper, i: u64) needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let ifd = k.h.ifd
+    let fresh: Vec<u8> = []
+    let place: Vec<u32> = []
+    let stale: u64 = 0
+    if View.of(k.shelf[i].image) is .Some(v) {
+        let n = v.l.folders
+        for _ in 0..n { fresh.push(0) }
+        let next = std.sync.Atomic.new<u64>(0)
+        for part in move std.tasks.run_workers<Vec<Placed>>(crew_size(), |_w: u64| -> Vec<Placed> {
+            let out: Vec<Placed> = []
+            let path: Vec<u8> = []
+            while true {
+                let from = next.fetch_add(256, .Relaxed)
+                if from >= n { break }
+                for f in from..std.num.min(from + 256, n) {
+                    let was = v.changed(f)
+                    if was == UNREAD { continue }
+                    path.clear()
+                    path_of(v, v.folder(f), mut path)
+                    let wd = std.sys.pal_watch_linux_add_watch(ifd, path, NEWS)
+                    out.push(Placed { wd, k: f.to_u32(), same: wd >= 0 && was != 0 && disk.changed_at_path(path, false) == was })
+                }
+            }
+            out
+        }) {
+            for p in part {
+                if p.same { fresh[p.k.to_u64()] = 1 } else { stale += 1 }
+                if p.wd < 0 { continue }
+                while place.len() <= p.wd.to_u64() { place.push(0) }
+                place[p.wd.to_u64()] = p.k + 1
+            }
+        }
+        let _ = std.sync.Atomic.into_inner(move next)
+    }
+    k.shelf[i].fresh = move fresh
+    k.watching[i].place = move place
+    k.watching[i].stale = stale
+}
+
+priv fn Keeper.doubt(mut k: Keeper, wd: u32) {
+    for i in 0..k.shelf.len() {
+        if wd.to_u64() >= k.watching[i].place.len() { continue }
+        let at = k.watching[i].place[wd.to_u64()]
+        if at > 0 && k.shelf[i].fresh[at.to_u64() - 1] == 1 {
+            k.shelf[i].fresh[at.to_u64() - 1] = 0
+            k.watching[i].stale += 1
+        }
+    }
+}
+
+/// Reads all news. Call it before every search.
+pub fn Keeper.catch_up(mut k: Keeper) needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let again = remounted(k.mounts)
+    while true {
+        let n = std.sys.pal_watch_linux_read(k.h.ifd, mut k.news)
+        if n <= 0 { break }
+        let at: u64 = 0
+        while at + 16 <= n.to_u64() {
+            let wd = std.bytes.load_u32_le(k.news, at)
+            let mask = std.bytes.load_u32_le(k.news, at + 4)
+            if mask & MISSED_SOME != 0 { again = true } else { k.doubt(wd) }
+            at += 16 + std.bytes.load_u32_le(k.news, at + 12).to_u64()
+        }
+    }
+    if again { for i in 0..k.shelf.len() { k.watch(i) } }
+}
+
+/// Whether anything was mounted or unmounted since the last time.
+priv fn remounted(fd: i32) -> bool needs { std.os.Libc } {
+    let p = std.os.poll_batch(fd, 2)
+    let n = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), 0)
+    n is .Ok(some) && some > 0
+}
+
+/// An index is made again when this many of its folders changed...
+const WORN: u64 = 64
+/// ...and it was made at least this many times as long ago as making it takes.
+const REST: u64 = 200
+/// Saved this often at most (ns); it only saves work when the keeper starts.
+const SAVE_EVERY: u64 = 900_000_000_000
+
+/// Whether [`Keeper.tidy`] has something to do, now or later.
+pub fn Keeper.worn(k: Keeper) -> bool {
+    for w in k.watching { if w.stale >= WORN { return true } }
+    false
+}
+
+/// Makes worn indexes again. Meant for a moment when nobody waits.
+pub fn Keeper.tidy(mut k: Keeper) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    for i in 0..k.shelf.len() {
+        let now = std.sys.Clock.now()
+        if k.watching[i].stale < WORN || now - k.watching[i].made < k.watching[i].took * REST { continue }
+        k.shelf[i].image = build_index(k.shelf[i].root, k.watching[i].leave)
+        k.watching[i].took = std.sys.Clock.now() - now
+        k.watching[i].made = now
+        k.watch(i)
+        if now - k.watching[i].saved > SAVE_EVERY {
+            let _ = try save_index(index_file(k.cache, k.shelf[i].root), k.shelf[i].image)
+            k.watching[i].saved = now
+        }
+    }
+}
