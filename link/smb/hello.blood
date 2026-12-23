@@ -1,0 +1,301 @@
+/// Meeting a server: agreeing on a way to talk, and logging in.
+namespace smb
+
+/// What was agreed on before anyone is anybody.
+struct Deal { speech: u64, sums: Vec<u8>, seal: u64, ink: u64, must: bool, reads: u64, writes: u64, most: u64, big: bool }
+
+/// The numbers of SMB's versions, seals and signatures.
+const V202: u64 = 0x0202
+const V21: u64 = 0x0210
+const V30: u64 = 0x0300
+const V302: u64 = 0x0302
+const V311: u64 = 0x0311
+
+struct Line_ { cord: reach.Cord, n: u64, sums: Vec<u8>, credit: u64 }
+
+/// Adds a message to the sum over everything said so far, so that nobody can change any of it.
+priv fn Line_.add(mut l: Line_, m: [u8]) {
+    let b = l.sums.clone()
+    b.push_bytes(m)
+    l.sums.clear()
+    l.sums.push_bytes(std.crypto.sha512(b))
+}
+
+/// One question while nobody else asks.
+priv fn Line_.say(mut l: Line_, move p: Pen, id: u64, ink: Ink) -> Vec<u8> needs { line.Net } fails { reach.Unreached } {
+    let end = p.b.len()
+    set16(mut p.b[FRONT..end], 14, 256)
+    std.bytes.store_u64_le_slice(mut p.b[FRONT..end], 24, l.n)
+    std.bytes.store_u64_le_slice(mut p.b[FRONT..end], 40, id)
+    if !(ink is .None_) {
+        std.bytes.store_u32_le_slice(mut p.b[FRONT..end], 16, 8)
+        ink.put(mut p.b[FRONT..end])
+    }
+    front(mut p.b, end - FRONT)
+    l.n += 1
+    l.add(p.b.view_of()[FRONT..end])
+    if !l.cord.send(p.b) { fail no("The server hung up") }
+    loop {
+        let b = whole(l.cord)
+        if b.len() == 0 { fail no("The server hung up") }
+        if b[0] == 0xff { fail no("The server only speaks SMB 1, which isn't safe any more") }
+        if b[0] != 0xfe { fail no("The server makes no sense") }
+        if n32(b, 8) == 0x103 { continue }
+        l.credit += n16(b, 14)
+        return b
+    }
+}
+
+priv fn Line_.deal(mut l: Line_, dice: [u8]) -> Deal needs { line.Net } fails { reach.Unreached } {
+    let p = ask(NEGOTIATE, Tree { id: 0 }, 256)
+    p.n16(36)
+    p.n16(5)
+    p.n16(1)
+    p.n16(0)
+    // Big questions, and sealing.
+    p.n32(0x44)
+    p.b.push_bytes(dice[0..16])
+    p.n32(0)
+    p.n16(3)
+    p.n16(0)
+    for v in [V202, V21, V30, V302, V311] { p.n16(v) }
+    p.eight(FRONT)
+    let spot = p.b.len() - FRONT
+    std.bytes.store_u32_le_slice(mut p.b, FRONT + HEAD + 28, spot.to_u32())
+    // SHA-512 over everything said, with some dice.
+    p.n16(1)
+    p.n16(38)
+    p.n32(0)
+    p.n16(1)
+    p.n16(32)
+    p.n16(1)
+    p.b.push_bytes(dice[16..48])
+    p.eight(FRONT)
+    // AES-GCM rather than CCM: chips do it by themselves.
+    p.n16(2)
+    p.n16(10)
+    p.n32(0)
+    p.n16(4)
+    for v in [2u64, 4, 1, 3] { p.n16(v) }
+    p.eight(FRONT)
+    p.n16(8)
+    p.n16(8)
+    p.n32(0)
+    p.n16(3)
+    for v in [2u64, 1, 0] { p.n16(v) }
+    let b = l.say(move p, 0, .None_)?
+    if n32(b, 8) != 0 { fail no("The server doesn't speak SMB 2 or 3") }
+    let m = part(b, HEAD, b.len())
+    let speech = n16(m, 4)
+    if speech != V202 && speech != V21 && speech != V30 && speech != V302 && speech != V311 { fail no("The server makes no sense") }
+    l.add(b)
+    let caps = n32(m, 24)
+    let d = Deal {
+        speech, sums: [], seal: 0, ink: if speech >= V30 { 1 } else { 0 }, must: n16(m, 2) & 2 != 0
+        reads: n32(m, 32).to_u64(), writes: n32(m, 36).to_u64(), most: n32(m, 28).to_u64(), big: speech > V202 && caps & 4 != 0
+    }
+    if speech == V30 || speech == V302 { d.seal = if caps & 0x40 != 0 { 1 } else { 0 } }
+    if speech == V311 {
+        let at = n32(m, 60).to_u64()
+        for _ in 0..n16(m, 6) {
+            let long = n16(b, at + 2)
+            match n16(b, at) {
+                2 => d.seal = n16(b, at + 10)
+                8 => d.ink = n16(b, at + 10)
+                _ => {}
+            }
+            at += (8 + long + 7) / 8 * 8
+        }
+    }
+    if d.reads < 4096 || d.writes < 4096 { fail no("The server makes no sense") }
+    move d
+}
+
+/// What a refusal to log in means; none when it's only the password.
+priv fn refusal(status: u32, user: str) -> Option<str> {
+    match status {
+        0xC000_006D | 0xC000_006A | 0xC000_0064 => .None
+        0xC000_0022 => .Some("The server doesn't let $user in")
+        0xC000_006E => .Some("Windows doesn't let $user in from another computer: an account without a password can't")
+        0xC000_0071 | 0xC000_0224 => .Some("The password of $user has to be changed first")
+        0xC000_0072 => .Some("The account of $user is turned off")
+        0xC000_0193 => .Some("The account of $user has run out")
+        0xC000_0234 => .Some("The account of $user is locked, after too many wrong passwords")
+        0xC000_006F => .Some("$user can't log in at this time of day")
+        0xC000_0070 | 0xC000_015B => .Some("$user isn't allowed to log in from here")
+        0xC000_00D0 => .Some("The server has no room for one more")
+        0xC000_00BB => .Some("The server wants another way to log in than a password")
+        _ => .Some("The server says no, with ${hex([(status >> 24 & 255).to_u8(), (status >> 16 & 255).to_u8(), (status >> 8 & 255).to_u8(), (status & 255).to_u8()])}")
+    }
+}
+
+/// How a login went.
+enum Way { In { id: u64, ink: Ink, wax: Wax, guest: bool }, Wrong, Never { why: str } }
+
+priv fn setup(blob: [u8]) -> Pen {
+    let p = ask(SETUP, Tree { id: 0 }, 64 + blob.len())
+    p.n16(25)
+    p.b.push(0)
+    p.b.push(1)
+    p.n32(0)
+    p.n32(0)
+    p.n16(HEAD + 24)
+    p.n16(blob.len())
+    p.n64(0)
+    p.b.push_bytes(blob)
+    p
+}
+
+priv fn Line_.enter(mut l: Line_, d: Deal, w: Who, host: str, now: i64) -> Way needs { line.Net, std.sys.Random } fails { reach.Unreached } {
+    // Every try starts from what was agreed on.
+    l.sums = d.sums.clone()
+    let got = try std.sys.Random.bytes(24)
+    let Ok(dice) = move got else { fail no("There's no randomness to be had") }
+    let first = hello()
+    let b = l.say(setup(wrap_first(first)), 0, .None_)?
+    let id = n64(b, 40)
+    if n32(b, 8) != 0xC000_0016 { return .Never { why: refusal(n32(b, 8), w.user) ?? "The server doesn't let anyone in" } }
+    l.add(b)
+    let Some(q) = riddle(b) else { fail no("The server wants another way to log in than a password") }
+    let q = q.view_of()
+    let proof = prove(first, q, w, host, dice, now)
+    let b = l.say(setup(wrap_next(proof)), id, .None_)?
+    let status = n32(b, 8)
+    if status != 0 { return match refusal(status, w.user) { .Some(why) => .Never { why }, .None => .Wrong } }
+    let how = n16(b, HEAD + 2)
+    let guest = how & 3 != 0
+    if guest { return .In { id, ink: .None_, wax: .None_, guest } }
+    let key = proof.key
+    let new = d.speech == V311
+    let ink: Ink = if d.speech < V30 { .Sha { key: key.clone() } } else {
+        let k = if new { key_for(key, "SMBSigningKey\0", l.sums, 16) } else { key_for(key, "SMB2AESCMAC\0", "SmbSign\0", 16) }
+        if d.ink == 2 {
+            let made = try std.crypto.AesGcmKey.new(k)
+            match move made { .Ok(k) => .Gmac { key: move k }, .Err(_) => .None_ }
+        } else if d.ink == 0 { .Sha { key: move k } } else { .Cmac { key: aes.Key.new(k) } }
+    }
+    // The last word has to be the server's own.
+    let mine = owned(b)
+    if n32(b, 16) & 8 != 0 {
+        if !ink.holds(mut mine) { return .Never { why: "Someone between here and the server meddles with what it says" } }
+    } else if new || d.must { return .Never { why: "The server doesn't prove that it's itself" } }
+    let long: u64 = if d.seal > 2 { 32 } else { 16 }
+    let (ours, theirs) = if new { (key_for(key, "SMBC2SCipherKey\0", l.sums, long), key_for(key, "SMBS2CCipherKey\0", l.sums, long)) } else { (key_for(key, "SMB2AESCCM\0", "ServerIn \0", 16), key_for(key, "SMB2AESCCM\0", "ServerOut\0", 16)) }
+    let wax: Wax = match d.seal {
+        2 | 4 => {
+            let a = try std.crypto.AesGcmKey.new(ours)
+            let b = try std.crypto.AesGcmKey.new(theirs)
+            let Ok(a) = move a else { fail no("The server makes no sense") }
+            let Ok(b) = move b else { fail no("The server makes no sense") }
+            .Gcm { ours: move a, theirs: move b }
+        }
+        1 | 3 => .Ccm { ours: aes.Key.new(ours), theirs: aes.Key.new(theirs) }
+        _ => .None_
+    }
+    .In { id, ink: move ink, wax: move wax, guest }
+}
+
+/// Connects and logs in.
+pub fn connect(a: reach.Address, me: str) -> Session needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, reach.Doorman } fails { reach.Unreached } {
+    let cord = reach.Cord.to(a.host, a.at())?
+    cord.patience(20000)
+    let made = try start(cord, a, me)
+    match move made {
+        .Ok(s) => {
+            cord.patience(0)
+            s
+        }
+        .Err(e) => {
+            cord.close()
+            fail e
+        }
+    }
+}
+
+priv fn start(cord: reach.Cord, a: reach.Address, me: str) -> Session needs { line.Net, std.sys.Random, std.sys.Clock, reach.Doorman } fails { reach.Unreached } {
+    let got = try std.sys.Random.bytes(48)
+    let Ok(dice) = move got else { fail no("There's no randomness to be had") }
+    let l = Line_ { cord, n: 0, sums: std.Vec.zeroed_u8(64), credit: 0 }
+    let d = l.deal(dice)?
+    d.sums = l.sums.clone()
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let user = if a.user != "" { a.user.clone() } else { me.clone() }
+    let named = a.user != ""
+    // Some let everyone in; nobody has to think of a name for those.
+    let state = if named { Way.Wrong } else { l.enter(d, Who { user: "guest", domain: "", word: "" }, a.host, now)? }
+    let again = false
+    for _ in 0..4u64 {
+        if !(state is .Wrong) { break }
+        // Someone may take their time.
+        let word = reach.Doorman.password("$user on ${a.host}", again)
+        let Some(word) = word else { fail no("No password, no files") }
+        again = true
+        state = l.enter(d, Who { user: user.clone(), domain: a.domain.clone(), word: move word }, a.host, now)?
+    }
+    let (id, ink, wax, guest) = match move state {
+        .In { id, ink, wax, guest } => (id, ink, wax, guest)
+        .Wrong => fail no("The password isn't right")
+        .Never { why } => fail no(why)
+    }
+    if guest && named { fail no("The server doesn't know ${a.user}: it lets everyone in as a guest. Leave out the name to go in as one") }
+    // Sealed with old CCM only when signing isn't enough: it costs more, and signing keeps meddlers out.
+    let few = std.num.max(l.credit, 1)
+    let s = Session {
+        cord, out: std.sync.Mutex.new(0u64), inn: std.sync.Mutex.new(0u64), id, ink: move ink, wax: move wax, credit: std.sync.Semaphore.new(few - std.num.min(few, l.n) + 1), next: std.sync.Atomic.new(l.n)
+        seals: std.sync.Atomic.new(1u64), alive: std.sync.Atomic.new(1u32), who: std.sync.Mutex.new<Vec<u32>>([]), bells: [], boxes: std.sync.Mutex.new<Vec<Vec<Said>>>([]), trees: std.sync.Mutex.new<Vec<(str, Tree)>>([]), none: std.sync.Mutex.new<Vec<str>>([])
+        host: a.host.clone(), base: a.share.clone(), reads: if d.big { std.num.min(d.reads, 1 << 20) } else { 65536 }, writes: if d.big { std.num.min(d.writes, 1 << 20) } else { 65536 }, most: if d.big { std.num.min(d.most, 1 << 20) } else { 65536 }, big: d.big
+    }
+    s.who.with(|mut w: Vec<u32>| -> () { for _ in 0..LINES { w.push(99) } })
+    for _ in 0..reach.CALLERS {
+        s.bells.push(std.sync.Semaphore.new(0))
+        s.boxes.with(|mut b: Vec<Vec<Said>>| -> () { b.push([]) })
+    }
+    let went = try s.settle_in(d, dice)
+    if went is .Err(e) {
+        let why = e.why.clone()
+        s.end()
+        fail no(why)
+    }
+    s
+}
+
+/// The first questions, while nobody listens yet: whether the share is there, and whether the
+/// server really can do no more than it said.
+priv fn Session.settle_in(s: Session, d: Deal, dice: [u8]) needs { line.Net } fails { reach.Unreached } {
+    let share = if s.base == "" { "IPC$" } else { s.base }
+    let t = try s.fetch_tree(share)
+    match t {
+        .Ok(_) => {}
+        .Err(e) => if s.base != "" { fail no(match e.code { 2 => "The server has no share called ${s.base}", 13 => "The server doesn't let you at ${s.base}", 107 => "The server hung up", _ => "The server doesn't give ${s.base}" }) }
+    }
+    if d.speech != V30 && d.speech != V302 { return }
+    // Before 3.1.1 someone in between could have hidden what the server can do.
+    let Ok(t) = t else { return }
+    let p = ask(CONTROL, t, 128)
+    let q = Pen { b: [] }
+    q.n32(0x44)
+    q.b.push_bytes(dice[0..16])
+    q.n16(1)
+    q.n16(5)
+    for v in [V202, V21, V30, V302, V311] { q.n16(v) }
+    control(mut p, 0x0014_0204, SAME, q.b, 24)
+    let r = try s.alone(move p)
+    let Ok(r) = move r else { fail no("The server hung up") }
+    let b = r.body()
+    if r.status() == 0 {
+        let v = part(r.m(), n32(b, 32).to_u64(), 24)
+        if n16(v, 22) != d.speech { fail no("Someone between here and the server meddles with what it says") }
+    }
+}
+
+/// One question, and the answer fetched right here: for as long as nobody listens.
+fn Session.alone(s: Session, move p: Pen) -> Said needs { line.Net } fails { std.os.Errno } {
+    let _ = s.post(0, [move p], 1)?
+    loop {
+        if s.boxes.with(|mut b: Vec<Vec<Said>>| -> bool { b[0].len() > 0 }) { return s.wait(0)? }
+        if !s.once() {
+            s.over()
+            fail std.os.Errno { code: 107 }
+        }
+    }
+}

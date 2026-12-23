@@ -1,0 +1,254 @@
+/// Proving who one is without saying the password: NTLMv2, in the wrapping Windows wants.
+namespace smb
+
+/// MD4. Nobody would use it for anything else today, but it's what Windows keeps of a password.
+@overflow(wrap)
+fn md4(d: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = []
+    m.push_bytes(d)
+    m.push(0x80)
+    while m.len() % 64 != 56 { m.push(0) }
+    for i in 0..8u64 { m.push((d.len() * 8 >> (8 * i) & 255).to_u8()) }
+    let (a, b, c, e): (u32, u32, u32, u32) = (0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476)
+    let at: u64 = 0
+    while at < m.len() {
+        let was = (a, b, c, e)
+        for i in 0..48u64 {
+            let r = i % 16
+            let (f, k, by, plus): (u32, u64, u32, u32) = if i < 16 {
+                (b & c | ~b & e, r, [3u32, 7, 11, 19][r % 4], 0)
+            } else if i < 32 {
+                (b & c | b & e | c & e, r % 4 * 4 + r / 4, [3u32, 5, 9, 13][r % 4], 0x5a82_7999)
+            } else {
+                (b ^ c ^ e, [0u64, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15][r], [3u32, 9, 11, 15][r % 4], 0x6ed9_eba1)
+            }
+            let t = a + f + std.bytes.load_u32_le(m, at + k * 4) + plus
+            a = e
+            e = c
+            c = b
+            b = t << by | t >> (32 - by)
+        }
+        a += was.0
+        b += was.1
+        c += was.2
+        e += was.3
+        at += 64
+    }
+    let out = std.Vec.zeroed_u8(16)
+    std.bytes.store_u32_le_slice(mut out, 0, a)
+    std.bytes.store_u32_le_slice(mut out, 4, b)
+    std.bytes.store_u32_le_slice(mut out, 8, c)
+    std.bytes.store_u32_le_slice(mut out, 12, e)
+    move out
+}
+
+fn hmac_md5(key: [u8], d: [u8]) -> Vec<u8> {
+    let k = std.Vec.zeroed_u8(64)
+    for i in 0..std.num.min(key.len(), 64) { k[i] = key[i] }
+    let inner: Vec<u8> = []
+    for x in k { inner.push(x ^ 0x36) }
+    inner.push_bytes(d)
+    let outer: Vec<u8> = []
+    for x in k { outer.push(x ^ 0x5c) }
+    outer.push_bytes(std.crypto.md5(inner))
+    let out: Vec<u8> = []
+    out.push_bytes(std.crypto.md5(outer))
+    move out
+}
+
+/// RC4, only for handing over one key.
+fn rc4(key: [u8], d: [u8]) -> Vec<u8> {
+    let s: Vec<u64> = []
+    for i in 0..256u64 { s.push(i) }
+    let j: u64 = 0
+    for i in 0..256u64 {
+        j = (j + s[i] + key[i % key.len()].to_u64()) % 256
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    j = 0
+    for x in d {
+        i = (i + 1) % 256
+        j = (j + s[i]) % 256
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+        out.push(x ^ s[(s[i] + s[j]) % 256].to_u8())
+    }
+    move out
+}
+
+const MARK: [u8; 8] = b"NTLMSSP\0"
+/// Letters in two bytes, a key of our own, 128 bits, and the newer way to answer.
+const WISHES: u32 = 0xe288_8235
+
+/// The first word: what we can do.
+fn hello() -> Vec<u8> {
+    let p = Pen { b: [] }
+    p.b.push_bytes(MARK)
+    p.n32(1)
+    p.n32(WISHES)
+    p.zeros(16)
+    // A Windows 10, as far as anyone minds.
+    p.b.push_bytes([10u8, 0, 0x61, 0x4a, 0, 0, 0, 15])
+    p.b
+}
+
+/// Who wants in. Nobody at all without a name.
+struct Who { user: str, domain: str, word: str }
+
+/// The answer to the server's riddle, and the key both sides have now.
+struct Proof { b: Vec<u8>, key: Vec<u8> }
+
+/// The server's riddle in what it sent.
+fn riddle(b: [u8]) -> Option<Vec<u8>> {
+    let i: u64 = 0
+    while i + 48 <= b.len() {
+        if b[i] == 78 && b[i..(i + 8)] == MARK && n32(b, i + 8) == 2 {
+            let out: Vec<u8> = []
+            out.push_bytes(b[i..b.len()])
+            return .Some(move out)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// `dice`: 24 bytes nobody can guess. `host`: the server we mean, so that it can't be another one.
+fn prove(first: [u8], ask: [u8], w: Who, host: str, dice: [u8], now: i64) -> Proof {
+    let info = part(ask, n32(ask, 44).to_u64(), n16(ask, 40))
+    // What the server says about itself, with what we add: that there's a seal over it all.
+    let mine = Pen { b: [] }
+    let time = until(now)
+    let i: u64 = 0
+    while i + 4 <= info.len() && n16(info, i) != 0 {
+        let (kind, n) = (n16(info, i), n16(info, i + 2))
+        if kind == 7 { time = n64(info, i + 4) }
+        if kind != 6 && kind != 9 && kind != 10 { mine.b.push_bytes(part(info, i, 4 + n)) }
+        i += 4 + n
+    }
+    mine.n16(6)
+    mine.n16(4)
+    mine.n32(2)
+    mine.n16(10)
+    mine.n16(16)
+    mine.zeros(16)
+    let aim = wide("cifs/$host")
+    mine.n16(9)
+    mine.n16(aim.len())
+    mine.b.push_bytes(aim)
+    mine.zeros(4)
+    let secret = hmac_md5(md4(wide(w.word)), wide("${std.text.upper(w.user)}${w.domain}"))
+    let body = Pen { b: [1, 1, 0, 0, 0, 0, 0, 0] }
+    body.n64(time)
+    body.b.push_bytes(part(dice, 0, 8))
+    body.zeros(4)
+    body.b.push_bytes(mine.b)
+    body.zeros(4)
+    let said: Vec<u8> = []
+    said.push_bytes(part(ask, 24, 8))
+    said.push_bytes(body.b)
+    let proof = hmac_md5(secret, said)
+    let base = hmac_md5(secret, proof)
+    let answer = proof.clone()
+    answer.push_bytes(body.b)
+    let key: Vec<u8> = []
+    key.push_bytes(part(dice, 8, 16))
+    let nobody = w.user == ""
+    if nobody {
+        answer = []
+        base = std.Vec.zeroed_u8(16)
+    }
+    let flags = n32(ask, 20) & WISHES | if nobody { 0x800 } else { 0 }
+    let given = rc4(base, key)
+    if flags & 0x4000_0000 == 0 {
+        key = move base
+        given = []
+    }
+    let p = Pen { b: [] }
+    p.b.push_bytes(MARK)
+    p.n32(3)
+    let lm = std.Vec.zeroed_u8(if nobody { 1 } else { 24 })
+    let domain = wide(w.domain)
+    let user = wide(w.user)
+    let me = wide("BLOOD")
+    let at: u64 = 88
+    let texts: Vec<u8> = []
+    for x in [domain.view_of(), user.view_of(), me.view_of(), lm.view_of(), answer.view_of(), given.view_of()] { texts.push_bytes(x) }
+    // Where each of them is, in the order the message wants them.
+    let from = at + domain.len() + user.len() + me.len()
+    let spots: [(u64, u64); 6] = [(lm.len(), from), (answer.len(), from + lm.len()), (domain.len(), at), (user.len(), at + domain.len()), (me.len(), at + domain.len() + user.len()), (given.len(), from + lm.len() + answer.len())]
+    for (n, x) in spots {
+        p.n16(n)
+        p.n16(n)
+        p.n32(x.to_u32())
+    }
+    p.n32(flags)
+    p.b.push_bytes([10u8, 0, 0x61, 0x4a, 0, 0, 0, 15])
+    p.zeros(16)
+    p.b.push_bytes(texts)
+    let all: Vec<u8> = []
+    all.push_bytes(first)
+    all.push_bytes(ask)
+    all.push_bytes(p.b)
+    let seal = hmac_md5(key, all)
+    for i in 0..16u64 { p.b[72 + i] = seal[i] }
+    Proof { b: p.b, key: move key }
+}
+
+/// A piece of ASN.1.
+priv fn piece(kind: u8, d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    let n = d.len()
+    if n < 128 { out.push(n.to_u8()) } else if n < 256 {
+        out.push(0x81)
+        out.push(n.to_u8())
+    } else {
+        out.push(0x82)
+        out.push((n >> 8 & 255).to_u8())
+        out.push((n & 255).to_u8())
+    }
+    out.push_bytes(d)
+    move out
+}
+
+/// The ways to log in that we offer.
+priv fn ways() -> Vec<u8> { piece(0x30, piece(6, [0x2bu8, 6, 1, 4, 1, 0x82, 0x37, 2, 2, 10])) }
+
+/// The first word in its wrapping: there's only one way we know.
+fn wrap_first(d: [u8]) -> Vec<u8> {
+    let inner = piece(0xa0, ways())
+    inner.push_bytes(piece(0xa2, piece(4, d)))
+    let all = piece(6, [0x2bu8, 6, 1, 5, 5, 2])
+    all.push_bytes(piece(0xa0, piece(0x30, inner)))
+    piece(0x60, all)
+}
+
+fn wrap_next(p: Proof) -> Vec<u8> {
+    let inner = piece(0xa2, piece(4, p.b))
+    // A signature over what we offered: nobody took a better way off the list.
+    let sign = magic(p.key, "signing")
+    let said: Vec<u8> = [0, 0, 0, 0]
+    said.push_bytes(ways())
+    let sum = hmac_md5(sign, said)
+    let short: Vec<u8> = []
+    short.push_bytes(sum.view_of()[0..8])
+    if n32(p.b, 60) & 0x4000_0000 != 0 { short = rc4(magic(p.key, "sealing"), short) }
+    let mark: Vec<u8> = [1, 0, 0, 0]
+    mark.push_bytes(short)
+    mark.push_bytes([0u8, 0, 0, 0])
+    inner.push_bytes(piece(0xa3, piece(4, mark)))
+    piece(0xa1, piece(0x30, inner))
+}
+
+priv fn magic(key: [u8], what: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(key)
+    b.push_bytes(std.bytes.of_str("session key to client-to-server $what key magic constant\0"))
+    let out: Vec<u8> = []
+    out.push_bytes(std.crypto.md5(b))
+    move out
+}

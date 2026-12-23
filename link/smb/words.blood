@@ -1,0 +1,161 @@
+/// How SMB writes numbers and names: the lowest byte first, and letters in two bytes.
+namespace smb
+
+/// A question on its way: four bytes for its length, the head, and what's asked.
+struct Pen { b: Vec<u8> }
+
+/// Where a message starts in a [[Pen]], and how long its head is.
+const FRONT: u64 = 4
+const HEAD: u64 = 64
+
+fn Pen.n16(mut p: Pen, v: u64) {
+    p.b.push((v & 255).to_u8())
+    p.b.push((v >> 8 & 255).to_u8())
+}
+fn Pen.n32(mut p: Pen, v: u32) { for i in 0..4u32 { p.b.push((v >> (8 * i) & 255).to_u8()) } }
+fn Pen.n64(mut p: Pen, v: u64) { for i in 0..8u64 { p.b.push((v >> (8 * i) & 255).to_u8()) } }
+fn Pen.zeros(mut p: Pen, n: u64) { for _ in 0..n { p.b.push(0) } }
+/// Zeros until what's written after `from` fills whole eights.
+fn Pen.eight(mut p: Pen, from: u64) { while (p.b.len() - from) % 8 != 0 { p.b.push(0) } }
+
+fn n16(b: [u8], at: u64) -> u64 { if at + 2 <= b.len() { std.bytes.load_u16_le(b, at).to_u64() } else { 0 } }
+fn n32(b: [u8], at: u64) -> u32 { if at + 4 <= b.len() { std.bytes.load_u32_le(b, at) } else { 0 } }
+fn n64(b: [u8], at: u64) -> u64 { if at + 8 <= b.len() { std.bytes.load_u64_le(b, at) } else { 0 } }
+
+/// `n` bytes from `at` on, or fewer when there aren't as many.
+fn part(b: [u8], at: u64, n: u64) -> [u8] from { b } {
+    let from = std.num.min(at, b.len())
+    b[from..(from + std.num.min(n, b.len() - from))]
+}
+
+/// Letters in two bytes each, or four.
+fn wide(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for u in std.utf16.utf8_to_utf16(s) {
+        out.push((u & 255).to_u8())
+        out.push((u >> 8).to_u8())
+    }
+    move out
+}
+
+/// And back. Halves of a letter become a question mark in a box.
+fn narrow(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let c = n16(b, i).to_u32()
+        i += 2
+        if c >= 0xD800 && c < 0xE000 {
+            let d = n16(b, i).to_u32()
+            if c < 0xDC00 && d >= 0xDC00 && d < 0xE000 {
+                c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00)
+                i += 2
+            } else { c = 0xFFFD }
+        }
+        letter(mut out, c)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn letter(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()) } else if c < 0x800 {
+        out.push((0xC0 | c >> 6).to_u8())
+        out.push((0x80 | c & 63).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xE0 | c >> 12).to_u8())
+        out.push((0x80 | c >> 6 & 63).to_u8())
+        out.push((0x80 | c & 63).to_u8())
+    } else {
+        out.push((0xF0 | c >> 18).to_u8())
+        out.push((0x80 | c >> 12 & 63).to_u8())
+        out.push((0x80 | c >> 6 & 63).to_u8())
+        out.push((0x80 | c & 63).to_u8())
+    }
+}
+
+/// What Windows doesn't take in a name, and what everyone writes instead: the letters that
+/// Apple once chose for it, which Samba and Linux know too.
+const ODD: str = "\"*:<>?\\|"
+
+/// The path as the server has it: `a\b`, without anything in front.
+fn there(path: [u8]) -> Vec<u8> fails { std.os.Errno } {
+    let Ok(text) = try std.text.from_utf8(owned(path)) else { fail std.os.Errno { code: 84 } }
+    let out: Vec<u8> = []
+    let units = std.utf16.utf8_to_utf16(text)
+    let i: u64 = 0
+    while i < units.len() && units[i] == 47 { i += 1 }
+    while i < units.len() {
+        let c = units[i].to_u64()
+        let last = i + 1 == units.len() || units[i + 1] == 47
+        if c == 47 { c = 92 } else if c < 32 { c += 0xF000 } else if last && c == 32 { c = 0xF028 } else if last && c == 46 { c = 0xF029 } else if c < 128 { for k in 0..ODD.len() { if ODD.byte(k).to_u64() == c {
+            c = 0xF020 + k
+            break
+        } } }
+        out.push((c & 255).to_u8())
+        out.push((c >> 8).to_u8())
+        i += 1
+    }
+    move out
+}
+
+/// A name the server gave, as it should read here.
+fn here(b: [u8]) -> Vec<u8> {
+    let odd = false
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        if b[i + 1] == 0xF0 && b[i] < 0x2A { odd = true }
+        i += 2
+    }
+    if !odd { return std.bytes.of_str(narrow(b)) }
+    let c: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let (lo, hi) = (b[i], b[i + 1])
+        if hi == 0xF0 && lo > 0 && lo < 0x2A {
+            hi = 0
+            if lo == 0x28 { lo = 32 } else if lo == 0x29 { lo = 46 } else if lo >= 0x20 { lo = ODD.byte((lo - 0x20).to_u64()) }
+        }
+        c.push(lo)
+        c.push(hi)
+        i += 2
+    }
+    std.bytes.of_str(narrow(c))
+}
+
+/// What the server's numbers for things that went wrong mean here.
+fn meaning(status: u32) -> std.os.Errno {
+    std.os.Errno { code: match status {
+        0xC000_0034 | 0xC000_003A | 0xC000_000F | 0xC000_0033 | 0xC000_0039 | 0xC000_003B | 0xC000_00CC | 0xC000_0056 => 2
+        0xC000_0022 | 0xC000_0121 | 0xC000_0061 | 0xC000_00CA => 13
+        0xC000_0035 => 17
+        0xC000_00BA => 21
+        0xC000_0103 => 20
+        0xC000_0101 => 39
+        0xC000_0043 => 16
+        0xC000_0054 | 0xC000_0055 => 11
+        0xC000_007F | 0xC000_0099 => 28
+        0xC000_0044 => 122
+        0xC000_00A2 => 30
+        0xC000_00BB | 0xC000_0010 | 0xC000_0002 => 95
+        0xC000_0275 | 0xC000_000D => 22
+        0xC000_0128 | 0xC000_0008 => 9
+        0xC000_0203 | 0xC000_00C9 | 0xC000_035C | 0xC000_020C => 107
+        0xC000_00D4 => 18
+        0xC000_0904 => 27
+        0xC000_009A | 0xC000_0205 => 12
+        _ => 5
+    } }
+}
+
+/// Windows counts tenths of microseconds since 1601.
+fn since(t: u64) -> i64 { if t == 0 { 0 } else { (t / 10_000_000).to_i64() - 11_644_473_600 } }
+fn until(s: i64) -> u64 { (std.num.max(s + 11_644_473_600, 1) * 10_000_000).to_u64() }
+
+fn no(why: str) -> reach.Unreached { reach.Unreached { why: why.clone() } }
+
+/// Bytes as people write them.
+fn hex(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    for x in b { for v in [x >> 4, x & 15] { out.push(if v < 10 { 48 + v } else { 87 + v }) } }
+    std.text.from_utf8_lossy(out)
+}

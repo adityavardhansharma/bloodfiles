@@ -1,0 +1,188 @@
+/// Keys, seals and signatures. From SMB 3 on everything is sealed; before that it's signed, so
+/// that nobody on the way can change it.
+namespace smb
+
+/// How messages are signed.
+enum Ink { None_, Sha { key: Vec<u8> }, Cmac { key: aes.Key }, Gmac { key: std.crypto.AesGcmKey } }
+
+/// How they're sealed, if they are.
+enum Wax { None_, Gcm { ours: std.crypto.AesGcmKey, theirs: std.crypto.AesGcmKey }, Ccm { ours: aes.Key, theirs: aes.Key } }
+
+/// The key for one purpose out of the one that logging in gave.
+fn key_for(key: [u8], label: [u8], about: [u8], n: u64) -> Vec<u8> {
+    let b: Vec<u8> = [0, 0, 0, 1]
+    b.push_bytes(label)
+    b.push(0)
+    b.push_bytes(about)
+    b.push_bytes([0u8, 0, (n * 8 >> 8 & 255).to_u8(), (n * 8 & 255).to_u8()])
+    let out: Vec<u8> = []
+    out.push_bytes(std.crypto.hmac_sha256(key, b)[0..n])
+    move out
+}
+
+/// AES-CMAC.
+fn cmac(k: aes.Key, d: [u8]) -> Vec<u8> {
+    let none = std.Vec.zeroed_u8(16)
+    let sub = std.Vec.zeroed_u8(16)
+    k.lock(aes.Block.of(none, 0)).put(mut sub, 0)
+    twice(mut sub)
+    let last = std.Vec.zeroed_u8(16)
+    let full = d.len() > 0 && d.len() % 16 == 0
+    let before = if full { d.len() - 16 } else { d.len() / 16 * 16 }
+    for i in before..d.len() { last[i - before] = d[i] }
+    if !full {
+        twice(mut sub)
+        last[d.len() - before] = 0x80
+    }
+    for i in 0..16u64 { last[i] = last[i] ^ sub[i] }
+    let chain = aes.Block.of(none, 0)
+    k.add_up(mut chain, d[0..before])
+    k.add_up(mut chain, last)
+    let out = std.Vec.zeroed_u8(16)
+    chain.put(mut out, 0)
+    move out
+}
+
+priv fn twice(mut b: Vec<u8>) {
+    let over = b[0] & 0x80 != 0
+    for i in 0..16u64 { b[i] = ((b[i].to_u32() << 1 | (if i < 15 { (b[i + 1] >> 7).to_u32() } else { 0 })) & 255).to_u8() }
+    if over { b[15] = b[15] ^ 0x87 }
+}
+
+/// The signature over a message whose own place for it is empty. `theirs`: the server's.
+fn Ink.sign(k: Ink, m: [u8], theirs: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match k {
+        .None_ => out = std.Vec.zeroed_u8(16)
+        .Sha { key } => out.push_bytes(std.crypto.hmac_sha256(key, m)[0..16])
+        .Cmac { key } => return cmac(key, m)
+        .Gmac { key } => {
+            let nonce: [u8; 12] = [0; 12]
+            for i in 0..8u64 { nonce[i] = m[24 + i] }
+            nonce[8] = if theirs { 1 } else { 0 }
+            let b = std.bytes.Bytes.with_capacity(16)
+            let _ = try key.seal(nonce, m, [], mut b)
+            out.push_bytes(b.view_of())
+        }
+    }
+    move out
+}
+
+/// Signs a message in place.
+fn Ink.put(k: Ink, mut m: [u8]) {
+    if k is .None_ { return }
+    let s = k.sign(m, false)
+    for i in 0..16u64 { m[48 + i] = s[i] }
+}
+
+/// Whether the server really wrote this.
+fn Ink.holds(k: Ink, mut m: [u8]) -> bool {
+    let was: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        was[i] = m[48 + i]
+        m[48 + i] = 0
+    }
+    std.crypto.ct_eq(k.sign(m, true), was)
+}
+
+/// What stands before a sealed message.
+const COVER: u64 = 52
+
+/// `m` sealed, with its length and its cover in front. `n`: never the same twice.
+fn Wax.close(w: Wax, m: [u8], n: u64, session: u64) -> Vec<u8> {
+    let p = Pen { b: std.Vec.with_capacity(FRONT + COVER + m.len()) }
+    p.zeros(FRONT)
+    p.b.push_bytes([0xfdu8, 83, 77, 66])
+    p.zeros(16)
+    p.n64(n)
+    p.zeros(8)
+    p.n32(m.len().to_u32())
+    p.n16(0)
+    p.n16(1)
+    p.n64(session)
+    let about: Vec<u8> = []
+    about.push_bytes(p.b.view_of()[(FRONT + 20)..(FRONT + COVER)])
+    match w {
+        .None_ => {}
+        .Gcm { ours, theirs: _ } => {
+            let out = std.bytes.Bytes.with_capacity(m.len() + 16)
+            let _ = try ours.seal(about[0..12], about, m, mut out)
+            let all = out.view_of()
+            for i in 0..16u64 { p.b[FRONT + 4 + i] = all[m.len() + i] }
+            p.b.push_bytes(all[0..m.len()])
+        }
+        .Ccm { ours, theirs: _ } => {
+            p.b.push_bytes(m)
+            let end = p.b.len()
+            let tag = ccm(ours, about, mut p.b[(FRONT + COVER)..end], true)
+            for i in 0..16u64 { p.b[FRONT + 4 + i] = tag[i] }
+        }
+    }
+    let long = p.b.len() - FRONT
+    front(mut p.b, long)
+    p.b
+}
+
+fn front(mut b: Vec<u8>, n: u64) {
+    b[1] = (n >> 16 & 255).to_u8()
+    b[2] = (n >> 8 & 255).to_u8()
+    b[3] = (n & 255).to_u8()
+}
+
+/// What's in a sealed message, or nothing when someone meddled with it. It adds to `b` for its work.
+fn Wax.open(w: Wax, mut b: Vec<u8>) -> Option<Vec<u8>> {
+    if b.len() < COVER + HEAD { return .None }
+    let about: Vec<u8> = []
+    about.push_bytes(b.view_of()[20..COVER])
+    let tag: Vec<u8> = []
+    tag.push_bytes(b.view_of()[4..20])
+    match w {
+        .None_ => .None
+        .Gcm { ours: _, theirs } => {
+            b.push_bytes(tag)
+            let out = std.bytes.Bytes.with_capacity(b.len() - COVER)
+            let went = try theirs.open(about[0..12], about, b.view_of()[COVER..b.len()], mut out)
+            if went is .Err(_) { return .None }
+            .Some(std.bytes.Bytes.into_vec(move out))
+        }
+        .Ccm { ours: _, theirs } => {
+            let out: Vec<u8> = std.Vec.with_capacity(b.len() - COVER)
+            out.push_bytes(b.view_of()[COVER..b.len()])
+            let mine = ccm(theirs, about, mut out, false)
+            if std.crypto.ct_eq(mine, tag) { .Some(move out) } else { .None }
+        }
+    }
+}
+
+/// AES-CCM as SMB 3.0 has it: eleven bytes that never come twice, sixteen of a seal.
+priv fn ccm(k: aes.Key, about: [u8], mut d: [u8], lock: bool) -> Vec<u8> {
+    let first = std.Vec.zeroed_u8(16)
+    let count = std.Vec.zeroed_u8(16)
+    first[0] = 0x7b
+    count[0] = 3
+    for i in 0..11u64 {
+        first[1 + i] = about[i]
+        count[1 + i] = about[i]
+    }
+    std.bytes.store_u32_be_slice(mut first, 12, d.len().to_u32())
+    let head: Vec<u8> = [0, about.len().to_u8()]
+    head.push_bytes(about)
+    while head.len() % 16 != 0 { head.push(0) }
+    let none = std.Vec.zeroed_u8(16)
+    let chain = aes.Block.of(none, 0)
+    k.add_up(mut chain, first)
+    k.add_up(mut chain, head)
+    let whole = d.len() / 16 * 16
+    let rest = std.Vec.zeroed_u8(16)
+    if !lock { k.count_up(aes.Block.of(count, 0), 1, mut d) }
+    k.add_up(mut chain, d[0..whole])
+    for i in whole..d.len() { rest[i - whole] = d[i] }
+    if whole < d.len() { k.add_up(mut chain, rest) }
+    if lock { k.count_up(aes.Block.of(count, 0), 1, mut d) }
+    let out = std.Vec.zeroed_u8(16)
+    chain.put(mut out, 0)
+    let zero = std.Vec.zeroed_u8(16)
+    k.lock(aes.Block.of(count, 0)).put(mut zero, 0)
+    for i in 0..16u64 { out[i] = out[i] ^ zero[i] }
+    move out
+}

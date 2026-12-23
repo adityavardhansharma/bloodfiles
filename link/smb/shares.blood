@@ -1,0 +1,114 @@
+/// Which shares a server has: a question to one of its services, the way Windows' own programs
+/// ask it.
+namespace smb
+
+const SERVICE: [u8; 16] = [0xc8, 0x4f, 0x32, 0x4b, 0x70, 0x16, 0xd3, 0x01, 0x12, 0x78, 0x5a, 0x47, 0xbf, 0x6e, 0xe1, 0x88]
+const WRITING: [u8; 16] = [0x04, 0x5d, 0x88, 0x8a, 0xeb, 0x1c, 0xc9, 0x11, 0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60]
+
+priv fn call(kind: u8, n: u32, body: [u8]) -> Vec<u8> {
+    let p = Pen { b: [5, 0, kind, 3, 0x10, 0, 0, 0] }
+    p.n16(16 + body.len())
+    p.n16(0)
+    p.n32(n)
+    p.b.push_bytes(body)
+    p.b
+}
+
+/// Says something to the service, and hears all of what it says.
+priv fn Session.talk(s: Session, k: u64, t: Tree, file: [u8], d: [u8]) -> Vec<u8> needs { line.Net } fails { std.os.Errno } {
+    let p = ask(CONTROL, t, 64 + d.len())
+    control(mut p, 0x0011_C017, file, d, 65536)
+    let r = s.one(k, move p, 1)?
+    if r.status() != 0 && r.status() != 0x8000_0005 { fail meaning(r.status()) }
+    let b = r.body()
+    let raw = owned(part(r.m(), n32(b, 32).to_u64(), n32(b, 36).to_u64()))
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    // It may come in several parts, each with a head of its own.
+    loop {
+        while raw.len() - at < 16 || raw.len() - at < n16(raw, at + 8) {
+            let name = Pen { b: [] }
+            name.n32(t.id)
+            name.b.push_bytes(file)
+            let more = std.Vec.zeroed_u8(32768)
+            let n = s.read_some(k, name.b, mut more)?
+            if n == 0 { fail std.os.Errno { code: 71 } }
+            raw.push_bytes(more.view_of()[0..n])
+        }
+        let long = n16(raw, at + 8)
+        if long < 24 || raw[at + 2] == 3 { fail std.os.Errno { code: 13 } }
+        out.push_bytes(raw.view_of()[(at + 24)..(at + long)])
+        if raw[at + 3] & 2 != 0 { return out }
+        if out.len() > 16 << 20 { fail std.os.Errno { code: 71 } }
+        at += long
+    }
+}
+
+fn Session.ask_shares(s: Session, k: u64, t: Tree, file: [u8]) -> Vec<str> needs { line.Net } fails { std.os.Errno } {
+    let p = Pen { b: [] }
+    p.n16(4280)
+    p.n16(4280)
+    p.n32(0)
+    p.n32(1)
+    p.n16(0)
+    p.n16(1)
+    p.b.push_bytes(SERVICE)
+    p.n32(3)
+    p.b.push_bytes(WRITING)
+    p.n32(2)
+    let _ = s.talk(k, t, file, call(11, 1, p.b))?
+    let host = wide("\\\\${s.host}")
+    host.push(0)
+    host.push(0)
+    let p = Pen { b: [] }
+    p.n32(0)
+    p.n16(0)
+    p.n16(15)
+    let from = p.b.len()
+    p.n32(0x20000)
+    p.n32((host.len() / 2).to_u32())
+    p.n32(0)
+    p.n32((host.len() / 2).to_u32())
+    p.b.push_bytes(host)
+    while (p.b.len() - from) % 4 != 0 { p.b.push(0) }
+    p.n32(1)
+    p.n32(1)
+    p.n32(0x20004)
+    p.n32(0)
+    p.n32(0)
+    p.n32(0xffff_ffff)
+    p.n32(0x20008)
+    p.n32(0)
+    let d = s.talk(k, t, file, call(0, 2, p.b))?
+    // How many, then for each whether it has a name, what it is, whether there's a remark; then
+    // the names and remarks.
+    let n = n32(d, 12).to_u64()
+    if n * 12 + 24 > d.len() { fail std.os.Errno { code: 71 } }
+    let at = 24 + n * 12
+    let out: Vec<str> = []
+    for i in 0..n {
+        let kind = n32(d, 24 + i * 12 + 4)
+        for j in 0..2u64 {
+            if n32(d, 24 + i * 12 + j * 8) == 0 { continue }
+            let long = n32(d, at + 8).to_u64() * 2
+            let text = part(d, at + 12, long.saturating_sub(2))
+            at += 12 + (long + 3) / 4 * 4
+            if j == 0 && kind & 0xffff == 0 && kind & 0x8000_0000 == 0 {
+                let name = narrow(text)
+                if name != "" && !name.ends_with("$") && !name.contains("/") { out.push(name) }
+            }
+        }
+    }
+    move out
+}
+
+/// What a service has to say next.
+priv fn Session.read_some(s: Session, k: u64, file: [u8], mut out: [u8]) -> u64 needs { line.Net } fails { std.os.Errno } {
+    let r = s.one(k, read_ask(file, 0, out.len()), 1)?
+    if r.status() != 0 && r.status() != 0x8000_0005 { fail meaning(r.status()) }
+    let b = r.body()
+    let d = part(r.m(), b[2].to_u64(), n32(b, 4).to_u64())
+    let n = std.num.min(d.len(), out.len())
+    let _ = std.slice.copy_bytes(mut out[0..n], d[0..n])
+    n
+}

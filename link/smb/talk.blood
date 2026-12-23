@@ -1,0 +1,257 @@
+/// A conversation with a server, for many callers at the same time.
+///
+/// Every message stands for itself: whoever asks seals their own, and several listeners open
+/// what comes, so that it's not one processor that does all the work. A question's number leads
+/// back to who asked.
+namespace smb
+
+/// How many questions can be on their way; a power of two.
+const LINES: u64 = 8192
+/// How many listen.
+const EARS: u64 = 4
+/// How much we'd like to have on its way, in pieces of 64 KB.
+const WANTED: u64 = 1024
+
+const NEGOTIATE: u64 = 0
+const SETUP: u64 = 1
+const TREE: u64 = 3
+const CREATE: u64 = 5
+const CLOSE: u64 = 6
+const FLUSH: u64 = 7
+const READ: u64 = 8
+const WRITE: u64 = 9
+const CONTROL: u64 = 11
+const LIST: u64 = 14
+const ASK: u64 = 16
+const SET: u64 = 17
+
+/// A message from the server: `at` is where it starts in what came.
+struct Said { b: Vec<u8>, at: u64 }
+
+fn Said.m(s: Said) -> [u8] from { s } { s.b.view_of()[s.at..s.b.len()] }
+fn Said.status(s: Said) -> u32 { n32(s.m(), 8) }
+/// What comes after the head.
+fn Said.body(s: Said) -> [u8] from { s } { part(s.m(), HEAD, s.b.len()) }
+
+/// A share we're at.
+@derive(Copy)
+struct Tree { id: u32 }
+
+pub struct Session {
+    cord: reach.Cord
+    out: std.sync.Mutex<u64>
+    inn: std.sync.Mutex<u64>
+    id: u64
+    ink: Ink
+    wax: Wax
+    /// How much the server lets us ask, in pieces of 64 KB.
+    credit: std.sync.Semaphore
+    next: std.sync.Atomic<u64>
+    seals: std.sync.Atomic<u64>
+    alive: std.sync.Atomic<u32>
+    /// Who asked the question of each number.
+    who: std.sync.Mutex<Vec<u32>>
+    bells: Vec<std.sync.Semaphore>
+    boxes: std.sync.Mutex<Vec<Vec<Said>>>
+    trees: std.sync.Mutex<Vec<(str, Tree)>>
+    /// Shares that aren't there: programs ask for the oddest names.
+    none: std.sync.Mutex<Vec<str>>
+    host: str
+    /// The share everything is in, or none when the shares are the folders.
+    base: str
+    /// The most one question reads, writes, and answers otherwise.
+    reads: u64
+    writes: u64
+    most: u64
+    /// Whether big questions are allowed: not in the oldest SMB 2.
+    big: bool
+}
+
+/// A question. What it asks comes after it.
+fn ask(what: u64, tree: Tree, room: u64) -> Pen {
+    let p = Pen { b: std.Vec.with_capacity(FRONT + HEAD + room) }
+    p.zeros(FRONT)
+    p.b.push_bytes([0xfeu8, 83, 77, 66, 64, 0])
+    p.n16(1)
+    p.n32(0)
+    p.n16(what)
+    p.zeros(18)
+    p.zeros(4)
+    p.n32(tree.id)
+    p.zeros(24)
+    p
+}
+
+/// How many pieces of 64 KB `n` bytes are.
+fn pieces(n: u64) -> u64 { std.num.max((n + 65535) / 65536, 1) }
+
+fn set16(mut b: [u8], at: u64, v: u64) { std.bytes.store_u16_le_slice(mut b, at, v.to_u16()) }
+
+/// Sends questions of caller `k` in one message; each hangs on the one before. `cost`: of each, in
+/// pieces of 64 KB. The number of the first.
+fn Session.post(s: Session, k: u64, move all: Vec<Pen>, cost: u64) -> u64 needs { line.Net } fails { std.os.Errno } {
+    let count = all.len()
+    let cost = if s.big { cost } else { 1 }
+    s.credit.acquire(cost * count)
+    if s.alive.load(.Acquire) == 0 { fail std.os.Errno { code: 107 } }
+    let first = s.next.fetch_add(cost * count, .AcqRel)
+    // More, until there's plenty.
+    let more = if s.credit.available_permits() < WANTED { cost + 128 } else { cost }
+    let whole: Vec<u8> = []
+    let i: u64 = 0
+    for p in mut all {
+        let n = first + i * cost
+        s.who.with(|mut w: Vec<u32>| -> () { w[n % LINES] = k.to_u32() })
+        let last = i + 1 == count
+        if !last { p.eight(FRONT) }
+        let end = p.b.len()
+        set16(mut p.b[FRONT..end], 6, if s.big { cost } else { 0 })
+        set16(mut p.b[FRONT..end], 14, more)
+        let how = (if i > 0 { 4u32 } else { 0 }) | (if s.wax is .None_ && !(s.ink is .None_) { 8u32 } else { 0 })
+        std.bytes.store_u32_le_slice(mut p.b[FRONT..end], 16, how)
+        if !last { std.bytes.store_u32_le_slice(mut p.b[FRONT..end], 20, (end - FRONT).to_u32()) }
+        std.bytes.store_u64_le_slice(mut p.b[FRONT..end], 24, n)
+        std.bytes.store_u64_le_slice(mut p.b[FRONT..end], 40, s.id)
+        if s.wax is .None_ { s.ink.put(mut p.b[FRONT..end]) }
+        if count == 1 { whole = std.mem.take(mut p.b) } else { whole.push_bytes(p.b.view_of()[(if i == 0 { 0 } else { FRONT })..end]) }
+        i += 1
+    }
+    if s.wax is .None_ {
+        let long = whole.len() - FRONT
+        front(mut whole, long)
+    } else { whole = s.wax.close(whole.view_of()[FRONT..whole.len()], s.seals.fetch_add(1, .Relaxed), s.id) }
+    if !s.out.with(|mut _: u64| -> bool { s.cord.send(whole) }) { s.over() }
+    first
+}
+
+/// The connection is gone: everyone who waits gets to know.
+fn Session.over(s: Session) needs { line.Net } {
+    s.alive.store(0, .Release)
+    s.cord.cut()
+    for i in 0..s.bells.len() { s.bells[i].release(1 << 32) }
+    s.credit.release(1 << 40)
+}
+
+/// The next answer for caller `k`, whichever question it is to.
+fn Session.wait(s: Session, k: u64) -> Said fails { std.os.Errno } {
+    s.bells[k].acquire(1)
+    let got = s.boxes.with(|mut b: Vec<Vec<Said>>| -> Option<Said> { if b[k].len() > 0 { (try b[k].remove(0)).ok() } else { .None } })
+    match move got { .Some(v) => v, .None => fail std.os.Errno { code: 107 } }
+}
+
+/// The answers to `n` questions of one message, in the order they were asked.
+fn Session.gather(s: Session, k: u64, first: u64, n: u64) -> Vec<Said> fails { std.os.Errno } {
+    let all: Vec<Said> = []
+    for _ in 0..n { all.push(s.wait(k)?) }
+    if n > 1 { all.sort_by_key(|x: Said| n64(x.m(), 24)) }
+    let _ = first
+    move all
+}
+
+/// One question, one answer.
+fn Session.one(s: Session, k: u64, move p: Pen, cost: u64) -> Said needs { line.Net } fails { std.os.Errno } {
+    let _ = s.post(k, [move p], cost)?
+    s.wait(k)?
+}
+
+/// Reads the next message off the line: only one does at a time.
+priv fn Session.next(s: Session) -> Vec<u8> needs { line.Net } {
+    s.inn.with(|mut _: u64| -> Vec<u8> {
+        if s.alive.load(.Acquire) == 0 { return [] }
+        whole(s.cord)
+    })
+}
+
+/// A message without its length, empty when there's none. There's room for a seal behind it.
+fn whole(cord: reach.Cord) -> Vec<u8> needs { line.Net } {
+    loop {
+        let head = std.Vec.zeroed_u8(4)
+        if !cord.fill(mut head) { return [] }
+        let n = std.bytes.load_u32_be(head, 0).to_u64()
+        // Something from the days of NetBIOS that only says "still here".
+        if n == 0x8500_0000 { continue }
+        if n < HEAD || n > 17 << 20 { return [] }
+        let b: Vec<u8> = std.Vec.with_capacity(n + 16)
+        b.resize_u8(n, 0)
+        if !cord.fill(mut b) { return [] }
+        return b
+    }
+}
+
+/// Takes in one message; false when there's no more, or it isn't right.
+fn Session.once(s: Session) -> bool needs { line.Net } {
+    let b = s.next()
+    if b.len() == 0 { return false }
+    let sealed = b[0] == 0xfd
+    if sealed {
+        let Some(d) = s.wax.open(mut b) else { return false }
+        b = move d
+    } else if !(s.wax is .None_) { return false }
+    b.len() >= HEAD && b[0] == 0xfe && s.sort(move b, sealed)
+}
+
+/// Listens until the connection ends.
+priv fn Session.ear(s: Session) needs { line.Net } {
+    while s.alive.load(.Acquire) != 0 && s.once() {}
+    s.over()
+}
+
+/// Hands out what a message holds.
+priv fn Session.sort(s: Session, move b: Vec<u8>, sealed: bool) -> bool {
+    let at: u64 = 0
+    loop {
+        let left = b.len() - at
+        if left < HEAD { return false }
+        let next = n32(b, at + 20).to_u64()
+        if next != 0 && (next < HEAD || next + HEAD > left) { return false }
+        let long = if next == 0 { left } else { next }
+        let status = n32(b, at + 8)
+        let n = n64(b, at + 24)
+        let got = n16(b, at + 14)
+        // "It takes a while": the answer comes later. And what nobody asked for.
+        let pending = status == 0x0000_0103 && n32(b, at + 16) & 2 != 0
+        if !sealed && !pending && n != 0xffff_ffff_ffff_ffff && !(s.ink is .None_) {
+            if n32(b, at + 16) & 8 == 0 || !s.ink.holds(mut b[at..(at + long)]) { return false }
+        }
+        if n != 0xffff_ffff_ffff_ffff {
+            let k = s.who.with(|mut w: Vec<u32>| -> u64 { w[n % LINES].to_u64() })
+            if !pending && k < reach.CALLERS {
+                let x = if next == 0 { Said { b: std.mem.take(mut b), at } } else { Said { b: owned(b.view_of()[at..(at + long)]), at: 0 } }
+                // Boxes first: the bell may be heard at once.
+                s.boxes.with(|mut all: Vec<Vec<Said>>| -> () { all[k].push(std.mem.replace(mut x, Said { b: [], at: 0 })) })
+                s.bells[k].release(1)
+            }
+            if got > 0 { s.credit.release(got) }
+        }
+        if next == 0 { return true }
+        at += next
+    }
+}
+
+/// A copy of these bytes, all at once.
+fn owned(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.with_capacity(b.len())
+    out.push_bytes(b)
+    out
+}
+
+pub fn Session.listen(s: Session) needs { line.Net, std.tasks.Tasks } {
+    let _ = std.tasks.run_workers<u8>(EARS, |_: u64| -> u8 {
+        s.ear()
+        0
+    })
+}
+
+pub fn Session.leave(s: Session) needs { line.Net } { s.over() }
+pub fn Session.alive(s: Session) -> bool { s.alive.load(.Acquire) != 0 }
+
+/// For a session nobody uses any more.
+pub fn Session.end(move s: Session) {
+    let Session { out, inn, who, boxes, trees, none, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move out)
+    let _ = std.sync.Mutex.into_inner(move inn)
+    let _ = std.sync.Mutex.into_inner(move who)
+    let _ = std.sync.Mutex.into_inner(move boxes)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move none)
+}

@@ -1,0 +1,520 @@
+/// What can be done with files on a share.
+namespace smb
+
+/// Where something is: the share, and the way there.
+struct Spot { tree: Tree, path: Vec<u8> }
+
+/// The server's name for "the file of the question before".
+const SAME: [u8; 16] = [255; 16]
+
+/// Rights: reading, writing, looking, changing times and so on, deleting.
+const MAY_READ: u32 = 0x0012_0089
+const MAY_WRITE: u32 = 0x0012_0196
+const MAY_LOOK: u32 = 0x0012_0080
+const MAY_SET: u32 = 0x0012_0180
+const MAY_DELETE: u32 = 0x0011_0080
+
+/// Options: a folder, not a folder, and the link itself rather than where it leads.
+const DIR: u32 = 1
+const NOT_DIR: u32 = 0x40
+const ITSELF: u32 = 0x20_0000
+
+/// Is at a share, or gets there.
+fn Session.fetch_tree(s: Session, share: str) -> Tree needs { line.Net } fails { std.os.Errno } { tree_of(s.alone(tree_ask(s.host, share))?)? }
+
+priv fn tree_ask(host: str, share: str) -> Pen {
+    let p = ask(TREE, Tree { id: 0 }, 256)
+    let name = wide("\\\\$host\\$share")
+    p.n16(9)
+    p.n16(0)
+    p.n16(HEAD + 8)
+    p.n16(name.len())
+    p.b.push_bytes(name)
+    p
+}
+
+priv fn tree_of(r: Said) -> Tree fails { std.os.Errno } {
+    if r.status() != 0 { fail meaning(r.status()) }
+    Tree { id: n32(r.m(), 36) }
+}
+
+fn Session.tree(s: Session, k: u64, share: str) -> Tree needs { line.Net } fails { std.os.Errno } {
+    let low = std.text.ascii_lower_str(share)
+    let had = s.trees.with(|mut t: Vec<(str, Tree)>| -> Option<Tree> {
+        for (n, x) in t { if n == low { return .Some(x) } }
+        .None
+    })
+    if had is .Some(t) { return t }
+    if s.none.with(|mut v: Vec<str>| -> bool { v.contains(low) }) { fail std.os.Errno { code: 2 } }
+    let got = try tree_of(s.one(k, tree_ask(s.host, share), 1)?)
+    match got {
+        .Ok(t) => {
+            s.trees.with(|mut v: Vec<(str, Tree)>| -> () { v.push(("$low", t)) })
+            t
+        }
+        .Err(e) => {
+            if e.code == 2 { s.none.with(|mut v: Vec<str>| -> () { if v.len() < 1000 { v.push("$low") } }) }
+            fail e
+        }
+    }
+}
+
+/// None for the folder of the shares themselves.
+priv fn Session.spot(s: Session, k: u64, path: [u8]) -> Option<Spot> needs { line.Net } fails { std.os.Errno } {
+    if s.base != "" { return .Some(Spot { tree: s.tree(k, s.base)?, path: there(path)? }) }
+    let at: u64 = 0
+    while at < path.len() && path[at] == 47 { at += 1 }
+    if at == path.len() { return .None }
+    let end = at
+    while end < path.len() && path[end] != 47 { end += 1 }
+    let tree = s.tree(k, std.text.from_utf8_lossy(path[at..end]))?
+    .Some(Spot { tree, path: there(path[end..path.len()])? })
+}
+
+/// Something inside a share; the shares themselves stay as they are.
+priv fn Session.inside(s: Session, k: u64, path: [u8]) -> Spot needs { line.Net } fails { std.os.Errno } {
+    let at = s.spot(k, path)?
+    match move at { .Some(x) => if x.path.len() == 0 { fail std.os.Errno { code: 1 } } else { x }, .None => fail std.os.Errno { code: 1 } }
+}
+
+/// Opens something. `how`: 1 what's there, 2 only something new, 3 either.
+priv fn create(t: Tree, path: [u8], may: u32, how: u32, options: u32, looks: u32) -> Pen {
+    let p = ask(CREATE, t, 64 + path.len())
+    p.n16(57)
+    p.n16(0)
+    p.n32(2)
+    p.zeros(16)
+    p.n32(may)
+    p.n32(looks)
+    p.n32(7)
+    p.n32(how)
+    p.n32(options)
+    p.n16(HEAD + 56)
+    p.n16(path.len())
+    p.zeros(8)
+    p.b.push_bytes(path)
+    // There has to be something, even for no name.
+    if path.len() == 0 { p.zeros(2) }
+    p
+}
+
+priv fn close(t: Tree, file: [u8]) -> Pen {
+    let p = ask(CLOSE, t, 24)
+    p.n16(24)
+    p.zeros(6)
+    p.b.push_bytes(file)
+    p
+}
+
+/// Sets `what` of a file to `d`.
+priv fn set(t: Tree, file: [u8], what: u8, d: [u8]) -> Pen {
+    let p = ask(SET, t, 32 + d.len())
+    p.n16(33)
+    p.b.push(1)
+    p.b.push(what)
+    p.n32(d.len().to_u32())
+    p.n16(HEAD + 32)
+    p.n16(0)
+    p.n32(0)
+    p.b.push_bytes(file)
+    p.b.push_bytes(d)
+    p
+}
+
+/// Asks for `what` of a file. `kind`: 1 about the file, 2 about the disk it's on.
+priv fn query(t: Tree, file: [u8], kind: u8, what: u8, room: u32) -> Pen {
+    let p = ask(ASK, t, 48)
+    p.n16(41)
+    p.b.push(kind)
+    p.b.push(what)
+    p.n32(room)
+    p.zeros(16)
+    p.b.push_bytes(file)
+    p.b.push(0)
+    p
+}
+
+/// Something special, `code`, with `d`; the answer may be `room` long.
+fn control(mut p: Pen, code: u32, file: [u8], d: [u8], room: u32) {
+    p.n16(57)
+    p.n16(0)
+    p.n32(code)
+    p.b.push_bytes(file)
+    p.n32((HEAD + 56).to_u32())
+    p.n32(d.len().to_u32())
+    p.n32(0)
+    p.n32(0)
+    p.n32(0)
+    p.n32(room)
+    p.n32(1)
+    p.n32(0)
+    p.b.push_bytes(d)
+    if d.len() == 0 { p.b.push(0) }
+}
+
+/// Does things to a file in one go: opens it, does them, closes it. The answers, the first
+/// that went wrong as an error.
+priv fn Session.quick(s: Session, k: u64, move first: Pen, move then: Vec<Pen>, t: Tree) -> Vec<Said> needs { line.Net } fails { std.os.Errno } {
+    let all: Vec<Pen> = [move first]
+    for p in mut then { all.push(Pen { b: std.mem.take(mut p.b) }) }
+    all.push(close(t, SAME))
+    let n = all.len()
+    let at = s.post(k, move all, 1)?
+    let got = s.gather(k, at, n)?
+    for r in got { if r.status() != 0 { fail meaning(r.status()) } }
+    move got
+}
+
+/// What a file is, from the way Windows describes it. `tag`: what kind of a link it is.
+priv fn look_of(attributes: u32, size: u64, changed: u64, used: u64, tag: u32) -> reach.Look {
+    let dir = attributes & 0x10 != 0
+    let kind = if attributes & 0x400 != 0 && (tag == 0xA000_000C || tag == 0xA000_0003) { disk.Kind.Symlink } else if dir { disk.Kind.Dir } else { disk.Kind.File }
+    reach.Look { kind, size: if dir { 0 } else { size }, mode: if attributes & 1 != 0 && !dir { 0o444 } else { 0 }, changed: since(changed), used: since(used) }
+}
+
+pub fn Session.look(s: Session, k: u64, path: [u8]) -> reach.Look needs { line.Net } fails { std.os.Errno } {
+    let Some(at) = s.spot(k, path)? else { return reach.Look { kind: .Dir } }
+    let got = s.quick(k, create(at.tree, at.path, MAY_LOOK, 1, ITSELF, 0), [], at.tree)?
+    let b = got[0].body()
+    let looks = n32(b, 56)
+    let tag: u32 = 0
+    if looks & 0x400 != 0 {
+        let got = s.quick(k, create(at.tree, at.path, MAY_LOOK, 1, ITSELF, 0), [query(at.tree, SAME, 1, 35, 8)], at.tree)?
+        tag = n32(answer(got[1]), 4)
+    }
+    look_of(looks, n64(b, 48), n64(b, 24), n64(b, 16), tag)
+}
+
+/// What a query or a list gave.
+priv fn answer(r: Said) -> [u8] from { r } {
+    let b = r.body()
+    part(r.m(), n16(b, 2), n32(b, 4).to_u64())
+}
+
+priv fn list_ask(t: Tree, file: [u8], room: u64) -> Pen {
+    let p = ask(LIST, t, 40)
+    p.n16(33)
+    p.b.push(2)
+    p.b.push(0)
+    p.n32(0)
+    p.b.push_bytes(file)
+    p.n16(HEAD + 32)
+    p.n16(2)
+    p.n32(room.to_u32())
+    p.b.push_bytes([42u8, 0])
+    p
+}
+
+pub fn Session.list(s: Session, k: u64, path: [u8]) -> Vec<reach.Thing> needs { line.Net } fails { std.os.Errno } {
+    let Some(at) = s.spot(k, path)? else { return s.shares(k)? }
+    let out: Vec<reach.Thing> = []
+    // Small folders come in one go; for the rest, big pieces.
+    let first = s.post(k, [create(at.tree, at.path, MAY_READ, 1, DIR, 0), list_ask(at.tree, SAME, 65536), list_ask(at.tree, SAME, 65536)], 1)?
+    let got = s.gather(k, first, 3)?
+    if got[0].status() != 0 { fail meaning(got[0].status()) }
+    let file = owned(part(got[0].body(), 64, 16))
+    let done = false
+    let wrong: Option<std.os.Errno> = .None
+    for i in 1..3u64 { done = lines(got[i], mut out, mut wrong) || done }
+    while !done {
+        let r = s.one(k, list_ask(at.tree, file, s.most), pieces(s.most))?
+        done = lines(r, mut out, mut wrong)
+    }
+    let _ = s.one(k, close(at.tree, file), 1)?
+    if wrong is .Some(x) { fail x }
+    move out
+}
+
+/// Adds the names of one piece of a list; whether it was the last.
+priv fn lines(r: Said, mut out: Vec<reach.Thing>, mut wrong: Option<std.os.Errno>) -> bool {
+    if r.status() != 0 {
+        if r.status() != 0x8000_0006 && r.status() != 0xC000_000F { wrong = .Some(meaning(r.status())) }
+        return true
+    }
+    let b = answer(r)
+    let at: u64 = 0
+    while at + 68 <= b.len() {
+        let raw = part(b, at + 68, n32(b, at + 60).to_u64())
+        let dots = raw.len() == 2 && raw[0] == 46 || raw.len() == 4 && raw[0] == 46 && raw[2] == 46 && raw[1] == 0 && raw[3] == 0
+        let name = here(raw)
+        if !dots && name.len() > 0 && !name.contains(47) { out.push(reach.Thing { name: move name, look: look_of(n32(b, at + 56), n64(b, at + 40), n64(b, at + 24), n64(b, at + 16), n32(b, at + 64)) }) }
+        let next = n32(b, at).to_u64()
+        if next == 0 { break }
+        at += next
+    }
+    b.len() == 0
+}
+
+/// An open file is its share and the server's name for it.
+priv fn tree_in(file: [u8]) -> Tree { Tree { id: n32(file, 0) } }
+priv fn id_in(file: [u8]) -> [u8] from { file } { part(file, 4, 16) }
+
+pub fn Session.open(s: Session, k: u64, path: [u8], how: reach.How) -> Vec<u8> needs { line.Net } fails { std.os.Errno } {
+    let Some(at) = s.spot(k, path)? else { fail std.os.Errno { code: 21 } }
+    let may = (if how.read { MAY_READ } else { 0 }) | (if how.write { MAY_WRITE } else { 0 })
+    let all: Vec<Pen> = [create(at.tree, at.path, may, if how.only_new { 2 } else if how.make { 3 } else { 1 }, NOT_DIR, if how.make { 0x80 } else { 0 })]
+    // Emptied, not replaced: Windows won't replace what's hidden.
+    if how.empty { all.push(set(at.tree, SAME, 20, std.Vec.zeroed_u8(8))) }
+    let n = all.len()
+    let first = s.post(k, move all, 1)?
+    let got = s.gather(k, first, n)?
+    if got[0].status() != 0 { fail meaning(got[0].status()) }
+    let p = Pen { b: [] }
+    p.n32(at.tree.id)
+    p.b.push_bytes(part(got[0].body(), 64, 16))
+    if n > 1 && got[1].status() != 0 {
+        let _ = try s.shut(k, p.b)
+        fail meaning(got[1].status())
+    }
+    p.b
+}
+
+pub fn Session.read(s: Session, k: u64, file: [u8], at: u64, mut out: [u8]) -> u64 needs { line.Net } fails { std.os.Errno } {
+    let n = out.len()
+    let open: Vec<(u64, u64, u64)> = []
+    let from: u64 = 0
+    let ends = n
+    let wrong: Option<std.os.Errno> = .None
+    // Everything at once, and the answers as they come.
+    while from < n || open.len() > 0 {
+        while from < n {
+            let long = std.num.min(s.reads, n - from)
+            open.push((s.post(k, [read_ask(file, at + from, long)], pieces(long))?, from, long))
+            from += long
+        }
+        let r = s.wait(k)?
+        let id = n64(r.m(), 24)
+        let i: u64 = 0
+        while i < open.len() && open[i].0 != id { i += 1 }
+        if i == open.len() { continue }
+        let (_, spot, long) = open[i]
+        let _ = try open.remove(i)
+        if r.status() != 0 {
+            if r.status() != 0xC000_0011 { wrong = .Some(meaning(r.status())) }
+            ends = std.num.min(ends, spot)
+            continue
+        }
+        let b = r.body()
+        let d = part(r.m(), b[2].to_u64(), n32(b, 4).to_u64())
+        if d.len() > long || d.len() == 0 {
+            wrong = .Some(std.os.Errno { code: 71 })
+            continue
+        }
+        let _ = std.slice.copy_bytes(mut out[spot..(spot + d.len())], d)
+        // Less than asked for isn't always the end.
+        if d.len() < long && spot < ends { open.push((s.post(k, [read_ask(file, at + spot + d.len(), long - d.len())], pieces(long - d.len()))?, spot + d.len(), long - d.len())) }
+    }
+    if wrong is .Some(x) { fail x }
+    ends
+}
+
+fn read_ask(file: [u8], at: u64, long: u64) -> Pen {
+    let p = ask(READ, tree_in(file), 56)
+    p.n16(49)
+    p.b.push(0x50)
+    p.b.push(0)
+    p.n32(long.to_u32())
+    p.n64(at)
+    p.b.push_bytes(id_in(file))
+    p.zeros(17)
+    p
+}
+
+pub fn Session.write(s: Session, k: u64, file: [u8], at: u64, data: [u8]) needs { line.Net } fails { std.os.Errno } {
+    let from: u64 = 0
+    let n: u64 = 0
+    while from < data.len() {
+        let long = std.num.min(s.writes, data.len() - from)
+        let p = ask(WRITE, tree_in(file), 48 + long)
+        p.n16(49)
+        p.n16(HEAD + 48)
+        p.n32(long.to_u32())
+        p.n64(at + from)
+        p.b.push_bytes(id_in(file))
+        p.zeros(16)
+        p.b.push_bytes(data[from..(from + long)])
+        let _ = s.post(k, [move p], pieces(long))?
+        from += long
+        n += 1
+    }
+    let wrong: Option<std.os.Errno> = .None
+    for _ in 0..n {
+        let r = s.wait(k)?
+        if r.status() != 0 { wrong = .Some(meaning(r.status())) }
+    }
+    if wrong is .Some(x) { fail x }
+}
+
+priv fn fine(r: Said) fails { std.os.Errno } { if r.status() != 0 { fail meaning(r.status()) } }
+
+pub fn Session.settle(s: Session, k: u64, file: [u8]) needs { line.Net } fails { std.os.Errno } {
+    let p = ask(FLUSH, tree_in(file), 24)
+    p.n16(24)
+    p.zeros(6)
+    p.b.push_bytes(id_in(file))
+    fine(s.one(k, move p, 1)?)?
+}
+
+pub fn Session.shut(s: Session, k: u64, file: [u8]) needs { line.Net } fails { std.os.Errno } { fine(s.one(k, close(tree_in(file), id_in(file)), 1)?)? }
+
+pub fn Session.make_dir(s: Session, k: u64, path: [u8]) needs { line.Net } fails { std.os.Errno } {
+    let at = s.inside(k, path)?
+    let _ = s.quick(k, create(at.tree, at.path, MAY_LOOK, 2, DIR, 0x10), [], at.tree)?
+}
+
+pub fn Session.remove(s: Session, k: u64, path: [u8], dir: bool) needs { line.Net } fails { std.os.Errno } {
+    let at = s.inside(k, path)?
+    let what = ITSELF | if dir { DIR } else { NOT_DIR }
+    let went = try s.quick(k, create(at.tree, at.path, MAY_DELETE, 1, what, 0), [set(at.tree, SAME, 13, [1u8])], at.tree)
+    if went is .Err(e) {
+        if e.code != 13 { fail e }
+        // Windows keeps what's marked as read-only; here that only means not to write into it.
+        let _ = s.quick(k, create(at.tree, at.path, MAY_SET, 1, what, 0), [set(at.tree, SAME, 4, basic(.None, .None, 0x80))], at.tree)?
+        let _ = s.quick(k, create(at.tree, at.path, MAY_DELETE, 1, what, 0), [set(at.tree, SAME, 13, [1u8])], at.tree)?
+    }
+}
+
+pub fn Session.rename(s: Session, k: u64, from: [u8], to: [u8], over: bool) needs { line.Net } fails { std.os.Errno } {
+    let at = s.inside(k, from)?
+    let new = s.inside(k, to)?
+    // Another share is another disk.
+    if at.tree.id != new.tree.id { fail std.os.Errno { code: 18 } }
+    let p = Pen { b: [if over { 1 } else { 0 }] }
+    p.zeros(15)
+    p.n32(new.path.len().to_u32())
+    p.b.push_bytes(new.path)
+    p.zeros(4)
+    let _ = s.quick(k, create(at.tree, at.path, MAY_DELETE, 1, ITSELF, 0), [set(at.tree, SAME, 10, p.b)], at.tree)?
+}
+
+/// Times and marks; what's 0 stays as it is.
+priv fn basic(changed: Option<i64>, used: Option<i64>, marks: u32) -> Vec<u8> {
+    let p = Pen { b: [] }
+    p.n64(0)
+    p.n64(if used is .Some(t) { until(t) } else { 0 })
+    p.n64(if changed is .Some(t) { until(t) } else { 0 })
+    p.n64(0)
+    p.n32(marks)
+    p.n32(0)
+    p.b
+}
+
+pub fn Session.change(s: Session, k: u64, path: [u8], to: reach.Change) needs { line.Net } fails { std.os.Errno } {
+    let at = s.inside(k, path)?
+    let marks: u32 = 0
+    if to.mode is .Some(m) {
+        // Of all the permissions Windows knows only this one: whether it may be written.
+        let got = s.quick(k, create(at.tree, at.path, MAY_LOOK, 1, 0, 0), [], at.tree)?
+        let old = n32(got[0].body(), 56)
+        let new = if m & 0o200 == 0 { old | 1 } else { old & ~1u32 }
+        if new != old && old & 0x10 == 0 { marks = if new == 0 { 0x80 } else { new & 0x7fff } }
+    }
+    let all: Vec<Pen> = []
+    if to.size is .Some(n) {
+        let p = Pen { b: [] }
+        p.n64(n)
+        all.push(set(at.tree, SAME, 20, p.b))
+    }
+    if marks != 0 || to.changed is .Some(_) || to.used is .Some(_) { all.push(set(at.tree, SAME, 4, basic(to.changed, to.used, marks))) }
+    if all.len() == 0 { return }
+    let _ = s.quick(k, create(at.tree, at.path, if to.size is .Some(_) { MAY_SET | 2 } else { MAY_SET }, 1, 0, 0), move all, at.tree)?
+}
+
+/// Windows lets only some make links; for the others it says no.
+pub fn Session.link(s: Session, k: u64, path: [u8], to: [u8]) needs { line.Net } fails { std.os.Errno } {
+    let at = s.inside(k, path)?
+    let near = to.len() > 0 && to[0] != 47
+    // A link to a folder is another thing there than a link to a file.
+    let dir = near && (try s.look(k, disk.join(disk.parent(path), to))) is .Ok(l) && l.kind == .Dir
+    let name = wide(std.text.from_utf8_lossy(to).replace("/", "\\"))
+    let p = Pen { b: [] }
+    p.n32(0xA000_000C)
+    p.n16(12 + name.len() * 2)
+    p.n16(0)
+    p.n16(0)
+    p.n16(name.len())
+    p.n16(name.len())
+    p.n16(name.len())
+    p.n32(if near { 1 } else { 0 })
+    p.b.push_bytes(name)
+    p.b.push_bytes(name)
+    let q = ask(CONTROL, at.tree, 64 + p.b.len())
+    control(mut q, 0x0009_00A4, SAME, p.b, 0)
+    let went = try s.quick(k, create(at.tree, at.path, MAY_SET | MAY_DELETE, 2, ITSELF | if dir { DIR } else { NOT_DIR }, 0), [move q], at.tree)
+    if went is .Err(e) {
+        if e.code != 17 { let _ = try s.remove(k, path, dir) }
+        fail std.os.Errno { code: if e.code == 17 { 17 } else { 95 } }
+    }
+}
+
+pub fn Session.target(s: Session, k: u64, path: [u8]) -> Vec<u8> needs { line.Net } fails { std.os.Errno } {
+    let at = s.inside(k, path)?
+    let p = ask(CONTROL, at.tree, 64)
+    control(mut p, 0x0009_00A8, SAME, [], 16384)
+    let got = s.quick(k, create(at.tree, at.path, MAY_LOOK, 1, ITSELF, 0), [move p], at.tree)?
+    let b = got[1].body()
+    let d = part(got[1].m(), n32(b, 32).to_u64(), n32(b, 36).to_u64())
+    let tag = n32(d, 0)
+    if tag != 0xA000_000C && tag != 0xA000_0003 { fail std.os.Errno { code: 22 } }
+    let texts: u64 = if tag == 0xA000_000C { 20 } else { 16 }
+    // The name for people, or the one for machines.
+    let (from, long) = if n16(d, 14) > 0 { (n16(d, 12), n16(d, 14)) } else { (n16(d, 8), n16(d, 10)) }
+    let out: Vec<u8> = []
+    for c in here(part(d, texts + from, long)) { out.push(if c == 92 { 47 } else { c }) }
+    move out
+}
+
+pub fn Session.room(s: Session, k: u64) -> Option<reach.Room> needs { line.Net } {
+    let t = if s.base != "" { (try s.tree(k, s.base)).ok()? } else {
+        // The first real share we're at stands for them all.
+        s.trees.with(|mut v: Vec<(str, Tree)>| -> Option<Tree> {
+            for (n, t) in v { if n != "ipc$" { return .Some(t) } }
+            .None
+        })?
+    }
+    let got = (try s.quick(k, create(t, [], MAY_LOOK, 1, DIR, 0), [query(t, SAME, 2, 7, 32)], t)).ok()?
+    let b = answer(got[1])
+    if b.len() < 32 { return .None }
+    let unit = n32(b, 24).to_u64() * n32(b, 28).to_u64()
+    .Some(reach.Room { all: n64(b, 0).saturating_mul(unit), free: n64(b, 8).saturating_mul(unit) })
+}
+
+/// What the server shares, and nothing hidden.
+priv fn Session.shares(s: Session, k: u64) -> Vec<reach.Thing> needs { line.Net } fails { std.os.Errno } {
+    let t = s.tree(k, "IPC$")?
+    let got = s.one(k, create(t, wide("srvsvc"), 0x0012_019F, 1, 0, 0), 1)?
+    fine(got)?
+    let file = owned(part(got.body(), 64, 16))
+    let all = try s.ask_shares(k, t, file)
+    let _ = try s.one(k, close(t, file), 1)
+    let names = reach.back(move all)?
+    names.sort()
+    let out: Vec<reach.Thing> = []
+    for n in names { out.push(reach.Thing { name: std.bytes.of_str(n), look: reach.Look { kind: .Dir } }) }
+    move out
+}
+
+priv fn let_go(move s: std.sync.Shared<Session>) { std.sync.Shared.release_with(move s) { move x => x.end() } }
+
+/// It as any server.
+pub layer Far.Smb(move s: std.sync.Shared<Session>): reach.Far needs { line.Net, std.tasks.Tasks } {
+    defer let_go(move s)
+    fn list(k: u64, path: [u8]) -> Vec<reach.Thing> fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<Vec<reach.Thing>, std.os.Errno> { try x.list(k, path) }))? }
+    fn look(k: u64, path: [u8]) -> reach.Look fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<reach.Look, std.os.Errno> { try x.look(k, path) }))? }
+    fn open(k: u64, path: [u8], how: reach.How) -> Vec<u8> fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<Vec<u8>, std.os.Errno> { try x.open(k, path, how) }))? }
+    fn read(k: u64, file: [u8], at: u64, mut out: [u8]) -> u64 fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<u64, std.os.Errno> { try x.read(k, file, at, mut out) }))? }
+    fn write(k: u64, file: [u8], at: u64, data: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.write(k, file, at, data) }))? }
+    fn settle(k: u64, file: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.settle(k, file) }))? }
+    fn shut(k: u64, file: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.shut(k, file) }))? }
+    fn make_dir(k: u64, path: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.make_dir(k, path) }))? }
+    fn remove(k: u64, path: [u8], dir: bool) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.remove(k, path, dir) }))? }
+    fn rename(k: u64, from: [u8], to: [u8], over: bool) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.rename(k, from, to, over) }))? }
+    fn change(k: u64, path: [u8], to: reach.Change) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.change(k, path, to) }))? }
+    fn link(k: u64, path: [u8], to: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<(), std.os.Errno> { try x.link(k, path, to) }))? }
+    fn target(k: u64, path: [u8]) -> Vec<u8> fails { std.os.Errno } { reach.back(s.with(|x: Session| -> Result<Vec<u8>, std.os.Errno> { try x.target(k, path) }))? }
+    fn room(k: u64) -> Option<reach.Room> { s.with(|x: Session| -> Option<reach.Room> { x.room(k) }) }
+    fn listen() { s.with(|x: Session| -> () { x.listen() }) }
+    fn leave() { s.with(|x: Session| -> () { x.leave() }) }
+    fn alive() -> bool { s.with(|x: Session| -> bool { x.alive() }) }
+    fn home() -> Vec<u8> { [47] }
+}
