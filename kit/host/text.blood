@@ -1,0 +1,350 @@
+/// Text: the faces in use, glyphs already drawn, and where each letter of a run goes.
+namespace host
+
+/// A font with the answers for common letters at hand.
+struct Face {
+    font: type.Font
+    glyphs: Vec<u32>
+    wide: Vec<f32>
+    /// Kerning between the first 128 characters, in font units; NaN until asked for.
+    kerns: Vec<f32>
+}
+
+priv fn Face.new(move font: type.Font) -> Face {
+    let glyphs: Vec<u32> = []
+    let wide: Vec<f32> = []
+    for c in 0..128u32 {
+        let g = font.glyph(c)
+        glyphs.push(g)
+        wide.push(font.advance(g))
+    }
+    Face { font: move font, glyphs: move glyphs, wide: move wide, kerns: std.Vec.filled<f32>(128 * 128, std.f32.NAN) }
+}
+
+/// A drawn glyph's place in the pool.
+@derive(Copy)
+struct Sprite { left: i32, top: i32, w: u32, h: u32, at: u64 }
+
+/// A letter of a run being laid out: `x` is how far it moves the pen, in pixels.
+@derive(Copy)
+struct Letter { face: u8, glyph: u32, x: f32, byte: u32, space: bool }
+
+/// A glyph on screen; `x`, `y` is its top left corner in pixels.
+@derive(Copy)
+struct Placed { sprite: u32, x: f32, y: f32 }
+
+/// Fallback faces come after all the ones an app can have.
+const FALLBACK: u8 = 64
+const SLOTS: u64 = 128
+
+struct Text {
+    /// By slot; empty where nothing is loaded.
+    faces: Vec<Vec<Face>>
+    /// Slots that were looked for.
+    tried: Vec<bool>
+    sprites: Vec<Sprite>
+    pool: Vec<u8>
+    known: Map<u64, u32>
+    letters: Vec<Letter>
+    /// Files in the font folders, once they were needed.
+    files: Vec<Vec<u8>>
+    listed: bool
+    /// Goes up when a face changes.
+    pub changes: u64
+}
+
+fn Text.new() -> Text {
+    let faces: Vec<Vec<Face>> = []
+    let tried: Vec<bool> = []
+    for _ in 0..SLOTS {
+        faces.push([])
+        tried.push(false)
+    }
+    Text { faces: move faces, tried: move tried, sprites: [], pool: [], known: Map.new(), letters: [], files: [], listed: false, changes: 0 }
+}
+
+priv fn list_fonts(dir: [u8], depth: u32, mut out: Vec<Vec<u8>>) needs { std.os.Libc } {
+    let got = try disk.list_path(dir, true)
+    match got {
+        .Err(_) => {}
+        .Ok(l) => { for e in l.entries {
+            let path = disk.join(dir, l.name(e))
+            if e.kind == .Dir { if depth < 5 { list_fonts(path, depth + 1, mut out) } } else if is_font(path) { out.push(move path) }
+        } }
+    }
+}
+
+/// The first font file whose name starts with one of `names`.
+priv fn Text.file(mut t: Text, names: [str]) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } {
+    if !t.listed {
+        t.listed = true
+        list_fonts("/usr/share/fonts", 0, mut t.files)
+        if std.sys.Env.var("HOME") is .Some(h) { list_fonts(std.bytes.of_str("$h/.local/share/fonts"), 0, mut t.files) }
+    }
+    for n in names { for f in t.files { if disk.name_of(f).starts_with(std.bytes.of_str(n)) { return .Some(f.clone()) } } }
+    .None
+}
+
+const SANS: [str; 6] = ["AdwaitaSans-Regular", "InterVariable", "Inter-Regular", "NotoSans-Regular", "DejaVuSans.", "LiberationSans-Regular"]
+const MONO: [str; 6] = ["AdwaitaMono-Regular", "JetBrainsMono-Regular", "JetBrainsMonoNerdFont-Regular", "NotoSansMono-Regular", "DejaVuSansMono.", "LiberationMono-Regular"]
+/// Tried in this order for letters the chosen face lacks.
+const OTHERS: [str; 9] = ["DejaVuSans.", "NotoSans-Regular", "LiberationSans-Regular", "NotoSansDevanagari-Regular", "NotoSansArabic-Regular", "NotoSansHebrew-Regular", "NotoSansThai-Regular", "NotoSansSymbols2-Regular", "JetBrainsMonoNerdFont-Regular"]
+
+/// The face in `slot`, loaded the first time.
+priv fn Text.ready(mut t: Text, slot: u8) -> bool needs { std.os.Libc, std.sys.Env } {
+    let i = slot.to_u64()
+    if t.tried[i] { return t.faces[i].len() > 0 }
+    t.tried[i] = true
+    let file: Option<Vec<u8>> = .None
+    let weight: f32 = 400.0
+    if slot >= FALLBACK {
+        let n = (slot - FALLBACK).to_u64()
+        if n < OTHERS.len() { file = t.file([OTHERS[n]]) }
+    } else if slot == ui.FACE_MONO || slot == ui.FACE_TABULAR_MONO {
+        file = t.file(MONO)
+    } else {
+        file = t.file(SANS)
+        weight = match slot { 1 => 500.0, 2 => 600.0, 3 => 700.0, 5 => 300.0, _ => 400.0 }
+    }
+    if file is .Some(f) { t.load(slot, f, weight) } else { false }
+}
+
+priv fn Text.load(mut t: Text, slot: u8, path: [u8], weight: f32) -> bool needs { std.os.Libc } {
+    let data = disk.read(path) ?? []
+    let font = type.Font.open(move data, weight)
+    match move font {
+        .Some(f) => {
+            t.faces[slot.to_u64()] = [Face.new(move f)]
+            true
+        }
+        .None => false
+    }
+}
+
+/// Gives `slot` another font: a file, or the name of one that is installed.
+fn Text.set_face(mut t: Text, slot: u64, spec: [u8], weight: u64) -> bool needs { std.os.Libc, std.sys.Env } {
+    if slot >= FALLBACK.to_u64() { return false }
+    let i = slot
+    t.faces[i] = []
+    t.tried[i] = true
+    t.changes += 1
+    t.known = Map.new()
+    t.sprites = []
+    t.pool = []
+    let path: Vec<u8> = spec.to_vec()
+    if !path.contains('/') { path = t.file([std.text.from_utf8_lossy(spec)]) ?? [] }
+    t.load(slot.to_u8(), path, weight.to_f32())
+}
+
+/// Which face has the letter `c`, and as which glyph.
+priv fn Text.find(mut t: Text, slot: u8, c: u32) -> (u8, u32) needs { std.os.Libc, std.sys.Env } {
+    let g = t.faces[slot.to_u64()][0].font.glyph(c)
+    if g != 0 || c < 32 { return (slot, g) }
+    for n in 0..OTHERS.len() {
+        let f = FALLBACK + n.to_u8()
+        if !t.ready(f) { continue }
+        let g = t.faces[f.to_u64()][0].font.glyph(c)
+        if g != 0 { return (f, g) }
+    }
+    (slot, 0)
+}
+
+/// Lays out `s` at `px` pixels per em into `letters`; the width in pixels.
+fn Text.shape(mut t: Text, slot: u8, s: [u8], px: f32) -> f32 needs { std.os.Libc, std.sys.Env } {
+    t.letters.clear()
+    if !t.ready(slot) { return 0.0 }
+    let i: u64 = 0
+    let sum: f32 = 0.0
+    let before: u32 = 0
+    let scale = px / t.faces[slot.to_u64()][0].font.units
+    while i < s.len() {
+        let c = s[i].to_u32()
+        if c < 128 {
+            let f: view Face = t.faces[slot.to_u64()][0]
+            let at = c.to_u64()
+            let step = if c < 32 { 0.0 } else { f.wide[at] * scale }
+            let g = f.glyphs[at]
+            if before > 32 && c > 32 && before < 128 {
+                let k = before.to_u64() * 128 + at
+                let kern = f.kerns[k]
+                if kern.is_nan() {
+                    kern = f.font.kern(f.glyphs[before.to_u64()], g)
+                    t.faces[slot.to_u64()][0].kerns[k] = kern
+                }
+                if kern != 0.0 {
+                    let last = t.letters.len() - 1
+                    t.letters[last].x += kern * scale
+                    sum += kern * scale
+                }
+            }
+            t.letters.push(Letter { face: slot, glyph: g, x: step, byte: i.to_u32(), space: c == 32 })
+            sum += step
+            before = c
+            i += 1
+            continue
+        }
+        let (cp, n) = decode(s, i)
+        let (face, g) = t.find(slot, cp)
+        let f: view type.Font = t.faces[face.to_u64()][0].font
+        // Marks that sit on the letter before don't move the pen.
+        let step = if cp >= 0x300 && cp < 0x370 || cp == 0x200D || (cp >= 0xFE00 && cp < 0xFE10) { 0.0 } else { f.advance(g) * px / f.units }
+        t.letters.push(Letter { face, glyph: g, x: step, byte: i.to_u32(), space: false })
+        sum += step
+        before = 0
+        i += n
+    }
+    sum
+}
+
+/// The character at `i` and its length; a byte that starts none is one of its own.
+fn decode(s: [u8], i: u64) -> (u32, u64) {
+    let a = s[i].to_u32()
+    let n: u64 = if a >= 0xF0 { 4 } else if a >= 0xE0 { 3 } else if a >= 0xC0 { 2 } else { 1 }
+    if n == 1 || i + n > s.len() { return (if a < 0x80 { a } else { 0xFFFD }, 1) }
+    let c = a & (0x7Fu32 >> n.to_u32())
+    for k in 1..n {
+        let b = s[i + k].to_u32()
+        if b & 0xC0 != 0x80 { return (0xFFFD, 1) }
+        c = c << 6 | (b & 0x3F)
+    }
+    (c, n)
+}
+
+/// A glyph drawn at `px` pixels per em, a quarter `sub` of a pixel to the right.
+fn Text.sprite(mut t: Text, face: u8, glyph: u32, px: f32, sub: u32) -> u32 {
+    let size = (px * 64.0 + 0.5).to_u64()
+    let key = face.to_u64() << 56 | (glyph.to_u64() & 0xFF_FFFF) << 32 | (size & 0x3FFF_FFFF) << 2 | sub.to_u64()
+    if t.known.lookup(key) is .Some(i) { return i }
+    let f: view type.Font = t.faces[face.to_u64()][0].font
+    let d = type.draw(f.outline(glyph), px / f.units, sub.to_f32() * 0.25)
+    let i = t.sprites.len().to_u32()
+    t.sprites.push(Sprite { left: d.left, top: d.top, w: d.w, h: d.h, at: t.pool.len() })
+    t.pool.push_bytes(d.cover)
+    t.known.insert(key, i)
+    i
+}
+
+/// Ascent, descent, gap and height of capitals, in points, at `size` points.
+fn Text.metrics(mut t: Text, slot: u8, size: f32) -> Option<[f32; 4]> needs { std.os.Libc, std.sys.Env } {
+    if !t.ready(slot) { return .None }
+    let f: view type.Font = t.faces[slot.to_u64()][0].font
+    let k = size / f.units
+    .Some([f.ascent * k, f.descent * k, f.gap * k, f.cap * k])
+}
+
+/// How a run moves away from where it rests.
+@derive(Copy)
+struct Drift { x: f32, y: f32, loose: f32 }
+
+/// Puts letters `from..to` on the baseline `base`, starting at `x`.
+priv fn Text.put(mut t: Text, from: u64, to: u64, x: f32, base: f32, px: f32, d: Drift, mut out: Vec<Placed>) {
+    let pen = x
+    let rest = (base + 0.5).floor()
+    let still = d.x == 0.0 && d.y == 0.0 && d.loose == 0.0
+    for i in from..to {
+        let l = t.letters[i]
+        let whole = pen.floor()
+        let sub = std.num.min(((pen - whole) * 4.0).to_u32(), 3)
+        if !l.space {
+            let s = t.sprite(l.face, l.glyph, px, sub)
+            let p = t.sprites[s.to_u64()]
+            if p.w > 0 {
+                let gx = whole + p.left.to_f32()
+                let gy = rest + p.top.to_f32()
+                if !still {
+                    gx += d.x + d.loose * (pen - whole - 0.25 * sub.to_f32())
+                    gy += d.y + d.loose * (base - rest)
+                }
+                out.push(Placed { sprite: s, x: gx, y: gy })
+            }
+        }
+        pen += l.x
+    }
+}
+
+const MOST_LINES: u64 = 512
+
+/// Places a whole run: one line, cut short with an ellipsis if it must be, or a paragraph.
+fn Text.place(mut t: Text, r: ui.engine.TextRun, all: [u8], scale: f32, mut out: Vec<Placed>) needs { std.os.Libc, std.sys.Env } {
+    let from = r.byte_off.to_u64()
+    let s = all[from..(from + r.byte_len.to_u64())]
+    let size = r.size_milli.to_f32() / 16.0
+    let px = size * scale
+    let box = std.simd.f32x4.to_array(r.rect)
+    let face = if t.ready(r.face) { r.face } else { ui.FACE_REGULAR }
+    if !t.ready(face) { return }
+    let f: view type.Font = t.faces[face.to_u64()][0].font
+    let k = px / f.units
+    let ascent = f.ascent * k
+    let descent = f.descent * k
+    let cap = f.cap * k
+    let shift = std.simd.f32x2.to_array(r.shift)
+    let d = Drift { x: shift[0] * scale, y: shift[1] * scale, loose: unit(r.loose) }
+    let left = box[0] * scale
+    let wide = box[2] * scale
+    let trim = r.align & ui.engine.RUN_TRIM_CAP != 0
+    if trim || box[3] <= size * 2.2 {
+        let w = t.shape(face, s, px)
+        let keep = t.letters.len()
+        if w > wide + scale && box[2] > 20.0 {
+            let (ef, eg) = t.find(face, 0x2026)
+            let e: view type.Font = t.faces[ef.to_u64()][0].font
+            let ew = e.advance(eg) * px / e.units
+            let sum: f32 = 0.0
+            keep = 0
+            while keep < t.letters.len() && sum + t.letters[keep].x <= wide - ew {
+                sum += t.letters[keep].x
+                keep += 1
+            }
+            t.letters.truncate(keep)
+            t.letters.push(Letter { face: ef, glyph: eg, x: ew, byte: 0, space: false })
+            keep += 1
+            w = sum + ew
+        }
+        let x = left
+        if w < wide { x += match r.align & 3 { 1 => (wide - w) * 0.5, 2 => wide - w, _ => 0.0 } }
+        let base = box[1] * scale + (box[3] * scale + (if trim && cap > 0.0 { cap } else { ascent - descent })) * 0.5
+        t.put(0, keep, x, base, px, d, mut out)
+        return
+    }
+    let pitch = ascent + descent + f.gap * k
+    let bottom = (box[1] + box[3]) * scale
+    let base = box[1] * scale + pitch - descent
+    let lines: u64 = 0
+    let p0: u64 = 0
+    while p0 <= s.len() {
+        let p1 = s.find_byte(p0, s.len(), '\n')
+        let _ = t.shape(face, s[p0..p1], px)
+        let n = t.letters.len()
+        let start: u64 = 0
+        loop {
+            if base + descent > bottom + 0.5 || lines >= MOST_LINES { return }
+            let w: f32 = 0.0
+            let i = start
+            let gap = std.u64.MAX
+            while i < n {
+                if w + t.letters[i].x > wide && i > start { break }
+                if t.letters[i].space { gap = i }
+                w += t.letters[i].x
+                i += 1
+            }
+            let end = i
+            let next = i
+            if i < n && gap != std.u64.MAX && gap > start {
+                end = gap
+                next = gap + 1
+            }
+            t.put(start, end, left, base, px, d, mut out)
+            lines += 1
+            base += pitch
+            start = next
+            if start >= n { break }
+        }
+        p0 = p1 + 1
+    }
+}
+
+priv fn is_font(path: [u8]) -> bool {
+    let n = path.len()
+    n > 4 && (path[(n - 4)..n] == b".ttf" || path[(n - 4)..n] == b".ttc")
+}
