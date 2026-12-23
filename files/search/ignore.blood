@@ -326,7 +326,7 @@ priv fn decide(r: Rules, own: Links, at: u32, abs: [u8], is_dir: bool, mut why: 
     .Nothing
 }
 
-priv fn kind_sets(d: DirRules, kind: u64) -> [RuleSet] {
+priv fn kind_sets(d: view DirRules, kind: u64) -> [RuleSet] from { d } {
     match kind { 0 => d.custom.view_of(), 1 => d.dot.view_of(), 2 => d.git.view_of(), _ => d.exclude.view_of() }
 }
 
@@ -342,58 +342,83 @@ pub fn Rules.check(r: Rules, own: Links, at: u32, abs: [u8], is_dir: bool) -> Ve
     decide(r, own, at, abs, is_dir, mut why, false)
 }
 
-/// One rule set in force in a folder.
+/// One rule set in force in a folder: where to find it, so that a list of them can be kept
+/// while more rules are added.
+@derive(Copy)
 struct Act {
-    set: view RuleSet
+    /// 0 to 3 for a link's sets of that kind, or one of the three below.
+    kind: u8
+    link: u32
+    i: u32
     /// Where paths relative to the rules' folder start, or 0 if this folder isn't in it.
     from: u64
 }
 
-/// Every rule set that counts for the entries of `dir`, strongest first: worked out once per
-/// folder, so each entry only meets sets that have rules.
-pub struct InForce { acts: Vec<Act> }
+const OVERRIDES: u8 = 4
+const GLOBAL: u8 = 5
+const EXPLICIT: u8 = 6
+
+@inline
+priv fn act_set(r: Rules, own: Links, a: Act) -> view RuleSet from { r, own } {
+    let i = a.i.to_u64()
+    if a.kind == OVERRIDES { return r.overrides[i] }
+    if a.kind == GLOBAL { return r.git_global[i] }
+    if a.kind == EXPLICIT { return r.explicit[i] }
+    let l = link_at(r, own, a.link)
+    match a.kind { 0 => l.rules.custom[i], 1 => l.rules.dot[i], 2 => l.rules.git[i], _ => l.rules.exclude[i] }
+}
+
+/// Every rule set that counts for the entries of a folder, strongest first: worked out once, so
+/// each entry only meets sets that have rules. It holds for the folders below too, until one
+/// has rules of its own.
+pub struct InForce { acts: Vec<Act> = [] }
 
 pub fn InForce.any(f: InForce) -> bool { f.acts.len() > 0 }
 
-priv fn act_on(s: view RuleSet, dir: [u8], mut out: Vec<Act>) {
-    if s.rules.len() == 0 { return }
-    let from: u64 = if !disk.is_under(dir, s.dir) { 0 } else if s.dir.len() == 1 { 1 } else { s.dir.len() + 1 }
-    out.push(Act { set: s, from })
+priv fn act_on(sets: [RuleSet], kind: u8, link: u32, dir: [u8], mut out: Vec<Act>) {
+    for i in 0..sets.len() {
+        let s: view RuleSet = sets[i]
+        if s.rules.len() == 0 { continue }
+        let from: u64 = if !disk.is_under(dir, s.dir) { 0 } else if s.dir.len() == 1 { 1 } else { s.dir.len() + 1 }
+        out.push(Act { kind, link, i: i.to_u32(), from })
+    }
 }
 
-pub fn Rules.in_force(r: Rules, own: Links, at: u32, dir: [u8]) -> InForce from { r, own } {
+pub fn Rules.in_force(r: Rules, own: Links, at: u32, dir: [u8]) -> InForce {
     let out: Vec<Act> = []
-    for i in 0..r.overrides.len() { act_on(r.overrides[i], dir, mut out) }
+    act_on(r.overrides, OVERRIDES, NO_LINK, dir, mut out)
     let any_git = !r.opts.require_git || (at != NO_LINK && link_at(r, own, at).any_git)
-    for kind in 0..4 {
+    for kind in 0..4u64 {
         if kind >= 2 && !any_git { break }
         let next = at
         while next != NO_LINK {
             let l = link_at(r, own, next)
-            if !l.above_root || r.opts.parents {
-                let sets = kind_sets(l.rules, kind)
-                for i in 0..sets.len() { act_on(sets[i], dir, mut out) }
-            }
+            if !l.above_root || r.opts.parents { act_on(kind_sets(l.rules, kind), kind.to_u8(), next, dir, mut out) }
             if kind >= 2 && l.rules.has_git { break }
             next = l.up
         }
     }
-    if any_git { for i in 0..r.git_global.len() { act_on(r.git_global[i], dir, mut out) } }
-    let i = r.explicit.len()
-    while i > 0 {
-        i -= 1
-        act_on(r.explicit[i], dir, mut out)
+    if any_git { act_on(r.git_global, GLOBAL, NO_LINK, dir, mut out) }
+    let first = out.len()
+    act_on(r.explicit, EXPLICIT, NO_LINK, dir, mut out)
+    // Of these, the last one given wins.
+    let n = out.len()
+    for i in 0..((n - first) / 2) {
+        let x = out[first + i]
+        out[first + i] = out[n - 1 - i]
+        out[n - 1 - i] = x
     }
-    InForce { acts: out }
+    InForce { acts: move out }
 }
 
 /// What the rules say about `abs`, an entry of that folder.
-pub fn InForce.check(f: InForce, abs: [u8], name: [u8], is_dir: bool) -> Verdict {
+pub fn InForce.check(f: InForce, r: Rules, own: Links, abs: [u8], name: [u8], is_dir: bool) -> Verdict {
     if f.acts.len() == 0 { return .Nothing }
     let key = NameKey.of(name)
     for a in f.acts {
-        let hit = if a.from == 0 { a.set.matched(abs, is_dir) } else { a.set.matched_in(abs[a.from..abs.len()], name, key, is_dir) }
-        if hit is .Some(i) { return if a.set.rules[i.to_u64()].negated { .Keep } else { .Ignore } }
+        let s = act_set(r, own, a)
+        let hit = if a.from == 0 { s.matched(abs, is_dir) } else { s.matched_in(abs[a.from..abs.len()], name, key, is_dir) }
+        if hit is .Some(i) { return if s.rules[i.to_u64()].negated { .Keep } else { .Ignore } }
     }
     .Nothing
 }
