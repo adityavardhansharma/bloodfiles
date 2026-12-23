@@ -1,0 +1,127 @@
+/// The program without a window: putting itself in its place, getting ready at login, and telling
+/// others where files are.
+namespace blood_file
+
+/// The first folder to open, and what to put the cursor on in it. Others pass addresses: `file://…`.
+fn begin_at(first: str, select: bool, cwd: [u8]) -> (Vec<u8>, Vec<u8>) needs { std.os.Libc } {
+    let b = std.bytes.of_str(first)
+    if first == "--settings" { return (settings_path(0), []) }
+    if first == "" || !(where_of(b) is .Folder) { return (move b, []) }
+    let path = disk.absolute(if first.starts_with("file://") { ops.unescape(b.view_range(7, b.len())) } else { move b }, cwd)
+    if select || disk.exists(path) && !disk.is_dir(path) { (disk.parent(path).to_vec(), disk.name_of(path).to_vec()) } else { (move path, []) }
+}
+
+priv fn start(argv: Vec<Vec<u8>>) -> bool needs { std.os.Libc, std.sys.Process } {
+    let words: Vec<std.bytes.Bytes> = [owned(b"setsid"), owned(b"-f")]
+    for x in argv { words.push(owned(x)) }
+    let ran = try std.sys.run_raw_inherit(std.sys.RawCommand.new(move words), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })
+    ran is .Ok(_)
+}
+
+priv fn print(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+
+priv fn put(path: [u8], text: str) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    let _ = try std.os.mkdir_all(std.text.from_utf8_lossy(disk.parent(path)))
+    if (try std.fs_ops.write_atomic(std.text.from_utf8_lossy(path), std.bytes.of_str(text))) is .Err(_) { return false }
+    print("  ${std.text.from_utf8_lossy(path)}")
+    true
+}
+
+const DROP: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 128 128\"><defs><linearGradient id=\"b\" x2=\"0\" y2=\"1\"><stop stop-color=\"#5a0f1d\"/><stop offset=\"1\" stop-color=\"#0d0d0d\"/></linearGradient><linearGradient id=\"d\" x2=\"0\" y2=\"1\"><stop stop-color=\"#ff5a72\"/><stop offset=\"1\" stop-color=\"#c01f38\"/></linearGradient></defs><rect x=\"6\" y=\"6\" width=\"116\" height=\"116\" rx=\"28\" fill=\"url(#b)\"/><path transform=\"translate(16 14) scale(4)\" fill=\"url(#d)\" d=\"M12 2.6C12 2.6 4.8 11 4.8 15.4A7.2 7.2 0 0 0 19.2 15.4C19.2 11 12 2.6 12 2.6Z\"/></svg>\n"
+
+const SHOWS: str = "org.freedesktop.FileManager1"
+
+/// Everything `install` puts somewhere.
+priv fn placed(p: settings.Places, data: [u8]) -> Vec<Vec<u8>> {
+    [
+        disk.join(p.programs(), "blood_file"), disk.join(p.programs(), "efblood"), disk.join(data, "applications/blood_file.desktop"), disk.join(data, "icons/hicolor/scalable/apps/blood_file.svg")
+        disk.join(data, "dbus-1/services/$SHOWS.service"), p.login_file()
+    ]
+}
+
+/// Copies one program over another, which may be running.
+priv fn lay(from: [u8], to: [u8], mode: u32) -> bool needs { kernel.Calls, std.os.Libc, std.sys.Stdio } {
+    let Some(b) = disk.read(from) else { return false }
+    let _ = try std.os.mkdir_all(std.text.from_utf8_lossy(disk.parent(to)))
+    if (try std.fs_ops.write_atomic(std.text.from_utf8_lossy(to), b)) is .Err(_) { return false }
+    let _ = try kernel.Calls.fchmodat(kernel.HERE, kernel.z(to), mode, 0)
+    print("  ${std.text.from_utf8_lossy(to)}")
+    true
+}
+
+/// `ready`, `shows`, `install [--default]` and `uninstall`.
+fn beside_main(what: str) -> u8 needs { ipc.Messages, kernel.Calls, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let p = settings.Places.find()
+    let me = own_place()
+    let beside = disk.join(disk.parent(me), "efblood")
+    let data = match std.sys.Env.var("XDG_DATA_HOME") { .Some(d) => if d.starts_with("/") { std.bytes.of_str(d) } else { disk.join(p.home, ".local/share") }, .None => disk.join(p.home, ".local/share") }
+    match what {
+        "ready" => {
+            let _ = start([me.clone(), std.bytes.of_str("link"), std.bytes.of_str("serve")])
+            if disk.exists(beside) { let _ = start([beside.clone(), std.bytes.of_str("serve")]) }
+            0
+        }
+        "shows" => shows(me)
+        "uninstall" => {
+            let old = placed(p, data)
+            let fonts = disk.join(p.home, ".local/share/blood_file/fonts")
+            let read = try disk.list_path(fonts, true)
+            if read is .Ok(l) { for e in l.entries { old.push(disk.join(fonts, l.name(e))) } }
+            for x in old { if disk.exists(x) {
+                let _ = try std.os.unlink(std.text.from_utf8_lossy(x))
+                print("  ${std.text.from_utf8_lossy(x)}")
+            } }
+            print("Gone from there. Your settings are still in ${p.short(disk.parent(p.settings_file()))}.")
+            0
+        }
+        _ => {
+            print("Putting into place:")
+            let bin = disk.join(p.programs(), "blood_file")
+            let ok = me.view_of() == bin.view_of() || lay(me, bin, 0o755)
+            if disk.exists(beside) && beside.view_of() != disk.join(p.programs(), "efblood").view_of() { let _ = lay(beside, disk.join(p.programs(), "efblood"), 0o755) }
+            let fonts = disk.join(disk.parent(disk.parent(me)), "assets/fonts")
+            let read = try disk.list_path(fonts, true)
+            if read is .Ok(l) { for e in l.entries { let _ = lay(disk.join(fonts, l.name(e)), disk.join(disk.parent(disk.parent(bin)), std.bytes.of_str("share/blood_file/fonts/${std.text.from_utf8_lossy(l.name(e))}")), 0o644) } }
+            let run = settings.quoted(bin)
+            let _ = put(disk.join(data, "applications/blood_file.desktop"), "[Desktop Entry]\nType=Application\nName=blood_file\nGenericName=File Manager\nComment=Files, drives, archives and your phone\nExec=$run %U\nIcon=blood_file\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;\nMimeType=inode/directory;\nStartupWMClass=blood_file\nKeywords=files;folders;search;phone;blood;\nActions=Settings;\n\n[Desktop Action Settings]\nName=Settings\nExec=$run --settings\n")
+            let _ = put(disk.join(data, "icons/hicolor/scalable/apps/blood_file.svg"), DROP)
+            // "Show in folder" of browsers and others comes here, if nobody else has the name.
+            let default = std.sys.Env.arg(1) == .Some("--default")
+            if default {
+                let _ = put(disk.join(data, "dbus-1/services/$SHOWS.service"), "[D-BUS Service]\nName=$SHOWS\nExec=${std.text.from_utf8_lossy(bin)} shows\n")
+                let _ = start([std.bytes.of_str("xdg-mime"), std.bytes.of_str("default"), std.bytes.of_str("blood_file.desktop"), std.bytes.of_str("inode/directory")])
+                print("Folders open in blood_file from now on.")
+            } else { print("Folders still open as they did; blood_file install --default changes that.") }
+            if ok { 0 } else { 1 }
+        }
+    }
+}
+
+/// Answers programs that want a file shown, until nobody has asked for a while.
+priv fn shows(me: [u8]) -> u8 needs { ipc.Messages, std.os.Libc, std.sys.Env, std.sys.Process } {
+    let Some(b) = bus.Bus.open(false) else { return 1 }
+    let b = move b
+    if !b.own(SHOWS) { return 1 }
+    while b.fd >= 0 {
+        let poll = std.os.poll_batch(b.fd, std.os.POLLIN)
+        let _ = try std.os.Libc.poll(mut poll, std.ffi.CNfds.from_u64(1), 60_000)
+        let news = b.news()
+        if news.len() == 0 { break }
+        for m in news {
+            if m.kind != 1 { continue }
+            match m.name {
+                "ShowFolders" | "ShowItems" | "ShowItemProperties" => {
+                    for x in m.arg(0).items() {
+                        // Only files: what else an address may name isn't ours to open.
+                        if !x.str().starts_with("file:///") { continue }
+                        let _ = start(if m.name == "ShowFolders" { [me.to_vec(), std.bytes.of_str(x.str())] } else { [me.to_vec(), std.bytes.of_str("--select"), std.bytes.of_str(x.str())] })
+                    }
+                    b.answer(m, [])
+                }
+                "Introspect" => b.answer(m, [bus.text("<node><interface name=\"$SHOWS\"><method name=\"ShowFolders\"><arg type=\"as\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/></method><method name=\"ShowItems\"><arg type=\"as\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/></method><method name=\"ShowItemProperties\"><arg type=\"as\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/></method></interface></node>")])
+                _ => b.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod")
+            }
+        }
+    }
+    0
+}
