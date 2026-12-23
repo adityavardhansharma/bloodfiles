@@ -15,6 +15,9 @@ pub struct Search {
     pub ignore_files: Vec<Vec<u8>> = []
     /// Stop after this many (0 for no limit).
     pub max_results: u64 = 0
+    /// Keep only this many of the best, and count the others in `found`; 0 keeps all. At most
+    /// [`FEWEST`], with `rank`, and not together with `max_results`.
+    pub best: u64 = 0
     /// Compute rank keys.
     pub rank: bool = false
     /// Leave out what the index leaves out: these names and absolute paths...
@@ -76,6 +79,10 @@ struct Batch {
     known: Known = Known.new()
     errors: Vec<WalkError> = []
     parts: Vec<Hits> = []
+    /// With `Search.best`: that many are at least as good as this one, and how many weren't.
+    bar: u64 = 0
+    bar_path: Vec<u8> = []
+    beaten: u64 = 0
 }
 
 /// Buffers one worker reuses for every folder.
@@ -230,7 +237,7 @@ priv fn read_dir(s: Search, r: Rules, p: Plan, job: Job, mut w: Scratch, mut b: 
                         if f.rest_ok(kind, mut probe, w.abs) is .Some(ok) {
                             matched = true
                             if s.max_results > 0 && found.fetch_add(1, .Relaxed) >= s.max_results { break }
-                            b.hits.push(w.abs, depth, p.root, ok, if s.rank { f.rank(name, w.folded) } else { 0 })
+                            b.hit(w.abs, depth, p.root, ok, if s.rank { f.rank(name, w.folded) } else { 0 })
                         }
                     }
                 }
@@ -265,8 +272,35 @@ const ALONE: u64 = 512
 /// Hits a worker collects before passing them on.
 const CROWD: u64 = 512
 
+/// The most that [`Search.best`] can keep.
+pub const FEWEST: u64 = CROWD / 2
+
+/// One more, unless enough better ones are known.
+@inline
+fn Batch.hit(mut b: Batch, path: [u8], depth: u32, root: u16, p: Passed, rank: u64) {
+    if b.bar_path.len() > 0 && (rank > b.bar || rank == b.bar && std.bytes.cmp(path, b.bar_path) != .Less) { b.beaten += 1 }
+    else { b.hits.push(path, depth, root, p, rank) }
+}
+
+/// Makes room once there are many: keeps the best, or passes them all on.
+fn Batch.crowded(mut b: Batch, s: Search, found: std.sync.Atomic<u64>) needs { Taker } {
+    if b.hits.len() < CROWD { return }
+    if s.best == 0 { return pass_on(mut b, found) }
+    b.beaten += b.hits.len() - s.best
+    b.hits.sort(.Rank)
+    b.hits.cut(s.best)
+    b.hits = b.hits.packed()
+    let last = b.hits.rows[s.best - 1]
+    b.bar = last.rank
+    b.bar_path = b.hits.path(last).to_vec()
+}
+
 /// Passes the hits so far to `Taker`.
-fn pass_on(mut b: Batch) needs { Taker } {
+fn pass_on(mut b: Batch, found: std.sync.Atomic<u64>) needs { Taker } {
+    if b.beaten > 0 {
+        let _ = found.fetch_add(b.beaten, .Relaxed)
+        b.beaten = 0
+    }
     if b.hits.len() == 0 { return }
     Taker.take(mut b.hits)
     if b.hits.len() > 0 { b.parts.push(std.mem.replace(mut b.hits, Hits {})) }
@@ -307,14 +341,14 @@ pub fn crew_size() -> u64 needs { std.os.Libc } { std.os.cpu_count() }
 const LINGER: u64 = 2_000_000
 
 /// The next folder someone gave away. `None` when the walk is over.
-fn wait_for(mut b: Batch, t: Team) -> Option<Job> needs { Taker } {
+fn wait_for(mut b: Batch, t: Team, found: std.sync.Atomic<u64>) -> Option<Job> needs { Taker } {
     if b.hits.len() > 0 {
         let got = t.given.recv_timeout(LINGER)
         match move got {
             .Ok(j) => { return .Some(j) }
             .Err(_) => {}
         }
-        pass_on(mut b)
+        pass_on(mut b, found)
     }
     (try t.given.recv()).ok()
 }
@@ -331,7 +365,7 @@ priv fn work(s: Search, r: Rules, p: Plan, workers: u64, t: Team, found: std.syn
         let job = b.left.pop_back()
         if job is .None {
             t.idle.fetch_add(1, .Relaxed)
-            job = wait_for(mut b, t)
+            job = wait_for(mut b, t, found)
             t.idle.fetch_sub(1, .Relaxed)
             if job is .Some(_) {} else { break }
         }
@@ -345,10 +379,10 @@ priv fn work(s: Search, r: Rules, p: Plan, workers: u64, t: Team, found: std.syn
             }
             .None => {}
         }
-        if b.hits.len() >= CROWD { pass_on(mut b) }
+        b.crowded(s, found)
         if b.left.len() > 1 && t.idle.load(.Relaxed) > 0 { give(mut b, w, t) }
     }
-    pass_on(mut b)
+    pass_on(mut b, found)
     w.close()
     b
 }
@@ -421,9 +455,9 @@ pub fn walk(s: Search, r: Rules, root: [u8], root_no: u16, move jobs: Vec<Job>, 
         }
         // Opening a folder costs about as much as reading 16 entries.
         read += w.listing.entries.len() + 16
-        if b.hits.len() >= CROWD { pass_on(mut b) }
+        b.crowded(s, found)
     }
-    pass_on(mut b)
+    pass_on(mut b, found)
     if b.left.len() > 0 {
         let t = Team { given: std.sync.Channel.unbounded<Job>(), unread: std.sync.Atomic.new<u64>(b.left.len()), idle: std.sync.Atomic.new<u32>(0), board: move shared }
         while b.left.len() > 0 { give(mut b, w, t) }

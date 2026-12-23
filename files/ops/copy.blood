@@ -171,10 +171,51 @@ fn counted(dir: [u8], name: [u8], dot: u64, n: u64) -> Vec<u8> {
     disk.join(dir, next)
 }
 
-/// Copies everything in `tasks`. Folders that are there already are filled up.
-pub fn copy(tasks: Vec<Task>, meter: Meter, width: u64, home: [u8]) -> Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+/// Folders that shall replace one of the same name become one with it: a task for each thing in
+/// them, so that every single one can be undone.
+priv fn opened(tasks: Vec<Task>, mut out: Report) -> Vec<Task> needs { std.os.Libc } {
+    let flat: Vec<Task> = []
+    for t in tasks {
+        if t.clash == .Replace && disk.lstat(t.to) is .Some(there) && there.kind == .Dir && disk.lstat(t.from) is .Some(here) && here.kind == .Dir && !(there.ino == here.ino && there.dev == here.dev) && !disk.is_under(t.to, t.from) {
+            let read = try disk.list_path(t.from, false)
+            match move read {
+                .Ok(l) => {
+                    let inner: Vec<Task> = []
+                    for e in l.entries { inner.push(Task { from: disk.join(t.from, l.name(e)), to: disk.join(t.to, l.name(e)), clash: .Replace }) }
+                    flat.append_move(opened(inner, mut out))
+                }
+                .Err(e) => out.blame(t.from, e.code)
+            }
+        } else { flat.push(t.clone()) }
+    }
+    move flat
+}
+
+/// Puts all that will be replaced in the Trash at once: much quicker than one by one. What can't
+/// go there keeps its place, and is met again by whoever asked.
+fn clear_way(tasks: Vec<Task>, meter: Meter, home: [u8], mut out: Report) needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    if tasks.len() < MANY { return }
+    let old: Vec<Vec<u8>> = []
+    let seen: std.Map<str, u64> = std.Map.new<str, u64>()
+    for t in tasks {
+        if t.clash != .Replace || is_taken(t.to, seen) { continue }
+        let Some(there) = disk.lstat(t.to) else { continue }
+        let Some(here) = disk.lstat(t.from) else { continue }
+        if there.kind == .Dir && here.kind == .Dir || there.ino == here.ino && there.dev == here.dev { continue }
+        seen.insert(std.text.from_utf8_lossy(t.to), 1)
+        old.push(t.to.clone())
+    }
+    if old.len() == 0 { return }
+    let r = trash(old, meter, home)
+    out.deeds.append_move(move r.deeds)
+}
+
+/// Copies everything in `tasks`.
+pub fn copy(asked: Vec<Task>, meter: Meter, width: u64, home: [u8]) -> Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let crew = Crew { steps: std.sync.Channel.unbounded<Step>(), left: std.sync.Atomic.new<u64>(0), plain: std.sync.Atomic.new<u32>(0) }
     let out = Report.new()
+    let tasks = opened(asked, mut out)
+    clear_way(tasks, meter, home, mut out)
     // One file needs no crowd; how much is in a folder nobody knows.
     let folders = false
     // Names that will be there once this is done.
