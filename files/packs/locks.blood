@@ -1,0 +1,157 @@
+/// Zip's two ways to lock an entry: the old one, which keeps nobody out for long and is only
+/// read here, and AES, which is also written.
+namespace packs
+
+struct Latch {
+    /// The old way: three numbers that every byte stirs.
+    old: bool
+    a: u32
+    b: u32
+    c: u32
+    /// AES, a counter, and a sum over the locked bytes that only the password's owner can make.
+    key: aes.Key
+    n: u64
+    mac: Mac
+}
+
+/// HMAC with SHA-1.
+priv struct Mac { inner: std.crypto.Sha1, outer: std.crypto.Sha1 }
+
+priv fn Mac.new(key: [u8]) -> Mac {
+    let k: [u8; 64] = [0; 64]
+    if key.len() > 64 {
+        let h = std.crypto.Sha1.new()
+        h.update(key)
+        let d = h.finish()
+        for i in 0..20u64 { k[i] = d[i] }
+    } else { for i in 0..key.len() { k[i] = key[i] } }
+    let m = Mac { inner: std.crypto.Sha1.new(), outer: std.crypto.Sha1.new() }
+    let p = k
+    for i in 0..64u64 { p[i] = k[i] ^ 0x36 }
+    m.inner.update(p)
+    for i in 0..64u64 { p[i] = k[i] ^ 0x5c }
+    m.outer.update(p)
+    move m
+}
+
+priv fn Mac.finish(mut m: Mac) -> [u8; 20] {
+    let d = m.inner.finish()
+    m.outer.update(d)
+    m.outer.finish()
+}
+
+/// `len` bytes made of the password in a thousand turns.
+priv fn stretched(pass: [u8], salt: [u8], len: u64) -> Vec<u8> {
+    let from = Mac.new(pass)
+    let out: Vec<u8> = []
+    let n: u32 = 1
+    while out.len() < len {
+        let m = from.clone()
+        m.inner.update(salt)
+        let ix: [u8; 4] = [(n >> 24).to_u8(), (n >> 16 & 255).to_u8(), (n >> 8 & 255).to_u8(), (n & 255).to_u8()]
+        m.inner.update(ix)
+        let u = m.finish()
+        let sum = u
+        for _ in 1..1000 {
+            let m = from.clone()
+            m.inner.update(u)
+            u = m.finish()
+            for i in 0..20u64 { sum[i] = sum[i] ^ u[i] }
+        }
+        out.push_bytes(sum)
+        n += 1
+    }
+    out.truncate(len)
+    move out
+}
+
+@inline
+@overflow(wrap)
+priv fn stir(mut l: Latch, x: u8) {
+    l.a = CRC[((l.a ^ x.to_u32()) & 255).to_u64()] ^ l.a >> 8
+    l.b = (l.b + (l.a & 255)) * 134775813 + 1
+    l.c = CRC[((l.c ^ l.b >> 24) & 255).to_u64()] ^ l.c >> 8
+}
+
+priv const CRC: [u32; 256] = crc_table()
+
+priv fn crc_table() -> [u32; 256] {
+    let t: [u32; 256] = [0; 256]
+    for i in 0..256u64 {
+        let c = i.to_u32()
+        for _ in 0..8 { c = if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 } }
+        t[i] = c
+    }
+    t
+}
+
+/// How many bytes come before the data and after it.
+fn around(i: Item) -> (u64, u64) { if !i.locked { (0, 0) } else if i.aes == 0 { (12, 0) } else { (4 * i.aes.to_u64() + 6, 10) } }
+
+/// A latch for an entry whose first bytes are `head`; `WRONG` when the password doesn't fit.
+fn Latch.of(i: Item, head: [u8], pass: [u8]) -> std.Result<Latch, i32> {
+    if i.aes == 0 {
+        let none: [u8; 16] = [0; 16]
+        let l = Latch { old: true, a: 0x12345678, b: 0x23456789, c: 0x34567890, key: aes.Key.new(none), n: 0, mac: Mac.new("") }
+        for x in pass { stir(mut l, x) }
+        let h = head.to_vec()
+        l.open(mut h)
+        // One byte to tell by: a wrong password gets through once in 256 times, and then its
+        // contents don't sum up.
+        if h[11] != i.stamp { return .Err(WRONG) }
+        return .Ok(move l)
+    }
+    let salt = 4 * i.aes.to_u64() + 4
+    let len = 8 * i.aes.to_u64() + 8
+    let k = stretched(pass, head[0..salt], 2 * len + 2)
+    if k.view_range(2 * len, 2 * len + 2) != head[salt..(salt + 2)] { return .Err(WRONG) }
+    .Ok(Latch { old: false, a: 0, b: 0, c: 0, key: aes.Key.new(k.view_range(0, len)), n: 1, mac: Mac.new(k.view_range(len, 2 * len)) })
+}
+
+/// A latch to lock with, and what comes before the data.
+fn Latch.fresh(pass: [u8], salt: [u8]) -> (Latch, Vec<u8>) {
+    let k = stretched(pass, salt, 66)
+    let head = salt.to_vec()
+    head.push_bytes(k.view_range(64, 66))
+    (Latch { old: false, a: 0, b: 0, c: 0, key: aes.Key.new(k.view_range(0, 32)), n: 1, mac: Mac.new(k.view_range(32, 64)) }, move head)
+}
+
+/// Unlocks the next piece in place. All but the last must be multiples of 16 bytes.
+@overflow(wrap)
+fn Latch.open(mut l: Latch, mut d: [u8]) {
+    if !l.old {
+        l.mac.inner.update(d)
+        l.n = l.key.count(l.n, mut d)
+        return
+    }
+    for i in 0..d.len() {
+        let t = l.c | 2
+        let x = d[i] ^ (t * (t ^ 1) >> 8 & 255).to_u8()
+        d[i] = x
+        stir(mut l, x)
+    }
+}
+
+/// Locks the next piece in place, with AES.
+fn Latch.lock(mut l: Latch, mut d: [u8]) {
+    l.n = l.key.count(l.n, mut d)
+    l.mac.inner.update(d)
+}
+
+/// The sum that belongs behind the data.
+fn Latch.seal(mut l: Latch) -> Vec<u8> {
+    let d = l.mac.finish()
+    d[0..10].to_vec()
+}
+
+/// Whether nobody changed what was locked.
+fn Latch.holds(mut l: Latch, tail: [u8]) -> bool { l.old || l.seal().view_of() == tail }
+
+/// Bytes nobody can guess.
+fn chance(n: u64) -> Vec<u8> needs { kernel.Calls } {
+    let out = std.Vec.zeroed_u8(n)
+    let fd = match open_to_read("/dev/urandom") { .Ok(fd) => fd, .Err(_) => { return [] } }
+    let good = read_at(fd, mut out, 0)
+    let _ = kernel.Calls.close(fd)
+    if good { move out } else { [] }
+}

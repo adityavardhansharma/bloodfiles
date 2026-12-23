@@ -1,0 +1,282 @@
+/// Making a 7z: everything in one folder of LZMA2, whose pieces are pressed side by side, then
+/// the list, pressed too; both locked when there's a password.
+namespace packs
+
+/// Writes at the end of the file, through the lock if there's one.
+priv struct Out { fd: i32, size: u64, crc: u32, key: Option<aes.Key>, chain: aes.Block, rest: Vec<u8> }
+
+priv fn Out.write(mut o: Out, b: Vec<u8>) -> i32 needs { std.os.Libc } {
+    o.size += b.len()
+    if o.key is .Some(k) {
+        o.rest.push_bytes(b)
+        let n = o.rest.len() / 16 * 16
+        k.lock_chain(mut o.chain, mut o.rest[0..n])
+        let code = write_all(o.fd, o.rest.view_range(0, n))
+        let rest = o.rest.view_range(n, o.rest.len()).to_vec()
+        o.rest = move rest
+        return code
+    }
+    o.crc = std.hash.crc32_from(o.crc, b)
+    write_all(o.fd, b)
+}
+
+/// Fills up the last block. Returns how much lies in the file.
+priv fn Out.finish(mut o: Out) -> std.Result<u64, i32> needs { std.os.Libc } {
+    if o.rest.len() == 0 { return .Ok(o.size) }
+    let real = o.size
+    let none: Vec<u8> = []
+    for _ in o.rest.len()..16 { none.push(0) }
+    let code = o.write(none)
+    let all = o.size
+    o.size = real
+    if code != 0 { .Err(code) } else { .Ok(all) }
+}
+
+priv const TURNS: u8 = 19
+
+/// What a coder that locks says about its key: how often to hash, a salt and a start.
+priv fn lock_props(salt: [u8]) -> Vec<u8> {
+    let p: Vec<u8> = [TURNS | 0xc0, 0xff]
+    p.push_bytes(salt)
+    move p
+}
+
+/// Numbers the way 7z has them.
+priv fn number(mut b: Vec<u8>, v: u64) {
+    let extra: u64 = 0
+    while extra < 8 && v >> (7 * (extra + 1)) != 0 { extra += 1 }
+    if extra == 8 {
+        b.push(255)
+        put(mut b, v, 8)
+        return
+    }
+    let first = (0xff00u64 >> extra) & 255
+    b.push((first | v >> (8 * extra)).to_u8())
+    put(mut b, v, extra)
+}
+
+priv fn flags(mut b: Vec<u8>, bits: Vec<bool>) {
+    let v: u8 = 0
+    for i in 0..bits.len() {
+        if bits[i] { v = v | (128u64 >> i % 8).to_u8() }
+        if i % 8 == 7 || i + 1 == bits.len() {
+            b.push(v)
+            v = 0
+        }
+    }
+}
+
+/// Where a pressed stretch lies and how it's undone.
+priv fn told(mut b: Vec<u8>, at: u64, in_file: u64, pressed: u64, plain: u64, props: Vec<u8>, crc: Option<u32>) {
+    b.push(6)
+    number(mut b, at)
+    number(mut b, 1)
+    b.push(9)
+    number(mut b, in_file)
+    b.push(0)
+    b.push_bytes([7, 11, 1, 0])
+    if props.len() > 0 {
+        b.push_bytes([2, 0x24, 6, 0xf1, 7, 1])
+        number(mut b, props.len())
+        b.push_bytes(props)
+    } else { b.push(1) }
+    b.push_bytes([0x21, 0x21, 1, xz.lzma2_prop()])
+    // What was unlocked goes into what unpresses.
+    if props.len() > 0 { b.push_bytes([1, 0]) }
+    b.push(12)
+    if props.len() > 0 { number(mut b, pressed) }
+    number(mut b, plain)
+    if crc is .Some(c) {
+        b.push_bytes([10, 1])
+        put(mut b, c.to_u64(), 4)
+    }
+    b.push(0)
+}
+
+priv fn property(mut b: Vec<u8>, id: u8, what: Vec<u8>) {
+    b.push(id)
+    number(mut b, what.len())
+    b.push_bytes(what)
+}
+
+/// Presses what `buf` has in whole pieces, all of it at the `end`, and writes that.
+priv fn press_pieces(mut buf: Vec<u8>, mut o: Out, width: u64, end: bool) -> i32 needs { std.os.Libc, std.tasks.Tasks } {
+    let size = piece_of(.Xz)
+    let n = buf.len() / size + (if end && buf.len() % size > 0 { 1 } else { 0 })
+    let at: u64 = 0
+    while at < n {
+        let now = std.num.min(n - at, 64)
+        let all = buf.view_of()
+        let made = std.tasks.run_workers<Vec<u8>>(now, |k: u64| -> Vec<u8> {
+            let p = xz.lzma2(all[((at + k) * size)..std.num.min((at + k + 1) * size, all.len())])
+            p.truncate(p.len() - 1)
+            move p
+        })
+        for m in made {
+            let code = o.write(m)
+            if code != 0 { return code }
+        }
+        at += now
+    }
+    let rest = buf.view_range(std.num.min(n * size, buf.len()), buf.len()).to_vec()
+    buf = move rest
+    if end { o.write([0]) } else { 0 }
+}
+
+fn seven_up(all: Vec<Input>, fd: i32, _press: Press, pass: [u8], meter: ops.Meter, width: u64, mut r: ops.Report) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let none: [u8; 32] = [0; 32]
+    let code = write_all(fd, none)
+    if code != 0 { return code }
+    let zero = aes.Block.of(none, 0)
+    let o = Out { fd, size: 0, crc: 0, key: .None, chain: zero, rest: [] }
+    let props: Vec<u8> = []
+    if pass.len() > 0 {
+        let salt = chance(32)
+        if salt.len() != 32 { return 5 }
+        props = lock_props(salt)
+        let Some((key, iv)) = key_of(props, pass) else { return UNKNOWN }
+        o.key = .Some(aes.Key.new(key))
+        o.chain = aes.Block.of(iv, 0)
+    }
+    let full = piece_of(.Xz) * std.num.max(width, 1)
+    let buf: Vec<u8> = []
+    let plain: u64 = 0
+    // Of every input that's in: its place, its size and its sum.
+    let has: Vec<(u64, u64, u32)> = []
+    for k in 0..all.len() {
+        let i: view Input = all[k]
+        if !meter.goes() { return 0 }
+        let (size, sum) = (0u64, 0u32)
+        if i.kind == .Symlink {
+            let t = target(i.path)
+            buf.push_bytes(t)
+            size = t.len()
+            sum = std.hash.crc32(t)
+        } else if i.kind == .File {
+            let from = match open_to_read(i.path) {
+                .Ok(f) => f
+                .Err(c) => {
+                    r.blame(i.path, c)
+                    continue
+                }
+            }
+            loop {
+                let at = buf.len()
+                buf.resize_u8(at + (1 << 20), 0)
+                let got = try kernel.Calls.read(from, mut buf[at..(at + (1 << 20))])
+                let n: u64 = match got {
+                    .Ok(n) => n.to_u64()
+                    .Err(e) => {
+                        r.blame(i.path, e.code)
+                        0
+                    }
+                }
+                buf.truncate(at + n)
+                if n == 0 { break }
+                sum = std.hash.crc32_from(sum, buf.view_range(at, at + n))
+                size += n
+                let _ = meter.bytes.fetch_add(n, .Relaxed)
+                if buf.len() >= full && code == 0 { code = press_pieces(mut buf, mut o, width, false) }
+                if code != 0 || !meter.goes() { break }
+            }
+            let _ = kernel.Calls.close(from)
+            if code != 0 { return code }
+        }
+        plain += size
+        has.push((k, size, sum))
+        let _ = meter.things.fetch_add(1, .Relaxed)
+    }
+    code = press_pieces(mut buf, mut o, width, true)
+    if code != 0 { return code }
+    let in_file = match o.finish() { .Ok(n) => n, .Err(c) => { return c } }
+
+    // The list.
+    let b: Vec<u8> = [1]
+    if plain > 0 {
+        b.push(4)
+        told(mut b, 0, in_file, o.size, plain, props, .None)
+        b.push(8)
+        let n: u64 = 0
+        for h in has { if h.1 > 0 { n += 1 } }
+        b.push(13)
+        number(mut b, n)
+        if n > 1 {
+            b.push(9)
+            let seen: u64 = 0
+            for h in has {
+                if h.1 == 0 { continue }
+                seen += 1
+                if seen < n { number(mut b, h.1) }
+            }
+        }
+        b.push_bytes([10, 1])
+        for h in has { if h.1 > 0 { put(mut b, h.2.to_u64(), 4) } }
+        b.push_bytes([0, 0])
+    }
+    b.push(5)
+    number(mut b, has.len())
+    let empty: Vec<bool> = []
+    let hollow: Vec<bool> = []
+    let names: Vec<u8> = [0]
+    let times: Vec<u8> = [1, 0]
+    let marks: Vec<u8> = [1, 0]
+    for h in has {
+        let i: view Input = all[h.0]
+        empty.push(h.1 == 0)
+        if h.1 == 0 { hollow.push(i.kind != .Dir) }
+        for c in std.text.from_utf8_lossy(i.name).chars() { utf16(mut names, c) }
+        put(mut names, 0, 2)
+        put(mut times, (i.time + 11_644_473_600).to_u64() * 10_000_000, 8)
+        let kind: u64 = match i.kind { .Dir => 0o040000, .Symlink => 0o120000, _ => 0o100000 }
+        put(mut marks, (kind | i.mode.to_u64() & 0o7777) << 16 | 0x8000 | (if i.kind == .Dir { 16 } else { 32 }), 4)
+    }
+    let bits: Vec<u8> = []
+    flags(mut bits, empty)
+    if hollow.len() > 0 {
+        property(mut b, 14, bits)
+        let bits: Vec<u8> = []
+        flags(mut bits, hollow)
+        property(mut b, 15, bits)
+    }
+    property(mut b, 17, names)
+    property(mut b, 20, times)
+    property(mut b, 21, marks)
+    b.push_bytes([0, 0])
+
+    // Pressed, and locked with the same key from another start.
+    let pressed = xz.lzma2(b)
+    let l = Out { fd, size: 0, crc: 0, key: .None, chain: zero, rest: [] }
+    if props.len() > 0 {
+        let salt = props.view_range(2, 18).to_vec()
+        salt.push_bytes(chance(16))
+        if salt.len() != 32 { return 5 }
+        l.chain = aes.Block.of(salt, 16)
+        props = lock_props(salt)
+        l.key = move o.key
+    }
+    code = l.write(pressed)
+    if code != 0 { return code }
+    let list_in_file = match l.finish() { .Ok(n) => n, .Err(c) => { return c } }
+    let last: Vec<u8> = [0x17]
+    told(mut last, in_file, list_in_file, l.size, b.len(), props, .Some(std.hash.crc32(b)))
+    last.push(0)
+    code = write_all(fd, last)
+    if code != 0 { return code }
+    // And the beginning, which tells where the list is.
+    let where_at: Vec<u8> = []
+    put(mut where_at, in_file + list_in_file, 8)
+    put(mut where_at, last.len(), 8)
+    put(mut where_at, std.hash.crc32(last).to_u64(), 4)
+    let head = SIGN[0..6].to_vec()
+    head.push_bytes([0, 4])
+    put(mut head, std.hash.crc32(where_at).to_u64(), 4)
+    head.push_bytes(where_at)
+    write_at(fd, head, 0)
+}
+
+priv fn utf16(mut out: Vec<u8>, v: u32) {
+    if v >= 0x10000 {
+        put(mut out, (0xd800 + (v - 0x10000 >> 10)).to_u64(), 2)
+        put(mut out, (0xdc00 + (v - 0x10000 & 0x3ff)).to_u64(), 2)
+    } else { put(mut out, v.to_u64(), 2) }
+}
