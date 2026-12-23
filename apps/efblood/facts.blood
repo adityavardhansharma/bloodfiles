@@ -42,7 +42,8 @@ pub fn facts(path: [u8], size: u64) -> Option<Facts> needs { std.os.Libc } {
     }
     if size > 1_000_000 { f.tags.push("large") }
     let whole = size <= COUNTED
-    let data = disk.read_upto(path, if whole { COUNTED } else { 8192 })?
+    // Most of what isn't text shows at once, and then the rest needn't be read.
+    let data = disk.read_upto(path, 8192)?
     let head = data[0..std.num.min(data.len(), 8192)]
     // A character may be cut in half at the end of the head.
     let cut = head.len()
@@ -60,9 +61,35 @@ pub fn facts(path: [u8], size: u64) -> Option<Facts> needs { std.os.Libc } {
         }
     }
     if !whole { return .Some(f) }
+    if data.len() == 8192 && size > 8192 { data = disk.read_upto(path, COUNTED)? }
     let lines = line_ends(data)
     if data.len() > 0 && data[data.len() - 1] != '\n' { lines += 1 }
     if lines > 0 && data.len() / lines > 500 && !minified { f.tags.push("minified") }
     f.lines = .Some(lines)
     .Some(f)
+}
+
+/// Facts are looked up for this many results at most.
+pub const DETAILED: u64 = 200
+
+/// Facts on the first results in `h`, by place. Reading files is mostly waiting, so many do it.
+pub fn facts_of(h: search.Hits) -> Vec<Option<Facts>> needs { std.os.Libc, std.tasks.Tasks } {
+    let n = std.num.min(h.len(), DETAILED)
+    let out: Vec<Option<Facts>> = []
+    for _ in 0..n { out.push(.None) }
+    let next = std.sync.Atomic.new<u64>(0)
+    let width = if n < 8 { 1 } else { search.crew_size() }
+    for part in move std.tasks.run_workers<Vec<(u64, Facts)>>(width, |_w: u64| -> Vec<(u64, Facts)> {
+        let mine: Vec<(u64, Facts)> = []
+        while true {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= n { break }
+            let r = h.rows[i]
+            if r.kind != .File { continue }
+            if facts(h.path(r), match h.meta(r) { .Some(m) => m.size, .None => 0 }) is .Some(f) { mine.push((i, f)) }
+        }
+        mine
+    }) { for (i, f) in part { out[i] = .Some(f.clone()) } }
+    let _ = std.sync.Atomic.into_inner(move next)
+    out
 }
