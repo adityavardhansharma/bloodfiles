@@ -65,6 +65,13 @@ pub struct Font {
 
 /// Opens a font file. `weight` (400 is regular) picks the weight of a variable font.
 pub fn Font.open(move data: Vec<u8>, weight: f32) -> Option<Font> {
+    let f = Font.bare(move data, weight)?
+    if f.map == 0 { .None } else { .Some(move f) }
+}
+
+/// The same for a font that may have no character map, as those in documents: its glyphs have
+/// numbers only.
+pub fn Font.bare(move data: Vec<u8>, weight: f32) -> Option<Font> {
     let d = data.view_of()
     let start: u64 = if u32_at(d, 0) == 0x7474_6366 { u32_at(d, 12) } else { 0 }
     let t = Tables {}
@@ -89,11 +96,11 @@ pub fn Font.open(move data: Vec<u8>, weight: f32) -> Option<Font> {
         }
     }
     let units = u16_at(d, t.head + 18).to_f32()
-    if t.cmap == 0 || t.glyf == 0 || t.loca == 0 || t.head == 0 || t.hhea == 0 || t.hmtx == 0 || t.maxp == 0 || units == 0.0 { return .None }
+    if t.glyf == 0 || t.loca == 0 || t.head == 0 || t.maxp == 0 || units == 0.0 { return .None }
     // The best character map: all of Unicode, else its first 65,536.
     let map: u64 = 0
     let map_format: u64 = 0
-    for i in 0..u16_at(d, t.cmap + 2) {
+    for i in 0..(if t.cmap == 0 { 0 } else { u16_at(d, t.cmap + 2) }) {
         let at = t.cmap + u32_at(d, t.cmap + 4 + 8 * i + 4)
         let f = u16_at(d, at)
         if f == 12 || (f == 4 && map_format != 12) {
@@ -101,7 +108,6 @@ pub fn Font.open(move data: Vec<u8>, weight: f32) -> Option<Font> {
             map_format = f
         }
     }
-    if map == 0 { return .None }
     let cap: f32 = if t.os2 != 0 && u16_at(d, t.os2) >= 2 { i16_at(d, t.os2 + 88).to_f32() } else { units * 0.7 }
     let coords = coords_for(d, t, weight)
     let kerns = kern_lookups(d, t.gpos)
@@ -151,21 +157,67 @@ priv fn fixed_at(d: [u8], at: u64) -> f32 { i16_at(d, at).to_f32() + u16_at(d, a
 
 /// The glyph for a character; 0 is the box for a missing one.
 pub fn Font.glyph(f: Font, c: u32) -> u32 {
+    look(f.data, f.map, c.to_u64())
+}
+
+/// How many glyphs the font has.
+pub fn Font.count(f: Font) -> u64 { f.glyphs }
+
+/// The glyph for a code in the character map for one platform and encoding, if the font has it.
+pub fn Font.coded(f: Font, platform: u64, encoding: u64, code: u32) -> u32 {
     let d = f.data.view_of()
-    let x = c.to_u64()
-    if f.map_format == 12 {
+    if f.t.cmap == 0 { return 0 }
+    for i in 0..u16_at(d, f.t.cmap + 2) {
+        let e = f.t.cmap + 4 + 8 * i
+        if u16_at(d, e) == platform && u16_at(d, e + 2) == encoding { return look(d, f.t.cmap + u32_at(d, e + 4), code.to_u64()) }
+    }
+    0
+}
+
+/// The glyph with a name, by the names the font brings itself.
+pub fn Font.named(f: Font, name: [u8]) -> u32 {
+    let d = f.data.view_of()
+    let post: u64 = 0
+    for i in 0..u16_at(d, 4) { if u32_at(d, 12 + 16 * i) == 0x706F_7374 { post = u32_at(d, 12 + 16 * i + 8) } }
+    if post == 0 || name.len() == 0 || u32_at(d, post) != 0x20000 { return 0 }
+    let n = u16_at(d, post + 32)
+    let at = post + 34 + 2 * n
+    let k: u64 = 258
+    while at < d.len() && k < 65536 {
+        let len = d[at].to_u64()
+        if at + 1 + len > d.len() { return 0 }
+        if len == name.len() && d[(at + 1)..(at + 1 + len)] == name {
+            for g in 0..n { if u16_at(d, post + 34 + 2 * g) == k { return g.to_u32() } }
+            return 0
+        }
+        at += 1 + len
+        k += 1
+    }
+    0
+}
+
+/// Looks `x` up in the character map at `map`.
+priv fn look(d: [u8], map: u64, x: u64) -> u32 {
+    let format = u16_at(d, map)
+    if map == 0 { return 0 }
+    if format == 0 { return if x < 256 { u8_at(d, map + 6 + x).to_u32() } else { 0 } }
+    if format == 6 {
+        let first = u16_at(d, map + 6)
+        return if x >= first && x < first + u16_at(d, map + 8) { u16_at(d, map + 10 + 2 * (x - first)).to_u32() } else { 0 }
+    }
+    if format == 12 {
         let lo: u64 = 0
-        let hi = u32_at(d, f.map + 12)
+        let hi = u32_at(d, map + 12)
         while lo < hi {
             let mid = (lo + hi) / 2
-            let g = f.map + 16 + 12 * mid
+            let g = map + 16 + 12 * mid
             if x < u32_at(d, g) { hi = mid } else if x > u32_at(d, g + 4) { lo = mid + 1 } else { return (u32_at(d, g + 8) + x - u32_at(d, g)).to_u32() }
         }
         return 0
     }
-    if x > 0xFFFF { return 0 }
-    let n = u16_at(d, f.map + 6) / 2
-    let ends = f.map + 14
+    if x > 0xFFFF || format != 4 { return 0 }
+    let n = u16_at(d, map + 6) / 2
+    let ends = map + 14
     let lo: u64 = 0
     let hi = n
     while lo < hi {
