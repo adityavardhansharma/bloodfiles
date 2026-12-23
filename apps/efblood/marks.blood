@@ -1,0 +1,136 @@
+/// `efblood mark` remembers how a folder looks; `efblood changed` says what is different since.
+namespace efblood
+
+/// `mark` keeps this many.
+const KEPT: u64 = 50
+
+priv fn marks_dir(at: Place) -> Vec<u8> { disk.join(at.places.state, "blood_file/marks") }
+
+priv fn snapshot(root: [u8], all: bool, at: Place) -> Answer needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks } fails { search.BadValue } {
+    let a = Args { flavor: .Ef, live: true, json: true, sort: .Some(.None), hidden: all, no_ignore: all }
+    a.paths.push(root.to_vec())
+    ask(a, at)?
+}
+
+/// Everything about an entry that a change to it changes: `f 1234 1760000000.123456789`.
+priv fn state_of(h: search.Hits, r: search.Hit) -> str {
+    let k = match r.kind { .Dir => "d", .Symlink => "l", _ => "f" }
+    match h.meta(r) { .Some(m) => "$k ${m.size} ${m.mtime}.${m.mtime_ns}", .None => "$k 0 0" }
+}
+
+pub fn mark_main(argv: [Vec<u8>], at: Place) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let root = folder_of(plain(argv, []), at)
+    let all = flag(argv, "-u")
+    let got = try snapshot(root, all, at)
+    match got {
+        .Err(e) => failed(e.why)
+        .Ok(x) => {
+            // The folder and whether hidden and ignored files count, then state and path of each
+            // entry, every part ending in a NUL.
+            let buf = root.clone()
+            buf.push(0)
+            buf.push(if all { 'u' } else { '-' })
+            buf.push(0)
+            for r in x.hits.rows {
+                buf.push_bytes(state_of(x.hits, r))
+                buf.push(0)
+                buf.push_bytes(x.hits.path(r))
+                buf.push(0)
+            }
+            let id = "m${hex(search.Time.now().s * 1000 + search.Time.now().ns / 1_000_000)}"
+            let dir = marks_dir(at)
+            let saved = try search.save_index(disk.join(dir, id), buf)
+            if saved is .Err(e) { return failed("couldn't save the mark: ${e.message()}") }
+            let there = try disk.list_path(dir, true)
+            if there is .Ok(l) {
+                let names: Vec<Vec<u8>> = []
+                for e in l.entries { names.push(l.name(e).to_vec()) }
+                names.sort_by(|a: Vec<u8>, b: Vec<u8>| -> std.Ordering { std.bytes.cmp(a, b) })
+                for i in 0..names.len() { if i + KEPT < names.len() { std.os.unlink_bytes_quiet(disk.join(dir, names[i])) } }
+            }
+            print(id)
+            say("marked ${at.places.short(root)} (${x.hits.len()} entries). Later: efblood changed --since $id")
+            0
+        }
+    }
+}
+
+priv fn hex(n: i64) -> str {
+    let out = ""
+    let started = false
+    for i in 0..16u32 {
+        let d = (n.to_u64() >> (60 - 4 * i)) & 15
+        if d != 0 { started = true }
+        if started { out.push("0123456789abcdef"[d..(d + 1)]) }
+    }
+    out
+}
+
+struct Change { what: u8, path: Vec<u8> }
+
+pub fn changed_main(argv: [Vec<u8>], at: Place) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let typed = plain(argv, ["--since"])
+    let id: Vec<u8> = value(argv, "--since") ?? if typed.len() > 0 { typed[0].clone() } else { [] }
+    if id.len() == 0 { return failed("usage: efblood changed --since MARK   (make one with `efblood mark`)") }
+    for c in id { if !std.text.is_ascii_alnum(c) { return failed("that's not a mark") } }
+    let saved = disk.read(disk.join(marks_dir(at), id))
+    if saved is .None { return failed("no mark '${shown(id)}' (make one with `efblood mark`)") }
+    let buf = saved ?? []
+    let ends = buf.view_of().find_byte(0, buf.len(), 0)
+    if ends + 3 > buf.len() { return failed("the mark '${shown(id)}' is damaged") }
+    let root = buf[0..ends].to_vec()
+    let all = buf[ends + 1] == 'u'
+    let got = try snapshot(root, all, at)
+    match got {
+        .Err(e) => failed(e.why)
+        .Ok(x) => {
+            let now: Map<Vec<u8>, u32> = Map.with_capacity(x.hits.len())
+            for i in 0..x.hits.len() { now.insert(x.hits.path(x.hits.rows[i]).to_vec(), i.to_u32()) }
+            let same: Vec<bool> = []
+            for _ in 0..x.hits.len() { same.push(false) }
+            let out: Vec<Change> = []
+            let i = ends + 3
+            while i < buf.len() {
+                let a = buf.view_of().find_byte(i, buf.len(), 0)
+                let b = buf.view_of().find_byte(a + 1, buf.len(), 0)
+                if b >= buf.len() { break }
+                let path = buf[(a + 1)..b]
+                match now.index_of_slice_opt(path) {
+                    .None => { out.push(Change { what: '-', path: path.to_vec() }) }
+                    .Some(n) => {
+                        let k = now.values_view()[n].to_u64()
+                        same[k] = true
+                        // A folder's own time changes with what's in it, which is told by itself.
+                        if (buf[i] != 'd' || x.hits.rows[k].kind != .Dir) && std.bytes.of_str(state_of(x.hits, x.hits.rows[k])).view_of() != buf[i..a] { out.push(Change { what: '~', path: path.to_vec() }) }
+                    }
+                }
+                i = b + 1
+            }
+            for k in 0..same.len() { if !same[k] { out.push(Change { what: '+', path: x.hits.path(x.hits.rows[k]).to_vec() }) } }
+            out.sort_by(|a: Change, b: Change| -> std.Ordering { std.bytes.cmp(a.path, b.path) })
+            let text: Vec<u8> = []
+            if flag(argv, "--json") {
+                text.push_bytes("{\"root\":")
+                push_json(mut text, root)
+                text.push_bytes(",\"changes\":[")
+                for k in 0..out.len() {
+                    if k > 0 { text.push(',') }
+                    text.push_bytes(match out[k].what { '+' => "{\"change\":\"added\",\"path\":", '-' => "{\"change\":\"removed\",\"path\":", _ => "{\"change\":\"modified\",\"path\":" })
+                    push_json(mut text, out[k].path)
+                    text.push('}')
+                }
+                text.push_bytes("]}\n")
+            } else {
+                for c in out {
+                    text.push(c.what)
+                    text.push(' ')
+                    text.push_bytes(c.path)
+                    text.push('\n')
+                }
+                if out.len() == 0 { say("nothing changed in ${at.places.short(root)} since ${shown(id)}") }
+            }
+            let _ = try std.sys.Stdio.write_out(text)
+            0
+        }
+    }
+}
