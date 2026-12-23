@@ -1,0 +1,180 @@
+/// LZMA and LZMA2 a stretch at a time, remembering no more than the dictionary; and what can be
+/// unpacked side by side.
+namespace xz
+
+/// So much is unpacked in one go.
+priv const STRETCH: u64 = 1048576
+priv const FAR: u64 = 0x3fff_ffff_ffff_ffff
+
+pub struct Window {
+    /// The last bytes, new ones at the end.
+    pub buf: Vec<u8>
+    pub over: bool
+    priv probs: Lzma2
+    priv st: LzmaState
+    priv rc: RangeDec
+    priv two: bool
+    priv at: u64
+    priv start: u64
+    /// How much is still to come; `FAR` when the data has an end mark instead.
+    priv left: u64
+}
+
+priv const NO_RANGE: RangeDec = RangeDec { range: 0, code: 0, at: 0, end: 0, overrun: false }
+
+/// Plain LZMA: `props` are its five bytes, `size` what it unpacks to if that's known.
+pub fn Window.lzma(src: [u8], props: [u8], size: Option<u64>) -> Window fails { Error } {
+    if props.len() < 5 { fail Error.Malformed }
+    let w = Window {
+        buf: [], over: size is .Some(0), probs: lzma2_new()
+        st: lzma2_state_new(std.num.max<u64>(std.bytes.load_u32_le(props, 1).to_u64(), 4096))
+        rc: rc_init(src, 0, src.len())?
+        two: false, at: 0, start: 0, left: size ?? FAR
+    }
+    lzma2_set_props(mut w.st, props[0])?
+    lzma2_reset_state(mut w.probs, mut w.st)
+    w.st.marked = true
+    move w
+}
+
+/// LZMA2: `prop` tells the size of its dictionary.
+pub fn Window.lzma2(prop: u8, size: Option<u64>) -> Window fails { Error } {
+    Window { buf: [], over: false, probs: lzma2_new(), st: lzma2_state_new(lzma2_dict_size(prop)?), rc: NO_RANGE, two: true, at: 0, start: 0, left: size ?? FAR }
+}
+
+/// Unpacks the next stretch of `src`, which must be the same each time. The new bytes are
+/// `buf[from..]`; returns `from`.
+pub fn Window.next(mut w: Window, src: [u8]) -> u64 fails { Error } {
+    w.trim()
+    let from = w.buf.len()
+    if w.over { return from }
+    if w.two {
+        let more = true
+        while more && w.buf.len() - from < STRETCH {
+            let at = w.buf.len()
+            more = lzma2_chunk(src, mut w.at, at, w.left, Error.Truncated, mut w.start, mut w.probs, mut w.st, mut w.buf)?
+            w.left -= w.buf.len() - at
+        }
+        w.over = !more
+        return from
+    }
+    let want = std.num.min<u64>(w.left, STRETCH)
+    lzma_extend_output(mut w.buf, if w.left < want + LZMA_MAX_MATCH { w.left } else { want + LZMA_MAX_MATCH })
+    let pos = from
+    let whole = w.buf.len()
+    lzma_run(src, mut w.rc, mut pos, from + want, from + w.left, w.start, mut w.probs, mut w.st, mut w.buf.items.slice_u8_mut(0, whole))?
+    if w.rc.overrun { fail Error.Truncated }
+    w.buf.truncate(pos)
+    if w.left != FAR { w.left -= pos - from }
+    w.over = w.st.ended || w.left == 0
+    from
+}
+
+/// Forgets what no match can reach any more, once that's worth the move.
+priv fn Window.trim(mut w: Window) {
+    let keep = w.st.dict_size
+    if w.buf.len() < 2 * keep + 4 * STRETCH { return }
+    let len = w.buf.len()
+    // Places count from the start of the dictionary, and their lowest four bits matter.
+    let cut = len - keep
+    cut -= (cut - w.start) % 16
+    std.slice.copy_within(mut w.buf.items.slice_u8_mut(0, len), 0, cut, len - cut)
+    w.buf.truncate(len - cut)
+    w.start = 0
+}
+
+/// A part that can be unpacked without what's before it.
+@derive(Copy)
+pub struct Unit { pub at: u64, pub end: u64, pub size: u64, check: u8 }
+
+/// The parts of LZMA2 data, `None` when it's damaged. Quick: only the heads of chunks are read.
+pub fn lzma2_units(src: [u8]) -> Option<Vec<Unit>> {
+    let out: Vec<Unit> = []
+    let u = Unit { at: 0, end: 0, size: 0, check: 0 }
+    let at: u64 = 0
+    loop {
+        if at >= src.len() { return .None }
+        let c = src[at]
+        if (c == 0 || c == 1 || c >= 0xe0) && at > u.at {
+            u.end = at
+            out.push(u)
+            u = Unit { at, end: 0, size: 0, check: 0 }
+        }
+        if c == 0 { return .Some(move out) }
+        if at + 6 > src.len() { return .None }
+        let two = src[at + 1].to_u64() << 8 | src[at + 2].to_u64()
+        if c < 3 {
+            u.size += two + 1
+            at += two + 4
+        } else if c >= 0x80 {
+            u.size += ((c & 0x1f).to_u64() << 16) + two + 1
+            at += (src[at + 3].to_u64() << 8 | src[at + 4].to_u64()) + 6 + (if c >= 0xc0 { 1 } else { 0 })
+        } else { return .None }
+    }
+}
+
+/// Appends what one of those parts holds.
+pub fn lzma2_unit(src: [u8], u: Unit, prop: u8, mut out: Vec<u8>) fails { Error } {
+    let probs = lzma2_new()
+    let st = lzma2_state_new(lzma2_dict_size(prop)?)
+    let base = out.len()
+    let start = base
+    let at = u.at
+    out.reserve(u.size)
+    while at < u.end { let _ = lzma2_chunk(src[0..u.end], mut at, base, u.size, Error.Truncated, mut start, mut probs, mut st, mut out)? }
+}
+
+/// The blocks of an xz file, from the lists at its streams' ends. `None` when something is off;
+/// reading it from the start then tells what.
+pub fn blocks(input: [u8]) -> Option<Vec<Unit>> {
+    let backwards: Vec<Vec<Unit>> = []
+    let end = input.len()
+    while end > 0 {
+        while end >= 4 && std.bytes.load_u32_le(input, end - 4) == 0 { end -= 4 }
+        if end < 24 || input[end - 2] != 'Y' || input[end - 1] != 'Z' { return .None }
+        let list = (std.bytes.load_u32_le(input, end - 8).to_u64() + 1) * 4
+        if list + 24 > end { return .None }
+        let from = end - 12 - list
+        let read = try index_at(input, from, end - 12, input[end - 3])
+        let Ok(units) = move read else { return .None }
+        // They lie before the list, one after another.
+        let whole: u64 = 0
+        for u in units { whole += u.end }
+        if whole + 12 > from { return .None }
+        let at = from - whole
+        for u in mut units {
+            u.at = at
+            at += u.end
+            u.end = at
+        }
+        end = from - whole - 12
+        backwards.push(move units)
+    }
+    let out: Vec<Unit> = []
+    while backwards.len() > 0 { out.append_move(backwards.pop() ?? []) }
+    .Some(move out)
+}
+
+priv fn index_at(input: [u8], from: u64, end: u64, check: u8) -> Vec<Unit> fails { Error } {
+    let at = from
+    if input[at] != 0 { fail Error.Malformed }
+    at += 1
+    let n = read_vli(input, mut at, end)?
+    let out: Vec<Unit> = []
+    for _ in 0..n {
+        let bare = read_vli(input, mut at, end)?
+        let size = read_vli(input, mut at, end)?
+        if bare > input.len() || size > FAR { fail Error.Malformed }
+        out.push(Unit { at: 0, end: (bare + 3) / 4 * 4, size, check })
+    }
+    move out
+}
+
+/// Appends what a block holds, and checks it.
+pub fn block(input: [u8], u: Unit, mut out: Vec<u8>) fails { Error } {
+    let at = u.at
+    let base = out.len()
+    out.reserve(u.size)
+    let _ = decode_block(input[0..u.end], mut at, check_from_id(u.check)?, Options { max_out: u.size, max_dict: std.u64.MAX, max_blocks: 1 }, base, mut out)?
+    if at != u.end || out.len() - base != u.size { fail Error.SizeMismatch }
+}

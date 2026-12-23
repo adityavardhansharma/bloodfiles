@@ -1,0 +1,346 @@
+/// Bzip2. Its blocks stand on their own but aren't listed anywhere, and begin at any bit; they
+/// can be found by the number each begins with, and then be unpacked side by side.
+namespace bz2
+
+@derive(Copy, Eq, Show)
+pub enum Error { Truncated, Corrupt }
+
+/// Where something begins, in bits: a block, or the end of a stream.
+@derive(Copy)
+pub struct Mark { pub at: u64, pub end: bool }
+
+const BLOCK: u64 = 0x314159265359
+const LAST: u64 = 0x177245385090
+
+@inline
+priv fn load(src: [u8], at: u64) -> u64 { std.bytes.load_u32_be(src, at).to_u64() << 32 | std.bytes.load_u32_be(src, at + 4).to_u64() }
+
+/// The next 48 bits from `bit` on.
+priv fn number_at(src: [u8], bit: u64) -> u64 {
+    let at = bit / 8
+    if at + 8 <= src.len() { return load(src, at) >> (16 - bit % 8) & 0xffff_ffff_ffff }
+    let v: u64 = 0
+    for i in 0..8 { v = v << 8 | (if at + i < src.len() { src[at + i].to_u64() } else { 0 }) }
+    v >> (16 - bit % 8) & 0xffff_ffff_ffff
+}
+
+/// Every place in `src[from..to]` (in bytes) that looks like the start of a block or the end of a
+/// stream. By chance, one in 2^47 isn't.
+pub fn marks(src: [u8], from: u64, to: u64) -> Vec<Mark> {
+    // For a byte, the shifts at which it can be the second or the third one of such a number.
+    let second: [u8; 256] = [0; 256]
+    let third: [u8; 256] = [0; 256]
+    let second_end: [u8; 256] = [0; 256]
+    let third_end: [u8; 256] = [0; 256]
+    for s in 0..8u64 {
+        let flag = (1u64 << s).to_u8()
+        for (n, end) in [(BLOCK, false), (LAST, true)] {
+            let w = n << 16 >> s
+            let (b, c) = (w >> 48 & 255, w >> 40 & 255)
+            if end {
+                second_end[b] = second_end[b] | flag
+                third_end[c] = third_end[c] | flag
+            } else {
+                second[b] = second[b] | flag
+                third[c] = third[c] | flag
+            }
+        }
+    }
+    let out: Vec<Mark> = []
+    let stop = std.num.min(to, if src.len() > 5 { src.len() - 5 } else { 0 })
+    let i = from
+    while i < stop {
+        let (b, c) = (src[i + 1].to_u64(), src[i + 2].to_u64())
+        let maybe = second[b] & third[c] | second_end[b] & third_end[c]
+        if maybe != 0 {
+            for s in 0..8u64 {
+                if maybe.to_u64() >> s & 1 == 0 { continue }
+                let n = number_at(src, 8 * i + s)
+                if n == BLOCK || n == LAST { out.push(Mark { at: 8 * i + s, end: n == LAST }) }
+            }
+        }
+        i += 1
+    }
+    move out
+}
+
+priv struct Bits { at: u64, have: u32, hold: u64 }
+
+/// Makes sure that at least 32 bits are held; behind the end there are zeros, and `at` tells.
+@inline
+@overflow(wrap)
+priv fn Bits.fill(mut b: Bits, src: [u8]) {
+    if b.have >= 32 { return }
+    let v: u32 = if b.at + 4 <= src.len() { std.bytes.load_u32_be(src, b.at) } else { tail(src, b.at) }
+    b.hold = b.hold << 32 | v.to_u64()
+    b.at += 4
+    b.have += 32
+}
+
+priv fn tail(src: [u8], at: u64) -> u32 {
+    let v: u32 = 0
+    for i in 0..4 { v = v << 8 | (if at + i < src.len() { src[at + i].to_u32() } else { 0 }) }
+    v
+}
+
+@inline
+@overflow(wrap)
+priv fn Bits.take(mut b: Bits, src: [u8], n: u32) -> u64 {
+    b.fill(src)
+    b.have -= n
+    b.hold >> b.have & ((1u64 << n) - 1)
+}
+
+priv const QUICK: u32 = 10
+
+/// A code: what the next ten bits mean at once (length and symbol), and the longer ones.
+priv struct Code { quick: [u16; 1024], most: [u32; 22], less: [u32; 22], order: [u16; 258] }
+
+priv fn Code.new(lens: [u8], n: u64) -> Code fails { Error } {
+    let c = Code { quick: [0; 1024], most: [0; 22], less: [0; 22], order: [0; 258] }
+    let count: [u32; 22] = [0; 22]
+    for i in 0..n { count[lens[i].to_u64()] += 1 }
+    let code: u32 = 0
+    let ix: u32 = 0
+    for l in 1..21u64 {
+        code = code << 1
+        // Codes of this length are below `most`, moved to the left of 20 bits.
+        c.less[l] = code + 0x10000 - ix
+        for i in 0..n {
+            if lens[i].to_u64() != l { continue }
+            if code >> l.to_u32() != 0 { fail Error.Corrupt }
+            c.order[ix.to_u64()] = i.to_u16()
+            if l <= 10 {
+                let low = code.to_u64() << (10 - l)
+                for k in low..(low + (1 << (10 - l))) { c.quick[k] = (l << 9 | i).to_u16() }
+            }
+            code += 1
+            ix += 1
+        }
+        c.most[l] = code << (20 - l.to_u32())
+    }
+    c.most[21] = 0xffff_ffff
+    c
+}
+
+@inline
+@overflow(wrap)
+priv fn Code.next(c: Code, mut b: Bits, src: [u8]) -> u64 fails { Error } {
+    b.fill(src)
+    let q = c.quick[b.hold >> (b.have - QUICK) & 1023].to_u32()
+    if q != 0 {
+        b.have -= q >> 9
+        return (q & 511).to_u64()
+    }
+    let v = (b.hold >> (b.have - 20) & 0xfffff).to_u32()
+    let l: u64 = 11
+    while v >= c.most[l] { l += 1 }
+    if l > 20 { fail Error.Corrupt }
+    b.have -= l.to_u32()
+    let at = (v >> (20 - l.to_u32())) + 0x10000 - c.less[l]
+    if at >= 258 { fail Error.Corrupt }
+    c.order[at.to_u64()].to_u64()
+}
+
+/// Memory for one block after another.
+pub struct Room { tt: Vec<u32>, sums: [u32; 256] }
+
+pub fn Room.new() -> Room {
+    let sums: [u32; 256] = [0; 256]
+    for i in 0..256u64 {
+        let c = i.to_u32() << 24
+        for _ in 0..8 { c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04c1_1db7 } else { c << 1 } }
+        sums[i] = c
+    }
+    Room { tt: [], sums }
+}
+
+const LARGEST: u64 = 900000
+
+/// Appends what the block at bit `at` holds, and returns the bit behind it.
+@overflow(wrap)
+pub fn block(src: [u8], at: u64, mut room: Room, mut out: Vec<u8>) -> u64 fails { Error } {
+    if number_at(src, at) != BLOCK { fail Error.Corrupt }
+    let b = Bits { at: at / 8, have: 0, hold: 0 }
+    let _ = b.take(src, (at % 8).to_u32())
+    let _ = b.take(src, 24)
+    let _ = b.take(src, 24)
+    let want = (b.take(src, 16) << 16 | b.take(src, 16)).to_u32()
+    // Blocks could be stirred with fixed numbers; nothing has written such for decades.
+    if b.take(src, 1) == 1 { fail Error.Corrupt }
+    let first = b.take(src, 24)
+    // Which bytes there are.
+    let row: [u8; 256] = [0; 256]
+    let used: u64 = 0
+    let groups = b.take(src, 16)
+    for g in 0..16u64 {
+        if groups >> (15 - g) & 1 == 0 { continue }
+        let some = b.take(src, 16)
+        for i in 0..16u64 {
+            if some >> (15 - i) & 1 == 1 {
+                row[used] = (16 * g + i).to_u8()
+                used += 1
+            }
+        }
+    }
+    if used == 0 { fail Error.Corrupt }
+    let symbols = used + 2
+    let codes_n = b.take(src, 3)
+    let picks_n = b.take(src, 15)
+    if codes_n < 2 || codes_n > 6 || picks_n == 0 { fail Error.Corrupt }
+    let front: [u8; 6] = [0, 1, 2, 3, 4, 5]
+    let picks = std.Vec.zeroed_u8(picks_n)
+    for i in 0..picks_n {
+        let j: u64 = 0
+        while b.take(src, 1) == 1 {
+            j += 1
+            if j >= codes_n { fail Error.Corrupt }
+        }
+        let p = front[j]
+        while j > 0 {
+            front[j] = front[j - 1]
+            j -= 1
+        }
+        front[0] = p
+        picks[i] = p
+    }
+    let codes: Vec<Code> = []
+    for _ in 0..codes_n {
+        let lens: [u8; 258] = [0; 258]
+        let l = b.take(src, 5)
+        for i in 0..symbols {
+            loop {
+                if l < 1 || l > 20 { fail Error.Corrupt }
+                if b.take(src, 1) == 0 { break }
+                if b.take(src, 1) == 0 { l += 1 } else { l -= 1 }
+            }
+            lens[i] = l.to_u8()
+        }
+        codes.push(Code.new(lens, symbols)?)
+    }
+    // The bytes in the sorted order, each as its place in a row where the last used comes first.
+    if room.tt.len() < LARGEST { room.tt = std.Vec.filled<u32>(LARGEST, 0) }
+    let count: [u32; 256] = [0; 256]
+    let n: u64 = 0
+    let run: u64 = 0
+    let step: u64 = 1
+    let last = symbols - 1
+    let done = false
+    for g in 0..picks_n {
+        if done { break }
+        let c: view Code = codes[picks[g].to_u64()]
+        for _ in 0..50 {
+            let s = c.next(mut b, src)?
+            if s < 2 {
+                // A run, in a number with the digits 1 and 2.
+                run += step << s
+                step = step << 1
+                if run > LARGEST { fail Error.Corrupt }
+                continue
+            }
+            if run > 0 {
+                let x = row[0]
+                if run > LARGEST - n { fail Error.Corrupt }
+                for i in n..(n + run) { room.tt[i] = x.to_u32() }
+                count[x.to_u64()] += run.to_u32()
+                n += run
+                run = 0
+                step = 1
+            }
+            if s == last {
+                done = true
+                break
+            }
+            if n >= LARGEST { fail Error.Corrupt }
+            let p = s - 1
+            let x = row[p & 255]
+            let k = p & 255
+            while k >= 4 {
+                row[k] = row[k - 1]
+                row[k - 1] = row[k - 2]
+                row[k - 2] = row[k - 3]
+                row[k - 3] = row[k - 4]
+                k -= 4
+            }
+            while k > 0 {
+                row[k] = row[k - 1]
+                k -= 1
+            }
+            row[0] = x
+            room.tt[n] = x.to_u32()
+            count[x.to_u64()] += 1
+            n += 1
+        }
+    }
+    if !done || first >= n || b.at * 8 - b.have.to_u64() > src.len() * 8 { fail Error.Corrupt }
+    // Back to the order they had: every byte learns which one follows it.
+    let sum: u32 = 0
+    for i in 0..256u64 {
+        let c = count[i]
+        count[i] = sum
+        sum += c
+    }
+    let tt = room.tt.items.slice_mut(0, n)
+    for i in 0..n {
+        let x = (tt[i] & 255).to_u64()
+        let to = count[x].to_u64()
+        count[x] += 1
+        if to < n { tt[to] = tt[to] | i.to_u32() << 8 }
+    }
+    // Four of the same are followed by how many more there are.
+    let base = out.len()
+    out.reserve(n + n / 4)
+    let p = (tt[first] >> 8).to_u64()
+    let same: u64 = 0
+    let before: u32 = 256
+    let sums = 0xffff_ffffu32
+    let left = n
+    while left > 0 {
+        left -= 1
+        if p >= n { fail Error.Corrupt }
+        let e = tt[p]
+        p = (e >> 8).to_u64()
+        let x = e & 255
+        if same == 4 {
+            for _ in 0..x {
+                out.push((before & 255).to_u8())
+                sums = sums << 8 ^ room.sums[((sums >> 24) ^ before).to_u64() & 255]
+            }
+            same = 0
+            before = 256
+            continue
+        }
+        same = if x == before { same + 1 } else { 1 }
+        before = x
+        out.push(x.to_u8())
+        sums = sums << 8 ^ room.sums[((sums >> 24) ^ x).to_u64() & 255]
+    }
+    if ~sums != want {
+        out.truncate(base)
+        fail Error.Corrupt
+    }
+    b.at * 8 - b.have.to_u64()
+}
+
+/// The first block of a stream whose header is at byte `at`.
+pub fn open(src: [u8], at: u64) -> Option<u64> {
+    if at + 14 > src.len() || src[at] != 'B' || src[at + 1] != 'Z' || src[at + 2] != 'h' || src[at + 3] < '1' || src[at + 3] > '9' { return .None }
+    .Some(8 * (at + 4))
+}
+
+/// Where the next stream could begin, in bytes, after an end at bit `at`.
+pub fn after(at: u64) -> u64 { (at + 80 + 7) / 8 }
+
+/// Everything, one block after another.
+pub fn decompress(src: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let room = Room.new()
+    let Some(at) = open(src, 0) else { fail Error.Corrupt }
+    loop {
+        if number_at(src, at) == LAST {
+            let Some(next) = open(src, after(at)) else { break }
+            at = next
+        } else { at = block(src, at, mut room, mut out)? }
+    }
+    move out
+}

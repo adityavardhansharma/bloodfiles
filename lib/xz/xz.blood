@@ -76,6 +76,90 @@ priv fn decode_streams(input: [u8], options: Options, base: u64, mut out: Vec<u8
     0u64
 }
 
+/// Decodes the block at `at` and leaves `at` behind it. Returns its size without padding and the
+/// size of what it held.
+priv fn decode_block(input: [u8], mut at: u64, check: Check, options: Options, base: u64, mut out: Vec<u8>) -> (u64, u64) fails { Error } {
+    let size_byte: u8 = input[at]
+    let header_size: u64 = (size_byte.to_u64() + 1u64) * 4u64
+    if header_size > input.len - at { fail Error.Truncated }
+    let block_start: u64 = at
+    let header_end: u64 = at + header_size
+    let crc_at: u64 = header_end - 4u64
+    if std.bytes.load_u32_le(input, crc_at) != crc32(input[block_start..crc_at]) {
+        fail Error.BlockHeaderChecksumMismatch
+    }
+    let cursor: u64 = block_start + 1u64
+    if cursor >= crc_at { fail Error.Malformed }
+    let block_flags: u8 = input[cursor]
+    cursor += 1u64
+    let filter_count: u64 = (block_flags & 0x03u8).to_u64() + 1u64
+    if (block_flags & 0x3cu8) != 0u8 { fail Error.Malformed }
+    let has_csz: bool = (block_flags & 0x40u8) != 0u8
+    let has_usz: bool = (block_flags & 0x80u8) != 0u8
+    let declared_csz: u64 = 0u64
+    if has_csz { declared_csz = read_vli(input, mut cursor, crc_at)? }
+    let declared_usz: u64 = 0u64
+    if has_usz { declared_usz = read_vli(input, mut cursor, crc_at)? }
+    if filter_count != 1u64 { fail Error.UnsupportedFilter }
+    let filter_id: u64 = read_vli(input, mut cursor, crc_at)?
+    if filter_id != 0x21u64 { fail Error.UnsupportedFilter }
+    let props_size: u64 = read_vli(input, mut cursor, crc_at)?
+    if props_size != 1u64 { fail Error.Malformed }
+    if cursor >= crc_at { fail Error.Malformed }
+    let prop: u8 = input[cursor]
+    cursor += 1u64
+    let dict_size: u64 = lzma2_dict_size(prop)?
+    if dict_size > options.max_dict { fail Error.DictionaryTooLarge }
+    while cursor < crc_at {
+        if input[cursor] != 0u8 { fail Error.Malformed }
+        cursor += 1u64
+    }
+
+    let block_out_start: u64 = out.len()
+    let used_out: u64 = block_out_start - base
+    let rem_out: u64 = options.max_out - used_out
+    if has_usz && declared_usz > rem_out { fail Error.OutputTooLarge }
+    let block_max_out: u64 = if has_usz { used_out + declared_usz } else { options.max_out }
+    let data_start: u64 = header_end
+    let slice_end: u64 = if has_csz {
+        if declared_csz > input.len - data_start { fail Error.Truncated }
+        data_start + declared_csz
+    } else {
+        input.len
+    }
+    let trunc_err: Error = if has_csz { Error.Corrupt } else { Error.Truncated }
+    let consumed: u64 = if has_usz && declared_usz < rem_out {
+        try {
+            decode_lzma2(input[data_start..slice_end], dict_size, base, block_max_out, trunc_err, mut out)?
+        } catch {
+            Error.OutputTooLarge => fail Error.SizeMismatch,
+            e => fail e,
+        }
+    } else {
+        decode_lzma2(input[data_start..slice_end], dict_size, base, block_max_out, trunc_err, mut out)?
+    }
+    if has_csz && consumed != declared_csz { fail Error.Corrupt }
+    let actual_csz: u64 = if has_csz { declared_csz } else { consumed }
+    let data_end: u64 = data_start + actual_csz
+    let block_out: u64 = out.len() - block_out_start
+    if has_usz && declared_usz != block_out { fail Error.SizeMismatch }
+    let pad: u64 = (4u64 - (actual_csz % 4u64)) % 4u64
+    if pad > input.len - data_end { fail Error.Truncated }
+    let p: u64 = 0u64
+    while p < pad {
+        if input[data_end + p] != 0u8 { fail Error.Malformed }
+        p += 1u64
+    }
+    let check_at: u64 = data_end + pad
+    let check_size: u64 = Check.size(check)
+    if check_size > input.len - check_at { fail Error.Truncated }
+    let stored: [u8] = input[check_at..check_at + check_size]
+    let decoded: [u8] = out.view_of()[block_out_start..out.len()]
+    if !check_matches(check, decoded, stored) { fail Error.ChecksumMismatch }
+    at = check_at + check_size
+    (header_size + actual_csz + check_size, block_out)
+}
+
 priv fn decode_one_stream(input: [u8], mut at: u64, options: Options, base: u64, mut blocks_used: u64, mut out: Vec<u8>) -> () fails { Error } {
     let m: u64 = 0u64
     while m < 6u64 {
@@ -101,86 +185,10 @@ priv fn decode_one_stream(input: [u8], mut at: u64, options: Options, base: u64,
         let size_byte: u8 = input[at]
         if size_byte == 0u8 { break }
         if blocks_used >= options.max_blocks { fail Error.TooManyBlocks }
-        let header_size: u64 = (size_byte.to_u64() + 1u64) * 4u64
-        if header_size > input.len - at { fail Error.Truncated }
-        let block_start: u64 = at
-        let header_end: u64 = at + header_size
-        let crc_at: u64 = header_end - 4u64
-        if std.bytes.load_u32_le(input, crc_at) != crc32(input[block_start..crc_at]) {
-            fail Error.BlockHeaderChecksumMismatch
-        }
-        let cursor: u64 = block_start + 1u64
-        if cursor >= crc_at { fail Error.Malformed }
-        let block_flags: u8 = input[cursor]
-        cursor += 1u64
-        let filter_count: u64 = (block_flags & 0x03u8).to_u64() + 1u64
-        if (block_flags & 0x3cu8) != 0u8 { fail Error.Malformed }
-        let has_csz: bool = (block_flags & 0x40u8) != 0u8
-        let has_usz: bool = (block_flags & 0x80u8) != 0u8
-        let declared_csz: u64 = 0u64
-        if has_csz { declared_csz = read_vli(input, mut cursor, crc_at)? }
-        let declared_usz: u64 = 0u64
-        if has_usz { declared_usz = read_vli(input, mut cursor, crc_at)? }
-        if filter_count != 1u64 { fail Error.UnsupportedFilter }
-        let filter_id: u64 = read_vli(input, mut cursor, crc_at)?
-        if filter_id != 0x21u64 { fail Error.UnsupportedFilter }
-        let props_size: u64 = read_vli(input, mut cursor, crc_at)?
-        if props_size != 1u64 { fail Error.Malformed }
-        if cursor >= crc_at { fail Error.Malformed }
-        let prop: u8 = input[cursor]
-        cursor += 1u64
-        let dict_size: u64 = lzma2_dict_size(prop)?
-        if dict_size > options.max_dict { fail Error.DictionaryTooLarge }
-        while cursor < crc_at {
-            if input[cursor] != 0u8 { fail Error.Malformed }
-            cursor += 1u64
-        }
-
-        let block_out_start: u64 = out.len()
-        let used_out: u64 = block_out_start - base
-        let rem_out: u64 = options.max_out - used_out
-        if has_usz && declared_usz > rem_out { fail Error.OutputTooLarge }
-        let block_max_out: u64 = if has_usz { used_out + declared_usz } else { options.max_out }
-        let data_start: u64 = header_end
-        let slice_end: u64 = if has_csz {
-            if declared_csz > input.len - data_start { fail Error.Truncated }
-            data_start + declared_csz
-        } else {
-            input.len
-        }
-        let trunc_err: Error = if has_csz { Error.Corrupt } else { Error.Truncated }
-        let consumed: u64 = if has_usz && declared_usz < rem_out {
-            try {
-                decode_lzma2(input[data_start..slice_end], dict_size, base, block_max_out, trunc_err, mut out)?
-            } catch {
-                Error.OutputTooLarge => fail Error.SizeMismatch,
-                e => fail e,
-            }
-        } else {
-            decode_lzma2(input[data_start..slice_end], dict_size, base, block_max_out, trunc_err, mut out)?
-        }
-        if has_csz && consumed != declared_csz { fail Error.Corrupt }
-        let actual_csz: u64 = if has_csz { declared_csz } else { consumed }
-        let data_end: u64 = data_start + actual_csz
-        let block_out: u64 = out.len() - block_out_start
-        if has_usz && declared_usz != block_out { fail Error.SizeMismatch }
-        let pad: u64 = (4u64 - (actual_csz % 4u64)) % 4u64
-        if pad > input.len - data_end { fail Error.Truncated }
-        let p: u64 = 0u64
-        while p < pad {
-            if input[data_end + p] != 0u8 { fail Error.Malformed }
-            p += 1u64
-        }
-        let check_at: u64 = data_end + pad
-        let check_size: u64 = Check.size(check)
-        if check_size > input.len - check_at { fail Error.Truncated }
-        let stored: [u8] = input[check_at..check_at + check_size]
-        let decoded: [u8] = out.view_of()[block_out_start..out.len()]
-        if !check_matches(check, decoded, stored) { fail Error.ChecksumMismatch }
-        unpadded.push(header_size + actual_csz + check_size)
-        uncompressed_sizes.push(block_out)
+        let (unpadded_size, size) = decode_block(input, mut at, check, options, base, mut out)?
+        unpadded.push(unpadded_size)
+        uncompressed_sizes.push(size)
         blocks_used += 1u64
-        at = check_at + check_size
     }
 
     // Index: indicator (already at the 0 byte), record count, records, zero padding, CRC32.
