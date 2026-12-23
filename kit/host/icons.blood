@@ -220,23 +220,40 @@ priv fn Edge.away(e: Edge, x: f32, y: f32) -> f32 {
     ux * ux + uy * uy
 }
 
-/// Whether a point is inside the edges.
-priv fn inside_of(es: [Edge], x: f32, y: f32) -> bool {
-    let turns: i32 = 0
+/// The pixel a place on the grid lies in.
+@inline
+priv fn cell(g: f32, k: f32, top: f32) -> u64 { std.num.max(std.num.min((g / k - 0.5).floor(), top), 0.0).to_u64() }
+
+/// How far each pixel's middle is from the nearest edge, squared and in grid units. Only looked
+/// at within `reach` of an edge; `FAR` elsewhere.
+priv fn near(es: [Edge], size: u64, k: f32, reach: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(size * size, FAR)
+    let top = size.to_f32() - 1.0
     for e in es {
-        if (e.y0 <= y) != (e.y1 <= y) {
-            let at = e.x0 + (y - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0)
-            if at > x { turns += if e.y1 > e.y0 { 1 } else { -1 } }
-        }
+        let x0 = cell(std.num.min(e.x0, e.x1) - reach, k, top)
+        let x1 = cell(std.num.max(e.x0, e.x1) + reach + k, k, top)
+        let y0 = cell(std.num.min(e.y0, e.y1) - reach, k, top)
+        let y1 = cell(std.num.max(e.y0, e.y1) + reach + k, k, top)
+        for y in y0..(y1 + 1) { for x in x0..(x1 + 1) {
+            let d = e.away((x.to_f32() + 0.5) * k, (y.to_f32() + 0.5) * k)
+            if d < out[y * size + x] { out[y * size + x] = d }
+        } }
     }
-    turns != 0
+    move out
+}
+
+const FAR: f32 = 1.0e9
+
+/// The places on the line at height `y` where edges cross it, and which way they go.
+priv fn crossings(es: [Edge], y: f32, mut out: Vec<(f32, i32)>) {
+    out.clear()
+    for e in es { if (e.y0 <= y) != (e.y1 <= y) { out.push((e.x0 + (y - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0), if e.y1 > e.y0 { 1 } else { -1 })) } }
 }
 
 /// The icon `name`, `px` pixels large, its lines `pen` grid units wide. None if there's none.
 fn Text.icon(mut t: Text, name: [u8], px: f32, pen: f32) -> Option<u32> {
-    let ix: Option<u64> = .None
-    for i in 0..ICONS.len() { if std.bytes.of_str(ICONS[i].name).view_of() == name { ix = .Some(i) } }
-    let Some(i) = ix else { return .None }
+    if t.icons.len() == 0 { for i in 0..ICONS.len() { let _ = t.icons.insert(name_hash(std.bytes.of_str(ICONS[i].name)), i) } }
+    let Some(i) = t.icons.lookup(name_hash(name)) else { return .None }
     let size = std.num.max((px + 0.5).to_u64(), 1)
     let key = 0xFF << 56 | i << 32 | size << 8 | (pen * 16.0).to_u64()
     if t.known.lookup(key) is .Some(s) { return .Some(s) }
@@ -244,22 +261,22 @@ fn Text.icon(mut t: Text, name: [u8], px: f32, pen: f32) -> Option<u32> {
     let line = edges(ICONS[i].line)
     let fill = edges(ICONS[i].fill)
     let fades = ICONS[i].name.ends_with("~")
+    let to_line = if line.len() > 0 { near(line, size, k, pen * 0.5 + k) } else { [] }
+    let to_fill = if fill.len() > 0 { near(fill, size, k, k) } else { [] }
+    let turns: Vec<(f32, i32)> = []
     let at = t.pool.len()
     for y in 0..size {
+        let gy = (y.to_f32() + 0.5) * k
+        if fill.len() > 0 { crossings(fill, gy, mut turns) }
         for x in 0..size {
-            let gx = (x.to_f32() + 0.5) * k
-            let gy = (y.to_f32() + 0.5) * k
             let c: f32 = 0.0
-            if line.len() > 0 {
-                let d: f32 = 1.0e9
-                for e in line { d = std.num.min(d, e.away(gx, gy)) }
-                c = unit((pen * 0.5 - d.sqrt()) / k + 0.5)
-            }
+            if line.len() > 0 && to_line[y * size + x] < FAR { c = unit((pen * 0.5 - to_line[y * size + x].sqrt()) / k + 0.5) }
             if fill.len() > 0 && c < 1.0 {
-                let d: f32 = 1.0e9
-                for e in fill { d = std.num.min(d, e.away(gx, gy)) }
-                let far = d.sqrt() / k
-                c = std.num.max(c, unit(if inside_of(fill, gx, gy) { 0.5 + far } else { 0.5 - far }))
+                let gx = (x.to_f32() + 0.5) * k
+                let n: i32 = 0
+                for m in turns { if m.0 > gx { n += m.1 } }
+                let far = to_fill[y * size + x].sqrt() / k
+                c = std.num.max(c, unit(if n != 0 { 0.5 + far } else { 0.5 - far }))
             }
             // `~`: thinner towards the bottom, so that what's behind darkens it.
             if fades { c *= 1.0 - 0.5 * unit((gy - 9.0) / 11.0) }
@@ -270,4 +287,10 @@ fn Text.icon(mut t: Text, name: [u8], px: f32, pen: f32) -> Option<u32> {
     t.sprites.push(Sprite { left: 0, top: 0, w: size.to_u32(), h: size.to_u32(), at })
     t.known.insert(key, s)
     .Some(s)
+}
+
+priv fn name_hash(s: [u8]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for c in s { h = (h ^ c.to_u64()).wrapping_mul(0x100_0000_01B3) }
+    h
 }
