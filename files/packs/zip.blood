@@ -1,0 +1,411 @@
+/// Zip, read and written at any place by several threads at once: the list at its end says where
+/// everything lies.
+namespace packs
+
+priv fn u16_at(b: Vec<u8>, i: u64) -> u64 { if i + 2 > b.len() { 0 } else { b[i].to_u64() | b[i + 1].to_u64() << 8 } }
+priv fn u32_at(b: Vec<u8>, i: u64) -> u64 { u16_at(b, i) | u16_at(b, i + 2) << 16 }
+priv fn u64_at(b: Vec<u8>, i: u64) -> u64 { u32_at(b, i) | u32_at(b, i + 4) << 32 }
+
+priv fn put(mut b: Vec<u8>, v: u64, bytes: u64) { for i in 0..bytes { b.push((v >> (8 * i) & 255).to_u8()) } }
+
+/// The list of what's in a zip.
+fn zip_items(fd: i32, size: u64) -> std.Result<Vec<Item>, i32> needs { kernel.Calls } {
+    if size < 22 { return .Err(BROKEN) }
+    // The end record comes before a comment of at most 64 KB.
+    let tail = std.Vec.zeroed_u8(std.num.min(size, 65557))
+    let from = size - tail.len()
+    if !read_at(fd, mut tail, from) { return .Err(5) }
+    let e = tail.len() - 22
+    while u32_at(tail, e) != 0x06054b50 {
+        if e == 0 { return .Err(BROKEN) }
+        e -= 1
+    }
+    let (n, len, at) = (u16_at(tail, e + 10), u32_at(tail, e + 12), u32_at(tail, e + 16))
+    if (n == 0xffff || len == 0xffff_ffff || at == 0xffff_ffff) && e >= 20 && u32_at(tail, e - 20) == 0x07064b50 {
+        let big = std.Vec.zeroed_u8(56)
+        if !read_at(fd, mut big, u64_at(tail, e - 12)) || u32_at(big, 0) != 0x06064b50 { return .Err(BROKEN) }
+        n = u64_at(big, 32)
+        len = u64_at(big, 40)
+        at = u64_at(big, 48)
+    }
+    if at > size || len > size - at { return .Err(BROKEN) }
+    let c = std.Vec.zeroed_u8(len)
+    if !read_at(fd, mut c, at) { return .Err(5) }
+    let out: Vec<Item> = []
+    let p: u64 = 0
+    for _ in 0..n {
+        if p + 46 > len || u32_at(c, p) != 0x02014b50 { return .Err(BROKEN) }
+        let (name_len, extra_len, note_len) = (u16_at(c, p + 28), u16_at(c, p + 30), u16_at(c, p + 32))
+        if p + 46 + name_len + extra_len + note_len > len { return .Err(BROKEN) }
+        let name = c.view_range(p + 46, p + 46 + name_len).to_vec()
+        let outside = u32_at(c, p + 38)
+        // Made on Unix or macOS: the mode is there.
+        let made = c[p + 5]
+        let mode = if made == 3 || made == 19 { (outside >> 16).to_u32() } else { 0 }
+        let i = Item {
+            dir: name.len() > 0 && name[name.len() - 1] == '/', size: u32_at(c, p + 24), packed: u32_at(c, p + 20), link: [], mode
+            time: dos_time(u16_at(c, p + 14), u16_at(c, p + 12)), locked: u16_at(c, p + 8) & 1 != 0, at: u32_at(c, p + 42), method: u16_at(c, p + 10).to_u32(), crc: u32_at(c, p + 16).to_u32()
+            name: move name
+        }
+        let x = p + 46 + name_len
+        let end = x + extra_len
+        while x + 4 <= end {
+            let (id, l) = (u16_at(c, x), u16_at(c, x + 2))
+            let b = x + 4
+            if id == 1 {
+                // Sizes and places over 4 GB, only those that didn't fit.
+                let q = b
+                if i.size == 0xffff_ffff {
+                    i.size = u64_at(c, q)
+                    q += 8
+                }
+                if i.packed == 0xffff_ffff {
+                    i.packed = u64_at(c, q)
+                    q += 8
+                }
+                if i.at == 0xffff_ffff { i.at = u64_at(c, q) }
+            } else if id == 0x5455 && l >= 5 && c[b] & 1 != 0 { i.time = u32_at(c, b + 1).to_i64() }
+            x = b + l
+        }
+        p += 46 + name_len + extra_len + note_len
+        out.push(move i)
+    }
+    .Ok(move out)
+}
+
+/// Zip's own dates have no zone; close enough is all they can be.
+priv fn dos_time(date: u64, time: u64) -> i64 {
+    if date == 0 { return 0 }
+    let days = days_of((date >> 9).to_i64() + 1980, (date >> 5 & 15).to_i64(), (date & 31).to_i64())
+    days * 86400 + (time >> 11).to_i64() * 3600 + (time >> 5 & 63).to_i64() * 60 + (time & 31).to_i64() * 2
+}
+
+/// Days since 1970.
+priv fn days_of(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y }
+    let era = y / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// The other way: a date and a time as zip writes them.
+priv fn to_dos(t: i64) -> (u64, u64) {
+    let days = t / 86400
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    if y < 1980 { return (33, 0) }
+    let s = t - days * 86400
+    ((y - 1980).to_u64() << 9 | m.to_u64() << 5 | d.to_u64(), (s / 3600).to_u64() << 11 | (s / 60 % 60).to_u64() << 5 | (s % 60 / 2).to_u64())
+}
+
+/// Entries larger than this are unpacked in pieces, not in memory.
+const WHOLE: u64 = 32 << 20
+const PIECE: u64 = 1 << 20
+
+priv struct Hand { packed: Vec<u8>, plain: Vec<u8>, scratch: std.compress.deflate.InflateScratch }
+
+fn unzip(path: [u8], root: [u8], meter: ops.Meter, width: u64, mut r: ops.Report) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let fd = match open_to_read(path) { .Ok(fd) => fd, .Err(c) => { return c } }
+    defer { let _ = kernel.Calls.close(fd) }
+    let size = match disk.stat(path) { .Some(m) => m.size, .None => { return 2 } }
+    let items = match zip_items(fd, size) { .Ok(x) => move x, .Err(c) => { return c } }
+    let names: Vec<Vec<u8>> = []
+    let dirs = Dirs.new(root)
+    for i in items {
+        let s = safe(i.name)
+        if i.locked { return LOCKED }
+        dirs.need(if i.dir { s.view_of() } else { above(s) })
+        let _ = meter.all.fetch_add(i.size, .Relaxed)
+        names.push(move s)
+    }
+    let _ = meter.all_things.fetch_add(items.len(), .Relaxed)
+    let next = std.sync.Atomic.new<u64>(0)
+    let list = items.view_of()
+    let called = names.view_of()
+    let links: Vec<(Vec<u8>, Vec<u8>)> = []
+    for part in move std.tasks.run_workers<(ops.Report, Vec<(Vec<u8>, Vec<u8>)>)>(std.num.max(std.num.min(width, list.len()), 1), |_i: u64| -> (ops.Report, Vec<(Vec<u8>, Vec<u8>)>) {
+        let mine = ops.Report.new()
+        let ln: Vec<(Vec<u8>, Vec<u8>)> = []
+        let h = Hand { packed: [], plain: [], scratch: std.compress.deflate.InflateScratch.new() }
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= list.len() || !meter.goes() { break }
+            if list[k].dir || called[k].len() == 0 { continue }
+            if list[k].mode & 0o170000 == 0o120000 {
+                let code = zip_plain(fd, list[k], mut h)
+                if code == 0 { ln.push((called[k].clone(), h.plain.clone())) } else { mine.blame(called[k], code) }
+            } else {
+                let code = zip_file(fd, list[k], disk.join(root, called[k]), meter, mut h)
+                if code != 0 { mine.blame(called[k], code) }
+            }
+            let _ = meter.things.fetch_add(1, .Relaxed)
+        }
+        (move mine, move ln)
+    }) {
+        let (rep, ln) = move part
+        r.add(move rep)
+        links.append_move(move ln)
+    }
+    let _ = std.sync.Atomic.into_inner(move next)
+    make_links(links, root, mut r)
+    0
+}
+
+/// Where an entry's own bytes begin.
+priv fn data_at(fd: i32, i: Item) -> u64 needs { kernel.Calls } {
+    let h = std.Vec.zeroed_u8(30)
+    if !read_at(fd, mut h, i.at) || u32_at(h, 0) != 0x04034b50 { return 0 }
+    i.at + 30 + u16_at(h, 26) + u16_at(h, 28)
+}
+
+/// An entry's contents, in `h.plain`.
+priv fn zip_plain(fd: i32, i: Item, mut h: Hand) -> i32 needs { kernel.Calls } {
+    let at = data_at(fd, i)
+    if at == 0 { return BROKEN }
+    if i.packed > i.size * 2 + 65536 || i.size > i.packed * 1100 + 65536 { return BROKEN }
+    h.packed.resize_u8(i.packed, 0)
+    if !read_at(fd, mut h.packed, at) { return BROKEN }
+    h.plain.clear()
+    if i.method == 0 { h.plain.push_bytes(h.packed) } else if i.method == 8 {
+        h.plain.reserve(i.size)
+        let got = try std.compress.deflate.inflate_with_scratch_into(h.packed, std.compress.deflate.Options { max_out: i.size, max_blocks: std.u64.MAX, size_hint: i.size }, mut h.scratch, mut h.plain)
+        if got is .Err(_) { return BROKEN }
+    } else { return UNKNOWN }
+    if h.plain.len() != i.size || std.hash.crc32(h.plain) != i.crc { return BROKEN }
+    0
+}
+
+priv fn zip_file(fd: i32, i: Item, to: [u8], meter: ops.Meter, mut h: Hand) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let big = i.size > WHOLE
+    if !big {
+        let code = zip_plain(fd, i, mut h)
+        if code != 0 { return code }
+    }
+    let out = match make_file(to) { .Ok(x) => x, .Err(c) => { return c } }
+    let code: i32 = 0
+    if big { code = zip_pieces(fd, i, out, meter, mut h) } else {
+        code = write_all(out, h.plain)
+        let _ = meter.bytes.fetch_add(i.size, .Relaxed)
+    }
+    seal(out, i.mode, i.time)
+    if code != 0 { let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(to), 0) }
+    code
+}
+
+/// A large entry, piece by piece. Dressed as gzip, whose reader checks the sum at the end too.
+priv fn zip_pieces(fd: i32, i: Item, out: i32, meter: ops.Meter, mut h: Hand) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let at = data_at(fd, i)
+    if at == 0 { return BROKEN }
+    let left = i.packed
+    let sum: u32 = 0
+    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: i.size })
+    h.plain.clear()
+    if i.method == 8 { if (try d.push_bounded(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03", 0, mut h.plain)) is .Err(_) { return BROKEN } }
+    else if i.method != 0 { return UNKNOWN }
+    while left > 0 {
+        if !meter.goes() { return 0 }
+        h.packed.resize_u8(std.num.min(left, PIECE), 0)
+        if !read_at(fd, mut h.packed, at) { return BROKEN }
+        at += h.packed.len()
+        left -= h.packed.len()
+        if i.method == 0 {
+            sum = std.hash.crc32_from(sum, h.packed)
+            let code = write_all(out, h.packed)
+            if code != 0 { return code }
+            let _ = meter.bytes.fetch_add(h.packed.len(), .Relaxed)
+        } else {
+            if (try d.push_bounded(h.packed, 0, mut h.plain)) is .Err(_) { return BROKEN }
+            let code = write_all(out, h.plain)
+            if code != 0 { return code }
+            let _ = meter.bytes.fetch_add(h.plain.len(), .Relaxed)
+            h.plain.clear()
+        }
+    }
+    if i.method == 0 { return if sum == i.crc { 0 } else { BROKEN } }
+    let end: Vec<u8> = []
+    put(mut end, i.crc.to_u64(), 4)
+    put(mut end, i.size & 0xffff_ffff, 4)
+    if (try d.push_bounded(end, 0, mut h.plain)) is .Err(_) { return BROKEN }
+    if (try d.finish(mut h.plain)) is .Err(_) { return BROKEN }
+    write_all(out, h.plain)
+}
+
+/// What an entry became, for the list at the end.
+priv struct Packed { ix: u64, at: u64, size: u64, packed: u64, crc: u32, method: u64 }
+
+/// Files that are pressed already don't get smaller.
+priv fn dense(name: [u8]) -> bool {
+    for e in [".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif", ".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".ogg", ".opus", ".flac", ".zip", ".gz", ".xz", ".zst", ".7z", ".rar", ".bz2", ".apk", ".jar", ".docx", ".xlsx", ".pptx", ".woff2"] { if ends(name, e) { return true } }
+    false
+}
+
+fn level_of(p: Press) -> u8 { match p { .Quick => 1, .Usual => 6, .Small => 9 } }
+
+priv fn local_header(i: Input, name: [u8], p: Packed) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(64 + name.len())
+    let (date, time) = to_dos(i.time)
+    let big = p.size >= 0xffff_ffff || p.packed >= 0xffff_ffff
+    put(mut b, 0x04034b50, 4)
+    put(mut b, if big { 45 } else { 20 }, 2)
+    put(mut b, 0x800, 2)
+    put(mut b, p.method, 2)
+    put(mut b, time, 2)
+    put(mut b, date, 2)
+    put(mut b, p.crc.to_u64(), 4)
+    put(mut b, if big { 0xffff_ffff } else { p.packed }, 4)
+    put(mut b, if big { 0xffff_ffff } else { p.size }, 4)
+    put(mut b, name.len(), 2)
+    put(mut b, if big { 20 } else { 0 }, 2)
+    b.push_bytes(name)
+    if big {
+        put(mut b, 1, 2)
+        put(mut b, 16, 2)
+        put(mut b, p.size, 8)
+        put(mut b, p.packed, 8)
+    }
+    move b
+}
+
+priv fn zip_name(i: Input) -> Vec<u8> {
+    let n = i.name.clone()
+    if i.kind == .Dir { n.push('/') }
+    move n
+}
+
+fn zip_up(all: Vec<Input>, fd: i32, press: Press, meter: ops.Meter, width: u64, mut r: ops.Report) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let next = std.sync.Atomic.new<u64>(0)
+    // Where the next entry goes: each thread takes its own stretch of the file.
+    let free = std.sync.Atomic.new<u64>(0)
+    let failed = std.sync.Atomic.new<u32>(0)
+    let done: Vec<Packed> = []
+    let list = all.view_of()
+    for part in move std.tasks.run_workers<(ops.Report, Vec<Packed>)>(std.num.max(std.num.min(width, list.len()), 1), |_i: u64| -> (ops.Report, Vec<Packed>) {
+        let mine = ops.Report.new()
+        let made: Vec<Packed> = []
+        let plain: Vec<u8> = []
+        let packed: Vec<u8> = []
+        let scratch = std.compress.deflate.CompressScratch.new()
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= list.len() || !meter.goes() || failed.load(.Relaxed) != 0 { break }
+            let i: view Input = list[k]
+            plain.clear()
+            if i.kind == .Symlink { plain = target(i.path) }
+            else if i.kind == .File {
+                match disk.read(i.path) {
+                    .Some(b) => plain = move b
+                    .None => {
+                        mine.blame(i.path, 5)
+                        continue
+                    }
+                }
+            }
+            packed.clear()
+            let method: u64 = 0
+            if i.kind == .File && plain.len() > 32 && !dense(i.name) {
+                let _ = std.compress.deflate.deflate_level_with_scratch_into(plain, level_of(press), mut scratch, mut packed)
+                if packed.len() < plain.len() { method = 8 }
+            }
+            let len = if method == 8 { packed.len() } else { plain.len() }
+            let name = zip_name(i)
+            let p = Packed { ix: k, at: 0, size: plain.len(), packed: len, crc: std.hash.crc32(plain), method }
+            let head = local_header(i, name, p)
+            p.at = free.fetch_add(head.len() + len, .Relaxed)
+            // Small ones in one go.
+            let code: i32 = 0
+            if len < 65536 {
+                head.push_bytes(if method == 8 { packed.view_of() } else { plain.view_of() })
+                code = write_at(fd, head, p.at)
+            } else {
+                code = write_at(fd, head, p.at)
+                if code == 0 { code = write_at(fd, if method == 8 { packed.view_of() } else { plain.view_of() }, p.at + head.len()) }
+            }
+            if code != 0 { failed.store(code.to_u32(), .Relaxed) }
+            made.push(move p)
+            let _ = meter.bytes.fetch_add(i.size, .Relaxed)
+            let _ = meter.things.fetch_add(1, .Relaxed)
+        }
+        (move mine, move made)
+    }) {
+        let (rep, made) = move part
+        r.add(move rep)
+        done.append_move(move made)
+    }
+    let _ = std.sync.Atomic.into_inner(move next)
+    let bad = std.sync.Atomic.into_inner(move failed)
+    let at = std.sync.Atomic.into_inner(move free)
+    if bad != 0 { return bad.to_i32() }
+    done.sort_by(|a: Packed, b: Packed| -> std.Ordering { if a.ix < b.ix { .Less } else { .Greater } })
+    // The list, and where it is.
+    let c: Vec<u8> = []
+    for p in done {
+        let i: view Input = list[p.ix]
+        let name = zip_name(i)
+        let (date, time) = to_dos(i.time)
+        let wide: Vec<u8> = []
+        if p.size >= 0xffff_ffff || p.packed >= 0xffff_ffff {
+            put(mut wide, p.size, 8)
+            put(mut wide, p.packed, 8)
+        }
+        if p.at >= 0xffff_ffff { put(mut wide, p.at, 8) }
+        put(mut c, 0x02014b50, 4)
+        put(mut c, 0x32d, 2)
+        put(mut c, if wide.len() > 0 { 45 } else { 20 }, 2)
+        put(mut c, 0x800, 2)
+        put(mut c, p.method, 2)
+        put(mut c, time, 2)
+        put(mut c, date, 2)
+        put(mut c, p.crc.to_u64(), 4)
+        put(mut c, if p.size >= 0xffff_ffff || p.packed >= 0xffff_ffff { 0xffff_ffff } else { p.packed }, 4)
+        put(mut c, if p.size >= 0xffff_ffff || p.packed >= 0xffff_ffff { 0xffff_ffff } else { p.size }, 4)
+        put(mut c, name.len(), 2)
+        put(mut c, 9 + (if wide.len() > 0 { wide.len() + 4 } else { 0 }), 2)
+        put(mut c, 0, 6)
+        put(mut c, i.mode.to_u64() << 16 | (if i.kind == .Dir { 16 } else { 0 }), 4)
+        put(mut c, std.num.min(p.at, 0xffff_ffff), 4)
+        c.push_bytes(name)
+        // The time in seconds, for those who can read it.
+        put(mut c, 0x5455, 2)
+        put(mut c, 5, 2)
+        c.push(1)
+        put(mut c, i.time.to_u64() & 0xffff_ffff, 4)
+        if wide.len() > 0 {
+            put(mut c, 1, 2)
+            put(mut c, wide.len(), 2)
+            c.push_bytes(wide)
+        }
+    }
+    let len = c.len()
+    let n = done.len()
+    if n >= 0xffff || at >= 0xffff_ffff || len >= 0xffff_ffff {
+        put(mut c, 0x06064b50, 4)
+        put(mut c, 44, 8)
+        put(mut c, 45, 2)
+        put(mut c, 45, 2)
+        put(mut c, 0, 8)
+        put(mut c, n, 8)
+        put(mut c, n, 8)
+        put(mut c, len, 8)
+        put(mut c, at, 8)
+        put(mut c, 0x07064b50, 4)
+        put(mut c, 0, 4)
+        put(mut c, at + len, 8)
+        put(mut c, 1, 4)
+    }
+    put(mut c, 0x06054b50, 4)
+    put(mut c, 0, 4)
+    put(mut c, std.num.min(n, 0xffff), 2)
+    put(mut c, std.num.min(n, 0xffff), 2)
+    put(mut c, std.num.min(len, 0xffff_ffff), 4)
+    put(mut c, std.num.min(at, 0xffff_ffff), 4)
+    put(mut c, 0, 2)
+    write_at(fd, c, at)
+}

@@ -1,0 +1,73 @@
+namespace packs
+
+test "names are made safe" {
+    assert safe("../../etc/passwd").view_of() == b"etc/passwd"
+    assert safe("/abs/./x//y/").view_of() == b"abs/x/y"
+    assert safe("..").len() == 0
+    assert safe("a\x00b").len() == 0
+    assert stem("Photos.TAR.GZ").view_of() == b"Photos"
+    assert form_of("x.zip") == .Some(.Zip) && form_of(".zip") is .None && form_of("x.txt") is .None
+}
+
+priv fn put_file(path: [u8], text: [u8]) needs { std.os.Libc } { let _ = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(path), text) }
+
+test "every form comes back as it went in" {
+    provide { kernel.Calls, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = std.bytes.of_str("/tmp/blood_file_packs")
+        if disk.exists(p) { let _ = ops.delete([p.clone()], ops.Meter.new(), 2) }
+        ops.make_folders(disk.join(p, "src/sub/empty"))
+        let long: Vec<u8> = []
+        for i in 0..200000u64 { long.push_bytes(std.bytes.of_str("line $i\n")) }
+        put_file(disk.join(p, "src/long.txt"), long)
+        put_file(disk.join(p, "src/none"), "")
+        put_file(disk.join(p, "src/sub/ü.txt"), "short")
+        let _ = try kernel.Calls.symlinkat(kernel.z("long.txt"), kernel.HERE, kernel.z(disk.join(p, "src/link")))
+        let _ = try kernel.Calls.fchmodat(kernel.HERE, kernel.z(disk.join(p, "src/sub/ü.txt")), 0o750, 0)
+        let _ = try kernel.Calls.utimensat(kernel.HERE, kernel.z(disk.join(p, "src/long.txt")), [1700000000, 0, 1700000000, 0], 0)
+        for name in ["a.zip", "a.tar", "a.tar.gz", "a.tar.xz", "a.tar.zst"] {
+            let to = disk.join(p, std.bytes.of_str(name))
+            let r = pack([disk.join(p, "src")], to, .Usual, ops.Meter.new(), 4)
+            assert r.troubles.len() == 0 && r.deeds.len() == 1
+            assert (list(to) is .Ok(l)) && l.len() == 7
+            let into = disk.join(p, std.bytes.of_str("$name.d"))
+            ops.make_folders(into)
+            let r = unpack(to, into, ops.Meter.new(), 4)
+            assert r.troubles.len() == 0 && r.deeds.len() == 1
+            assert (disk.read(disk.join(into, "src/long.txt")) ?? []).view_of() == long.view_of()
+            assert (disk.lstat(disk.join(into, "src/long.txt")) is .Some(m)) && m.mtime == 1700000000
+            assert (disk.lstat(disk.join(into, "src/none")) is .Some(m)) && m.size == 0
+            assert (disk.lstat(disk.join(into, "src/link")) is .Some(m)) && m.kind == .Symlink
+            assert (disk.lstat(disk.join(into, "src/sub/ü.txt")) is .Some(m)) && m.mode & 0o777 == 0o750
+            assert disk.is_dir(disk.join(into, "src/sub/empty"))
+        }
+        // Cut off: nothing stays behind.
+        let whole = disk.read(disk.join(p, "a.tar.gz")) ?? []
+        put_file(disk.join(p, "cut.tar.gz"), whole.view_range(0, whole.len() / 2))
+        let into = disk.join(p, "cut.d")
+        ops.make_folders(into)
+        let r = unpack(disk.join(p, "cut.tar.gz"), into, ops.Meter.new(), 4)
+        assert r.troubles.len() > 0 && r.deeds.len() == 0
+        assert (try disk.list_path(into, false)) is .Ok(l) && l.entries.len() == 0
+        let _ = ops.delete([p.clone()], ops.Meter.new(), 4)
+    }
+}
+
+test "a file can't be written through a link in the same archive" {
+    provide { kernel.Calls, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = std.bytes.of_str("/tmp/blood_file_evil")
+        if disk.exists(p) { let _ = ops.delete([p.clone()], ops.Meter.new(), 2) }
+        ops.make_folders(disk.join(p, "outside"))
+        let out: Vec<u8> = []
+        let w = tar.Writer.with_options(tar.Options { validate_paths: false })
+        let _ = try w.write_entry(tar.Header.symlink("link", "/tmp/blood_file_evil/outside"), b"", mut out)
+        let _ = try w.write_entry(tar.Header.file("link/x", 3), b"bad", mut out)
+        let _ = try w.write_entry(tar.Header.file("../../up", 2), b"up", mut out)
+        let _ = try w.finish(mut out)
+        put_file(disk.join(p, "evil.tar"), out)
+        let _ = unpack(disk.join(p, "evil.tar"), p, ops.Meter.new(), 2)
+        assert !disk.exists(disk.join(p, "outside/x"))
+        assert !disk.exists("/tmp/up")
+        assert disk.exists(disk.join(p, "evil/up"))
+        let _ = ops.delete([p.clone()], ops.Meter.new(), 2)
+    }
+}

@@ -1,0 +1,307 @@
+/// Archives: what they're called, what's in them, and the way in and out.
+///
+/// Unpacking goes into a new folder beside where the files belong, which gets its real name at
+/// the end. So nothing that is there can be overwritten, an archive that breaks off leaves
+/// nothing behind, and one that lies about its names can't reach anything outside.
+namespace packs
+
+@derive(Copy, Eq, Show)
+pub enum Form { Zip, Tar, TarGz, TarXz, TarZst, Gz, Xz, Zst }
+
+/// Something in an archive.
+pub struct Item {
+    pub name: Vec<u8>
+    pub size: u64
+    pub packed: u64
+    pub dir: bool
+    /// Where a link leads.
+    pub link: Vec<u8>
+    pub mode: u32
+    pub time: i64
+    pub locked: bool
+    at: u64
+    method: u32
+    crc: u32
+}
+
+/// Numbers beside the system's own that a report can carry.
+pub const BROKEN: i32 = 1001
+pub const LOCKED: i32 = 1002
+pub const UNKNOWN: i32 = 1003
+
+/// What went wrong, in words.
+pub fn reason(code: i32) -> str {
+    match code {
+        1001 => "it's damaged"
+        1002 => "it needs a password"
+        1003 => "this kind of archive can't be opened yet"
+        _ => ops.reason(code)
+    }
+}
+
+priv fn ends(name: [u8], with: str) -> bool {
+    let w = std.bytes.of_str(with)
+    if name.len() <= w.len() { return false }
+    let from = name.len() - w.len()
+    for i in 0..w.len() {
+        let c = name[from + i]
+        if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != w[i] { return false }
+    }
+    true
+}
+
+const NAMES: [(str, Form); 14] = [
+    (".tar.gz", .TarGz), (".tgz", .TarGz), (".tar.xz", .TarXz), (".txz", .TarXz), (".tar.zst", .TarZst), (".tzst", .TarZst), (".tar", .Tar)
+    (".zip", .Zip), (".jar", .Zip), (".apk", .Zip), (".cbz", .Zip), (".gz", .Gz), (".xz", .Xz), (".zst", .Zst)
+]
+
+pub fn form_of(name: [u8]) -> Option<Form> {
+    for n in NAMES { if ends(name, n.0) { return .Some(n.1) } }
+    .None
+}
+
+/// "photos.tar.gz" is "photos".
+pub fn stem(name: [u8]) -> Vec<u8> {
+    for n in NAMES { if ends(name, n.0) { return name[0..(name.len() - n.0.len())].to_vec() } }
+    name.to_vec()
+}
+
+/// A name from an archive, made safe: relative, without `..`, empty parts or a drive. Empty when
+/// nothing is left.
+pub fn safe(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < name.len() {
+        let end = at
+        while end < name.len() && name[end] != '/' { end += 1 }
+        let part = name[at..end]
+        at = end + 1
+        if part.len() == 0 || part == b"." || part == b".." { continue }
+        if part.find_byte(0, part.len(), 0) < part.len() { return [] }
+        if out.len() > 0 { out.push('/') }
+        out.push_bytes(part)
+    }
+    move out
+}
+
+fn open_to_read(path: [u8]) -> std.Result<i32, i32> needs { kernel.Calls } {
+    let got = try kernel.Calls.openat(kernel.HERE, kernel.z(path), 0o2000000, 0)
+    match got { .Ok(fd) => .Ok(fd), .Err(e) => .Err(e.code) }
+}
+
+/// Reads exactly `to`, from a place in the file.
+fn read_at(fd: i32, mut to: Vec<u8>, at: u64) -> bool needs { kernel.Calls } {
+    let have: u64 = 0
+    while have < to.len() {
+        let got = try kernel.Calls.pread(fd, mut to[have..to.len()], (at + have).to_i64())
+        let Ok(n) = got else { return false }
+        if n <= 0 { return false }
+        have += n.to_u64()
+    }
+    true
+}
+
+/// Writes all of `from`. 0, or what went wrong.
+fn write_all(fd: i32, from: [u8]) -> i32 needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < from.len() {
+        let put = try std.os.Libc.write(fd, from[at..from.len()])
+        match put { .Ok(n) => { at += n.to_u64() }, .Err(e) => { return e.code } }
+    }
+    0
+}
+
+fn write_at(fd: i32, from: [u8], place: u64) -> i32 needs { kernel.Calls } {
+    let at: u64 = 0
+    while at < from.len() {
+        let put = try kernel.Calls.pwrite(fd, from[at..from.len()], (place + at).to_i64())
+        match put { .Ok(n) => { at += n.to_u64() }, .Err(e) => { return e.code } }
+    }
+    0
+}
+
+const FRESH: i32 = 0o2000301
+
+fn make_file(path: [u8]) -> std.Result<i32, i32> needs { kernel.Calls } {
+    let got = try kernel.Calls.openat(kernel.HERE, kernel.z(path), FRESH, 0o600)
+    match got { .Ok(fd) => .Ok(fd), .Err(e) => .Err(e.code) }
+}
+
+/// Gives an open file its mode and time, and closes it.
+fn seal(fd: i32, mode: u32, time: i64) needs { kernel.Calls } {
+    let _ = try kernel.Calls.fchmod(fd, if mode & 0o777 == 0 { 0o644 } else { mode & 0o777 })
+    if time != 0 { let _ = try kernel.Calls.futimens(fd, [time, 0, time, 0]) }
+    let _ = kernel.Calls.close(fd)
+}
+
+/// Folders made so far, so that each is asked for once.
+struct Dirs { root: Vec<u8>, made: Map<Vec<u8>, bool> }
+
+fn Dirs.new(root: [u8]) -> Dirs { Dirs { root: root.to_vec(), made: Map.new() } }
+
+/// Makes the folder `rel` and those above it.
+fn Dirs.need(mut d: Dirs, rel: [u8]) needs { kernel.Calls } {
+    if rel.len() == 0 || d.made.contains(rel.to_vec()) { return }
+    let slash = rel.len()
+    for i in 0..rel.len() { if rel[i] == '/' { slash = i } }
+    if slash < rel.len() { d.need(rel[0..slash]) }
+    let _ = try kernel.Calls.mkdirat(kernel.HERE, kernel.z(disk.join(d.root, rel)), 0o755)
+    let _ = d.made.insert(rel.to_vec(), true)
+}
+
+/// The folder a name lies in: "" at the top.
+fn above(rel: [u8]) -> [u8] {
+    let slash: u64 = 0
+    for i in 0..rel.len() { if rel[i] == '/' { slash = i } }
+    rel[0..slash]
+}
+
+/// Links come last, so that no file can be written through one.
+fn make_links(links: Vec<(Vec<u8>, Vec<u8>)>, root: [u8], mut r: ops.Report) needs { kernel.Calls } {
+    for l in links {
+        let made = try kernel.Calls.symlinkat(kernel.z(l.1), kernel.HERE, kernel.z(disk.join(root, l.0)))
+        if made is .Err(e) { r.blame(l.0, e.code) }
+    }
+}
+
+/// What's in an archive.
+pub fn list(path: [u8]) -> std.Result<Vec<Item>, i32> needs { kernel.Calls, std.os.Libc } {
+    let Some(form) = form_of(disk.name_of(path)) else { return .Err(UNKNOWN) }
+    match form {
+        .Zip => {
+            let fd = match open_to_read(path) { .Ok(fd) => fd, .Err(c) => { return .Err(c) } }
+            let size = match disk.stat(path) { .Some(m) => m.size, .None => 0 }
+            let got = zip_items(fd, size)
+            let _ = kernel.Calls.close(fd)
+            move got
+        }
+        .Tar | .TarGz | .TarXz | .TarZst => tar_items(path, form)
+        _ => {
+            let Some(m) = disk.stat(path) else { return .Err(2) }
+            .Ok([Item { name: stem(disk.name_of(path)), size: 0, packed: m.size, dir: false, link: [], mode: 0o644, time: m.mtime, locked: false, at: 0, method: 0, crc: 0 }])
+        }
+    }
+}
+
+/// The hidden name something has until it's complete.
+priv fn held(name: [u8], what: str) -> Vec<u8> {
+    let out: Vec<u8> = ['.']
+    out.push_bytes(name)
+    out.push_bytes(std.bytes.of_str(what))
+    move out
+}
+
+/// Unpacks into `dir`: a single file or folder as it is, anything more in a folder with the
+/// archive's name. The report has what was made, to undo it.
+pub fn unpack(path: [u8], dir: [u8], meter: ops.Meter, width: u64) -> ops.Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let r = ops.Report.new()
+    let Some(form) = form_of(disk.name_of(path)) else {
+        r.blame(path, UNKNOWN)
+        return move r
+    }
+    let name = stem(disk.name_of(path))
+    let hold = ops.free_name(disk.join(dir, held(name, ".unpacking")))
+    let made = try kernel.Calls.mkdirat(kernel.HERE, kernel.z(hold), 0o755)
+    if made is .Err(e) {
+        r.blame(dir, e.code)
+        return move r
+    }
+    let code: i32 = match form {
+        .Zip => unzip(path, hold, meter, width, mut r)
+        .Tar | .TarGz | .TarXz | .TarZst => untar(path, form, hold, meter, width, mut r)
+        _ => single(path, form, disk.join(hold, name), meter)
+    }
+    r.stopped = meter.stopped()
+    let top: Vec<Vec<u8>> = []
+    let read = try disk.list_path(hold, false)
+    if read is .Ok(l) { for e in l.entries { top.push(l.name(e).to_vec()) } }
+    if code != 0 || r.stopped || top.len() == 0 {
+        if code != 0 { r.blame(path, code) }
+        let _ = ops.delete([hold.clone()], ops.Meter.new(), width)
+        return move r
+    }
+    if top.len() == 1 {
+        let to = ops.free_name(disk.join(dir, top[0]))
+        let moved = ops.rename(disk.join(hold, top[0]), to)
+        if moved == 0 { r.deeds.push(.Made { path: move to }) } else { r.blame(to, moved) }
+        let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(hold), 0x200)
+    } else {
+        let to = ops.free_name(disk.join(dir, name))
+        let moved = ops.rename(hold, to)
+        if moved == 0 { r.deeds.push(.Made { path: move to }) } else { r.blame(to, moved) }
+    }
+    move r
+}
+
+/// How hard to press: quick, as usual, or as small as it gets.
+@derive(Copy, Eq, Show)
+pub enum Press { Quick, Usual, Small }
+
+/// Packs `paths` into a new archive at `to`. It appears there once it's complete.
+pub fn pack(paths: Vec<Vec<u8>>, to: [u8], press: Press, meter: ops.Meter, width: u64) -> ops.Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let r = ops.Report.new()
+    let Some(form) = form_of(disk.name_of(to)) else {
+        r.blame(to, UNKNOWN)
+        return move r
+    }
+    let hold = ops.free_name(disk.join(disk.parent(to), held(disk.name_of(to), ".packing")))
+    let fd = match make_file(hold) {
+        .Ok(fd) => fd
+        .Err(c) => {
+            r.blame(to, c)
+            return move r
+        }
+    }
+    let all = gather(paths, meter, mut r)
+    let code: i32 = match form {
+        .Zip => zip_up(all, fd, press, meter, width, mut r)
+        .Tar | .TarGz | .TarXz | .TarZst => tar_up(all, form, fd, press, meter, width, mut r)
+        // One file, only pressed.
+        _ => if all.len() == 1 && all[0].kind == .File { press_one(all[0], form, fd, press, meter, width) } else { UNKNOWN }
+    }
+    seal(fd, 0o644, 0)
+    r.stopped = meter.stopped()
+    if code != 0 || r.stopped {
+        if code != 0 { r.blame(to, code) }
+        let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(hold), 0)
+        return move r
+    }
+    let place = ops.free_name(to)
+    let moved = ops.rename(hold, place)
+    if moved == 0 { r.deeds.push(.Made { path: move place }) } else { r.blame(place, moved) }
+    move r
+}
+
+/// Something that goes into an archive, under `name`.
+struct Input { path: Vec<u8>, name: Vec<u8>, kind: disk.Kind, size: u64, mode: u32, time: i64 }
+
+/// Everything in and under `paths`, folders before what's in them.
+fn gather(paths: Vec<Vec<u8>>, meter: ops.Meter, mut r: ops.Report) -> Vec<Input> needs { std.os.Libc } {
+    let out: Vec<Input> = []
+    for p in paths { add_input(p, disk.name_of(p), meter, mut out, mut r) }
+    move out
+}
+
+priv fn add_input(path: [u8], name: [u8], meter: ops.Meter, mut out: Vec<Input>, mut r: ops.Report) needs { std.os.Libc } {
+    let Some(m) = disk.lstat(path) else {
+        r.blame(path, 2)
+        return
+    }
+    if m.kind != .File && m.kind != .Dir && m.kind != .Symlink { return }
+    if m.kind == .File { let _ = meter.all.fetch_add(m.size, .Relaxed) }
+    let _ = meter.all_things.fetch_add(1, .Relaxed)
+    out.push(Input { path: path.to_vec(), name: name.to_vec(), kind: m.kind, size: m.size, mode: m.mode, time: m.mtime })
+    if m.kind != .Dir { return }
+    let read = try disk.list_path(path, false)
+    match move read {
+        .Err(e) => r.blame(path, e.code)
+        .Ok(l) => { for e in l.entries { add_input(disk.join(path, l.name(e)), disk.join(name, l.name(e)), meter, mut out, mut r) } }
+    }
+}
+
+/// Where a link leads.
+fn target(path: [u8]) -> Vec<u8> needs { kernel.Calls } {
+    let buf: [u8; 4096] = [0; 4096]
+    let got = try kernel.Calls.readlink(kernel.z(path), mut buf)
+    match got { .Ok(n) => buf[0..n.to_u64()].to_vec(), .Err(_) => [] }
+}
