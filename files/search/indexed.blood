@@ -272,37 +272,83 @@ priv fn climb(s: Search, r: Rules, v: View, sc: Scope, mut x: Climb, from: u32, 
     }
 }
 
-/// Folders a worker reads itself before leaving the rest to all of them.
-const OWN_SHARE: u64 = 64
-
-/// Reads the folders the index couldn't answer for. Few of them are done at once, here; what is
-/// left of many comes back in `x.jobs`.
-priv fn read_own(s: Search, r: Rules, sc: Scope, mut x: Climb, workers: u64, found: std.sync.Atomic<u64>, board: std.sync.Mutex<Board>) needs { std.os.Libc, Taker } {
-    if x.jobs.len() == 0 { return }
-    let w = Scratch.new(workers)
-    let jobs: Vec<Job> = std.mem.replace(mut x.jobs, [])
-    for j in move jobs { x.batch.left.push_back(move j) }
-    for _i in 0..OWN_SHARE {
-        let job = x.batch.left.pop_back()
-        match move job {
-            .Some(j) => { read_dir(s, r, sc.p, j, mut w, mut x.batch, found) }
-            .None => { break }
+/// Shares of an index, about equally much work each. The work is in the folders to check, and
+/// after that in the names.
+priv fn shares(v: View, from: u32, to: u32) -> Vec<u32> {
+    let out: Vec<u32> = [from]
+    let last = from
+    let k = v.folder_from(from)
+    let since: u32 = 0
+    while k < v.l.folders && v.folder(k) < to {
+        let id = v.folder(k)
+        // A folder full of files is split inside.
+        while id - last > SHARE_NAMES {
+            last += SHARE_NAMES
+            out.push(last)
+            since = 0
         }
-        if x.batch.hits.len() >= CROWD { pass_on(mut x.batch) }
+        if since == SHARE_FOLDERS {
+            last = id
+            out.push(id)
+            since = 0
+        }
+        since += 1
+        k += 1
     }
+    while to - last > SHARE_NAMES {
+        last += SHARE_NAMES
+        out.push(last)
+    }
+    out.push(to)
+    out
+}
+
+const SHARE_FOLDERS: u32 = 64
+const SHARE_NAMES: u32 = 8192
+
+/// One worker's part of an indexed search: folders to read from disk first, since what's below
+/// them is unknown, then shares of the index, then what others give away.
+priv fn work_through(s: Search, r: Rules, v: View, sc: Scope, root: [u8], at: u32, parts: [u32], next: std.sync.Atomic<u64>, workers: u64, t: Team, found: std.sync.Atomic<u64>) -> Batch needs { std.os.Libc, Taker } {
+    let x = set_out(r, v, sc, root, at, false)
+    let w = Scratch.new(workers)
     while true {
-        let job = x.batch.left.pop_front()
+        if s.max_results > 0 && found.load(.Relaxed) >= s.max_results {
+            t.given.close()
+            break
+        }
+        let before = x.batch.left.len()
+        let job = x.batch.left.pop_back()
+        if job is .None {
+            let i = next.fetch_add(1, .Relaxed)
+            if i + 1 < parts.len() {
+                climb(s, r, v, sc, mut x, parts[i], parts[i + 1], found)
+                before = 1
+                let jobs: Vec<Job> = std.mem.replace(mut x.jobs, [])
+                for j in move jobs { x.batch.left.push_back(move j) }
+            } else {
+                t.idle.fetch_add(1, .Relaxed)
+                job = wait_for(mut x.batch, t)
+                t.idle.fetch_sub(1, .Relaxed)
+                if job is .None { break }
+                before = 1
+            }
+        }
         match move job {
             .Some(j) => {
-                if j.pin is .Some(pin) { w.pins.release(pin) }
-                j.pin = .None
-                j.rules = x.batch.known.post(j.rules, board)
-                x.jobs.push(move j)
+                j.rules = x.batch.known.receive(j.rules, t.board)
+                read_dir(s, r, sc.p, j, mut w, mut x.batch, found)
             }
-            .None => { break }
+            .None => {}
         }
+        // One thing done, and `more` found.
+        let more = x.batch.left.len() + 1 - before
+        if more > 0 { t.unread.fetch_add(more - 1, .AcqRel) } else if t.unread.fetch_sub(1, .AcqRel) == 1 { t.given.close() }
+        if x.batch.hits.len() >= CROWD { pass_on(mut x.batch) }
+        if x.batch.left.len() > 1 && t.idle.load(.Relaxed) > 0 { give(mut x.batch, w, t) }
     }
+    pass_on(mut x.batch)
     w.close()
+    move x.batch
 }
 
 /// Fewer entries than this are judged by one worker: calling others costs more.
@@ -334,39 +380,38 @@ pub fn search_indexed(s: Search, v: View, id: u32, root: [u8], root_no: u16, hom
         sc.literal = std.bytes.of_str(".")
         sc.literal.push_bytes(f.exts[0])
     }
-    let board = std.sync.Mutex.new(Board.new())
     let first = set_out(r, v, sc, root, at, true)
     let from = id + 1
-    let span = sc.end - from
     let width = crew_size()
-    let parts: Vec<Climb> = []
-    if span < SMALL || width == 1 {
-        if span > 0 { climb(s, r, v, sc, mut first, from, sc.end, found) }
-    } else {
-        let size = std.num.max(1024, span / (width.to_u32() * 8) + 1)
-        let next = std.sync.Atomic.new<u32>(from)
-        parts = std.tasks.run_workers<Climb>(width, |_i: u64| -> Climb {
-            let x = set_out(r, v, sc, root, at, false)
-            while true {
-                let a = next.fetch_add(size, .Relaxed)
-                if a >= sc.end || (s.max_results > 0 && found.load(.Relaxed) >= s.max_results) { break }
-                climb(s, r, v, sc, mut x, a, std.num.min(a + size, sc.end), found)
-            }
-            read_own(s, r, sc, mut x, width, found, board)
-            pass_on(mut x.batch)
-            x
-        })
+    if sc.end - from < SMALL || width == 1 {
+        climb(s, r, v, sc, mut first, from, sc.end, found)
+        pass_on(mut first.batch)
+        let board = std.sync.Mutex.new(Board.new())
+        for i in 0..first.jobs.len() { first.jobs[i].rules = first.batch.known.post(first.jobs[i].rules, board) }
+        out.parts.append_move(move first.batch.parts)
+        out.errors.append_move(move first.batch.errors)
+        walk(s, r, root, root_no, move first.jobs, std.sync.Mutex.into_inner(move board), found, mut out)
+        return
     }
-    read_own(s, r, sc, mut first, width, found, board)
-    pass_on(mut first.batch)
-    parts.push(move first)
-    let jobs: Vec<Job> = []
-    for x in move parts {
-        jobs.append_move(move x.jobs)
-        out.parts.append_move(move x.batch.parts)
-        out.errors.append_move(move x.batch.errors)
+    let parts = shares(v, from, sc.end)
+    let next = std.sync.Atomic.new<u64>(0)
+    let jobs: Vec<Job> = std.mem.replace(mut first.jobs, [])
+    let t = Team { given: std.sync.Channel.unbounded<Job>(), unread: std.sync.Atomic.new<u64>(parts.len() - 1 + jobs.len()), idle: std.sync.Atomic.new<u32>(0), board: std.sync.Mutex.new(Board.new()) }
+    for j in move jobs {
+        j.rules = first.batch.known.post(j.rules, t.board)
+        let _ = t.given.send(move j)
     }
-    walk(s, r, root, root_no, move jobs, std.sync.Mutex.into_inner(move board), found, mut out)
+    out.errors.append_move(move first.batch.errors)
+    for more in move std.tasks.run_workers<Batch>(width, |_i: u64| -> Batch { work_through(s, r, v, sc, root, at, parts, next, width, t, found) }) {
+        out.parts.append_move(move more.parts)
+        out.errors.append_move(move more.errors)
+    }
+    let Team { given, unread, idle, board } = move t
+    std.sync.Channel.release(move given)
+    let _ = std.sync.Atomic.into_inner(move unread)
+    let _ = std.sync.Atomic.into_inner(move idle)
+    let _ = std.sync.Atomic.into_inner(move next)
+    let _ = std.sync.Mutex.into_inner(move board)
 }
 
 /// The saved index of the innermost indexed folder at or above `real` (links resolved).
