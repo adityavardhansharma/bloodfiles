@@ -1,0 +1,147 @@
+/// Search folding: the form both names and queries are matched in.
+///
+/// - ASCII: lowercase (the fast path; most names never leave it).
+/// - Unicode: compatibility decomposition (NFKD), lowercase, accents dropped. So "resume"
+///   finds "Résumé" however it is stored, and "report" finds fullwidth "Ｒｅｐｏｒｔ".
+/// - Only the combining *diacritic* blocks are dropped: marks that carry meaning in other
+///   scripts (Devanagari vowel signs, kana voicing marks) are kept, in canonical order.
+/// - `ß`/`ẞ` become `ss`, final `ς` becomes `σ`.
+/// - Bytes that aren't UTF-8 (legal in Linux names) stay as they are.
+///
+/// Folding never makes a NUL byte, so NUL-separated names never match across each other.
+namespace fold
+
+const SIGMA: u32 = 0x3C3
+const FINAL_SIGMA: u32 = 0x3C2
+const SHARP_S: u32 = 0xDF
+
+/// Index of `x` in the ascending `xs`.
+priv fn search(xs: [u32], x: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < xs.len() && xs[lo] == x { .Some(lo) } else { .None }
+}
+
+priv fn is_diacritic(c: u32) -> bool {
+    (c >= 0x300 && c <= 0x36F) || (c >= 0x1AB0 && c <= 0x1AFF) || (c >= 0x1DC0 && c <= 0x1DFF) || (c >= 0x20D0 && c <= 0x20FF) || (c >= 0xFE20 && c <= 0xFE2F)
+}
+
+/// Canonical combining class (0 for most characters).
+priv fn class_of(c: u32) -> u8 {
+    if c < 0x300 { return 0 }
+    match search(fold.tables.CCC_CP, c) { .Some(i) => fold.tables.CCC[i], .None => 0 }
+}
+
+/// Appends the full compatibility decomposition of `c`.
+priv fn decompose(c: u32, mut out: Vec<u32>) {
+    if c < 0xA0 {
+        out.push(c)
+        return
+    }
+    if c >= 0xAC00 && c <= 0xD7A3 {
+        // Hangul syllables decompose by formula (Unicode 3.12).
+        let s = c - 0xAC00
+        out.push(0x1100 + s / 588)
+        out.push(0x1161 + s % 588 / 28)
+        if s % 28 != 0 { out.push(0x11A7 + s % 28) }
+        return
+    }
+    match search(fold.tables.DECOMP_CP, c) {
+        .Some(i) => { for k in fold.tables.DECOMP_AT[i].to_u64()..fold.tables.DECOMP_AT[i + 1].to_u64() { out.push(fold.tables.DECOMP[k]) } }
+        .None => { out.push(c) }
+    }
+}
+
+/// Appends `c` as UTF-8.
+pub fn push_char(c: u32, mut out: Vec<u8>) {
+    if c < 0x80 {
+        out.push(c.to_u8())
+    } else if c < 0x800 {
+        out.push((0xC0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xE0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push((0xF0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// `c` in lowercase, one character for one.
+pub fn lower(c: u32) -> u32 {
+    if c < 0x80 { std.text.ascii_lower(c.to_u8()).to_u32() } else { std.text.lower_char(std.text.Char(c)) }
+}
+
+/// Folds the decomposed run `d`, putting its combining marks in canonical order first.
+priv fn emit(mut d: Vec<u32>, mut out: Vec<u8>) {
+    // Stable insertion sort of every run of marks: runs are one or two long.
+    for i in 1..d.len() {
+        let k = class_of(d[i])
+        if k == 0 { continue }
+        let j = i
+        while j > 0 && class_of(d[j - 1]) > k {
+            let t = d[j]
+            d[j] = d[j - 1]
+            d[j - 1] = t
+            j -= 1
+        }
+    }
+    for c in d {
+        if is_diacritic(c) { continue }
+        let l = lower(c)
+        if l == SHARP_S {
+            out.push('s')
+            out.push('s')
+        } else {
+            push_char(if l == FINAL_SIGMA { SIGMA } else { l }, mut out)
+        }
+    }
+}
+
+/// Appends the folded form of `name` to `out`.
+pub fn fold_into(name: [u8], mut out: Vec<u8>) {
+    let n = name.len()
+    let plain = std.bytes.find_non_ascii(name, 0, n)
+    if plain == n {
+        for b in name { out.push(std.text.ascii_lower(b)) }
+        return
+    }
+    let d: Vec<u32> = []
+    let i: u64 = 0
+    while i < n {
+        if name[i] < 0x80 {
+            d.push(name[i].to_u32())
+            i += 1
+            continue
+        }
+        let next = (try std.bytes.decode_utf8_at(name, i)).ok()
+        match next {
+            .Some(c) => {
+                decompose(c.c, mut d)
+                i += c.len
+            }
+            .None => {
+                emit(mut d, mut out)
+                d.clear()
+                out.push(name[i])
+                i += 1
+            }
+        }
+    }
+    emit(mut d, mut out)
+}
+
+/// The folded form of `s`.
+pub fn fold(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    fold_into(s, mut out)
+    out
+}
