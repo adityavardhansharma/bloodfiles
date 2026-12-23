@@ -1,0 +1,98 @@
+/// Bringing an index up to date by reading only the folders that changed.
+namespace search
+
+/// Copies folder `k` of the old index into `h`. `todo` gets the folders in it, and `nooks` those
+/// whose contents weren't known.
+priv fn copy_folder(v: View, k: u32, place_of: Vec<u32>, lo: LeaveOut, next: std.sync.Atomic<u32>, mut h: Haul, mut todo: Vec<u32>, mut nooks: Vec<Nook>) {
+    let id = v.folder(k.to_u64())
+    let first = h.flags.len()
+    let c = id + 1
+    while c < v.end(id) {
+        let name = v.name(c)
+        let folded = v.folded(c)
+        let sub = NONE
+        if v.is_dir(c) {
+            let p = place_of[c.to_u64()]
+            if v.changed(p.to_u64()) != UNREAD {
+                sub = p
+                todo.push(p)
+            } else if !listed_in(lo.names, name) {
+                sub = next.fetch_add(1, .Relaxed)
+                let path: Vec<u8> = []
+                v.path_into(c, mut path)
+                nooks.push(nook(path, path.len() - name.len(), sub))
+            }
+            h.dirs += 1
+        }
+        h.flags.push(v.flags(c) & (3 | HIDDEN))
+        h.subs.push(sub)
+        h.folded.push_bytes(folded)
+        h.folded.push(0)
+        h.ends.push(h.folded.len().to_u32())
+        if name == folded { h.origs.push(NONE) } else {
+            h.origs.push(h.orig.len().to_u32())
+            h.orig.push_bytes(name)
+            h.orig.push(0)
+        }
+        c = v.end(c)
+    }
+    h.folders.push(Folder { id: k, first: first.to_u32(), count: (h.flags.len() - first).to_u32(), changed: v.changed(k.to_u64()) })
+}
+
+/// The index `v` as the disk is now. Folders that are nonzero in `fresh` are taken from `v`.
+/// `order`: for every folder of the new index, its place in `v`, or a number past those there.
+pub fn refresh(v: View, fresh: [u8], lo: LeaveOut, mut order: Vec<u32>) -> Vec<u8> needs { std.os.Libc, std.sys.Clock } {
+    let start = std.sys.Clock.wall().ns
+    let place_of: Vec<u32> = Vec.with_capacity(v.l.n)
+    for _ in 0..v.l.n { place_of.push(NONE) }
+    for k in 0..v.l.folders { place_of[v.folder(k).to_u64()] = k.to_u32() }
+    let next = std.sync.Atomic.new<u32>(v.l.folders.to_u32())
+    let old = Haul {}
+    let w = Reader { pins: std.os.DirPinPool.new(0) }
+    let todo: Vec<u32> = [0]
+    let nooks: Vec<Nook> = []
+    while todo.len() + nooks.len() > 0 {
+        if todo.len() == 0 {
+            let job = (try nooks.pop()).ok()
+            match move job {
+                .Some(j) => { read_nook(lo, start, j, mut w, next) }
+                .None => {}
+            }
+            while w.left.pop_back() is .Some(kid) { nooks.push(move kid) }
+            continue
+        }
+        let k = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if fresh[k.to_u64()] != 0 {
+            copy_folder(v, k, place_of, lo, next, mut old, mut todo, mut nooks)
+            continue
+        }
+        let id = v.folder(k.to_u64())
+        let path: Vec<u8> = []
+        v.path_into(id, mut path)
+        let read = w.haul.folders.len()
+        read_nook(lo, start, nook(path, 0, k), mut w, next)
+        if w.haul.folders.len() == read { continue }
+        // Folders that were there before keep their number.
+        let was: Map<Vec<u8>, u32> = Map.new()
+        let c = id + 1
+        while c < v.end(id) {
+            if v.is_dir(c) && v.changed(place_of[c.to_u64()].to_u64()) != UNREAD { was.insert(v.name(c).to_vec(), place_of[c.to_u64()]) }
+            c = v.end(c)
+        }
+        let at = w.haul.folders[read].first.to_u64()
+        // They come out in the order they were found.
+        while w.left.pop_back() is .Some(kid) {
+            while w.haul.subs[at] != kid.id { at += 1 }
+            let whole = kid.path.view_range(0, kid.path.len() - 1)
+            if was.lookup(disk.name_of(whole).to_vec()) is .Some(p) {
+                w.haul.subs[at] = p
+                todo.push(p)
+            } else { nooks.push(move kid) }
+        }
+    }
+    let Reader { pins, haul, .. } = move w
+    pins.close()
+    let numbers = std.sync.Atomic.into_inner(move next).to_u64()
+    lay_out(v.root(), lo, start, [move old, move haul], numbers, mut order)
+}
