@@ -1,0 +1,415 @@
+/// The rules of one ignore file, compiled in place.
+///
+/// A set is the file's own text and a few flat arrays pointing into it, so reading a file costs
+/// a handful of allocations and handing a set to another worker a handful of block copies.
+/// Rules that are a plain name or `*.ext` (nearly all of them) sit in one hash table; an entry
+/// hashes its name once and asks every set in force with it. Only the rest are tried in turn.
+namespace search
+
+@derive(Copy, Eq)
+enum Shape {
+    /// `**`: zero or more whole components.
+    Recursive
+    /// `*`.
+    All
+    /// `name`, `name*`, `*name`, `*name*`.
+    Exact, Prefix, Suffix, Contains
+    /// Anything else, matched character by character.
+    General
+}
+
+/// One component of a pattern: its shape, and where its text (without the outer stars) lies.
+@derive(Copy)
+struct Part { shape: Shape, at: u32, len: u32 }
+
+@derive(Copy)
+struct Rule {
+    /// The pattern in the text, without `!`, a leading `/` and a trailing one.
+    at: u32
+    len: u32
+    /// Its components in `parts`.
+    first: u32
+    count: u32
+    /// `!pattern`.
+    pub negated: bool
+    /// `pattern/`: folders only.
+    dir_only: bool
+    /// Has a `/` before its end: matched against the path from the file's folder, otherwise
+    /// against the name alone.
+    anchored: bool
+    /// Counted from 1.
+    pub line: u32
+}
+
+/// The rules of one file, or one list of `--exclude`s.
+pub struct RuleSet {
+    /// The folder patterns are relative to, absolute, without a trailing `/`.
+    dir: Vec<u8>
+    /// Where the rules came from.
+    pub source: Vec<u8>
+    text: Vec<u8> = []
+    pub rules: Vec<Rule> = []
+    parts: Vec<Part> = []
+    /// Plain names and extensions: rule numbers plus one, 0 for a free slot. A power of two long.
+    table: Vec<u32> = []
+    /// Numbers of all other rules, ascending.
+    other: Vec<u32> = []
+}
+
+/// What the table is asked with, worked out once per entry.
+@derive(Copy)
+pub struct NameKey { name: u32, ext: u32, dot: u32 }
+
+const NO_DOT: u32 = 0xFFFF_FFFF
+
+@overflow(wrap) @inline
+priv fn hash_from(b: [u8], from: u64, seed: u32) -> u32 {
+    let h = seed
+    for i in from..b.len() { h = (h ^ b[i].to_u32()) * 0x0100_0193 }
+    h ^ (h >> 15)
+}
+
+const NAME_SEED: u32 = 0x811C_9DC5
+const EXT_SEED: u32 = 0x9E37_79B9
+
+pub fn NameKey.of(name: [u8]) -> NameKey {
+    match name.rfind_byte('.') {
+        .Some(d) => NameKey { name: hash_from(name, 0, NAME_SEED), ext: hash_from(name, d, EXT_SEED), dot: d.to_u32() }
+        .None => NameKey { name: hash_from(name, 0, NAME_SEED), ext: 0, dot: NO_DOT }
+    }
+}
+
+/// The character at `i` and its length; a byte that isn't UTF-8 is `RAW` plus itself.
+@inline
+priv fn char_at(s: [u8], i: u64) -> (u32, u64) {
+    let b = s[i]
+    if b < 0x80 { return (b.to_u32(), 1) }
+    let d = (try std.bytes.decode_utf8_at(s, i)).ok()
+    match d {
+        .Some(d) => {
+            let c: u32 = d.c
+            (c, d.len)
+        }
+        .None => (RAW + b.to_u32(), 1)
+    }
+}
+
+/// Reads the class at `p[i] == '['`: whether `c` is in it and where it ends. `None` if it isn't
+/// closed or has a range that runs backwards.
+priv fn class_at(p: [u8], i: u64, c: u32) -> Option<(bool, u64)> {
+    let j = i + 1
+    let negated = j < p.len() && (p[j] == '!' || p[j] == '^')
+    if negated { j += 1 }
+    let hit = false
+    let first = true
+    while j < p.len() {
+        let (lo, n) = char_at(p, j)
+        if lo == ']' && !first { return .Some((hit != negated, j + 1)) }
+        first = false
+        if lo == '\\' && j + 1 < p.len() {
+            j += 1
+            let (e, m) = char_at(p, j)
+            lo = e
+            n = m
+        }
+        j += n
+        let hi = lo
+        if j + 1 < p.len() && p[j] == '-' && p[j + 1] != ']' {
+            let (h, m) = char_at(p, j + 1)
+            hi = h
+            j += 1 + m
+            if hi == '\\' && j < p.len() {
+                let (e, k) = char_at(p, j)
+                hi = e
+                j += k
+            }
+            if hi < lo { return .None }
+        }
+        if lo <= c && c <= hi { hit = true }
+    }
+    .None
+}
+
+/// The shape of one component. `None` if it can't be read.
+priv fn part_of(text: [u8], from: u64, to: u64) -> Option<Part> {
+    let p = text[from..to]
+    let n = p.len()
+    if n == 2 && p[0] == '*' && p[1] == '*' { return .Some(Part { shape: .Recursive, at: from.to_u32(), len: 2 }) }
+    let plain = true
+    let i: u64 = 0
+    while i < n {
+        let c = p[i]
+        if c == '\\' {
+            plain = false
+            i += 2
+        } else if c == '[' {
+            plain = false
+            match class_at(p, i, 0) { .Some(x) => { i = x.1 }, .None => { return .None } }
+        } else {
+            if c == '?' { plain = false }
+            i += 1
+        }
+    }
+    let a: u64 = 0
+    let b = n
+    while a < n && p[a] == '*' { a += 1 }
+    if a == n && n > 0 { return .Some(Part { shape: .All, at: from.to_u32(), len: 0 }) }
+    while b > a && p[b - 1] == '*' { b -= 1 }
+    if plain && p.find_byte(a, b, '*') == b {
+        let shape: Shape = if a > 0 && b < n { .Contains } else if a > 0 { .Suffix } else if b < n { .Prefix } else { .Exact }
+        return .Some(Part { shape, at: (from + a).to_u32(), len: (b - a).to_u32() })
+    }
+    .Some(Part { shape: .General, at: from.to_u32(), len: n.to_u32() })
+}
+
+/// Whether the component `p` matches all of `s`: back up to the last star on a mismatch.
+priv fn general(p: [u8], s: [u8]) -> bool {
+    let pi: u64 = 0
+    let si: u64 = 0
+    let starred = false
+    let star_p: u64 = 0
+    let star_s: u64 = 0
+    while si < s.len() {
+        if pi < p.len() {
+            let c = p[pi]
+            if c == '*' {
+                pi += 1
+                starred = true
+                star_p = pi
+                star_s = si
+                continue
+            }
+            if c == '?' {
+                pi += 1
+                si += char_at(s, si).1
+                continue
+            }
+            if c == '[' {
+                let (x, n) = char_at(s, si)
+                if class_at(p, pi, x) is .Some(r) && r.0 {
+                    pi = r.1
+                    si += n
+                    continue
+                }
+            } else {
+                // A trailing backslash matches a backslash.
+                let step: u64 = if c == '\\' && pi + 1 < p.len() { 2 } else { 1 }
+                if p[pi + step - 1] == s[si] {
+                    pi += step
+                    si += 1
+                    continue
+                }
+            }
+        }
+        if !starred { return false }
+        pi = star_p
+        star_s += char_at(s, star_s).1
+        si = star_s
+    }
+    while pi < p.len() && p[pi] == '*' { pi += 1 }
+    pi == p.len()
+}
+
+@inline
+priv fn RuleSet.part_ok(set: RuleSet, part: Part, s: [u8]) -> bool {
+    let t = set.text.view_range(part.at.to_u64(), part.at.to_u64() + part.len.to_u64())
+    match part.shape {
+        .Recursive => true
+        .All => true
+        .Exact => s == t
+        .Prefix => s.starts_with(t)
+        .Suffix => s.ends_with(t)
+        .Contains => s.find(0, s.len(), t) < s.len()
+        .General => general(t, s)
+    }
+}
+
+/// The rule against a path from the rules' folder, component by component.
+priv fn RuleSet.path_ok(set: RuleSet, r: Rule, path: [u8]) -> bool {
+    let pi = r.first.to_u64()
+    let end = pi + r.count.to_u64()
+    let at: u64 = 0
+    let starred = false
+    let star_p: u64 = 0
+    let star_at: u64 = 0
+    while at <= path.len() {
+        let stop = path.find_byte(at, path.len(), '/')
+        if pi < end {
+            let part = set.parts[pi]
+            if part.shape == .Recursive {
+                pi += 1
+                starred = true
+                star_p = pi
+                star_at = at
+                continue
+            }
+            if set.part_ok(part, path[at..stop]) {
+                pi += 1
+                at = stop + 1
+                continue
+            }
+        }
+        if !starred { return false }
+        pi = star_p
+        star_at = path.find_byte(star_at, path.len(), '/') + 1
+        at = star_at
+    }
+    // `dir/**` doesn't match `dir` itself.
+    if r.count > 1 && pi + 1 == end { return false }
+    while pi < end && set.parts[pi].shape == .Recursive { pi += 1 }
+    pi == end
+}
+
+pub fn RuleSet.empty(dir: [u8], source: [u8]) -> RuleSet {
+    let n = if dir.len() > 1 && dir[dir.len() - 1] == '/' { dir.len() - 1 } else { dir.len() }
+    RuleSet { dir: dir[0..n].to_vec(), source: source.to_vec() }
+}
+
+pub fn RuleSet.parse(dir: [u8], source: [u8], move text: Vec<u8>) -> RuleSet {
+    let set = RuleSet.empty(dir, source)
+    set.text = move text
+    let n = set.text.len()
+    let at: u64 = 0
+    let line: u32 = 0
+    while at < n {
+        let end = set.text.view_of().find_byte(at, n, '\n')
+        line += 1
+        set.read(at, if end > at && set.text[end - 1] == '\r' { end - 1 } else { end }, line)
+        at = end + 1
+    }
+    set.index()
+    set
+}
+
+/// Rules given one by one, as `--exclude` does.
+pub fn RuleSet.from_list(dir: [u8], source: [u8], list: Vec<Vec<u8>>) -> RuleSet {
+    let set = RuleSet.empty(dir, source)
+    for i in 0..list.len() {
+        let at = set.text.len()
+        set.text.push_bytes(list[i])
+        set.read(at, set.text.len(), i.to_u32() + 1)
+    }
+    set.index()
+    set
+}
+
+/// Reads the line `text[from..to]`. Blank lines, comments and patterns that can't be read add
+/// nothing.
+priv fn RuleSet.read(mut set: RuleSet, from: u64, to: u64, line: u32) {
+    let a = from
+    let b = to
+    if a == b || set.text[a] == '#' { return }
+    // Trailing spaces don't count, except `\ `.
+    while b > a && set.text[b - 1] == ' ' && !(b >= a + 2 && set.text[b - 2] == '\\') { b -= 1 }
+    if a == b { return }
+    let negated = set.text[a] == '!'
+    if negated || (b > a + 1 && set.text[a] == '\\' && (set.text[a + 1] == '!' || set.text[a + 1] == '#')) { a += 1 }
+    let dir_only = b > a + 1 && set.text[b - 1] == '/' && set.text[b - 2] != '\\'
+    if dir_only { b -= 1 }
+    if a == b || (b - a == 1 && set.text[a] == '/') { return }
+    let anchored = set.text.view_of().find_byte(a, b, '/') < b
+    if set.text[a] == '/' { a += 1 }
+    let first = set.parts.len()
+    let start = a
+    let i = a
+    while i <= b {
+        if i < b && set.text[i] == '\\' {
+            i += 2
+            if i <= b { continue }
+            i = b
+        }
+        if i == b || set.text[i] == '/' {
+            match part_of(set.text, start, i) {
+                .Some(p) => {
+                    let again = p.shape == .Recursive && set.parts.len() > first && set.parts[set.parts.len() - 1].shape == .Recursive
+                    if !again { set.parts.push(p) }
+                }
+                .None => {
+                    set.parts.truncate(first)
+                    return
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    set.rules.push(Rule { at: a.to_u32(), len: (b - a).to_u32(), first: first.to_u32(), count: (set.parts.len() - first).to_u32(), negated, dir_only, anchored, line })
+}
+
+/// The hash a rule is filed under, if it's a plain name or `*.ext`.
+priv fn RuleSet.filed(set: RuleSet, r: Rule) -> Option<u32> {
+    if r.anchored || r.count != 1 { return .None }
+    let part = set.parts[r.first.to_u64()]
+    let t = set.text.view_range(part.at.to_u64(), part.at.to_u64() + part.len.to_u64())
+    if part.shape == .Exact { return .Some(hash_from(t, 0, NAME_SEED)) }
+    if part.shape == .Suffix && t.len() > 0 && t[0] == '.' && t.find_byte(1, t.len(), '.') == t.len() { return .Some(hash_from(t, 0, EXT_SEED)) }
+    .None
+}
+
+/// Files the rules, once all are read.
+priv fn RuleSet.index(mut set: RuleSet) {
+    if set.rules.len() == 0 { return }
+    let size: u64 = 4
+    while size < set.rules.len() * 2 { size *= 2 }
+    for _i in 0..size { set.table.push(0) }
+    for i in 0..set.rules.len() {
+        match set.filed(set.rules[i]) {
+            .Some(h) => {
+                let at = h.to_u64() & (size - 1)
+                while set.table[at] != 0 { at = (at + 1) & (size - 1) }
+                set.table[at] = i.to_u32() + 1
+            }
+            .None => { set.other.push(i.to_u32()) }
+        }
+    }
+}
+
+/// The last rule filed under `h` that is `part` and counts for this entry, as a number plus one,
+/// or `best` if that comes later.
+@inline
+priv fn RuleSet.look_up(set: RuleSet, h: u32, t: [u8], shape: Shape, is_dir: bool, best: u32) -> u32 {
+    let mask = set.table.len() - 1
+    let at = h.to_u64() & mask
+    let out = best
+    while set.table[at] != 0 {
+        let n = set.table[at]
+        if n > out {
+            let r = set.rules[n.to_u64() - 1]
+            let part = set.parts[r.first.to_u64()]
+            if part.shape == shape && (is_dir || !r.dir_only) && set.text.view_range(part.at.to_u64(), part.at.to_u64() + part.len.to_u64()) == t { out = n }
+        }
+        at = (at + 1) & mask
+    }
+    out
+}
+
+/// The last rule matching `abs` (an absolute path in or below the rules' folder).
+pub fn RuleSet.matched(set: RuleSet, abs: [u8], is_dir: bool) -> Option<u32> {
+    if abs == set.dir.view_of() { return .None }
+    let rel = if disk.is_under(abs, set.dir) { disk.below(abs, set.dir) } else { abs }
+    let name = disk.name_of(rel)
+    set.matched_in(rel, name, NameKey.of(name), is_dir)
+}
+
+/// The same for `rel`, a path from the rules' folder, whose last part is `name`.
+pub fn RuleSet.matched_in(set: RuleSet, rel: [u8], name: [u8], key: NameKey, is_dir: bool) -> Option<u32> {
+    if set.rules.len() == 0 { return .None }
+    let best = set.look_up(key.name, name, .Exact, is_dir, 0)
+    if key.dot != NO_DOT { best = set.look_up(key.ext, name[key.dot.to_u64()..name.len()], .Suffix, is_dir, best) }
+    let i = set.other.len()
+    while i > 0 {
+        i -= 1
+        let at = set.other[i]
+        if at < best { break }
+        let r = set.rules[at.to_u64()]
+        if r.dir_only && !is_dir { continue }
+        if if r.anchored { set.path_ok(r, rel) } else { set.part_ok(set.parts[r.first.to_u64()], name) } { return .Some(at) }
+    }
+    if best == 0 { .None } else { .Some(best - 1) }
+}
+
+/// Rule `i` as written, without `!` and outer slashes.
+pub fn RuleSet.pattern(set: RuleSet, i: u32) -> str {
+    let r = set.rules[i.to_u64()]
+    std.text.from_utf8_lossy(set.text.view_range(r.at.to_u64(), r.at.to_u64() + r.len.to_u64()))
+}

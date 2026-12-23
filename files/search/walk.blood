@@ -1,8 +1,9 @@
 /// The live walk: folders read from disk by many workers at once.
 ///
-/// It goes in rounds. Each worker takes a folder and walks below it, depth first, until it has
-/// read its share; what's left goes back for the next round. Between rounds nobody else is
-/// running, so new ignore rules join the shared ones without locks or reference counts.
+/// Every worker walks depth first with its own stack of folders. When another has nothing to do,
+/// it gives away the shallowest half: those lead to the most work. Rules stay with the worker that
+/// read them and are copied only when a folder that needs them changes hands, so judging an
+/// entry takes no lock and touches no memory another worker writes to.
 namespace search
 
 /// One search: what to find and how to walk.
@@ -25,7 +26,12 @@ pub struct Search {
 
 /// A folder to read.
 pub struct Job {
-    pub path: Vec<u8>
+    /// Absolute, with a NUL after it, so the kernel can read it where it lies.
+    path: std.bytes.Bytes
+    /// Where its name starts.
+    leaf: u64
+    /// The open folder above it, if its worker kept that open.
+    pin: Option<std.os.DirPin> = .None
     pub depth: u32
     /// The rules in force above it.
     pub rules: u32
@@ -34,24 +40,58 @@ pub struct Job {
     pub above: Vec<(u64, u64)> = []
 }
 
+priv fn Job.new(path: [u8], leaf: u64, depth: u32, rules: u32, move above: Vec<(u64, u64)>) -> Job {
+    let p = std.bytes.Bytes.with_capacity(path.len() + 1)
+    p.push_bytes(path)
+    p.push_byte(0)
+    Job { path: move p, leaf, depth, rules, above }
+}
+
+/// Where a walk starts.
+pub fn Job.root(path: [u8], rules: u32) -> Job {
+    let j = Job.new(path, 0, 0, rules, [])
+    j.is_root = true
+    j
+}
+
+pub fn Job.dir(j: Job) -> [u8] { j.path.view_range(0, j.path.len() - 1) }
+
 /// What went wrong where.
 pub struct WalkError { pub path: Vec<u8>, pub why: str }
 
-/// What one worker brings back.
+/// What one worker has found, and what it has yet to read.
 struct Batch {
     hits: Hits = Hits {}
-    left: Vec<Job> = []
-    links: Links = Links.new()
+    left: std.VecDeque<Job> = std.VecDeque.new()
+    known: Known = Known.new()
     errors: Vec<WalkError> = []
+    parts: Vec<Hits> = []
 }
 
 /// Buffers one worker reuses for every folder.
-struct Scratch {
+linear struct Scratch {
+    /// Folders kept open for the folders in them: opening those by name alone saves the kernel
+    /// from walking the whole path again.
+    pins: std.os.DirPinPool
+    /// Folders found in the one being read.
+    kids: Vec<Job> = []
     dents: std.bytes.Bytes = std.bytes.Bytes.new()
     listing: disk.Listing = disk.Listing.new()
     abs: Vec<u8> = []
     folded: Vec<u8> = []
     probe: Vec<u8> = []
+}
+
+/// `workers` share what the system lets this program have open.
+priv fn Scratch.new(workers: u64) -> Scratch needs { std.os.Libc } {
+    let limit = std.os.nofile_soft_limit()
+    let each = if limit > 64 { (limit - 64) / (workers * 2) } else { 0 }
+    Scratch { pins: std.os.DirPinPool.new(std.num.min(each, 32).to_u32()) }
+}
+
+priv fn Scratch.close(move w: Scratch) needs { std.os.Libc } {
+    let Scratch { pins, .. } = move w
+    pins.close()
 }
 
 /// Facts worked out once per root.
@@ -82,30 +122,38 @@ priv fn listed_in(names: Vec<Vec<u8>>, n: [u8]) -> bool {
 /// Reads one folder: hits and folders to enter go into `b`.
 priv fn read_dir(s: Search, r: Rules, p: Plan, job: Job, mut w: Scratch, mut b: Batch, found: std.sync.Atomic<u64>) needs { std.os.Libc } {
     let f = s.filters
-    let opened = try std.os.DirFd.open_path_bytes(job.path, job.is_root || p.follow)
+    let here = job.dir()
+    let opened = if job.pin is .Some(pin) {
+        let o = try w.pins.open_dir_at_nofollow_in(pin, job.path, job.leaf, here.len() - job.leaf)
+        w.pins.release(pin)
+        o
+    } else {
+        try std.os.DirFd.open_path_bytes(here, job.is_root || p.follow)
+    }
     match move opened {
-        .Err(e) => { b.errors.push(WalkError { path: job.path.clone(), why: e.message() }) }
+        .Err(e) => { b.errors.push(WalkError { path: here.to_vec(), why: e.message() }) }
         .Ok(dir) => {
             let above: Vec<(u64, u64)> = []
             if p.follow {
                 above = job.above.clone()
-                if disk.stat(job.path) is .Some(m) { above.push((m.dev, m.ino)) }
+                if disk.stat(here) is .Some(m) { above.push((m.dev, m.ino)) }
             }
             let got = try disk.list(dir, mut w.dents, mut w.listing)
-            if got is .Err(e) { b.errors.push(WalkError { path: job.path.clone(), why: e.message() }) }
+            if got is .Err(e) { b.errors.push(WalkError { path: here.to_vec(), why: e.message() }) }
             let at = job.rules
             // Rule files count before any entry is judged.
             if r.opts.any() {
                 let present = Present {}
                 for e in w.listing.entries { present.note(w.listing.name(e)) }
-                let own = DirRules.load(job.path, present, r.opts)
-                match move own { .Some(d) => { at = r.link_own(mut b.links, at, move d) }, .None => {} }
+                let own = DirRules.load(here, present, r.opts)
+                match move own { .Some(d) => { at = b.known.add(r, at, move d) }, .None => {} }
             }
             let depth = job.depth + 1
             w.abs.clear()
-            w.abs.push_bytes(job.path)
+            w.abs.push_bytes(here)
             if w.abs[w.abs.len() - 1] != '/' { w.abs.push('/') }
             let stem = w.abs.len()
+            let force = r.in_force(b.known.links, at, here)
             for i in 0..w.listing.entries.len() {
                 let e = w.listing.entries[i]
                 let name = w.listing.name(e)
@@ -130,7 +178,7 @@ priv fn read_dir(s: Search, r: Rules, p: Plan, job: Job, mut w: Scratch, mut b: 
                     dev = .Some(m.dev)
                 }
                 if p.ignoring {
-                    let v = r.check(b.links, at, w.abs, is_dir)
+                    let v = force.check(w.abs, name, is_dir)
                     if v == .Ignore || (hidden && !p.hidden && v != .Keep) { continue }
                 }
                 if is_dir && f.ignore_contain.len() > 0 {
@@ -160,42 +208,112 @@ priv fn read_dir(s: Search, r: Rules, p: Plan, job: Job, mut w: Scratch, mut b: 
                     if dev is .None && disk.stat_at(dir, name, p.follow) is .Some(m) { dev = .Some(m.dev) }
                     if (dev ?? p.root_dev + 1) != p.root_dev { continue }
                 }
-                b.left.push(Job { path: w.abs.clone(), depth, rules: at, above: if p.follow { above.clone() } else { [] } })
+                w.kids.push(Job.new(w.abs, stem, depth, at, if p.follow { above.clone() } else { [] }))
             }
-            dir.close_quiet()
+            // Links can lead anywhere, so a walk that follows them opens every folder by its path.
+            let pin = w.pins.pin_or_close(move dir, if p.follow { 0 } else { w.kids.len().to_u32() })
+            // Last in, first out: this way they're read in the order the disk listed them.
+            while true {
+                let kid = (try w.kids.pop()).ok()
+                match move kid {
+                    .Some(k) => {
+                        k.pin = pin
+                        b.left.push_back(move k)
+                    }
+                    .None => { break }
+                }
+            }
         }
     }
 }
 
-/// Entries a worker reads before handing back what's left.
-const SHARE: u64 = 4096
+/// Entries read before other workers are called in: most small searches end sooner alone.
+const ALONE: u64 = 512
+/// Hits a worker collects before passing them on.
+const CROWD: u64 = 512
 
-/// Walks below `job` until `share` entries are read.
-priv fn work(s: Search, r: Rules, p: Plan, job: Job, share: u64, found: std.sync.Atomic<u64>) -> Batch needs { std.os.Libc } {
-    let b = Batch {}
-    let w = Scratch {}
-    read_dir(s, r, p, job, mut w, mut b, found)
-    let read = w.listing.entries.len() + 16
-    while read < share {
-        if s.max_results > 0 && found.load(.Relaxed) >= s.max_results { break }
-        let next = (try b.left.pop()).ok()
-        match move next {
-            .None => { break }
+/// Passes the hits so far to `Taker`.
+priv fn pass_on(mut b: Batch) needs { Taker } {
+    if b.hits.len() == 0 { return }
+    Taker.take(mut b.hits)
+    if b.hits.len() > 0 { b.parts.push(std.mem.replace(mut b.hits, Hits {})) }
+}
+
+/// What the workers of one walk share.
+linear struct Team {
+    /// Folders given away.
+    given: std.sync.Channel<Job>
+    /// Folders known but not yet read, by anyone.
+    unread: std.sync.Atomic<u64>
+    idle: std.sync.Atomic<u32>
+    board: std.sync.Mutex<Board>
+}
+
+/// Gives the shallowest half of the stack to workers with nothing to do.
+priv fn give(mut b: Batch, w: Scratch, t: Team) needs { std.os.Libc } {
+    let n = (b.left.len() + 1) / 2
+    for _i in 0..n {
+        let j = b.left.pop_front()
+        match move j {
             .Some(j) => {
-                read_dir(s, r, p, j, mut w, mut b, found)
-                // Opening a folder costs about as much as reading 16 entries.
-                read += w.listing.entries.len() + 16
+                if j.pin is .Some(pin) { w.pins.release(pin) }
+                j.pin = .None
+                j.rules = b.known.post(j.rules, t.board)
+                let _ = t.given.send(move j)
             }
+            .None => { break }
         }
     }
-    b
 }
 
-priv fn pass_on(move b: Batch) -> Batch needs { Taker } {
-    if b.hits.len() == 0 { return b }
-    let Batch { hits, left, links, errors } = move b
-    let kept = Taker.take(move hits)
-    Batch { hits: match move kept { .Some(h) => h, .None => Hits {} }, left: move left, links: move links, errors: move errors }
+/// Reads folders until none are left anywhere.
+/// How long an idle worker keeps a few hits back, in case more come.
+const LINGER: u64 = 2_000_000
+
+/// The next folder someone gave away. `None` when the walk is over.
+priv fn wait_for(mut b: Batch, t: Team) -> Option<Job> needs { Taker } {
+    if b.hits.len() > 0 {
+        let got = t.given.recv_timeout(LINGER)
+        match move got {
+            .Ok(j) => { return .Some(j) }
+            .Err(_) => {}
+        }
+        pass_on(mut b)
+    }
+    (try t.given.recv()).ok()
+}
+
+priv fn work(s: Search, r: Rules, p: Plan, workers: u64, t: Team, found: std.sync.Atomic<u64>) -> Batch needs { std.os.Libc, Taker } {
+    let b = Batch {}
+    let w = Scratch.new(workers)
+    while true {
+        if s.max_results > 0 && found.load(.Relaxed) >= s.max_results {
+            t.given.close()
+            break
+        }
+        let job = b.left.pop_back()
+        if job is .None {
+            t.idle.fetch_add(1, .Relaxed)
+            job = wait_for(mut b, t)
+            t.idle.fetch_sub(1, .Relaxed)
+            if job is .Some(_) {} else { break }
+        }
+        match move job {
+            .Some(j) => {
+                j.rules = b.known.receive(j.rules, t.board)
+                let before = b.left.len()
+                read_dir(s, r, p, j, mut w, mut b, found)
+                let more = b.left.len() - before
+                if more > 0 { t.unread.fetch_add(more - 1, .AcqRel) } else if t.unread.fetch_sub(1, .AcqRel) == 1 { t.given.close() }
+            }
+            .None => {}
+        }
+        if b.hits.len() >= CROWD { pass_on(mut b) }
+        if b.left.len() > 1 && t.idle.load(.Relaxed) > 0 { give(mut b, w, t) }
+    }
+    pass_on(mut b)
+    w.close()
+    b
 }
 
 /// Everything found, and what couldn't be read.
@@ -220,20 +338,20 @@ pub fn Found.joined(move f: Found) -> Hits {
 
 /// Takes each worker's share of hits as it's found, on that worker.
 pub shareable service Taker default Taker.Keep {
-    /// Prints or counts them (`None`), or gives them back to be kept.
-    fn take(move hits: Hits) -> Option<Hits>;
+    /// Prints or counts them and clears `hits`, or leaves them there to be kept.
+    fn take(mut hits: Hits);
     /// How many it has taken for itself.
     fn taken() -> u64;
 }
 
 /// Keeps every hit.
 pub layer Taker.Keep: Taker {
-    fn take(move hits: Hits) -> Option<Hits> { .Some(hits) }
+    fn take(mut hits: Hits) {}
     fn taken() -> u64 { 0 }
 }
 
 /// Walks the folders in `jobs` and all below them. What `Taker` gives back is kept in `out`.
-pub fn walk(s: Search, mut r: Rules, root: [u8], root_no: u16, move jobs: Vec<Job>, found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks, Taker } {
+pub fn walk(s: Search, r: Rules, root: [u8], root_no: u16, move jobs: Vec<Job>, found: std.sync.Atomic<u64>, mut out: Found) needs { std.os.Libc, std.tasks.Tasks, Taker } {
     let f = s.filters
     let p = Plan {
         root: root_no
@@ -244,28 +362,43 @@ pub fn walk(s: Search, mut r: Rules, root: [u8], root_no: u16, move jobs: Vec<Jo
         hidden: f.hidden
     }
     if f.max_depth == 0 { return }
-    let todo = move jobs
-    while todo.len() > 0 {
-        if s.max_results > 0 && found.load(.Relaxed) >= s.max_results { break }
-        // Few folders: read a little and spread out. Many: bigger shares, fewer rounds.
-        let share: u64 = if todo.len() < 64 { 512 } else { SHARE }
-        let batches: Vec<Batch> = if todo.len() == 1 {
-            [pass_on(work(s, r, p, todo[0], share, found))]
-        } else {
-            std.tasks.par_map_dynamic(todo.view_of(), 1, |j: Job| -> Batch { pass_on(work(s, r, p, j, share, found)) })
+    // Alone at first.
+    let b = Batch {}
+    let width = std.tasks.Tasks.width()
+    let w = Scratch.new(width)
+    for j in move jobs { b.left.push_back(move j) }
+    let read: u64 = 0
+    while read < ALONE || width == 1 {
+        if s.max_results > 0 && found.load(.Relaxed) >= s.max_results {
+            b.left.clear()
+            break
         }
-        todo = []
-        for b in move batches {
-            let Batch { hits, left, links, errors } = move b
-            let base = r.adopt(move links)
-            if hits.len() > 0 { out.parts.push(move hits) }
-            out.errors.append_move(move errors)
-            for j in move left {
-                j.rules = shared(j.rules, base)
-                todo.push(move j)
-            }
+        let job = b.left.pop_back()
+        match move job {
+            .None => { break }
+            .Some(j) => { read_dir(s, r, p, j, mut w, mut b, found) }
         }
+        // Opening a folder costs about as much as reading 16 entries.
+        read += w.listing.entries.len() + 16
+        if b.hits.len() >= CROWD { pass_on(mut b) }
     }
+    pass_on(mut b)
+    if b.left.len() > 0 {
+        let t = Team { given: std.sync.Channel.unbounded<Job>(), unread: std.sync.Atomic.new<u64>(b.left.len()), idle: std.sync.Atomic.new<u32>(0), board: std.sync.Mutex.new(Board.new()) }
+        while b.left.len() > 0 { give(mut b, w, t) }
+        for more in move std.tasks.run_workers<Batch>(width, |_i: u64| -> Batch { work(s, r, p, width, t, found) }) {
+            out.parts.append_move(move more.parts)
+            out.errors.append_move(move more.errors)
+        }
+        let Team { given, unread, idle, board } = move t
+        std.sync.Channel.release(move given)
+        let _ = std.sync.Atomic.into_inner(move unread)
+        let _ = std.sync.Atomic.into_inner(move idle)
+        let _ = std.sync.Mutex.into_inner(move board)
+    }
+    w.close()
+    out.parts.append_move(move b.parts)
+    out.errors.append_move(move b.errors)
 }
 
 /// Searches the folder `root` (absolute) on disk.
@@ -273,5 +406,5 @@ pub fn search_live(s: Search, root: [u8], root_no: u16, homes: Homes, found: std
     let buf: Vec<u8> = []
     for i in 0..s.filters.ignore_contain.len() { if holds(root, s.filters.ignore_contain[i], mut buf) { return } }
     let (r, at) = Rules.new(s.ignore, root, s.excludes, s.ignore_files, homes)
-    walk(s, mut r, root, root_no, [Job { path: root.to_vec(), depth: 0, rules: at, is_root: true }], found, mut out)
+    walk(s, r, root, root_no, [Job.root(root, at)], found, mut out)
 }

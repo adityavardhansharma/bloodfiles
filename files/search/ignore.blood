@@ -9,120 +9,6 @@
 /// - Nothing below an ignored folder is visited, so nothing in it can be brought back.
 namespace search
 
-struct Rule {
-    glob: Glob
-    /// `!pattern`.
-    pub negated: bool
-    /// `pattern/`: folders only.
-    dir_only: bool
-    /// Has a `/` before its end: matched against the path from the file's folder, otherwise
-    /// against the name alone.
-    anchored: bool
-    /// Counted from 1.
-    pub line: u32
-}
-
-/// The rules of one file, or one list of `--exclude`s.
-pub struct RuleSet {
-    /// The folder patterns are relative to, absolute, without a trailing `/`.
-    dir: Vec<u8>
-    /// Where the rules came from.
-    pub source: Vec<u8>
-    pub rules: Vec<Rule>
-    /// Rules that are a plain name: name to the rules' places, ascending.
-    by_name: Map<Vec<u8>, Vec<u32>>
-    /// Places of all other rules, ascending.
-    other: Vec<u32>
-    fold_case: bool
-}
-
-pub fn Rule.pattern(r: Rule) -> str { r.glob.source.clone() }
-
-pub fn RuleSet.empty(dir: [u8], source: [u8], fold_case: bool) -> RuleSet {
-    let n = if dir.len() > 1 && dir[dir.len() - 1] == '/' { dir.len() - 1 } else { dir.len() }
-    RuleSet { dir: dir[0..n].to_vec(), source: source.to_vec(), rules: [], by_name: Map.new(), other: [], fold_case }
-}
-
-pub fn RuleSet.parse(dir: [u8], source: [u8], text: [u8], fold_case: bool) -> RuleSet {
-    let set = RuleSet.empty(dir, source, fold_case)
-    let at: u64 = 0
-    let line: u32 = 0
-    while at < text.len() {
-        let end = text.find_byte(at, text.len(), '\n')
-        line += 1
-        let stop = if end > at && text[end - 1] == '\r' { end - 1 } else { end }
-        set.add(text[at..stop], line)
-        at = end + 1
-    }
-    set
-}
-
-/// Adds one line. Blank lines, comments and patterns that can't be read add nothing.
-pub fn RuleSet.add(mut set: RuleSet, raw: [u8], line: u32) {
-    if raw.len() == 0 || raw[0] == '#' { return }
-    let a: u64 = 0
-    let b = raw.len()
-    // Trailing spaces don't count, except `\ `.
-    while b > 0 && raw[b - 1] == ' ' && !(b >= 2 && raw[b - 2] == '\\') { b -= 1 }
-    if b == 0 { return }
-    let negated = raw[0] == '!'
-    if negated || (b > 1 && raw[0] == '\\' && (raw[1] == '!' || raw[1] == '#')) { a = 1 }
-    let dir_only = b - a > 1 && raw[b - 1] == '/' && raw[b - 2] != '\\'
-    if dir_only { b -= 1 }
-    if a == b || (b - a == 1 && raw[a] == '/') { return }
-    let anchored = raw.find_byte(a, b, '/') < b
-    if raw[a] == '/' { a += 1 }
-    let p = raw[a..b]
-    let made = try Glob.new(p, GlobOptions { fold_case: set.fold_case, nonempty_tail: true })
-    match move made {
-        .Err(_) => {}
-        .Ok(glob) => {
-            let at = set.rules.len().to_u32()
-            let special = false
-            for c in p { if c == '*' || c == '?' || c == '[' || c == '\\' { special = true } }
-            if !anchored && !special && !set.fold_case {
-                let places: Vec<u32> = set.by_name.lookup(p.to_vec()) ?? []
-                places.push(at)
-                set.by_name.insert(p.to_vec(), move places)
-            } else {
-                set.other.push(at)
-            }
-            set.rules.push(Rule { glob: move glob, negated, dir_only, anchored, line })
-        }
-    }
-}
-
-/// The last rule matching `abs` (an absolute path in or below the rules' folder).
-pub fn RuleSet.matched(set: RuleSet, abs: [u8], is_dir: bool) -> Option<u32> {
-    if set.rules.len() == 0 { return .None }
-    if abs == set.dir.view_of() { return .None }
-    let rel = if disk.is_under(abs, set.dir) { disk.below(abs, set.dir) } else { abs }
-    let name = disk.name_of(rel)
-    let best: Option<u32> = .None
-    if set.by_name.len() > 0 {
-        if (try set.by_name.index_of_slice(name)) is .Ok(slot) {
-            let places: view Vec<u32> = set.by_name.values_view()[slot]
-            let i = places.len()
-            while i > 0 {
-                i -= 1
-                if !set.rules[places[i].to_u64()].dir_only || is_dir {
-                    best = .Some(places[i])
-                    break
-                }
-            }
-        }
-    }
-    let i = set.other.len()
-    while i > 0 {
-        i -= 1
-        let at = set.other[i]
-        if best is .Some(b) && b > at { break }
-        let r: view Rule = set.rules[at.to_u64()]
-        if (!r.dir_only || is_dir) && r.glob.matches(if r.anchored { rel } else { name }) { return .Some(at) }
-    }
-    best
-}
-
 /// Which rule files are read.
 @derive(Copy)
 pub struct IgnoreOptions {
@@ -157,7 +43,7 @@ priv fn rule_file(dir: [u8], name: [u8]) -> Vec<RuleSet> needs { std.os.Libc } {
     let path = disk.join(dir, name)
     let out: Vec<RuleSet> = []
     if disk.read(path) is .Some(text) {
-        let set = RuleSet.parse(dir, path, text, false)
+        let set = RuleSet.parse(dir, path, move text)
         if set.rules.len() > 0 { out.push(move set) }
     }
     out
@@ -292,7 +178,7 @@ priv fn file_beside(path: [u8]) -> Vec<RuleSet> needs { std.os.Libc } {
     let out: Vec<RuleSet> = []
     if disk.read(path) is .Some(text) {
         let dir = match disk.real_dir(disk.parent(path)) { .Some(d) => d.clone(), .None => disk.parent(path).to_vec() }
-        out.push(RuleSet.parse(dir, path, text, false))
+        out.push(RuleSet.parse(dir, path, move text))
     }
     out
 }
@@ -301,9 +187,7 @@ priv fn file_beside(path: [u8]) -> Vec<RuleSet> needs { std.os.Libc } {
 pub fn Rules.new(o: IgnoreOptions, root: [u8], excludes: Vec<Vec<u8>>, ignore_files: Vec<Vec<u8>>, homes: Homes) -> (Rules, u32) needs { std.os.Libc } {
     let r = Rules { opts: o, overrides: [], git_global: [], explicit: [], links: [] }
     if excludes.len() > 0 {
-        let set = RuleSet.empty(root, "--exclude", false)
-        for i in 0..excludes.len() { set.add(excludes[i], i.to_u32() + 1) }
-        r.overrides.push(move set)
+        r.overrides.push(RuleSet.from_list(root, "--exclude", excludes))
     }
     if o.global && o.dot {
         r.explicit.append_move(file_beside(disk.join(homes.config, "fd/ignore")))
@@ -357,18 +241,60 @@ pub fn Rules.link_own(r: Rules, mut own: Links, up: u32, move d: DirRules) -> u3
     (own.all.len().to_u32() - 1) | OWN
 }
 
-/// Shares a worker's links; its link `n` is then `n` without `OWN`, plus the result.
-pub fn Rules.adopt(mut r: Rules, move own: Links) -> u32 {
-    let base = r.links.len().to_u32()
-    for l in move own.all {
-        let up = shared(l.up, base)
-        r.links.push(Link { rules: move l.rules, up, any_git: l.any_git, above_root: l.above_root })
-    }
-    base
+/// Set in the number of a link on the shared board.
+const POSTED: u32 = 0x4000_0000
+
+/// Links that went with a folder handed to another worker.
+pub struct Board { all: Vec<Link> }
+
+pub fn Board.new() -> Board { Board { all: [] } }
+
+/// The rules one worker knows, and which of them are on the board.
+pub struct Known {
+    pub links: Links
+    /// Per own link: its place on the board, or `NO_LINK`.
+    posted: Vec<u32>
+    /// Place on the board to own link.
+    seen: Map<u32, u32>
 }
 
-/// Link `at` after its owner's links were adopted at `base`.
-pub fn shared(at: u32, base: u32) -> u32 { if at != NO_LINK && at & OWN != 0 { (at ^ OWN) + base } else { at } }
+pub fn Known.new() -> Known { Known { links: Links.new(), posted: [], seen: Map.new() } }
+
+/// Adds a folder's rules below `up`, for this worker alone.
+pub fn Known.add(mut k: Known, r: Rules, up: u32, move d: DirRules) -> u32 {
+    k.posted.push(NO_LINK)
+    r.link_own(mut k.links, up, move d)
+}
+
+/// Link `at` as another worker can find it, putting it on the board the first time.
+pub fn Known.post(mut k: Known, at: u32, board: std.sync.Mutex<Board>) -> u32 {
+    if at == NO_LINK || at & OWN == 0 { return at }
+    let i = (at ^ OWN).to_u64()
+    if k.posted[i] != NO_LINK { return k.posted[i] }
+    let up = k.post(k.links.all[i].up, board)
+    let copy = k.links.all[i].clone()
+    copy.up = up
+    let slot: Option<Link> = .Some(move copy)
+    let id = board.with(|mut b: Board| -> u32 {
+        match std.mem.replace<Option<Link>>(mut slot, .None) { .Some(l) => { b.all.push(move l) }, .None => {} }
+        (b.all.len().to_u32() - 1) | POSTED
+    })
+    k.posted[i] = id
+    id
+}
+
+/// A link number from another worker as one of this worker's.
+pub fn Known.receive(mut k: Known, at: u32, board: std.sync.Mutex<Board>) -> u32 {
+    if at == NO_LINK || at & POSTED == 0 { return at }
+    if k.seen.lookup(at) is .Some(mine) { return mine }
+    let copy = board.with(|mut b: Board| -> Link { b.all[(at ^ POSTED).to_u64()].clone() })
+    copy.up = k.receive(copy.up, board)
+    k.links.all.push(move copy)
+    k.posted.push(at)
+    let mine = (k.links.all.len().to_u32() - 1) | OWN
+    k.seen.insert(at, mine)
+    mine
+}
 
 /// Whether any rule could apply.
 pub fn Rules.active(r: Rules) -> bool { r.opts.any() || r.overrides.len() > 0 || r.explicit.len() > 0 }
@@ -405,8 +331,8 @@ priv fn kind_sets(d: DirRules, kind: u64) -> [RuleSet] {
 }
 
 priv fn verdict(s: RuleSet, i: u32, mut why: Option<Reason>, want_why: bool) -> Verdict {
-    let r: view Rule = s.rules[i.to_u64()]
-    if want_why { why = .Some(Reason { source: s.source.clone(), line: r.line, pattern: r.pattern(), negated: r.negated }) }
+    let r = s.rules[i.to_u64()]
+    if want_why { why = .Some(Reason { source: s.source.clone(), line: r.line, pattern: s.pattern(i), negated: r.negated }) }
     if r.negated { .Keep } else { .Ignore }
 }
 
@@ -414,6 +340,62 @@ priv fn verdict(s: RuleSet, i: u32, mut why: Option<Reason>, want_why: bool) -> 
 pub fn Rules.check(r: Rules, own: Links, at: u32, abs: [u8], is_dir: bool) -> Verdict {
     let why: Option<Reason> = .None
     decide(r, own, at, abs, is_dir, mut why, false)
+}
+
+/// One rule set in force in a folder.
+struct Act {
+    set: view RuleSet
+    /// Where paths relative to the rules' folder start, or 0 if this folder isn't in it.
+    from: u64
+}
+
+/// Every rule set that counts for the entries of `dir`, strongest first: worked out once per
+/// folder, so each entry only meets sets that have rules.
+pub struct InForce { acts: Vec<Act> }
+
+pub fn InForce.any(f: InForce) -> bool { f.acts.len() > 0 }
+
+priv fn act_on(s: view RuleSet, dir: [u8], mut out: Vec<Act>) {
+    if s.rules.len() == 0 { return }
+    let from: u64 = if !disk.is_under(dir, s.dir) { 0 } else if s.dir.len() == 1 { 1 } else { s.dir.len() + 1 }
+    out.push(Act { set: s, from })
+}
+
+pub fn Rules.in_force(r: Rules, own: Links, at: u32, dir: [u8]) -> InForce from { r, own } {
+    let out: Vec<Act> = []
+    for i in 0..r.overrides.len() { act_on(r.overrides[i], dir, mut out) }
+    let any_git = !r.opts.require_git || (at != NO_LINK && link_at(r, own, at).any_git)
+    for kind in 0..4 {
+        if kind >= 2 && !any_git { break }
+        let next = at
+        while next != NO_LINK {
+            let l = link_at(r, own, next)
+            if !l.above_root || r.opts.parents {
+                let sets = kind_sets(l.rules, kind)
+                for i in 0..sets.len() { act_on(sets[i], dir, mut out) }
+            }
+            if kind >= 2 && l.rules.has_git { break }
+            next = l.up
+        }
+    }
+    if any_git { for i in 0..r.git_global.len() { act_on(r.git_global[i], dir, mut out) } }
+    let i = r.explicit.len()
+    while i > 0 {
+        i -= 1
+        act_on(r.explicit[i], dir, mut out)
+    }
+    InForce { acts: out }
+}
+
+/// What the rules say about `abs`, an entry of that folder.
+pub fn InForce.check(f: InForce, abs: [u8], name: [u8], is_dir: bool) -> Verdict {
+    if f.acts.len() == 0 { return .Nothing }
+    let key = NameKey.of(name)
+    for a in f.acts {
+        let hit = if a.from == 0 { a.set.matched(abs, is_dir) } else { a.set.matched_in(abs[a.from..abs.len()], name, key, is_dir) }
+        if hit is .Some(i) { return if a.set.rules[i.to_u64()].negated { .Keep } else { .Ignore } }
+    }
+    .Nothing
 }
 
 /// The rule that decides on `abs`, if one does.

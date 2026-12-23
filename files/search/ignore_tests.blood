@@ -1,6 +1,6 @@
 namespace search
 
-priv fn set(text: str) -> RuleSet { RuleSet.parse("/r", "/r/.gitignore", text, false) }
+priv fn set(text: str) -> RuleSet { RuleSet.parse("/r", "/r/.gitignore", std.bytes.of_str(text)) }
 
 /// 'i' ignored, 'k' kept by a `!` rule, '-' not mentioned.
 priv fn says(s: RuleSet, path: str, dir: bool) -> str {
@@ -64,9 +64,66 @@ test "ignore: files, folders and repositories" {
         // A .gitignore above the repository doesn't reach into it.
         assert r.check(own, at, "$root/repo/sub/outside", false) == Verdict.Nothing
         // Shared with everyone, it says the same.
-        let base = r.adopt(move own)
-        let none = Links.new()
-        assert r.check(none, shared(at, base), "$root/repo/sub/keep.o", false) == Verdict.Keep
-        assert r.reason(none, shared(at, base), "$root/repo/sub/a.o", false) is .Some(why) && why.line == 1 && why.pattern == "*.o"
+        let force = r.in_force(own, at, "$root/repo/sub")
+        assert force.check("$root/repo/sub/a.o", "a.o", false) == Verdict.Ignore
+        assert force.check("$root/repo/sub/keep.o", "keep.o", false) == Verdict.Keep
+        assert force.check("$root/repo/sub/outside", "outside", false) == Verdict.Nothing
+        // Handing a folder to another worker takes its rules along.
+        let board = std.sync.Mutex.new(Board.new())
+        let giver = Known.new()
+        let d = DirRules.find("$root/repo/sub", IgnoreOptions {})
+        let there: u32 = match move d { .Some(x) => giver.add(r, up, move x), .None => NO_LINK }
+        let taker = Known.new()
+        let got = taker.receive(giver.post(there, board), board)
+        assert taker.receive(giver.post(there, board), board) == got
+        assert std.sync.Mutex.into_inner(move board).all.len() == 1
+        assert r.check(taker.links, got, "$root/repo/sub/keep.o", false) == Verdict.Keep
+        assert r.reason(taker.links, got, "$root/repo/sub/a.o", false) is .Some(why) && why.line == 1 && why.pattern == "*.o"
     }
+}
+
+@overflow(wrap)
+priv fn roll(mut s: u64, n: u64) -> u64 {
+    s = s * 6364136223846793005 + 1442695040888963407
+    (s >> 33) % n
+}
+
+/// Text of up to `most` pieces, picked from `from`.
+priv fn made_of(mut s: u64, from: Vec<str>, most: u64) -> str {
+    let out = ""
+    for _i in 0..(1 + roll(mut s, most)) { out.push(from[roll(mut s, from.len())]) }
+    out
+}
+
+test "flat rules agree with the glob matcher" (seed: u64) {
+    let s = seed + 1
+    let pieces: Vec<str> = ["a", "b", "é", "*", "**", "?", "[ab]", "[!a]", "[a-é]", "\\*", "[", "/", ".", "a/", "/**/", "**/"]
+    let names: Vec<str> = ["a", "b", "é", "ab", "*", ".", "/", "[", "ba.a"]
+    for _i in 0..4000 {
+        let p = made_of(mut s, pieces, 5)
+        let path = made_of(mut s, names, 5)
+        // The parts of a line that aren't pattern are tested above.
+        if p.starts_with("/") || p.ends_with("/") || path.contains("//") || path.starts_with("/") || path.ends_with("/") { continue }
+        let set = RuleSet.from_list("/r", "", [std.bytes.of_str(p)])
+        let want = false
+        let g = try Glob.new(p, GlobOptions { nonempty_tail: true })
+        match move g {
+            .Ok(g) => { want = g.matches(if p.contains("/") { std.bytes.of_str(path) } else { disk.name_of(path).to_vec() }) }
+            .Err(_) => {}
+        }
+        let got = set.matched("/r/$path", false) is .Some(_)
+        if got != want { dbg("pattern $p path $path: want $want") }
+        assert got == want
+    }
+}
+
+test "the last of many filed rules wins" {
+    let s = set("*.o\n!keep.o\nkeep.o/\nbuild\n!build\nx\n*.min.js\n!a.min.js\n")
+    assert says(s, "a.o", false) == "i"
+    assert says(s, "keep.o", false) == "k"
+    assert says(s, "keep.o", true) == "i"
+    assert says(s, "d/build", true) == "k"
+    assert says(s, "b.min.js", false) == "i"
+    assert says(s, "a.min.js", false) == "k"
+    assert says(s, "a.js", false) == "-"
 }
