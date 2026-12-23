@@ -1,0 +1,210 @@
+/// Hyprland, KDE and others let programs such as clipboard histories see what's copied, through
+/// `ext-data-control` or the older `wlr-data-control`, which are the same but for their names.
+namespace clip
+
+struct Offer { id: u32, kinds: Vec<str> }
+
+/// Something copied. `kind` is a MIME type; `secret` when a password manager says so.
+pub struct Copied { pub kind: str, pub bytes: Vec<u8>, pub secret: bool }
+
+pub struct Clip {
+    w: wire.Wire
+    registry: u32, control: u32, seat: u32, device: u32
+    offers: Vec<Offer>
+    /// What we copied, as long as nobody copied anything else.
+    source: u32, ours: Copied
+    /// What's being read: from this pipe.
+    pub reading: i32
+    got: Copied
+    /// The first thing we hear about was there before us.
+    seen: bool
+}
+
+const MOST: u64 = 32 << 20
+
+/// Joins the desktop. None without one, or if it doesn't let us see the clipboard.
+pub fn Clip.open() -> Option<Clip> needs { std.os.Libc, std.sys.Env, ipc.Messages } {
+    let name = std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"
+    let at = if name.starts_with("/") { name } else { "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/nowhere"}/$name" }
+    let sock = std.os.into_raw((try std.os.unix_connect(at)).ok()?)
+    let c = Clip { w: wire.Wire.new(sock), registry: 0, control: 0, seat: 0, device: 0, offers: [], source: 0, ours: Copied { kind: "", bytes: [], secret: false }, reading: -1, got: Copied { kind: "", bytes: [], secret: false }, seen: false }
+    c.registry = c.w.id()
+    c.w.call(1, 1, [c.registry])
+    let end = c.w.id()
+    c.w.call(1, 0, [end])
+    let older: u32 = 0
+    let ready = false
+    for _ in 0..40u64 {
+        c.w.flush()
+        let p = std.os.poll_batch(sock, std.os.POLLIN)
+        let _ = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), 50)
+        c.w.fill()
+        for n in c.w.notes() {
+            if n.object == c.registry && n.op == 0 {
+                let kind = n.s(1)
+                if kind == b"wl_seat" && c.seat == 0 { c.seat = c.bind(n.u(0), kind) }
+                if kind == b"ext_data_control_manager_v1" { c.control = c.bind(n.u(0), kind) }
+                if kind == b"zwlr_data_control_manager_v1" { older = n.u(0) }
+            } else if n.object == end { ready = true }
+        }
+        if ready || c.w.dead { break }
+    }
+    if c.control == 0 && older != 0 { c.control = c.bind(older, b"zwlr_data_control_manager_v1") }
+    if c.control == 0 || c.seat == 0 || c.w.dead {
+        c.close()
+        return .None
+    }
+    c.device = c.w.id()
+    c.w.call(c.control, 1, [c.device, c.seat])
+    c.w.flush()
+    .Some(move c)
+}
+
+priv fn Clip.bind(mut c: Clip, name: u32, kind: [u8]) -> u32 {
+    let id = c.w.id()
+    c.w.begin(c.registry, 0)
+    c.w.u(name)
+    c.w.s(kind)
+    c.w.u(1)
+    c.w.u(id)
+    c.w.end()
+    id
+}
+
+/// To wait on.
+pub fn Clip.fd(c: Clip) -> i32 { c.w.sock }
+pub fn Clip.gone(c: Clip) -> bool { c.w.dead }
+
+pub fn Clip.close(mut c: Clip) needs { std.os.Libc } {
+    if c.w.sock >= 0 { std.os.close_quiet(std.os.from_raw(c.w.sock)) }
+    c.w.sock = -1
+    c.w.dead = true
+}
+
+/// Copies something for every program to paste.
+pub fn Clip.put(mut c: Clip, kind: str, bytes: [u8]) needs { ipc.Messages } {
+    let id = c.w.id()
+    c.w.call(c.control, 0, [id])
+    // The last so that we know our own when it comes back.
+    let kinds: Vec<str> = [kind.clone(), OWN]
+    if kind == "" { kinds = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT", OWN] }
+    for k in kinds {
+        c.w.begin(id, 0)
+        c.w.s(std.bytes.of_str(k))
+        c.w.end()
+    }
+    c.w.call(c.device, 0, [id])
+    if c.source != 0 { c.w.call(c.source, 1, []) }
+    c.source = id
+    c.ours = Copied { kind: kind.clone(), bytes: bytes.to_vec(), secret: false }
+    c.w.flush()
+}
+
+const OWN: str = "application/x-blood-clip"
+
+/// Which of the kinds on offer we take: text if there is any, else a picture.
+priv fn pick(kinds: Vec<str>) -> Option<str> {
+    for k in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "image/png", "image/jpeg", "image/webp"] { if kinds.contains(k) { return .Some(k.clone()) } }
+    .None
+}
+
+/// Deals with what has come in. Something, when another program copied it and we have all of it.
+pub fn Clip.turn(mut c: Clip) -> Option<Copied> needs { std.os.Libc, ipc.Messages, kernel.Calls } {
+    c.w.fill()
+    for n in c.w.notes() {
+        if n.object == c.device {
+            match n.op {
+                0 => c.offers.push(Offer { id: n.u(0), kinds: [] })
+                1 => c.chosen(n.u(0))
+                2 => c.w.dead = true
+                _ => {}
+            }
+        } else if n.object == c.source && c.source != 0 {
+            if n.op == 0 { c.give() } else {
+                c.w.call(c.source, 1, [])
+                c.source = 0
+            }
+        } else if n.op == 0 { for i in 0..c.offers.len() { if c.offers[i].id == n.object { c.offers[i].kinds.push(std.text.from_utf8_lossy(n.s(0))) } } }
+    }
+    c.w.flush()
+    if c.reading >= 0 { c.read() } else { .None }
+}
+
+/// The clipboard has something else now.
+priv fn Clip.chosen(mut c: Clip, id: u32) needs { std.os.Libc, ipc.Messages, kernel.Calls } {
+    // Before the news comes, a new offer was made for it; the older ones are over.
+    let kinds: Vec<str> = []
+    let old = std.mem.take(mut c.offers)
+    for o in move old { if o.id == id { kinds = o.kinds.clone() } }
+    let first = !c.seen
+    c.seen = true
+    c.stop()
+    let ends: [i32; 2] = [-1; 2]
+    let kind = pick(kinds)
+    if id != 0 && !kinds.contains(OWN) && !first && kind is .Some(k) && (try kernel.Calls.pipe2(mut ends, 0o2004000)) is .Ok(_) {
+        // Now, while the offer holds.
+        c.w.begin(id, 0)
+        c.w.s(std.bytes.of_str(k))
+        c.w.end()
+        c.w.out_files.push(ends[1])
+        c.w.flush()
+        let _ = kernel.Calls.close(ends[1])
+        c.reading = ends[0]
+        c.got = Copied { kind: if k.starts_with("image/") { k } else { "" }, bytes: [], secret: kinds.contains("x-kde-passwordManagerHint") }
+    }
+    if id != 0 {
+        c.w.call(id, 1, [])
+        c.w.flush()
+    }
+}
+
+priv fn Clip.stop(mut c: Clip) needs { kernel.Calls } {
+    if c.reading >= 0 { let _ = kernel.Calls.close(c.reading) }
+    c.reading = -1
+}
+
+priv fn Clip.read(mut c: Clip) -> Option<Copied> needs { kernel.Calls } {
+    let b: [u8; 65536] = [0; 65536]
+    loop {
+        let r = try kernel.Calls.read(c.reading, mut b)
+        match r {
+            .Ok(n) => {
+                if n <= 0 { break }
+                c.got.bytes.push_bytes(b[0..n.to_u64()])
+                if c.got.bytes.len() > MOST {
+                    c.stop()
+                    return .None
+                }
+            }
+            .Err(e) => {
+                if e.code == std.os.EAGAIN { return .None }
+                break
+            }
+        }
+    }
+    c.stop()
+    let got = std.mem.replace(mut c.got, Copied { kind: "", bytes: [], secret: false })
+    if got.bytes.len() == 0 { .None } else { .Some(move got) }
+}
+
+/// Someone pastes what we copied.
+priv fn Clip.give(mut c: Clip) needs { std.os.Libc, kernel.Calls } {
+    let fd = c.w.file()
+    if fd < 0 { return }
+    let at: u64 = 0
+    // Not waiting for a program that asks and never reads.
+    let _ = try kernel.Calls.fcntl(fd, 4, 0o4000)
+    while at < c.ours.bytes.len() {
+        let r = try std.os.Libc.write(fd, c.ours.bytes.view_range(at, c.ours.bytes.len()))
+        match r {
+            .Ok(n) => at += std.num.max(n, 0).to_u64()
+            .Err(e) => {
+                if e.code != std.os.EAGAIN { break }
+                let p = std.os.poll_batch(fd, std.os.POLLOUT)
+                let _ = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), 1000)
+                if p.items[0].revents == 0 { break }
+            }
+        }
+    }
+    let _ = kernel.Calls.close(fd)
+}
