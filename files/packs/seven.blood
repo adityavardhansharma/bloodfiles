@@ -1,0 +1,758 @@
+/// 7z. The files lie one after another in a few folders, each pressed as a whole; what's in them
+/// is told by a list at the end, which is pressed as well.
+namespace packs
+
+priv struct Coder { id: u64, ins: u64, outs: u64, props: Vec<u8> }
+
+/// Coders, and which end of one feeds which of another.
+priv struct Folder { coders: Vec<Coder>, binds: Vec<(u64, u64)>, packed: Vec<u64>, sizes: Vec<u64>, crc: Option<u32>, first: u64, files: u64 }
+
+priv struct Inside { name: Vec<u8>, empty: bool, dir: bool, time: i64, marks: u32, size: u64, crc: Option<u32> }
+
+struct Seven { packs: Vec<(u64, u64)>, folders: Vec<Folder>, sizes: Vec<u64>, sums: Vec<Option<u32>>, files: Vec<Inside>, locked: bool }
+
+/// Reads numbers; behind the end there are zeros, and `bad` tells.
+priv struct Cur { at: u64, bad: bool }
+
+priv fn Cur.byte(mut c: Cur, b: [u8]) -> u64 {
+    if c.at >= b.len() {
+        c.bad = true
+        return 0
+    }
+    c.at += 1
+    b[c.at - 1].to_u64()
+}
+
+/// The first byte's leading ones tell how many bytes follow.
+priv fn Cur.number(mut c: Cur, b: [u8]) -> u64 {
+    let first = c.byte(b)
+    let mask: u64 = 128
+    let v: u64 = 0
+    for i in 0..8u64 {
+        if first & mask == 0 { return v | (first & (mask - 1)) << (8 * i) }
+        v = v | c.byte(b) << (8 * i)
+        mask = mask >> 1
+    }
+    v
+}
+
+/// A number of things, each of which takes room: more than there is can't be true.
+priv fn Cur.few(mut c: Cur, b: [u8]) -> u64 {
+    let n = c.number(b)
+    if n > b.len() {
+        c.bad = true
+        return 0
+    }
+    n
+}
+
+priv fn Cur.fixed(mut c: Cur, b: [u8], bytes: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..bytes { v = v | c.byte(b) << (8 * i) }
+    v
+}
+
+priv fn Cur.skip(mut c: Cur, b: [u8], n: u64) {
+    if n > b.len() - c.at { c.bad = true } else { c.at += n }
+}
+
+priv fn Cur.flags(mut c: Cur, b: [u8], n: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let v: u64 = 0
+    for i in 0..n {
+        if i % 8 == 0 { v = c.byte(b) }
+        out.push(v >> (7 - i % 8) & 1 == 1)
+    }
+    move out
+}
+
+priv fn Cur.flags_or_all(mut c: Cur, b: [u8], n: u64) -> Vec<bool> {
+    if c.byte(b) == 0 { return c.flags(b, n) }
+    std.Vec.filled<bool>(n, true)
+}
+
+priv fn Cur.sums(mut c: Cur, b: [u8], n: u64) -> Vec<Option<u32>> {
+    let out: Vec<Option<u32>> = []
+    for has in c.flags_or_all(b, n) { out.push(if has { .Some(c.fixed(b, 4).to_u32()) } else { .None }) }
+    move out
+}
+
+priv const AES: u64 = 0x06f10701
+priv const LZMA: u64 = 0x030101
+priv const LZMA2: u64 = 0x21
+priv const BCJ2: u64 = 0x0303011b
+
+/// Which packed streams there are and how they're unpacked.
+priv fn streams(b: [u8], mut c: Cur, base: u64) -> Option<Seven> {
+    let s = Seven { packs: [], folders: [], sizes: [], sums: [], files: [], locked: false }
+    let id = c.byte(b)
+    if id == 6 {
+        let at = base + c.number(b)
+        let n = c.few(b)
+        id = c.byte(b)
+        while id != 0 && !c.bad {
+            if id == 9 {
+                for _ in 0..n {
+                    let size = c.number(b)
+                    if size > std.u64.MAX / 2 - at { return .None }
+                    s.packs.push((at, size))
+                    at += size
+                }
+            } else if id == 10 { let _ = c.sums(b, n) } else { return .None }
+            id = c.byte(b)
+        }
+        id = c.byte(b)
+    }
+    if id == 7 {
+        if c.byte(b) != 11 { return .None }
+        let n = c.few(b)
+        if c.byte(b) != 0 { return .None }
+        let first: u64 = 0
+        for _ in 0..n {
+            let Some(f) = folder(b, mut c, first) else { return .None }
+            first += f.packed.len()
+            for x in f.coders { if x.id == AES { s.locked = true } }
+            s.folders.push(move f)
+        }
+        if first > s.packs.len() || c.byte(b) != 12 { return .None }
+        for k in 0..s.folders.len() {
+            let outs: u64 = 0
+            for x in s.folders[k].coders { outs += x.outs }
+            for _ in 0..outs { s.folders[k].sizes.push(c.number(b)) }
+        }
+        id = c.byte(b)
+        if id == 10 {
+            let sums = c.sums(b, n)
+            for i in 0..n { s.folders[i].crc = sums[i] }
+            id = c.byte(b)
+        }
+        if id != 0 { return .None }
+        id = c.byte(b)
+    }
+    // How each folder is cut into files.
+    let whole = id != 8
+    if !whole { id = c.byte(b) }
+    if id == 13 && !whole {
+        for f in mut s.folders { f.files = c.few(b) }
+        id = c.byte(b)
+    }
+    let sized = id == 9 && !whole
+    for f in s.folders {
+        if f.files == 0 { continue }
+        let Some(m) = f.outlet() else { return .None }
+        let left = f.sizes[m]
+        for _ in 1..f.files {
+            let size = if sized { c.number(b) } else { 0 }
+            if size > left { return .None }
+            left -= size
+            s.sizes.push(size)
+        }
+        s.sizes.push(left)
+    }
+    if sized { id = c.byte(b) }
+    // Sums that a folder of one file already has aren't told again.
+    let need: u64 = 0
+    for f in s.folders { if f.files != 1 || f.crc is .None { need += f.files } }
+    let told: Vec<Option<u32>> = []
+    while !whole && id != 0 && !c.bad {
+        if id != 10 { return .None }
+        told = c.sums(b, need)
+        id = c.byte(b)
+    }
+    let t: u64 = 0
+    for f in s.folders {
+        if f.files == 1 && f.crc is .Some(_) { s.sums.push(f.crc) } else {
+            for _ in 0..f.files {
+                s.sums.push(if t < told.len() { told[t] } else { .None })
+                t += 1
+            }
+        }
+    }
+    if !whole { id = c.byte(b) }
+    if c.bad || id != 0 { return .None }
+    .Some(move s)
+}
+
+priv fn folder(b: [u8], mut c: Cur, first: u64) -> Option<Folder> {
+    let f = Folder { coders: [], binds: [], packed: [], sizes: [], crc: .None, first, files: 1 }
+    let n = c.few(b)
+    if n == 0 || n > 32 { return .None }
+    let (ins, outs) = (0u64, 0u64)
+    for _ in 0..n {
+        let how = c.byte(b)
+        let id: u64 = 0
+        for _ in 0..how & 15 { id = id << 8 & 0xffff_ffff_ffff | c.byte(b) }
+        let x = Coder { id, ins: 1, outs: 1, props: [] }
+        if how & 16 != 0 {
+            x.ins = c.few(b)
+            x.outs = c.few(b)
+        }
+        if how & 32 != 0 {
+            let len = c.few(b)
+            for _ in 0..len { x.props.push(c.byte(b).to_u8()) }
+        }
+        if how & 0xc0 != 0 || x.ins > 32 || x.outs > 32 { return .None }
+        ins += x.ins
+        outs += x.outs
+        f.coders.push(move x)
+    }
+    if outs == 0 || ins + 1 < outs { return .None }
+    for _ in 1..outs {
+        let bind = (c.few(b), c.few(b))
+        if bind.0 >= ins || bind.1 >= outs { return .None }
+        f.binds.push(bind)
+    }
+    let k = ins + 1 - outs
+    if k == 1 {
+        for i in 0..ins { if f.fed(i) is .None { f.packed.push(i) } }
+    } else { for _ in 0..k { f.packed.push(c.few(b)) } }
+    if c.bad || f.packed.len() != k { return .None }
+    .Some(move f)
+}
+
+/// Which way out feeds the way in `i`.
+priv fn Folder.fed(f: Folder, i: u64) -> Option<u64> {
+    for x in f.binds { if x.0 == i { return .Some(x.1) } }
+    .None
+}
+
+/// The way out that feeds nothing: what the folder holds.
+priv fn Folder.outlet(f: Folder) -> Option<u64> {
+    for o in 0..f.sizes.len() {
+        let free = true
+        for x in f.binds { if x.1 == o { free = false } }
+        if free { return .Some(o) }
+    }
+    .None
+}
+
+/// The coder with the way out `o`, and its first way in.
+priv fn Folder.coder(f: Folder, o: u64) -> Option<(u64, u64)> {
+    let (i, k) = (0u64, 0u64)
+    for n in 0..f.coders.len() {
+        if o < k + f.coders[n].outs { return .Some((n, i)) }
+        i += f.coders[n].ins
+        k += f.coders[n].outs
+    }
+    .None
+}
+
+priv fn Folder.size(f: Folder) -> u64 { match f.outlet() { .Some(o) => f.sizes[o], .None => 0 } }
+
+/// Everything that `o` gives, one coder after another. `own` holds what had to be unlocked first.
+struct Way { flow: Flow, own: Option<Vec<u8>>, left: u64 }
+
+fn Way.next(mut w: Way, data: [u8], width: u64, mut out: Vec<u8>) -> i32 needs { std.tasks.Tasks } {
+    let from = out.len()
+    let code = match w.own { .Some(own) => w.flow.next(own, width, mut out), .None => w.flow.next(data, width, mut out) }
+    // LZMA2 tells its end itself; what's plain can have some bytes too many.
+    let n = out.len() - from
+    if n > w.left { out.truncate(from + w.left) }
+    w.left -= std.num.min(n, w.left)
+    if code == 0 && w.flow.over && w.left > 0 { return BROKEN }
+    code
+}
+
+fn Way.over(w: Way) -> bool { w.flow.over || w.left == 0 }
+
+/// The way to a folder's contents.
+priv fn Seven.way(s: Seven, f: Folder, o: u64, data: [u8], pass: [u8], width: u64, depth: u64) -> std.Result<Way, i32> needs { std.tasks.Tasks } {
+    if depth > 8 { return .Err(BROKEN) }
+    let Some((n, i)) = f.coder(o) else { return .Err(BROKEN) }
+    let c: view Coder = f.coders[n]
+    if c.id == BCJ2 {
+        let b = match s.four(f, i, data, pass, width, depth) { .Ok(b) => move b, .Err(e) => { return .Err(e) } }
+        let len = b.len()
+        return .Ok(Way { flow: Flow.new(.Copy, 0, len), own: .Some(move b), left: f.sizes[o] })
+    }
+    if c.ins != 1 || c.outs != 1 { return .Err(UNKNOWN) }
+    let turn: Option<Turn> = match c.id {
+        0x03030103 | 4 => .Some(Turn.new(.X86, 0))
+        0x03030501 | 7 => .Some(Turn.new(.Arm, 0))
+        10 => .Some(Turn.new(.Arm64, 0))
+        3 => .Some(Turn.new(.Delta, if c.props.len() > 0 { c.props[0].to_u64() + 1 } else { 1 }))
+        _ => .None
+    }
+    let before = f.fed(i)
+    if move turn is .Some(t) {
+        // Such a change sits on top of what's below.
+        let Some(b) = before else { return .Err(UNKNOWN) }
+        let w = match s.way(f, b, data, pass, width, depth + 1) { .Ok(w) => move w, .Err(e) => { return .Err(e) } }
+        w.flow.turns.push(move t)
+        w.left = f.sizes[o]
+        return .Ok(move w)
+    }
+    // What goes in: packed bytes from the file, or everything the coder before it gives.
+    let own: Option<Vec<u8>> = .None
+    let (at, end) = (0u64, 0u64)
+    match before {
+        .Some(b) => match s.whole(f, b, data, pass, width, depth + 1) {
+            .Ok(x) => {
+                end = x.len()
+                own = .Some(move x)
+            }
+            .Err(e) => { return .Err(e) }
+        }
+        .None => {
+            let k: u64 = 0
+            while k < f.packed.len() && f.packed[k] != i { k += 1 }
+            if k == f.packed.len() || f.first + k >= s.packs.len() { return .Err(BROKEN) }
+            at = s.packs[f.first + k].0
+            end = at + s.packs[f.first + k].1
+            if end > data.len() { return .Err(BROKEN) }
+        }
+    }
+    let left = f.sizes[o]
+    let flow: Option<Flow> = if own is .Some(b) { started(c, b, at, end, left) } else { started(c, data, at, end, left) }
+    if c.id == AES {
+        if pass.len() == 0 { return .Err(LOCKED) }
+        let from: [u8] = data[at..end]
+        let open = if own is .Some(b) { unlocked(c.props, b, pass, width) } else { unlocked(c.props, from, pass, width) }
+        let Some(x) = move open else { return .Err(UNKNOWN) }
+        let len = std.num.min(x.len(), left)
+        return .Ok(Way { flow: Flow.new(.Copy, 0, len), own: .Some(move x), left })
+    }
+    match move flow { .Some(flow) => .Ok(Way { flow: move flow, own: move own, left }), .None => .Err(if c.id == LZMA || c.id == LZMA2 || c.id == 0x040202 { BROKEN } else { UNKNOWN }) }
+}
+
+priv fn started(c: Coder, d: [u8], at: u64, end: u64, size: u64) -> Option<Flow> {
+    match c.id {
+        0 => .Some(Flow.new(.Copy, at, end))
+        LZMA => Flow.lzma(d, at, end, c.props, .Some(size))
+        LZMA2 => if c.props.len() == 1 { Flow.lzma2(d, at, end, c.props[0]) } else { .None }
+        0x040108 => .Some(Flow.new(.Deflate, at, end))
+        0x040202 => Flow.bz2(d, at, end)
+        0x04f71101 => .Some(Flow.new(.Zstd, at, end))
+        _ => .None
+    }
+}
+
+priv fn Seven.whole(s: Seven, f: Folder, o: u64, data: [u8], pass: [u8], width: u64, depth: u64) -> std.Result<Vec<u8>, i32> needs { std.tasks.Tasks } {
+    let w = match s.way(f, o, data, pass, width, depth) { .Ok(w) => move w, .Err(e) => { return .Err(e) } }
+    let out: Vec<u8> = []
+    while !w.over() {
+        let code = w.next(data, width, mut out)
+        if code != 0 { return .Err(code) }
+    }
+    .Ok(move out)
+}
+
+/// The key made of a password: hashed over and over, with a count.
+priv fn key_of(props: [u8], pass: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if props.len() < 1 { return .None }
+    let power = props[0].to_u64() & 63
+    let (salt_n, iv_n) = (props[0].to_u64() >> 7 & 1, props[0].to_u64() >> 6 & 1)
+    let at: u64 = 1
+    if salt_n + iv_n > 0 {
+        if props.len() < 2 { return .None }
+        salt_n += props[1].to_u64() >> 4
+        iv_n += props[1].to_u64() & 15
+        at = 2
+    }
+    if props.len() < at + salt_n + iv_n || power > 24 && power != 63 { return .None }
+    let iv = props[(at + salt_n)..(at + salt_n + iv_n)].to_vec()
+    while iv.len() < 16 { iv.push(0) }
+    let once = props[at..(at + salt_n)].to_vec()
+    for c in std.text.from_utf8_lossy(pass).chars() {
+        let v: u32 = c
+        if v >= 0x10000 {
+            put(mut once, (0xd800 + (v - 0x10000 >> 10)).to_u64(), 2)
+            put(mut once, (0xdc00 + (v - 0x10000 & 0x3ff)).to_u64(), 2)
+        } else { put(mut once, v.to_u64(), 2) }
+    }
+    if power == 63 {
+        once.resize_u8(32, 0)
+        return .Some((move once, move iv))
+    }
+    let len = once.len()
+    put(mut once, 0, 8)
+    // Several turns at once, so that the hash gets whole pieces.
+    let many: Vec<u8> = []
+    let turns = std.num.min(64u64, 1u64 << power)
+    for _ in 0..turns { many.push_bytes(once) }
+    let step = len + 8
+    let h = std.crypto.Sha256.new()
+    let n: u64 = 0
+    while n < 1u64 << power {
+        for k in 0..turns { std.bytes.store_u64_le_slice(mut many, k * step + len, n + k) }
+        h.update(many)
+        n += turns
+    }
+    let key = h.finish()
+    .Some((key[0..32].to_vec(), move iv))
+}
+
+priv fn unlocked(props: [u8], d: [u8], pass: [u8], width: u64) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    let Some((key, iv)) = key_of(props, pass) else { return .None }
+    .Some(open_chained(aes.Key.new(key), iv, d, width))
+}
+
+/// Chained blocks can be unlocked side by side: each needs only the locked one before it.
+fn open_chained(k: aes.Key, iv: [u8], d: [u8], width: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let whole = d.len() / 16 * 16
+    let size: u64 = 1 << 20
+    let at: u64 = 0
+    while at < whole {
+        let n = std.num.min((whole - at + size - 1) / size, std.num.min(std.num.max(width, 1) * 2, 64))
+        let made = std.tasks.run_workers<Vec<u8>>(n, |i: u64| -> Vec<u8> {
+            let from = at + i * size
+            let b = d[from..std.num.min(from + size, whole)].to_vec()
+            let chain = if from == 0 { aes.Block.of(iv, 0) } else { aes.Block.of(d, from - 16) }
+            k.open_chain(mut chain, mut b)
+            move b
+        })
+        for m in made { out.push_bytes(m) }
+        at += n * size
+    }
+    move out
+}
+
+/// x86 code whose jumps, calls and the rest were pressed apart.
+priv fn Seven.four(s: Seven, f: Folder, i: u64, data: [u8], pass: [u8], width: u64, depth: u64) -> std.Result<Vec<u8>, i32> needs { std.tasks.Tasks } {
+    let parts: Vec<Vec<u8>> = []
+    for k in i..(i + 4) {
+        // The last one comes straight from the file, mostly.
+        match f.fed(k) {
+            .Some(o) => match s.whole(f, o, data, pass, width, depth + 1) { .Ok(b) => parts.push(move b), .Err(e) => { return .Err(e) } }
+            .None => {
+                let p: u64 = 0
+                while p < f.packed.len() && f.packed[p] != k { p += 1 }
+                if p == f.packed.len() || f.first + p >= s.packs.len() { return .Err(BROKEN) }
+                let (at, size) = s.packs[f.first + p]
+                if at + size > data.len() { return .Err(BROKEN) }
+                parts.push(data[at..(at + size)].to_vec())
+            }
+        }
+    }
+    let Some(o) = f.outlet() else { return .Err(BROKEN) }
+    joined(parts[0], parts[1], parts[2], parts[3], f.sizes[o])
+}
+
+@overflow(wrap)
+priv fn joined(main: [u8], calls: [u8], jumps: [u8], coded: [u8], size: u64) -> std.Result<Vec<u8>, i32> {
+    if coded.len() < 5 { return .Err(BROKEN) }
+    let out: Vec<u8> = []
+    let probs: [u32; 258] = [1024; 258]
+    let code = std.bytes.load_u32_be(coded, 1)
+    let range: u32 = 0xffff_ffff
+    let (m, c, j, r) = (0u64, 0u64, 0u64, 5u64)
+    let last: u32 = 0
+    while out.len() < size {
+        if m >= main.len() { return .Err(BROKEN) }
+        let b = main[m]
+        m += 1
+        out.push(b)
+        let jump = last == 0x0f && b & 0xf0 == 0x80
+        if b & 0xfe != 0xe8 && !jump {
+            last = b.to_u32()
+            continue
+        }
+        if out.len() == size { break }
+        let p: u64 = if b == 0xe8 { last.to_u64() } else if b == 0xe9 { 256 } else { 257 }
+        last = b.to_u32()
+        let bound = (range >> 11) * probs[p]
+        let taken = code >= bound
+        if taken {
+            range -= bound
+            code -= bound
+            probs[p] -= probs[p] >> 5
+        } else {
+            range = bound
+            probs[p] += (2048 - probs[p]) >> 5
+        }
+        if range < 0x0100_0000 {
+            if r >= coded.len() { return .Err(BROKEN) }
+            range = range << 8
+            code = code << 8 | coded[r].to_u32()
+            r += 1
+        }
+        if !taken { continue }
+        let v: u32 = 0
+        if b == 0xe8 {
+            if c + 4 > calls.len() { return .Err(BROKEN) }
+            v = std.bytes.load_u32_be(calls, c)
+            c += 4
+        } else {
+            if j + 4 > jumps.len() { return .Err(BROKEN) }
+            v = std.bytes.load_u32_be(jumps, j)
+            j += 4
+        }
+        v -= out.len().to_u32() + 4
+        for k in 0..4u32 { if out.len() < size { out.push((v >> (8 * k) & 255).to_u8()) } }
+        last = v >> 24
+    }
+    .Ok(move out)
+}
+
+const SIGN: [u8; 6] = ['7', 'z', 0xbc, 0xaf, 0x27, 0x1c]
+
+/// Reads the list.
+fn seven(data: [u8], pass: [u8], width: u64) -> std.Result<Seven, i32> needs { std.tasks.Tasks } {
+    // Programs that unpack themselves have it further on.
+    let base: u64 = 0
+    if data.len() < 32 || data[0..6] != SIGN { return .Err(BROKEN) }
+    let (at, len) = (std.bytes.load_u64_le(data, 12), std.bytes.load_u64_le(data, 20))
+    if len == 0 { return .Ok(Seven { packs: [], folders: [], sizes: [], sums: [], files: [], locked: false }) }
+    if at > data.len() - 32 || len > data.len() - 32 - at { return .Err(BROKEN) }
+    let list = data[(32 + at)..(32 + at + len)].to_vec()
+    if std.hash.crc32(list) != std.bytes.load_u32_le(data, 28) { return .Err(BROKEN) }
+    let locked = false
+    let c = Cur { at: 0, bad: false }
+    let id = c.byte(list)
+    while id == 0x17 {
+        let Some(s) = streams(list, mut c, 32) else { return .Err(BROKEN) }
+        if s.folders.len() != 1 { return .Err(BROKEN) }
+        locked = locked || s.locked
+        let Some(o) = s.folders[0].outlet() else { return .Err(BROKEN) }
+        let got = s.whole(s.folders[0], o, data, pass, width, 0)
+        match move got {
+            .Err(e) => { return .Err(if e == BROKEN && s.locked { WRONG } else { e }) }
+            .Ok(b) => {
+                if s.folders[0].crc is .Some(sum) { if std.hash.crc32(b) != sum { return .Err(if s.locked { WRONG } else { BROKEN }) } }
+                list = move b
+            }
+        }
+        c = Cur { at: 0, bad: false }
+        id = c.byte(list)
+    }
+    if id != 1 { return .Err(if locked { WRONG } else { BROKEN }) }
+    let Some(s) = header(list, mut c) else { return .Err(BROKEN) }
+    s.locked = s.locked || locked
+    .Ok(move s)
+}
+
+priv fn header(b: [u8], mut c: Cur) -> Option<Seven> {
+    let s = Seven { packs: [], folders: [], sizes: [], sums: [], files: [], locked: false }
+    let id = c.byte(b)
+    if id == 2 {
+        // Notes about the archive itself.
+        id = c.byte(b)
+        while id != 0 && !c.bad {
+            let n = c.few(b)
+            c.skip(b, n)
+            id = c.byte(b)
+        }
+        id = c.byte(b)
+    }
+    if id == 3 { return .None }
+    if id == 4 {
+        let Some(x) = streams(b, mut c, 32) else { return .None }
+        s = move x
+        id = c.byte(b)
+    }
+    if id == 0 { return .Some(move s) }
+    if id != 5 { return .None }
+    let n = c.few(b)
+    for _ in 0..n { s.files.push(Inside { name: [], empty: false, dir: false, time: 0, marks: 0, size: 0, crc: .None }) }
+    let hollow: Vec<bool> = []
+    loop {
+        let id = c.byte(b)
+        if id == 0 || c.bad { break }
+        let len = c.few(b)
+        if len > b.len() - c.at { return .None }
+        let end = c.at + len
+        match id {
+            14 => {
+                let e = c.flags(b, n)
+                for i in 0..n { s.files[i].empty = e[i] }
+            }
+            15 => {
+                let count: u64 = 0
+                for f in s.files { if f.empty { count += 1 } }
+                hollow = c.flags(b, count)
+            }
+            17 => {
+                if c.byte(b) != 0 { return .None }
+                for f in mut s.files { f.name = c.name(b) }
+            }
+            20 => {
+                let has = c.flags_or_all(b, n)
+                if c.byte(b) != 0 { return .None }
+                for i in 0..n { if has[i] { s.files[i].time = (c.fixed(b, 8) / 10_000_000).to_i64() - 11_644_473_600 } }
+            }
+            21 => {
+                let has = c.flags_or_all(b, n)
+                if c.byte(b) != 0 { return .None }
+                for i in 0..n { if has[i] { s.files[i].marks = c.fixed(b, 4).to_u32() } }
+            }
+            _ => {}
+        }
+        c.at = end
+    }
+    if c.bad { return .None }
+    let (k, e) = (0u64, 0u64)
+    for f in mut s.files {
+        if f.empty {
+            f.dir = e >= hollow.len() || !hollow[e]
+            e += 1
+        } else {
+            if k >= s.sizes.len() { return .None }
+            f.size = s.sizes[k]
+            f.crc = s.sums[k]
+            k += 1
+        }
+    }
+    if k != s.sizes.len() { return .None }
+    .Some(move s)
+}
+
+/// A name in UTF-16, up to its zero.
+priv fn Cur.name(mut c: Cur, b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let high: u32 = 0
+    while !c.bad {
+        let v = c.fixed(b, 2).to_u32()
+        if v == 0 { break }
+        if v >= 0xd800 && v < 0xdc00 {
+            high = v
+            continue
+        }
+        if v >= 0xdc00 && v < 0xe000 && high != 0 { v = 0x10000 + ((high & 0x3ff) << 10) + (v & 0x3ff) }
+        high = 0
+        // Written on Windows, parts of a path can be told apart by either stroke.
+        utf8(mut out, v)
+    }
+    move out
+}
+
+fn utf8(mut out: Vec<u8>, v: u32) {
+    if v < 0x80 { out.push(v.to_u8()) } else if v < 0x800 {
+        out.push((0xc0 | v >> 6).to_u8())
+        out.push((0x80 | v & 63).to_u8())
+    } else if v < 0x10000 {
+        out.push((0xe0 | v >> 12).to_u8())
+        out.push((0x80 | v >> 6 & 63).to_u8())
+        out.push((0x80 | v & 63).to_u8())
+    } else {
+        out.push((0xf0 | v >> 18).to_u8())
+        out.push((0x80 | v >> 12 & 63).to_u8())
+        out.push((0x80 | v >> 6 & 63).to_u8())
+        out.push((0x80 | v & 63).to_u8())
+    }
+}
+
+/// The mode, when it was packed on Unix; else what Windows' marks come to.
+priv fn Inside.mode(f: Inside) -> u32 { if f.marks & 0x8000 != 0 { f.marks >> 16 } else if f.marks & 1 != 0 { 0o444 } else { 0 } }
+
+priv fn Inside.folder(f: Inside) -> bool { f.dir || f.marks & 16 != 0 && f.size == 0 }
+
+fn seven_items(path: [u8], pass: [u8], width: u64) -> std.Result<Vec<Item>, i32> needs { std.os.Libc, std.tasks.Tasks } {
+    let m = try std.os.mmap_ro_bytes(path)
+    let map = match move m { .Ok(m) => move m, .Err(e) => { return .Err(e.code) } }
+    let got = seven(map.view_of(), pass, width)
+    let _ = try map.close()
+    let s = match move got { .Ok(s) => move s, .Err(e) => { return .Err(e) } }
+    let out: Vec<Item> = []
+    for f in s.files { out.push(Item { name: f.name.clone(), size: f.size, packed: f.size, dir: f.folder(), link: [], mode: f.mode(), time: f.time, locked: s.locked && !f.empty }) }
+    .Ok(move out)
+}
+
+fn feed_seven(path: [u8], pass: [u8], mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let m = try std.os.mmap_ro_bytes(path)
+    let map = match move m { .Ok(m) => move m, .Err(e) => { return e.code } }
+    let code = match seven(map.view_of(), pass, width) { .Ok(s) => s.feed(map.view_of(), pass, mut to, lines, meter, width), .Err(e) => e }
+    let _ = try map.close()
+    code
+}
+
+/// Folders up to this size are unpacked side by side.
+priv const SMALL: u64 = 32 << 20
+
+priv fn Seven.feed(s: Seven, data: [u8], pass: [u8], mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    to.locked = s.locked
+    let _ = meter.all_things.fetch_add(s.files.len(), .Relaxed)
+    // Which files lie in which folder, and which folders are asked for.
+    let full: Vec<u64> = []
+    for i in 0..s.files.len() {
+        let f: view Inside = s.files[i]
+        if !f.empty {
+            full.push(i)
+            continue
+        }
+        to.begin(Thing { name: f.name.clone(), kind: if f.folder() { .Dir } else { .File }, mode: f.mode(), time: f.time }, lines)
+        to.end(lines, meter)
+    }
+    let jobs: Vec<(u64, u64, bool)> = []
+    let at: u64 = 0
+    for f in s.folders {
+        let any = false
+        for k in at..(at + f.files) { if to.wants(s.files[full[k]].name) { any = true } }
+        jobs.push((at, at + f.files, any))
+        if any { let _ = meter.all.fetch_add(f.size(), .Relaxed) }
+        at += f.files
+    }
+    let k: u64 = 0
+    while k < jobs.len() && meter.goes() {
+        lines.wait()
+        if !jobs[k].2 {
+            k += 1
+            continue
+        }
+        // Small ones next to each other at once.
+        let n: u64 = 0
+        while k + n < jobs.len() && n < std.num.min(2 * width, 64) && jobs[k + n].2 && s.folders[k + n].size() <= SMALL { n += 1 }
+        if n > 1 {
+            let made = std.tasks.run_workers<std.Result<Vec<u8>, i32>>(n, |i: u64| -> std.Result<Vec<u8>, i32> {
+                let f: view Folder = s.folders[k + i]
+                match f.outlet() { .Some(o) => s.whole(f, o, data, pass, 1, 0), .None => .Err(BROKEN) }
+            })
+            for i in 0..n {
+                let b = match made[i] { .Ok(b) => b, .Err(e) => { return e } }
+                let from: u64 = 0
+                for x in jobs[k + i].0..jobs[k + i].1 {
+                    let f: view Inside = s.files[full[x]]
+                    let code = to.all(f.thing(), b.view_range(from, from + f.size), lines, meter)
+                    if code != 0 { return code }
+                    from += f.size
+                }
+            }
+            k += n
+            continue
+        }
+        let code = s.one(k, full.view_of()[jobs[k].0..jobs[k].1], data, pass, mut to, lines, meter, width)
+        if code != 0 { return code }
+        k += 1
+    }
+    0
+}
+
+priv fn Inside.thing(f: Inside) -> Thing { Thing { name: f.name.clone(), kind: if f.mode() & 0o170000 == 0o120000 { .Link } else { .File }, size: f.size, mode: f.mode(), time: f.time, crc: f.crc } }
+
+/// One folder, a stretch at a time.
+priv fn Seven.one(s: Seven, k: u64, files: [u64], data: [u8], pass: [u8], mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let f: view Folder = s.folders[k]
+    let Some(o) = f.outlet() else { return BROKEN }
+    let w = match s.way(f, o, data, pass, width, 0) { .Ok(w) => move w, .Err(e) => { return e } }
+    let buf: Vec<u8> = []
+    let (n, left) = (0u64, 0u64)
+    let open = false
+    loop {
+        // As many files as what's here reaches into.
+        let at: u64 = 0
+        while n < files.len() {
+            let x: view Inside = s.files[files[n]]
+            if !open {
+                to.begin(x.thing(), lines)
+                left = x.size
+                open = true
+            }
+            let take = std.num.min(left, buf.len() - at)
+            let code = to.data(buf.view_range(at, at + take))
+            if code != 0 { return code }
+            at += take
+            left -= take
+            if left > 0 { break }
+            to.end(lines, meter)
+            open = false
+            n += 1
+        }
+        if n == files.len() || !meter.goes() { return 0 }
+        if w.over() { return BROKEN }
+        lines.wait()
+        buf.clear()
+        let code = w.next(data, width, mut buf)
+        if code != 0 { return code }
+        let _ = meter.bytes.fetch_add(buf.len(), .Relaxed)
+    }
+}

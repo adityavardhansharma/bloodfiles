@@ -18,6 +18,10 @@ pub struct Window {
     priv start: u64
     /// How much is still to come; `FAR` when the data has an end mark instead.
     priv left: u64
+    /// The sum over what came out, when there's one to compare it with at the end.
+    priv check: Check
+    priv sum: u64
+    priv sha: std.crypto.Sha256
 }
 
 priv const NO_RANGE: RangeDec = RangeDec { range: 0, code: 0, at: 0, end: 0, overrun: false }
@@ -29,7 +33,7 @@ pub fn Window.lzma(src: [u8], props: [u8], size: Option<u64>) -> Window fails { 
         buf: [], over: size is .Some(0), probs: lzma2_new()
         st: lzma2_state_new(std.num.max<u64>(std.bytes.load_u32_le(props, 1).to_u64(), 4096))
         rc: rc_init(src, 0, src.len())?
-        two: false, at: 0, start: 0, left: size ?? FAR
+        two: false, at: 0, start: 0, left: size ?? FAR, check: .None, sum: 0, sha: std.crypto.Sha256.new()
     }
     lzma2_set_props(mut w.st, props[0])?
     lzma2_reset_state(mut w.probs, mut w.st)
@@ -39,7 +43,16 @@ pub fn Window.lzma(src: [u8], props: [u8], size: Option<u64>) -> Window fails { 
 
 /// LZMA2: `prop` tells the size of its dictionary.
 pub fn Window.lzma2(prop: u8, size: Option<u64>) -> Window fails { Error } {
-    Window { buf: [], over: false, probs: lzma2_new(), st: lzma2_state_new(lzma2_dict_size(prop)?), rc: NO_RANGE, two: true, at: 0, start: 0, left: size ?? FAR }
+    Window { buf: [], over: false, probs: lzma2_new(), st: lzma2_state_new(lzma2_dict_size(prop)?), rc: NO_RANGE, two: true, at: 0, start: 0, left: size ?? FAR, check: .None, sum: 0, sha: std.crypto.Sha256.new() }
+}
+
+/// A block of an xz file. `next` wants the file up to the block's end, and checks the block.
+pub fn Window.block(input: [u8], u: Unit) -> Window fails { Error } {
+    let h = block_head(input, u.at)?
+    let w = Window.lzma2(h.prop, .Some(u.size))?
+    w.at = u.at + h.size
+    w.check = check_from_id(u.check)?
+    move w
 }
 
 /// Unpacks the next stretch of `src`, which must be the same each time. The new bytes are
@@ -54,8 +67,25 @@ pub fn Window.next(mut w: Window, src: [u8]) -> u64 fails { Error } {
             let at = w.buf.len()
             more = lzma2_chunk(src, mut w.at, at, w.left, Error.Truncated, mut w.start, mut w.probs, mut w.st, mut w.buf)?
             w.left -= w.buf.len() - at
+            // A part cut out of the middle has no end mark.
+            if w.left == 0 && w.at >= src.len() { more = false }
         }
         w.over = !more
+        let new = w.buf.view_range(from, w.buf.len())
+        match w.check {
+            .None => {}
+            .Crc32 => w.sum = std.hash.crc32_from(w.sum.to_u32(), new).to_u64()
+            .Crc64 => w.sum = crc64_from(w.sum, new)
+            .Sha256 => w.sha.update(new)
+        }
+        if w.over && w.check != .None {
+            let good = match w.check {
+                .Sha256 => { let is = w.sha.finish(); is[0..32] == src[(src.len() - 32)..src.len()] }
+                .Crc64 => std.bytes.load_u64_le(src, src.len() - 8) == w.sum
+                _ => std.bytes.load_u32_le(src, src.len() - 4).to_u64() == w.sum
+            }
+            if !good || w.left > 0 { fail Error.ChecksumMismatch }
+        }
         return from
     }
     let want = std.num.min<u64>(w.left, STRETCH)

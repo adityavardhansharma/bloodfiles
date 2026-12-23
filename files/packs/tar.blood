@@ -3,64 +3,35 @@
 /// program reads as one.
 namespace packs
 
-/// A file ready to be written.
-priv struct Ready { path: Vec<u8>, bytes: Vec<u8>, mode: u32, time: i64 }
+/// A pressed file being unpressed, a stretch at a time.
+struct Stream { map: std.ReadMap, flow: Flow }
 
-const GIVE: u64 = 1 << 18
+fn Stream.over(s: Stream) -> bool { s.flow.over }
 
-/// An archive being unpressed, a stretch at a time.
-priv struct Stream {
-    fd: i32
-    form: Form
-    raw: Vec<u8>
-    gz: std.compress.gzip.Decoder
-    zst: std.compress.zstd.Decoder
-    /// xz is unpressed at once; `at` is how much of it has been given.
-    whole: Vec<u8>
-    at: u64
-    over: bool
+fn Stream.open(path: [u8], form: Form) -> std.Result<Stream, i32> needs { std.os.Libc } {
+    let m = try std.os.mmap_ro_bytes(path)
+    let map = match move m { .Ok(m) => move m, .Err(e) => { return .Err(e.code) } }
+    let len = map.view_of().len()
+    let flow: Option<Flow> = match form {
+        .TarXz | .Xz => Flow.xz(map.view_of())
+        .TarBz2 | .Bz2 => Flow.bz2(map.view_of(), 0, len)
+        .TarLzma | .Lzma => Flow.alone(map.view_of())
+        .TarGz | .Gz => .Some(Flow.new(.Gzip, 0, len))
+        .TarZst | .Zst => .Some(Flow.new(.Zstd, 0, len))
+        _ => .Some(Flow.new(.Copy, 0, len))
+    }
+    let Some(flow) = move flow else {
+        let _ = try map.close()
+        return .Err(BROKEN)
+    }
+    .Ok(Stream { map: move map, flow: move flow })
 }
 
-priv fn Stream.open(path: [u8], form: Form) -> std.Result<Stream, i32> needs { kernel.Calls, std.os.Libc } {
-    let most = std.u64.MAX
-    let whole: Vec<u8> = []
-    if form == .TarXz || form == .Xz {
-        let all = disk.read(path) ?? []
-        let got = try xz.decompress(all, most)
-        match move got { .Ok(b) => { whole = move b }, .Err(_) => { return .Err(BROKEN) } }
-    }
-    let fd = match open_to_read(path) { .Ok(fd) => fd, .Err(c) => { return .Err(c) } }
-    .Ok(Stream {
-        fd, form, raw: std.Vec.zeroed_u8(GIVE), whole: move whole, at: 0, over: false
-        gz: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: most })
-        zst: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: most, max_window: 1 << 31 })
-    })
-}
+fn Stream.next(mut s: Stream, width: u64, mut out: Vec<u8>) -> i32 needs { std.tasks.Tasks } { s.flow.next(s.map.view_of(), width, mut out) }
 
-/// The next stretch, added to `out`. Nothing more when `over`.
-priv fn Stream.next(mut s: Stream, mut out: Vec<u8>) -> i32 needs { kernel.Calls } {
-    if s.form == .TarXz || s.form == .Xz {
-        let n = std.num.min(s.whole.len() - s.at, GIVE)
-        out.push_bytes(s.whole.view_range(s.at, s.at + n))
-        s.at += n
-        s.over = s.at == s.whole.len()
-        return 0
-    }
-    let got = try kernel.Calls.read(s.fd, mut s.raw)
-    let n: u64 = match got { .Ok(n) => n.to_u64(), .Err(e) => { return e.code } }
-    s.over = n == 0
-    match s.form {
-        .TarGz | .Gz => {
-            if n > 0 { if (try s.gz.push_bounded(s.raw.view_range(0, n), 0, mut out)) is .Err(_) { return BROKEN } }
-            else if (try s.gz.finish(mut out)) is .Err(_) { return BROKEN }
-        }
-        .TarZst | .Zst => {
-            if n > 0 { if (try s.zst.push(s.raw.view_range(0, n), mut out)) is .Err(_) { return BROKEN } }
-            else if (try s.zst.finish_reuse(mut out)) is .Err(_) { return BROKEN }
-        }
-        _ => out.push_bytes(s.raw.view_range(0, n))
-    }
-    0
+fn Stream.close(move s: Stream) needs { std.os.Libc } {
+    let Stream { map, .. } = move s
+    let _ = try map.close()
 }
 
 priv fn reader() -> tar.Reader {
@@ -68,25 +39,24 @@ priv fn reader() -> tar.Reader {
     tar.Reader.with_options(tar.Options { validate_paths: false, fold_ascii_case: false, skip_root_entry: false, max_tracked_paths: std.u64.MAX, max_tracked_path_bytes: std.u64.MAX })
 }
 
-fn tar_items(path: [u8], form: Form) -> std.Result<Vec<Item>, i32> needs { kernel.Calls, std.os.Libc } {
+fn tar_items(path: [u8], form: Form, width: u64) -> std.Result<Vec<Item>, i32> needs { std.os.Libc, std.tasks.Tasks } {
     let s = match Stream.open(path, form) { .Ok(s) => move s, .Err(c) => { return .Err(c) } }
-    defer { let _ = kernel.Calls.close(s.fd) }
     let out: Vec<Item> = []
     let r = reader()
     let buf: Vec<u8> = []
-    while !s.over {
+    let code: i32 = 0
+    while !s.over() && code == 0 {
         buf.clear()
-        let code = s.next(mut buf)
-        if code != 0 { return .Err(code) }
-        r.push(buf)
-        loop {
+        code = s.next(width, mut buf)
+        if code == 0 { r.push(buf) }
+        while code == 0 {
             let step = try r.next()
             match move step {
-                .Err(_) => { return .Err(BROKEN) }
+                .Err(_) => { code = BROKEN }
                 .Ok(x) => match move x {
                     .Entry { header: h } => {
                         let link = h.kind == .Symlink || h.kind == .Hardlink
-                        out.push(Item { name: std.bytes.of_str(h.path), size: h.size, packed: h.size, dir: h.kind == .Directory, link: if link { std.bytes.of_str(h.link) } else { [] }, mode: h.mode, time: h.mtime, locked: false, at: 0, method: 0, crc: 0 })
+                        out.push(Item { name: std.bytes.of_str(h.path), size: h.size, packed: h.size, dir: h.kind == .Directory, link: if link { std.bytes.of_str(h.link) } else { [] }, mode: h.mode, time: h.mtime })
                     }
                     .Data { .. } | .EntryEnd => {}
                     .End | .NeedMore => break
@@ -94,159 +64,68 @@ fn tar_items(path: [u8], form: Form) -> std.Result<Vec<Item>, i32> needs { kerne
             }
         }
     }
-    .Ok(move out)
+    s.close()
+    if code != 0 { .Err(code) } else { .Ok(move out) }
 }
 
-/// Files up to this size are written by the other threads, in one go.
-const HANDED: u64 = 4 << 20
-/// So much may wait to be written.
-const WAITING: u64 = 256 << 20
-
-fn untar(path: [u8], form: Form, inner: [u8], root: [u8], meter: ops.Meter, width: u64, mut r: ops.Report) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+/// Takes a tar apart into the sink.
+fn feed_tar(path: [u8], form: Form, mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let s = match Stream.open(path, form) { .Ok(s) => move s, .Err(c) => { return c } }
-    defer { let _ = kernel.Calls.close(s.fd) }
-    if disk.stat(path) is .Some(m) { meter.all.store(m.size, .Relaxed) }
-    let ready = std.sync.Channel.unbounded<Ready>()
-    let bad = std.sync.Channel.unbounded<ops.Trouble>()
-    let waiting = std.sync.Atomic.new<u64>(0)
-    let code: i32 = 0
-    let links: Vec<(Vec<u8>, Vec<u8>)> = []
-    let hard: Vec<(Vec<u8>, Vec<u8>)> = []
-    let later: Vec<(Vec<u8>, i64)> = []
-    scope {
-        let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..std.num.max(std.num.min(width, 6), 1) { hands.push(fork { write_ready(ready, bad, waiting, meter) }) }
-        code = take_apart(mut s, inner, root, meter, ready, bad, waiting, mut links, mut hard, mut later)
-        std.sync.Channel.close(ready)
-        for h in move hands { std.tasks.Task.join_ok(move h) }
-    }
-    loop {
-        let got = bad.try_recv()
-        let Ok(t) = move got else { break }
-        r.troubles.push(move t)
-    }
-    std.sync.Channel.release(move ready)
-    std.sync.Channel.release(move bad)
-    let _ = std.sync.Atomic.into_inner(move waiting)
-    for h in hard {
-        let made = try kernel.Calls.linkat(kernel.HERE, kernel.z(disk.join(root, h.1)), kernel.HERE, kernel.z(disk.join(root, h.0)), 0)
-        if made is .Err(e) { r.blame(h.0, e.code) }
-    }
-    make_links(links, root, mut r)
-    // Folders get their times when nothing changes in them any more.
-    for i in 0..later.len() {
-        let (p, t) = (later[later.len() - 1 - i].0.clone(), later[later.len() - 1 - i].1)
-        let _ = try kernel.Calls.utimensat(kernel.HERE, kernel.z(p), [t, 0, t, 0], 0)
-    }
-    code
-}
-
-priv fn write_ready(ready: std.sync.Channel<Ready>, bad: std.sync.Channel<ops.Trouble>, waiting: std.sync.Atomic<u64>, meter: ops.Meter) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
-    loop {
-        let got = try ready.recv()
-        let Ok(f) = move got else { break }
-        let code: i32 = match make_file(f.path) {
-            .Err(c) => c
-            .Ok(fd) => {
-                let c = write_all(fd, f.bytes)
-                seal(fd, f.mode, f.time)
-                c
-            }
-        }
-        let _ = waiting.fetch_sub(f.bytes.len(), .Relaxed)
-        let _ = meter.things.fetch_add(1, .Relaxed)
-        if code != 0 { let _ = bad.try_send(ops.Trouble { path: f.path.clone(), code }) }
-    }
-}
-
-priv fn take_apart(mut s: Stream, inner: [u8], root: [u8], meter: ops.Meter, ready: std.sync.Channel<Ready>, bad: std.sync.Channel<ops.Trouble>, waiting: std.sync.Atomic<u64>, mut links: Vec<(Vec<u8>, Vec<u8>)>, mut hard: Vec<(Vec<u8>, Vec<u8>)>, mut later: Vec<(Vec<u8>, i64)>) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    meter.all.store(s.flow.end, .Relaxed)
     let r = reader()
-    let dirs = Dirs.new(root)
     let buf: Vec<u8> = []
-    // The file that's being read: in memory when it's small, else open.
-    let now = Ready { path: [], bytes: [], mode: 0, time: 0 }
-    let big: i32 = -1
-    while !s.over {
-        if !meter.goes() { return 0 }
-        while waiting.load(.Relaxed) > WAITING { std.time.sleep(std.time.millis(1)) }
+    let code: i32 = 0
+    while !s.over() && code == 0 && meter.goes() {
+        lines.wait()
         buf.clear()
-        let code = s.next(mut buf)
-        if code != 0 { return code }
-        meter.bytes.store(std.num.min(meter.bytes.load(.Relaxed) + GIVE, meter.all.load(.Relaxed)), .Relaxed)
-        r.push(buf)
-        loop {
+        code = s.next(width, mut buf)
+        meter.bytes.store(s.flow.come(), .Relaxed)
+        if code == 0 { r.push(buf) }
+        while code == 0 {
             let step = try r.next()
-            let x = match move step { .Err(_) => { return BROKEN }, .Ok(x) => move x }
+            let x = match move step {
+                .Ok(x) => move x
+                .Err(_) => {
+                    code = BROKEN
+                    break
+                }
+            }
             match move x {
                 .Entry { header: h } => {
-                    let name = safe(std.bytes.of_str(h.path))
-                    if name.len() == 0 || !wanted(name, inner) { continue }
-                    let path = disk.join(root, name)
-                    match h.kind {
-                        .Directory => {
-                            dirs.need(name)
-                            later.push((move path, h.mtime))
-                        }
-                        .Symlink => {
-                            dirs.need(above(name))
-                            links.push((move name, std.bytes.of_str(h.link)))
-                        }
-                        .Hardlink => {
-                            dirs.need(above(name))
-                            hard.push((move name, safe(std.bytes.of_str(h.link))))
-                        }
-                        .Regular => {
-                            dirs.need(above(name))
-                            if h.size > HANDED {
-                                match make_file(path) {
-                                    .Ok(fd) => big = fd
-                                    .Err(c) => { let _ = bad.try_send(ops.Trouble { path: path.clone(), code: c }) }
-                                }
-                            }
-                            now = Ready { path: move path, bytes: if h.size > HANDED { [] } else { Vec.with_capacity(h.size) }, mode: h.mode, time: h.mtime }
-                        }
-                    }
+                    let kind: Sort = match h.kind { .Directory => .Dir, .Symlink => .Link, .Hardlink => .Same, .Regular => .File }
+                    to.begin(Thing { name: std.bytes.of_str(h.path), kind, size: h.size, mode: h.mode, time: h.mtime, link: if kind == .Link || kind == .Same { std.bytes.of_str(h.link) } else { [] } }, lines)
                 }
-                .Data { at, len } => {
-                    if big >= 0 {
-                        let code = write_all(big, r.buffer()[at..(at + len)])
-                        if code != 0 { return code }
-                    } else if now.path.len() > 0 { now.bytes.push_bytes(r.buffer()[at..(at + len)]) }
-                }
-                .EntryEnd => {
-                    let f = std.mem.replace(mut now, Ready { path: [], bytes: [], mode: 0, time: 0 })
-                    if f.path.len() == 0 { continue }
-                    if big >= 0 {
-                        seal(big, f.mode, f.time)
-                        big = -1
-                        let _ = meter.things.fetch_add(1, .Relaxed)
-                    } else {
-                        let _ = waiting.fetch_add(f.bytes.len(), .Relaxed)
-                        let _ = ready.try_send(move f)
-                    }
-                }
+                .Data { at, len } => code = to.data(r.buffer()[at..(at + len)])
+                .EntryEnd => to.end(lines, meter)
                 .End | .NeedMore => break
             }
         }
     }
-    0
+    s.close()
+    code
 }
 
 /// One pressed file without a tar in it.
-fn single(path: [u8], form: Form, to: [u8], meter: ops.Meter) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
-    let s = match Stream.open(path, form) { .Ok(s) => move s, .Err(c) => { return c } }
-    defer { let _ = kernel.Calls.close(s.fd) }
+fn single(path: [u8], form: Form, to: [u8], meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let m = match disk.stat(path) { .Some(m) => move m, .None => { return 2 } }
     meter.all.store(m.size, .Relaxed)
     let out = match make_file(to) { .Ok(fd) => fd, .Err(c) => { return c } }
+    let s = match Stream.open(path, form) {
+        .Ok(s) => move s
+        .Err(c) => {
+            let _ = kernel.Calls.close(out)
+            return c
+        }
+    }
     let buf: Vec<u8> = []
     let code: i32 = 0
-    while !s.over && code == 0 && meter.goes() {
+    while !s.over() && code == 0 && meter.goes() {
         buf.clear()
-        code = s.next(mut buf)
+        code = s.next(width, mut buf)
         if code == 0 { code = write_all(out, buf) }
-        let _ = meter.bytes.fetch_add(GIVE, .Relaxed)
+        meter.bytes.store(s.flow.come(), .Relaxed)
     }
+    s.close()
     seal(out, m.mode, m.mtime)
     code
 }

@@ -1,0 +1,186 @@
+/// Where the readers of archives put what they find. They go through an archive from front to
+/// back; small files are handed to threads that write them, large ones are written as they come.
+namespace packs
+
+@derive(Copy, Eq, Show)
+enum Sort { File, Dir, Link, Same }
+
+/// Something in an archive that's about to come. `Same` is another name for the file `link`.
+struct Thing {
+    name: Vec<u8>
+    kind: Sort = .File
+    size: u64 = 0
+    mode: u32 = 0
+    time: i64 = 0
+    link: Vec<u8> = []
+    /// What its contents must sum up to.
+    crc: Option<u32> = .None
+}
+
+/// A file ready to be written.
+struct Ready { path: Vec<u8> = [], bytes: Vec<u8> = [], mode: u32 = 0, time: i64 = 0, crc: Option<u32> = .None }
+
+/// The way to the threads that write, and back.
+struct Lines { ready: std.sync.Channel<Ready>, bad: std.sync.Channel<ops.Trouble>, waiting: std.sync.Atomic<u64> }
+
+/// Files up to this size are written by the other threads, in one go.
+const HANDED: u64 = 4 << 20
+/// So much may wait to be written.
+const WAITING: u64 = 256 << 20
+
+fn Lines.wait(l: Lines) needs { std.sys.Clock } { while l.waiting.load(.Relaxed) > WAITING { std.time.sleep(std.time.millis(1)) } }
+
+fn Lines.blame(l: Lines, path: [u8], code: i32) { let _ = l.bad.try_send(ops.Trouble { path: path.to_vec(), code }) }
+
+struct Sink {
+    inner: Vec<u8>
+    root: Vec<u8>
+    dirs: Dirs
+    links: Vec<(Vec<u8>, Vec<u8>)>
+    hard: Vec<(Vec<u8>, Vec<u8>)>
+    later: Vec<(Vec<u8>, i64)>
+    /// The file that's coming in: in memory when it's small, else open.
+    now: Ready
+    big: i32
+    sum: u32
+    /// A link whose target is its contents.
+    link: Option<Vec<u8>>
+    /// A password was needed: what's broken then may only have been opened with a wrong one.
+    locked: bool
+}
+
+fn Sink.new(inner: [u8], root: [u8]) -> Sink { Sink { inner: inner.to_vec(), root: root.to_vec(), dirs: Dirs.new(root), links: [], hard: [], later: [], now: Ready {}, big: -1, sum: 0, link: .None, locked: false } }
+
+/// Whether anyone asked for it.
+fn Sink.wants(s: Sink, name: [u8]) -> bool {
+    let n = safe(name)
+    n.len() > 0 && wanted(n, s.inner)
+}
+
+fn Sink.begin(mut s: Sink, t: Thing, lines: Lines) needs { kernel.Calls } {
+    s.now = Ready {}
+    let name = safe(t.name)
+    if name.len() == 0 || !wanted(name, s.inner) { return }
+    let path = disk.join(s.root, name)
+    if t.kind == .Dir {
+        s.dirs.need(name)
+        s.later.push((move path, t.time))
+        return
+    }
+    s.dirs.need(above(name))
+    match t.kind {
+        .Link => if t.link.len() == 0 && t.size > 0 { s.link = .Some(move name) } else { s.links.push((move name, t.link.clone())) }
+        .Same => s.hard.push((move name, safe(t.link)))
+        _ => {
+            if t.size > HANDED {
+                match make_file(path) {
+                    .Ok(fd) => s.big = fd
+                    .Err(c) => {
+                        lines.blame(path, c)
+                        return
+                    }
+                }
+                s.sum = 0
+            }
+            s.now = Ready { path: move path, bytes: if t.size > HANDED { [] } else { Vec.with_capacity(t.size) }, mode: t.mode, time: t.time, crc: t.crc }
+        }
+    }
+}
+
+fn Sink.data(mut s: Sink, b: [u8]) -> i32 needs { std.os.Libc } {
+    if s.big < 0 {
+        if s.now.path.len() > 0 || s.link is .Some(_) { s.now.bytes.push_bytes(b) }
+        return 0
+    }
+    if s.now.crc is .Some(_) { s.sum = std.hash.crc32_from(s.sum, b) }
+    write_all(s.big, b)
+}
+
+fn Sink.end(mut s: Sink, lines: Lines, meter: ops.Meter) needs { kernel.Calls } {
+    let f = std.mem.replace(mut s.now, Ready {})
+    if move std.mem.replace(mut s.link, .None) is .Some(name) {
+        s.links.push((move name, f.bytes.clone()))
+        return
+    }
+    if f.path.len() == 0 { return }
+    if s.big < 0 {
+        let _ = lines.waiting.fetch_add(f.bytes.len(), .Relaxed)
+        let _ = lines.ready.try_send(move f)
+        return
+    }
+    seal(s.big, f.mode, f.time)
+    s.big = -1
+    if f.crc is .Some(c) { if c != s.sum { lines.blame(f.path, BROKEN) } }
+    let _ = meter.things.fetch_add(1, .Relaxed)
+}
+
+/// Something whose contents are all here.
+fn Sink.all(mut s: Sink, t: Thing, b: [u8], lines: Lines, meter: ops.Meter) -> i32 needs { kernel.Calls, std.os.Libc } {
+    s.begin(t, lines)
+    let code = s.data(b)
+    s.end(lines, meter)
+    let _ = meter.bytes.fetch_add(b.len(), .Relaxed)
+    code
+}
+
+/// Links, and then the times of folders, when nothing changes in them any more.
+priv fn Sink.finish(mut s: Sink, mut r: ops.Report) needs { kernel.Calls } {
+    if s.big >= 0 { let _ = kernel.Calls.close(s.big) }
+    for h in s.hard {
+        let made = try kernel.Calls.linkat(kernel.HERE, kernel.z(disk.join(s.root, h.1)), kernel.HERE, kernel.z(disk.join(s.root, h.0)), 0)
+        if made is .Err(e) { r.blame(h.0, e.code) }
+    }
+    make_links(s.links, s.root, mut r)
+    for i in 0..s.later.len() {
+        let l: view (Vec<u8>, i64) = s.later[s.later.len() - 1 - i]
+        if l.1 != 0 { let _ = try kernel.Calls.utimensat(kernel.HERE, kernel.z(l.0), [l.1, 0, l.1, 0], 0) }
+    }
+}
+
+priv fn write_ready(lines: Lines, meter: ops.Meter) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    loop {
+        let got = try lines.ready.recv()
+        let Ok(f) = move got else { break }
+        let code: i32 = if f.crc is .Some(c) && std.hash.crc32(f.bytes) != c { BROKEN } else { match make_file(f.path) {
+            .Err(c) => c
+            .Ok(fd) => {
+                let c = write_all(fd, f.bytes)
+                seal(fd, f.mode, f.time)
+                c
+            }
+        } }
+        let _ = lines.waiting.fetch_sub(f.bytes.len(), .Relaxed)
+        let _ = meter.things.fetch_add(1, .Relaxed)
+        if code != 0 { lines.blame(f.path, code) }
+    }
+}
+
+/// Unpacks what's read from front to back.
+fn pour(path: [u8], form: Form, inner: [u8], root: [u8], pass: [u8], meter: ops.Meter, width: u64, mut r: ops.Report) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let lines = Lines { ready: std.sync.Channel.unbounded<Ready>(), bad: std.sync.Channel.unbounded<ops.Trouble>(), waiting: std.sync.Atomic.new<u64>(0) }
+    let to = Sink.new(inner, root)
+    let code: i32 = 0
+    scope {
+        let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..std.num.max(std.num.min(width, 6), 1) { hands.push(fork { write_ready(lines, meter) }) }
+        code = match form {
+            .Seven => feed_seven(path, pass, mut to, lines, meter, width)
+            _ => feed_tar(path, form, mut to, lines, meter, width)
+        }
+        std.sync.Channel.close(lines.ready)
+        for h in move hands { std.tasks.Task.join_ok(move h) }
+    }
+    loop {
+        let got = lines.bad.try_recv()
+        let Ok(t) = move got else { break }
+        if t.code == BROKEN && to.locked { code = WRONG }
+        r.troubles.push(move t)
+    }
+    if code == BROKEN && to.locked { code = WRONG }
+    let Lines { ready, bad, waiting } = move lines
+    std.sync.Channel.release(move ready)
+    std.sync.Channel.release(move bad)
+    let _ = std.sync.Atomic.into_inner(move waiting)
+    to.finish(mut r)
+    code
+}

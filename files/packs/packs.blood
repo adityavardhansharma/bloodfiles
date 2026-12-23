@@ -6,7 +6,7 @@
 namespace packs
 
 @derive(Copy, Eq, Show)
-pub enum Form { Zip, Tar, TarGz, TarXz, TarZst, Gz, Xz, Zst }
+pub enum Form { Zip, Tar, TarGz, TarXz, TarZst, TarBz2, TarLzma, Gz, Xz, Zst, Bz2, Lzma, Seven }
 
 /// Something in an archive.
 pub struct Item {
@@ -18,16 +18,17 @@ pub struct Item {
     pub link: Vec<u8>
     pub mode: u32
     pub time: i64
-    pub locked: bool
-    at: u64
-    method: u32
-    crc: u32
+    pub locked: bool = false
+    at: u64 = 0
+    method: u32 = 0
+    crc: u32 = 0
 }
 
 /// Numbers beside the system's own that a report can carry.
 pub const BROKEN: i32 = 1001
 pub const LOCKED: i32 = 1002
 pub const UNKNOWN: i32 = 1003
+pub const WRONG: i32 = 1004
 
 /// What went wrong, in words.
 pub fn reason(code: i32) -> str {
@@ -35,6 +36,7 @@ pub fn reason(code: i32) -> str {
         1001 => "it's damaged"
         1002 => "it needs a password"
         1003 => "this kind of archive can't be opened yet"
+        1004 => "that isn't its password"
         _ => ops.reason(code)
     }
 }
@@ -50,9 +52,10 @@ priv fn ends(name: [u8], with: str) -> bool {
     true
 }
 
-const NAMES: [(str, Form); 14] = [
+const NAMES: [(str, Form); 22] = [
     (".tar.gz", .TarGz), (".tgz", .TarGz), (".tar.xz", .TarXz), (".txz", .TarXz), (".tar.zst", .TarZst), (".tzst", .TarZst), (".tar", .Tar)
-    (".zip", .Zip), (".jar", .Zip), (".apk", .Zip), (".cbz", .Zip), (".gz", .Gz), (".xz", .Xz), (".zst", .Zst)
+    (".tar.bz2", .TarBz2), (".tbz2", .TarBz2), (".tbz", .TarBz2), (".tar.lzma", .TarLzma), (".tlz", .TarLzma)
+    (".zip", .Zip), (".jar", .Zip), (".apk", .Zip), (".cbz", .Zip), (".gz", .Gz), (".xz", .Xz), (".zst", .Zst), (".bz2", .Bz2), (".lzma", .Lzma), (".7z", .Seven)
 ]
 
 pub fn form_of(name: [u8]) -> Option<Form> {
@@ -165,7 +168,7 @@ fn make_links(links: Vec<(Vec<u8>, Vec<u8>)>, root: [u8], mut r: ops.Report) nee
 }
 
 /// What's in an archive.
-pub fn list(path: [u8]) -> std.Result<Vec<Item>, i32> needs { kernel.Calls, std.os.Libc } {
+pub fn list(path: [u8], pass: [u8], width: u64) -> std.Result<Vec<Item>, i32> needs { kernel.Calls, std.os.Libc, std.tasks.Tasks } {
     let Some(form) = form_of(disk.name_of(path)) else { return .Err(UNKNOWN) }
     match form {
         .Zip => {
@@ -175,11 +178,12 @@ pub fn list(path: [u8]) -> std.Result<Vec<Item>, i32> needs { kernel.Calls, std.
             let _ = kernel.Calls.close(fd)
             move got
         }
-        .Tar | .TarGz | .TarXz | .TarZst => tar_items(path, form)
-        _ => {
+        .Seven => seven_items(path, pass, width)
+        .Gz | .Xz | .Zst | .Bz2 | .Lzma => {
             let Some(m) = disk.stat(path) else { return .Err(2) }
-            .Ok([Item { name: stem(disk.name_of(path)), size: 0, packed: m.size, dir: false, link: [], mode: 0o644, time: m.mtime, locked: false, at: 0, method: 0, crc: 0 }])
+            .Ok([Item { name: stem(disk.name_of(path)), size: 0, packed: m.size, dir: false, link: [], mode: 0o644, time: m.mtime }])
         }
+        _ => tar_items(path, form, width)
     }
 }
 
@@ -193,17 +197,17 @@ priv fn held(name: [u8], what: str) -> Vec<u8> {
 
 /// Unpacks into `dir`: a single file or folder as it is, anything more in a folder with the
 /// archive's name. The report has what was made, to undo it.
-pub fn unpack(path: [u8], dir: [u8], meter: ops.Meter, width: u64) -> ops.Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } { take(path, "", dir, meter, width) }
+pub fn unpack(path: [u8], dir: [u8], pass: [u8], meter: ops.Meter, width: u64) -> ops.Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } { take(path, "", dir, pass, meter, width) }
 
 /// Only `inner`, a file or folder in the archive, with everything in it.
-pub fn pick(path: [u8], inner: [u8], dir: [u8], meter: ops.Meter, width: u64) -> ops.Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } { take(path, inner, dir, meter, width) }
+pub fn pick(path: [u8], inner: [u8], dir: [u8], pass: [u8], meter: ops.Meter, width: u64) -> ops.Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } { take(path, inner, dir, pass, meter, width) }
 
 /// Whether a name is `inner` or lies in it.
 fn wanted(name: [u8], inner: [u8]) -> bool {
     inner.len() == 0 || name.len() >= inner.len() && name[0..inner.len()] == inner && (name.len() == inner.len() || name[inner.len()] == '/')
 }
 
-priv fn take(path: [u8], inner: [u8], dir: [u8], meter: ops.Meter, width: u64) -> ops.Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+priv fn take(path: [u8], inner: [u8], dir: [u8], pass: [u8], meter: ops.Meter, width: u64) -> ops.Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let r = ops.Report.new()
     let Some(form) = form_of(disk.name_of(path)) else {
         r.blame(path, UNKNOWN)
@@ -218,8 +222,8 @@ priv fn take(path: [u8], inner: [u8], dir: [u8], meter: ops.Meter, width: u64) -
     }
     let code: i32 = match form {
         .Zip => unzip(path, inner, hold, meter, width, mut r)
-        .Tar | .TarGz | .TarXz | .TarZst => untar(path, form, inner, hold, meter, width, mut r)
-        _ => single(path, form, disk.join(hold, name), meter)
+        .Gz | .Xz | .Zst | .Bz2 | .Lzma => single(path, form, disk.join(hold, name), meter, width)
+        _ => pour(path, form, inner, hold, pass, meter, width, mut r)
     }
     r.stopped = meter.stopped()
     if inner.len() > 0 {

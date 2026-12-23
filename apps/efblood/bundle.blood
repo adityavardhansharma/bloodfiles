@@ -1,9 +1,11 @@
 /// The commands for archives.
 namespace efblood
 
+const TAKES: [str; 3] = ["--to", "--password", "--only"]
+
 /// Whether `argv` is one of these commands with enough to work on.
 pub fn is_bundle(first: str, rest: [Vec<u8>]) -> bool {
-    let p = plain(rest, ["--to"])
+    let p = plain(rest, TAKES)
     match first {
         "pack" => p.len() >= 2 && packs.form_of(p[0]) is .Some(_)
         "unpack" | "inside" => p.len() >= 1
@@ -11,11 +13,23 @@ pub fn is_bundle(first: str, rest: [Vec<u8>]) -> bool {
     }
 }
 
+/// Asks for an archive's password, where someone can answer.
+priv fn ask_word(p: [u8], again: bool) -> str needs { kernel.Calls, std.os.Libc, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0) { return "" }
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("${if again { "That isn't it. " } else { "" }}The password of ${shown(disk.name_of(p))}: "))
+    let word = kernel.secret_line()
+    let _ = try std.sys.Stdio.write_err_bytes(b"\n")
+    word
+}
+
 /// pack, unpack, inside.
 pub fn bundle_main(first: str, argv: [Vec<u8>], at: Place) -> u8 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let paths: Vec<Vec<u8>> = []
-    for p in plain(argv, ["--to"]) { paths.push(at.path(p)) }
+    for p in plain(argv, TAKES) { paths.push(at.path(p)) }
     let width = std.tasks.Tasks.width()
+    let given = value(argv, "--password")
+    let word = (given.clone() ?? [])
+    let only = value(argv, "--only")
     match first {
         "pack" => {
             let to = paths[0].clone()
@@ -28,7 +42,13 @@ pub fn bundle_main(first: str, argv: [Vec<u8>], at: Place) -> u8 needs { kernel.
             let all = ops.Report.new()
             for p in paths {
                 let dir = match value(argv, "--to") { .Some(d) => at.path(d), .None => disk.parent(p).to_vec() }
-                all.add(packs.unpack(p, dir, ops.Meter.new(), width))
+                let r = opened(p, only, dir, word, width)
+                while r.troubles.len() > 0 && (r.troubles[0].code == packs.LOCKED || r.troubles[0].code == packs.WRONG) && given is .None {
+                    word = std.bytes.of_str(ask_word(p, r.troubles[0].code == packs.WRONG))
+                    if word.len() == 0 { break }
+                    r = opened(p, only, dir, word, width)
+                }
+                all.add(move r)
             }
             for d in all.deeds { if d is .Made { path } { say(shown(path)) } }
             finish(all, "Unpacked ${things(paths.len())}", at)
@@ -36,7 +56,13 @@ pub fn bundle_main(first: str, argv: [Vec<u8>], at: Place) -> u8 needs { kernel.
         _ => {
             let code: u8 = 0
             for p in paths {
-                match packs.list(p) {
+                let got = packs.list(p, word, width)
+                while got is .Err(c) && (c == packs.LOCKED || c == packs.WRONG) && given is .None {
+                    word = std.bytes.of_str(ask_word(p, c == packs.WRONG))
+                    if word.len() == 0 { break }
+                    got = packs.list(p, word, width)
+                }
+                match move got {
                     .Err(c) => {
                         say("${shown(p)}: ${packs.reason(c)}")
                         code = 1
@@ -55,4 +81,8 @@ pub fn bundle_main(first: str, argv: [Vec<u8>], at: Place) -> u8 needs { kernel.
             code
         }
     }
+}
+
+priv fn opened(p: [u8], only: Option<Vec<u8>>, dir: [u8], word: [u8], width: u64) -> ops.Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    match only { .Some(inner) => packs.pick(p, packs.safe(inner), dir, word, ops.Meter.new(), width), .None => packs.unpack(p, dir, word, ops.Meter.new(), width) }
 }
