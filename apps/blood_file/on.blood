@@ -43,6 +43,7 @@ enum Msg {
     PageWheel { dx: f32, dy: f32, exact: bool, mods: ui.Mods }
     Go { path: Vec<u8> }
     Phone { do: PhoneIt }
+    Set { do: SetIt }
     /// Yes to the question in `App.doubt`.
     Sure
     ToTab { at: u64 }
@@ -146,6 +147,10 @@ fn App.ticket(mut a: App) -> u64 {
 
 /// Opens a folder in the pane in front. `keep`: the one that was open can be gone back to.
 fn App.open(mut a: App, path: [u8], keep: bool, seek: [u8]) needs { kernel.Calls } {
+    if real(path) && a.set.general.open_to == "last" && a.mem.last.view_of() != path {
+        a.mem.last = path.to_vec()
+        a.mem.fresh = true
+    }
     let ticket = a.ticket()
     let (hidden, eye, t) = (a.hidden, a.eye, a.at)
     let as = a.view_of(path)
@@ -404,9 +409,9 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
         }
         // A space is part of a name while one is being typed.
         .Press { key, mods } => if key == .Space && a.over == .Nothing {
-            if a.reading() { a.letters_reader(" ", mut cmds) } else if a.jump_over() { a.act(.Read, mut cmds) } else { a.letters(" ") }
+            if a.reading() { a.letters_reader(" ", mut cmds) } else if where_of(a.pane().path) is .Setup { page } { a.press_setup(page, key, mut cmds) } else if a.set.general.keys == "10xer" { a.letter_keys(" ", mut cmds) } else if a.jump_over() { a.act(.Read, mut cmds) } else { a.letters(" ", mut cmds) }
         } else { a.press(key, mods, mut cmds) }
-        .Letters { text } => if a.reading() { a.letters_reader(text, mut cmds) } else { a.letters(text) }
+        .Letters { text } => if a.reading() { a.letters_reader(text, mut cmds) } else { a.letters(text, mut cmds) }
         .PageDown { x, y, button, clicks } => a.press_page(x, y, button, clicks, mut cmds)
         .PageDrag { x, y } => a.drag_page(x, y)
         .PageUp { x, y } => a.release_page(x, y, mut cmds)
@@ -414,6 +419,7 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
         .Pack { do } => a.pack_it(do, mut cmds)
         .Paper { do } => a.paper_do(do, mut cmds)
         .Phone { do } => a.phone_do(do, mut cmds)
+        .Set { do } => a.set_it(do, mut cmds)
         .Sure => a.do_it(mut cmds)
         .Reach { scope } => {
             a.scope = scope
@@ -489,6 +495,7 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
                 return
             }
             if a.typing == .Filter { return a.filter_key(key, mut cmds) }
+            if a.typing == .Entry { return if key == .Enter { a.set_typed(mut cmds) } else { a.stop_typing(mut cmds) } }
             if a.typing == .Answer || a.typing == .Letter || a.typing == .Who { return if key == .Enter { a.phone_typed(mut cmds) } else { a.stop_typing(mut cmds) } }
             match key {
                 .Enter => {
@@ -605,6 +612,12 @@ fn App.start_typing(mut a: App, what: Typing, text: str, mut cmds: ui.Cmds<Msg>)
         .Command => ui.key("root").child("over").child("down").child("palette").child("ask").child("line")
         .Rule => ui.key("root").child("over").child("mid").child("rule").child("name").child("line")
         .Answer => a.page_id().child("now").child(if a.pane_w() > 620.0 { "cols" } else { "one" }).child("says").child("note").index(a.phone.spot_of(a.phone.open)).child("t").child("answer").child("line")
+        .Entry => {
+            let all = a.page_id().child("settings").child("all")
+            let at: Option<u64> = .None
+            for i in 0..SETS.len() { if SETS[i].name == a.entry && a.set.get(a.entry) is .Some(.Word { .. }) { at = .Some(i) } }
+            match at { .Some(i) => all.child("set").index(i).child("field").child("line"), .None => all.child("add:${a.entry}").child("line") }
+        }
         .Letter => a.page_id().child("talks").child("open").child("write").child("line")
         .Who => a.page_id().child("talks").child("open").child("find").child("who").child("line")
         .Pack => ui.key("root").child("over").child("mid").child("pack").child("name").child("line")
@@ -616,11 +629,14 @@ priv fn App.press(mut a: App, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Ms
     if a.over != .Nothing { return a.press_over(key, mut cmds) }
     if a.reading() { return a.press_reader(key, mods, mut cmds) }
     a.note = ""
+    if where_of(a.pane().path) is .Setup { page } && !mods.ctrl && !mods.cmd && !mods.opt && (key == .Enter || key == .Escape || key == .Tab) { return a.press_setup(page, key, mut cmds) }
+    if a.set.general.keys == "10xer" && (mods.ctrl || mods.cmd) && a.ctrl_letter(key) { return }
     if act_of(key, mods) is .Some(act) { return a.act(act, mut cmds) }
     if a.pane().look == .Columns && !mods.shift {
         if key == .Right { return a.enter(mut cmds) }
         if key == .Left { return a.act(.Up, mut cmds) }
     }
+    if where_of(a.pane().path) is .Setup { page } { return a.press_setup(page, key, mut cmds) }
     let (w, h, t) = (a.list_w(), a.list_h(), a.at)
     a.tabs[t].panes[a.tabs[t].at].step(key, mods.shift, w, h)
     a.reveal()
@@ -651,7 +667,9 @@ priv fn Pane.step(mut p: Pane, key: ui.KeyIn, far: bool, w: f32, h: f32) {
 priv fn App.jump_over(a: App) -> bool needs { std.sys.Clock } { a.jump.len() == 0 || std.sys.Clock.now() > a.jump_till }
 
 /// Letters typed over a list jump to the name that starts with them.
-priv fn App.letters(mut a: App, text: str) needs { std.sys.Clock } {
+priv fn App.letters(mut a: App, text: str, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if a.pane().look != .Columns && where_of(a.pane().path).is_page() { return }
+    if a.set.general.keys == "10xer" { return a.letter_keys(text, mut cmds) }
     let now = std.sys.Clock.now()
     if now > a.jump_till { a.jump.clear() }
     a.jump_till = now + 900_000_000
@@ -806,7 +824,7 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
         .Bigger => a.zoom_view(true)
         .Smaller => a.zoom_view(false)
         .Usual => {
-            a.tabs[t].panes[s].zoom = 2
+            a.tabs[t].panes[s].zoom = a.usual_zoom()
             a.reveal()
             a.keep_view()
         }
@@ -818,9 +836,7 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
             a.pin(paths)
         }
         .Hidden => {
-            a.hidden = !hidden
-            a.mem.fresh = true
-            for i in 0..a.tabs.len() { for k in 0..a.tabs[i].panes.len() { a.tabs[i].panes[k].arrange(!hidden) } }
+            a.set_to("general.show_hidden", .Flag { on: !hidden })
             a.reveal()
         }
         .Sidebar => {
@@ -828,8 +844,8 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
             a.mem.fresh = true
         }
         .Info => {
-            a.info = !a.info
-            a.mem.fresh = true
+            let on = !a.info
+            a.set_to("appearance.preview", .Flag { on })
         }
         .TypePath => {
             let path = a.tabs[t].panes[s].path.clone()
@@ -838,7 +854,7 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
         }
         .Filter => {
             let text = a.search_words()
-            if where_of(a.pane().path) is .Found { scope, .. } { a.scope = scope } else { a.scope = .Here }
+            if where_of(a.pane().path) is .Found { scope, .. } { a.scope = scope } else { a.scope = if a.set.search.default_scope == "everywhere" { .Everywhere } else { .Here } }
             a.start_typing(.Filter, text, mut cmds)
         }
         .Search => {
@@ -873,6 +889,7 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
             }
         }
         .None => {
+            a.marks_over()
             if where_of(a.tabs[t].panes[s].path) is .Found { .. } { a.leave_search() }
             else if a.tabs[t].panes[s].wanted.len() > 0 {
                 a.line = ui.TextField {}
@@ -966,6 +983,7 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
             a.start_typing(.Command, "", mut cmds)
         }
         .Keys => a.over = .Keys
+        .Settings => if !(where_of(a.pane().path) is .Setup { .. }) { a.open(settings_path(0), true, "") }
         .Menu => {
             // Where the cursor is, for those who use the keys.
             let (w, h) = (a.list_w(), a.list_h())
