@@ -1,31 +1,38 @@
 namespace host
 
+/// The names text goes by when it's copied.
+const TEXTS: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"]
+
 /// `ui.WindowHost`, in Blood.
 /// Made with [[desk]].
 pub layer Desk(state: std.sync.Shared<std.sync.Mutex<Host>>): ui.WindowHost needs { Raw, ipc.Messages, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     fn capabilities() -> u64 { ui.CAP_TRIS | ui.CAP_ICONS | ui.CAP_UI_SCALE }
     fn now_ns() -> u64 { std.sys.Clock.now() }
-    fn open(w: u64, h: u64, title: [u8], kind: u64) -> u64 {
+    fn open(w: u64, h: u64, title: [u8], kind: u64) -> u64 { 
         let now = std.sys.Clock.now()
-        std.sync.Shared.with_mutex<Host, u64>(state, |mut s: Host| s.open_hidden(w, h, kind, now))
+        std.sync.Shared.with_mutex<Host, u64>(state, |mut s: Host| s.open(w, h, title, kind, now))
     }
-    fn close(host: u64) -> u64 { 0 }
+    fn close(host: u64) -> u64 { std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| s.close(host)); 0 }
     fn adopt(host: u64) -> u64 { host }
-    fn set_visible(host: u64, visible: u64) -> u64 { 1 }
-    fn set_title(host: u64, title: [u8]) -> u64 { 1 }
+    fn set_visible(host: u64, visible: u64) -> u64 { std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| s.visible(host, visible != 0)); 1 }
+    fn set_title(host: u64, title: [u8]) -> u64 { std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| s.name(host, title)); 1 }
     fn set_theme(host: u64, light: u64) -> u64 { 1 }
     fn set_window_level(host: u64, level: u64) -> u64 { 0 }
     fn set_logical_size(host: u64, w_pt: u32, h_pt: u32) {}
-    fn set_min_size(host: u64, min_w_pt: f32, min_h_pt: f32) -> u64 { 1 }
-    fn set_cursor(host: u64, kind: u32) -> u64 { 1 }
+    fn set_min_size(host: u64, min_w_pt: f32, min_h_pt: f32) -> u64 { std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| s.least(host, min_w_pt, min_h_pt)); 1 }
+    fn set_cursor(host: u64, kind: u32) -> u64 { std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| s.point_as(kind)); 1 }
     fn set_overlay_hits(host: u64, rects: [ui.engine.ClipRect], blocking_len: u64) -> u64 { 0 }
-    fn toggle_fullscreen(host: u64) -> u64 { 0 }
+    fn toggle_fullscreen(host: u64) -> u64 { std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| s.fullscreen(host)); 1 }
     fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 {
         let now = std.sys.Clock.now()
         std.sync.Shared.with_mutex<Host, u64>(state, |mut s: Host| s.post(host, kind, mods, a, b, now))
     }
     fn poll(host: u64, wait_ms: u64, mut ev: [ui.engine.HostEvent]) -> u64 {
         let now = std.sys.Clock.now()
+        let (p, n, left) = std.sync.Shared.with_mutex<Host, (std.os.PollBatch, u64, i32)>(state, |mut s: Host| s.wait_for(host, now, wait_ms))
+        let _ = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(n), left)
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| s.woke(p, n, now))
         let most = ev.len()
         let got = std.sync.Shared.with_mutex<Host, Vec<ui.engine.HostEvent>>(state, |mut s: Host| s.take(host, now, most))
         for i in 0..got.len() { ev[i] = got[i] }
@@ -36,7 +43,7 @@ pub layer Desk(state: std.sync.Shared<std.sync.Mutex<Host>>): ui.WindowHost need
         }
         got.len()
     }
-    fn wait(wait_ms: u64) {}
+    fn wait(wait_ms: u64) { let _ = try std.os.Libc.poll(mut std.os.poll_batch(-1, 0), std.ffi.CNfds.from_u64(0), std.num.min(wait_ms, 2000).to_i32()) }
     fn present_frame(host: u64, quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], icons: [ui.engine.IconRun], runs: [ui.engine.TextRun], text_bytes: [u8], strokes: [ui.engine.StrokeInst], images: [ui.engine.ImageInst], clips: [ui.engine.ClipRect], flags: u64, sidebar_w_milli: u64) -> u64 {
         let t0 = std.sys.Clock.now()
         std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| s.present(host, quads, tris, icons, runs, text_bytes, strokes, images, clips, flags))
@@ -50,8 +57,22 @@ pub layer Desk(state: std.sync.Shared<std.sync.Mutex<Host>>): ui.WindowHost need
         for i in 0..n { out[i] = got[i] }
         n
     }
-    fn clipboard_read(host: u64, mut out: [u8]) -> u64 { 0 }
-    fn clipboard_write(host: u64, text: [u8]) -> u64 { 0 }
+    fn clipboard_read(host: u64, mut out: [u8]) -> u64 { 
+        let got = std.sync.Shared.with_mutex<Host, Vec<u8>>(state, |mut s: Host| s.paste(TEXTS))
+        let n = std.num.min(got.len(), out.len())
+        for i in 0..n { out[i] = got[i] }
+        got.len()
+    }
+    fn clipboard_write(host: u64, text: [u8]) -> u64 { 
+        let kinds: Vec<Vec<u8>> = []
+        let bytes: Vec<Vec<u8>> = []
+        for t in TEXTS {
+            kinds.push(std.bytes.of_str(t))
+            bytes.push(text.to_vec())
+        }
+        std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| s.share(Copied { kinds: move kinds, bytes: move bytes }))
+        1
+    }
     fn measure_text(host: u64, text: [u8], size_pt: f32, weight: u64, family: [u8]) -> f32 {
         std.sync.Shared.with_mutex<Host, f32>(state, |mut s: Host| s.text.shape(face_of(weight, family), text, 64.0) * size_pt / 64.0)
     }
@@ -98,8 +119,8 @@ pub layer Desk(state: std.sync.Shared<std.sync.Mutex<Host>>): ui.WindowHost need
     fn set_ime_cursor(host: u64, cursor: [ui.ImeCursor]) -> u64 { 0 }
     fn ime_preedit(host: u64, mut out: [u8]) -> u64 { 0 }
     fn ime_commit(host: u64, mut out: [u8]) -> u64 { 0 }
-    fn watch_fd(host: u64, fd: i32, event_kind: u32) -> u64 { 0 }
-    fn rearm_fd(watch: u64) -> u64 { 0 }
-    fn unwatch_fd(watch: u64) -> u64 { 0 }
+    fn watch_fd(host: u64, fd: i32, event_kind: u32) -> u64 { std.sync.Shared.with_mutex<Host, u64>(state, |mut s: Host| s.watch(host, fd, event_kind)) }
+    fn rearm_fd(watch: u64) -> u64 { std.sync.Shared.with_mutex<Host, u64>(state, |mut s: Host| s.rearm(watch)) }
+    fn unwatch_fd(watch: u64) -> u64 { std.sync.Shared.with_mutex<Host, u64>(state, |mut s: Host| s.unwatch(watch)) }
     fn font_features(host: u64, face: u64, features: [u8]) -> u64 { 0 }
 }

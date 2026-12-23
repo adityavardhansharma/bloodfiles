@@ -17,7 +17,20 @@ struct Win {
     events: Vec<ui.engine.HostEvent>
     /// The app is moving something and wants to draw again soon.
     moving: bool
-    next_tick: u64
+    title: Vec<u8>
+    /// Objects of the compositor's; 0 for a hidden window.
+    surface: u32
+    shell: u32
+    top: u32
+    view: u32
+    scaler: u32
+    /// The compositor has said how large the window is.
+    placed: bool
+    full: bool
+    /// It will tell when to draw next.
+    waiting: bool
+    frame: u32
+    want: (f32, f32)
 }
 
 fn Win.pixels(w: Win) -> (u32, u32) { (std.num.max((w.w * w.scale + 0.5).to_u32(), 1), std.num.max((w.h * w.scale + 0.5).to_u32(), 1)) }
@@ -39,6 +52,7 @@ pub struct Host {
     scene: Scene
     tables: Tables
     images: Vec<Image>
+    watches: Vec<Watch>
     made: u64
     wins: Vec<Win>
     next: u64
@@ -46,12 +60,16 @@ pub struct Host {
     width: u64
     /// Where to put a picture of the window, and how often the app asked for news.
     shot: Vec<u8>
+    /// The connection to the compositor, once there is one.
+    display: Vec<Display>
+    /// Its socket.
+    socket: Vec<u8>
     asked: u64
     done: Vec<u8>
 }
 
-fn Host.new(width: u64, home: [u8], shot: [u8]) -> Host {
-    Host { text: Text.new(home), scene: Scene.new(), tables: Tables.new(), images: [], made: 0, wins: [], next: 1, width, shot: shot.to_vec(), asked: 0, done: [] }
+fn Host.new(width: u64, home: [u8], socket: [u8], shot: [u8]) -> Host {
+    Host { text: Text.new(home), scene: Scene.new(), tables: Tables.new(), images: [], watches: [], made: 0, wins: [], next: 1, width, shot: shot.to_vec(), display: [], socket: socket.to_vec(), asked: 0, done: [] }
 }
 
 fn Host.at(h: Host, id: u64) -> Option<u64> {
@@ -62,7 +80,7 @@ fn Host.at(h: Host, id: u64) -> Option<u64> {
 fn Host.open_hidden(mut h: Host, w: u64, height: u64, kind: u64, now: u64) -> u64 {
     let id = h.next
     h.next += 1
-    let win = Win { id, hidden: false, headless: true, w: w.to_f32(), h: height.to_f32(), scale: if kind & ui.WINDOW_SCALE_1X != 0 { 1.0 } else { 2.0 }, zoom: 1.0, canvases: [], last: 0, events: [], moving: false, next_tick: 0 }
+    let win = Win { id, hidden: false, headless: true, w: w.to_f32(), h: height.to_f32(), scale: if kind & ui.WINDOW_SCALE_1X != 0 { 1.0 } else { 2.0 }, zoom: 1.0, canvases: [], last: 0, events: [], moving: false, title: [], surface: 0, shell: 0, top: 0, view: 0, scaler: 0, placed: true, full: false, waiting: false, frame: 0, want: (w.to_f32(), height.to_f32()) }
     win.push_size(now)
     h.wins.push(move win)
     id
@@ -76,6 +94,7 @@ fn Win.ready(mut w: Win) -> Option<u64> needs { Raw, ipc.Messages, std.os.Libc }
         if w.canvases[i].busy { continue }
         let Some(c) = Canvas.new(pw, ph) else { return .None }
         w.canvases[i].mem.close()
+        c.old = w.canvases[i].buffer
         w.canvases[i] = move c
         return .Some(i)
     }
@@ -153,8 +172,13 @@ fn Host.present(mut h: Host, id: u64, quads: [ui.engine.QuadInst], tris: [ui.eng
     let (pw, ph) = h.wins[i].pixels()
     let scale = h.wins[i].scale * h.wins[i].zoom
     h.scene.build(mut h.text, h.images, pw, ph, scale, quads, tris, runs, bytes, strokes, images, clips)
+    let changed: Vec<u32> = []
+    let last = h.wins[i].last
+    let shown: view Vec<u64> = h.wins[i].canvases[last].looks
+    for k in 0..h.scene.looks.len() { if shown.len() != h.scene.looks.len() || shown[k] != h.scene.looks[k] { changed.push(k.to_u32()) } }
     let _ = h.scene.render(h.text, h.images, h.tables, mut h.wins[i].canvases[c], h.width)
     h.wins[i].last = c
+    if h.wins[i].surface != 0 { h.show(i, c, changed) }
 }
 
 /// The newest picture: its size, the width in the upper half, and its bytes.
@@ -194,8 +218,67 @@ priv fn Host.shoot(mut h: Host, id: u64, now: u64) needs { Raw } {
 }
 
 /// The state for [[Desk]]. `width`: how many threads draw. `home`: the user's folder, for the
-/// fonts in it. `shot`: a file; windows then stay hidden, and their picture is written there
+/// fonts in it. `socket`: the compositor's. `shot`: a file; windows then stay hidden, and their picture is written there
 /// (PPM) before the program is told to quit.
-pub fn desk(width: u64, home: str, shot: str) -> std.sync.Shared<std.sync.Mutex<Host>> {
-    std.sync.Shared.new_mutex<Host>(Host.new(width, std.bytes.of_str(home), std.bytes.of_str(shot)))
+pub fn desk(width: u64, home: str, socket: str, shot: str) -> std.sync.Shared<std.sync.Mutex<Host>> {
+    std.sync.Shared.new_mutex<Host>(Host.new(width, std.bytes.of_str(home), std.bytes.of_str(socket), std.bytes.of_str(shot)))
+}
+
+/// A file whose news wakes a window up, once each time it is `armed`.
+@derive(Copy)
+struct Watch { id: u64, host: u64, fd: i32, kind: u32, armed: bool }
+
+fn Host.watch(mut h: Host, host: u64, fd: i32, kind: u32) -> u64 {
+    let id = h.next
+    h.next += 1
+    h.watches.push(Watch { id, host, fd, kind, armed: true })
+    id
+}
+
+fn Host.rearm(mut h: Host, id: u64) -> u64 {
+    for i in 0..h.watches.len() { if h.watches[i].id == id {
+        h.watches[i].armed = true
+        return 1
+    } }
+    0
+}
+
+fn Host.unwatch(mut h: Host, id: u64) -> u64 {
+    for i in 0..h.watches.len() { if h.watches[i].id == id {
+        let _ = (try h.watches.remove(i)).ok()
+        return 1
+    } }
+    0
+}
+
+/// What to wait for, and how long at most.
+fn Host.wait_for(mut h: Host, id: u64, now: u64, ms: u64) -> (std.os.PollBatch, u64, i32) needs { ipc.Messages } {
+    let p = std.os.poll_batch(-1, std.os.POLLIN)
+    let n: u64 = 1
+    let left = std.num.min(ms, 2000)
+    if h.display.len() > 0 {
+        h.display[0].wire.flush()
+        if h.display[0].wire.dead { left = std.num.min(left, 20) } else { p.items[0].fd = h.display[0].wire.sock }
+        if h.display[0].again != 0 { left = std.num.min(left, if h.display[0].again_at > now { (h.display[0].again_at - now) / 1_000_000 + 1 } else { 0 }) }
+    }
+    if h.shot.len() > 0 { left = 0 }
+    for w in h.wins { if w.events.len() > 0 { left = 0 } }
+    for w in h.watches { if w.armed && n < 16 {
+        p.items[n] = std.os.poll_batch(w.fd, std.os.POLLIN).items[0]
+        n += 1
+    } }
+    let _ = id
+    (p, n, left.to_i32())
+}
+
+fn Host.woke(mut h: Host, p: std.os.PollBatch, n: u64, now: u64) needs { ipc.Messages, std.os.Libc, Raw } {
+    h.pump(now)
+    for k in 1..n {
+        if p.items[k].revents == 0 { continue }
+        for i in 0..h.watches.len() { if h.watches[i].fd == p.items[k].fd && h.watches[i].armed {
+            h.watches[i].armed = false
+            let (host, kind, fd) = (h.watches[i].host, h.watches[i].kind, h.watches[i].fd)
+            if h.at(host) is .Some(w) { h.wins[w].push(kind, 0, fd, 0, now) }
+        } }
+    }
 }

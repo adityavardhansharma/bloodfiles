@@ -1,0 +1,631 @@
+/// Windows on a Wayland desktop.
+namespace host
+
+/// What an object of ours is.
+@derive(Copy, Eq)
+enum Is { Nothing, Registry, Ready, Frame, Wm, Seat, Pointer, Keyboard, Surface, Shell, Top, Scaler, Buffer, Device, Source, Other }
+
+struct Offer { id: u32, kinds: Vec<Vec<u8>> }
+
+/// Something that was copied, in the forms it can be had.
+pub struct Copied { pub kinds: Vec<Vec<u8>>, pub bytes: Vec<Vec<u8>> }
+
+pub struct Display {
+    wire: Wire
+    is: Vec<Is>
+    registry: u32
+    compositor: u32
+    shm: u32
+    wm: u32
+    seat: u32
+    pointer: u32
+    keyboard: u32
+    decorations: u32
+    viewporter: u32
+    scales: u32
+    shapes: u32
+    shape: u32
+    devices: u32
+    device: u32
+    ready: bool
+    keymap: Keymap
+    held: u32
+    group: u32
+    accent: u32
+    /// Keys that repeat: how long until they do and between, in nanoseconds; the one held down.
+    delay: u64
+    every: u64
+    again: u32
+    again_at: u64
+    /// Where the pointer is, which window it's on, and the latest number its events came with.
+    x: f32
+    y: f32
+    under: u64
+    focus: u64
+    entered: u32
+    serial: u32
+    cursor: u32
+    wheel: (f32, f32)
+    fine: bool
+    offers: Vec<Offer>
+    /// What others copied, or 0; what was copied here.
+    selection: u32
+    source: u32
+    copied: Copied
+    scale: f32
+}
+
+fn Display.new(sock: i32) -> Display {
+    Display {
+        wire: Wire.new(sock), is: [], registry: 0, compositor: 0, shm: 0, wm: 0, seat: 0, pointer: 0, keyboard: 0, decorations: 0, viewporter: 0, scales: 0, shapes: 0, shape: 0, devices: 0, device: 0
+        ready: false, keymap: Keymap { keys: [] }, held: 0, group: 0, accent: 0, delay: 400_000_000, every: 30_000_000, again: 0, again_at: 0
+        x: 0.0, y: 0.0, under: 0, focus: 0, entered: 0, serial: 0, cursor: 1, wheel: (0.0, 0.0), fine: false, offers: [], selection: 0, source: 0, copied: Copied { kinds: [], bytes: [] }, scale: 1.0
+    }
+}
+
+fn Display.make(mut d: Display, what: Is) -> u32 {
+    let id = d.wire.id()
+    while d.is.len() <= id.to_u64() { d.is.push(.Nothing) }
+    d.is[id.to_u64()] = what
+    id
+}
+
+fn Display.what(d: Display, id: u32) -> Is { if id.to_u64() < d.is.len() { d.is[id.to_u64()] } else { .Nothing } }
+
+/// Asks for the list of what the compositor offers, and to be told where it ends.
+fn Display.start(mut d: Display) {
+    d.registry = d.make(.Registry)
+    d.wire.call(1, 1, [d.registry])
+    let end = d.make(.Ready)
+    d.wire.call(1, 0, [end])
+}
+
+priv fn Display.bind(mut d: Display, name: u32, kind: [u8], version: u32, what: Is) -> u32 {
+    let id = d.make(what)
+    d.wire.begin(d.registry, 0)
+    d.wire.u(name)
+    d.wire.s(kind)
+    d.wire.u(version)
+    d.wire.u(id)
+    d.wire.end()
+    id
+}
+
+priv fn Display.offered(mut d: Display, name: u32, kind: [u8], most: u32) {
+    if kind == b"wl_compositor" { d.compositor = d.bind(name, kind, std.num.min(most, 4), .Other) }
+    else if kind == b"wl_shm" { d.shm = d.bind(name, kind, 1, .Other) }
+    else if kind == b"xdg_wm_base" { d.wm = d.bind(name, kind, 1, .Wm) }
+    else if kind == b"wl_seat" && d.seat == 0 { d.seat = d.bind(name, kind, std.num.min(most, 5), .Seat) }
+    else if kind == b"zxdg_decoration_manager_v1" { d.decorations = d.bind(name, kind, 1, .Other) }
+    else if kind == b"wp_viewporter" { d.viewporter = d.bind(name, kind, 1, .Other) }
+    else if kind == b"wp_fractional_scale_manager_v1" { d.scales = d.bind(name, kind, 1, .Other) }
+    else if kind == b"wp_cursor_shape_manager_v1" { d.shapes = d.bind(name, kind, 1, .Other) }
+    else if kind == b"wl_data_device_manager" { d.devices = d.bind(name, kind, std.num.min(most, 3), .Other) }
+}
+
+/// The `ui` package's names for the modifiers that are held.
+fn Display.mods(d: Display) -> u32 {
+    (if d.held & CONTROL != 0 { 1 } else { 0 }) | (if d.held & SHIFT != 0 { 2 } else { 0 }) | (if d.held & ALT != 0 { 4 } else { 0 }) | (if d.held & SUPER != 0 { 8 } else { 0 })
+}
+
+fn Display.point(mut d: Display) {
+    // Arrow, hand, text, and the two ways to resize, as the compositor numbers them.
+    let shape: u32 = match d.cursor { 1 => 1, 2 => 4, 3 => 9, 4 => 26, _ => 27 }
+    if d.shape != 0 && d.under != 0 { d.wire.call(d.shape, 1, [d.entered, shape]) }
+}
+
+fn Host.window_of(h: Host, surface: u32) -> Option<u64> {
+    for i in 0..h.wins.len() { if surface != 0 && h.wins[i].surface == surface { return .Some(i) } }
+    .None
+}
+
+/// Connects to the compositor.
+priv fn Host.connect(mut h: Host) -> bool needs { ipc.Messages, std.os.Libc, Raw, std.sys.Clock } {
+    if h.display.len() > 0 { return !h.display[0].wire.dead }
+    let made = try std.os.unix_connect(std.text.from_utf8_lossy(h.socket))
+    let sock: i32 = -1
+    match move made {
+        .Ok(fd) => { sock = std.os.into_raw(move fd) }
+        .Err(_) => {}
+    }
+    if sock < 0 { return false }
+    let d = Display.new(sock)
+    d.start()
+    h.display.push(move d)
+    let tries: u64 = 0
+    while !h.display[0].ready && !h.display[0].wire.dead && tries < 100 {
+        h.settle(50)
+        tries += 1
+    }
+    let d: view Display = h.display[0]
+    if d.compositor == 0 || d.shm == 0 || d.wm == 0 { return false }
+    if d.shapes != 0 && d.pointer != 0 {
+        let id = h.display[0].make(.Other)
+        let (m, p) = (h.display[0].shapes, h.display[0].pointer)
+        h.display[0].wire.call(m, 1, [id, p])
+        h.display[0].shape = id
+    }
+    if h.display[0].devices != 0 && h.display[0].seat != 0 {
+        let id = h.display[0].make(.Device)
+        let (m, s) = (h.display[0].devices, h.display[0].seat)
+        h.display[0].wire.call(m, 1, [id, s])
+        h.display[0].device = id
+    }
+    true
+}
+
+/// Waits for news from the compositor for up to `ms`, and takes it in.
+fn Host.settle(mut h: Host, ms: i32) needs { ipc.Messages, std.os.Libc, Raw, std.sys.Clock } {
+    h.display[0].wire.flush()
+    let p = std.os.poll_batch(h.display[0].wire.sock, std.os.POLLIN)
+    let _ = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), ms)
+    h.pump(std.sys.Clock.now())
+}
+
+/// Opens a window; its number, or 0 when that fails.
+fn Host.open(mut h: Host, w: u64, height: u64, title: [u8], kind: u64, now: u64) -> u64 needs { ipc.Messages, std.os.Libc, Raw, std.sys.Clock } {
+    if h.shot.len() > 0 || kind & ui.WINDOW_HEADLESS_DAEMON != 0 { return h.open_hidden(w, height, kind, now) }
+    if !h.connect() { return 0 }
+    let id = h.next
+    h.next += 1
+    let win = Win { id, hidden: kind & ui.WINDOW_START_HIDDEN != 0, headless: false, w: w.to_f32(), h: height.to_f32(), scale: h.display[0].scale, zoom: 1.0, canvases: [], last: 0, events: [], moving: false, title: title.to_vec(), surface: 0, shell: 0, top: 0, view: 0, scaler: 0, placed: false, full: false, waiting: false, frame: 0, want: (w.to_f32(), height.to_f32()) }
+    h.wins.push(move win)
+    let i = h.wins.len() - 1
+    if !h.wins[i].hidden { h.map(i) }
+    h.wins[i].push_size(std.sys.Clock.now())
+    id
+}
+
+/// Puts a window on the screen.
+fn Host.map(mut h: Host, i: u64) needs { ipc.Messages, std.os.Libc, Raw, std.sys.Clock } {
+    let surface = h.display[0].make(.Surface)
+    let shell = h.display[0].make(.Shell)
+    let top = h.display[0].make(.Top)
+    let (c, wm, deco, views, scales) = (h.display[0].compositor, h.display[0].wm, h.display[0].decorations, h.display[0].viewporter, h.display[0].scales)
+    h.display[0].wire.call(c, 0, [surface])
+    h.display[0].wire.call(wm, 2, [shell, surface])
+    h.display[0].wire.call(shell, 1, [top])
+    h.display[0].wire.begin(top, 2)
+    h.display[0].wire.s(h.wins[i].title)
+    h.display[0].wire.end()
+    h.display[0].wire.begin(top, 3)
+    h.display[0].wire.s(b"blood_file")
+    h.display[0].wire.end()
+    if deco != 0 {
+        let id = h.display[0].make(.Other)
+        h.display[0].wire.call(deco, 1, [id, top])
+        h.display[0].wire.call(id, 1, [2])
+    }
+    if views != 0 {
+        let id = h.display[0].make(.Other)
+        h.display[0].wire.call(views, 1, [id, surface])
+        h.wins[i].view = id
+        if scales != 0 {
+            let s = h.display[0].make(.Scaler)
+            h.display[0].wire.call(scales, 1, [s, surface])
+            h.wins[i].scaler = s
+        }
+    }
+    h.wins[i].surface = surface
+    h.wins[i].shell = shell
+    h.wins[i].top = top
+    h.wins[i].placed = false
+    h.display[0].wire.call(surface, 6, [])
+    let tries: u64 = 0
+    while !h.wins[i].placed && !h.display[0].wire.dead && tries < 40 {
+        h.settle(50)
+        tries += 1
+    }
+}
+
+/// Shows a canvas on its window; `changed` are the tiles that differ from what is on the screen.
+fn Host.show(mut h: Host, i: u64, c: u64, changed: [u32]) needs { ipc.Messages } {
+    let surface = h.wins[i].surface
+    let (w, height) = (h.wins[i].canvases[c].w, h.wins[i].canvases[c].h)
+    if h.wins[i].canvases[c].old != 0 {
+        h.display[0].wire.call(h.wins[i].canvases[c].old, 0, [])
+        h.wins[i].canvases[c].old = 0
+    }
+    if h.wins[i].canvases[c].buffer == 0 {
+        let pool = h.display[0].make(.Other)
+        let buffer = h.display[0].make(.Buffer)
+        let shm = h.display[0].shm
+        let size = (w.to_u64() * height.to_u64() * 4).to_u32()
+        h.display[0].wire.out_files.push(h.wins[i].canvases[c].mem.fd)
+        h.display[0].wire.call(shm, 0, [pool, size])
+        h.display[0].wire.call(pool, 0, [buffer, 0, w, height, w * 4, 0])
+        h.display[0].wire.call(pool, 1, [])
+        h.wins[i].canvases[c].buffer = buffer
+        h.wins[i].canvases[c].fresh = true
+    }
+    h.display[0].wire.call(surface, 1, [h.wins[i].canvases[c].buffer, 0, 0])
+    if h.wins[i].canvases[c].fresh {
+        h.display[0].wire.call(surface, 9, [0, 0, w, height])
+        h.wins[i].canvases[c].fresh = false
+    } else { for n in changed { h.damage(surface, n.to_u64()) } }
+    if h.wins[i].view != 0 { h.display[0].wire.call(h.wins[i].view, 2, [h.wins[i].w.to_u32(), h.wins[i].h.to_u32()]) }
+    if !h.wins[i].waiting {
+        let f = h.display[0].make(.Frame)
+        h.display[0].wire.call(surface, 3, [f])
+        h.wins[i].frame = f
+        h.wins[i].waiting = true
+    }
+    h.display[0].wire.call(surface, 6, [])
+    h.wins[i].canvases[c].busy = true
+    h.display[0].wire.flush()
+}
+
+priv fn Host.damage(mut h: Host, surface: u32, n: u64) {
+    if h.scene.across == 0 { return }
+    let x = (n % h.scene.across * TILE).to_u32()
+    let y = (n / h.scene.across * TILE).to_u32()
+    h.display[0].wire.call(surface, 9, [x, y, TILE.to_u32(), TILE.to_u32()])
+}
+
+/// Takes in what the compositor sent.
+fn Host.pump(mut h: Host, now: u64) needs { ipc.Messages, std.os.Libc, Raw } {
+    if h.display.len() == 0 { return }
+    h.display[0].wire.fill()
+    for n in h.display[0].wire.notes() { h.heard(n, now) }
+    if h.display[0].wire.dead { for i in 0..h.wins.len() { if h.wins[i].surface != 0 { h.wins[i].push(ui.engine.EV_QUIT, 0, 0, 0, now) } } }
+    let d: view Display = h.display[0]
+    if d.again != 0 && now >= d.again_at {
+        h.key(d.again, true, now)
+        h.display[0].again_at = now + h.display[0].every
+    }
+    h.display[0].wire.flush()
+}
+
+priv fn Host.heard(mut h: Host, n: Note, now: u64) needs { ipc.Messages, std.os.Libc, Raw } {
+    if n.object == 1 {
+        if n.op == 0 {
+            h.display[0].wire.dead = true
+            std.os.write_stderr("wayland: ${std.text.from_utf8_lossy(n.s(2))}\n")
+        } else if n.op == 1 {
+            let id = n.u(0)
+            if id.to_u64() < h.display[0].is.len() { h.display[0].is[id.to_u64()] = .Nothing }
+            h.display[0].wire.free.push(id)
+        }
+        return
+    }
+    if n.object >= 0xFF00_0000 {
+        // An offer says which forms it comes in.
+        if n.op == 0 { for i in 0..h.display[0].offers.len() { if h.display[0].offers[i].id == n.object { h.display[0].offers[i].kinds.push(n.s(0).to_vec()) } } }
+        return
+    }
+    match h.display[0].what(n.object) {
+        .Registry => { if n.op == 0 { h.display[0].offered(n.u(0), n.s(1), n.u(n.after(1))) } }
+        .Ready => { h.display[0].ready = true }
+        .Frame => { for i in 0..h.wins.len() { if h.wins[i].frame == n.object {
+            h.wins[i].frame = 0
+            h.wins[i].waiting = false
+            if h.wins[i].moving { h.wins[i].push(ui.engine.EV_TICK, 0, 0, 0, now) }
+        } } }
+        .Wm => { h.display[0].wire.call(n.object, 3, [n.u(0)]) }
+        .Seat => { if n.op == 0 { h.hands(n.u(0)) } }
+        .Shell => { h.display[0].wire.call(n.object, 4, [n.u(0)]); for i in 0..h.wins.len() { if h.wins[i].shell == n.object { h.sized(i, now) } } }
+        .Top => { for i in 0..h.wins.len() { if h.wins[i].top == n.object {
+            if n.op == 0 {
+                let (w, t) = (n.u(0), n.u(1))
+                if w > 0 && t > 0 { h.wins[i].want = (w.to_f32(), t.to_f32()) }
+                h.wins[i].full = false
+                for k in 0..(n.u(2).to_u64() / 4) { if n.u(3 + k) == 2 { h.wins[i].full = true } }
+            } else if n.op == 1 { h.wins[i].push(ui.engine.EV_QUIT, 0, 0, 0, now) }
+        } } }
+        .Scaler => { for i in 0..h.wins.len() { if h.wins[i].scaler == n.object {
+            let s = n.u(0).to_f32() / 120.0
+            h.display[0].scale = s
+            if h.wins[i].scale != s {
+                h.wins[i].scale = s
+                h.wins[i].push_size(now)
+            }
+        } } }
+        .Buffer => { for i in 0..h.wins.len() { for k in 0..h.wins[i].canvases.len() { if h.wins[i].canvases[k].buffer == n.object { h.wins[i].canvases[k].busy = false } } } }
+        .Pointer => h.pointed(n, now)
+        .Keyboard => h.typed(n, now)
+        .Device => {
+            if n.op == 0 { h.display[0].offers.push(Offer { id: n.u(0), kinds: [] }) }
+            else if n.op == 5 {
+                h.display[0].selection = n.u(0)
+                h.forget_offers()
+            }
+        }
+        .Source => h.wanted(n)
+        _ => {}
+    }
+}
+
+/// The size the compositor asked for holds from now on.
+priv fn Host.sized(mut h: Host, i: u64, now: u64) {
+    let (w, t) = h.wins[i].want
+    h.wins[i].placed = true
+    if h.wins[i].w != w || h.wins[i].h != t {
+        h.wins[i].w = w
+        h.wins[i].h = t
+        h.wins[i].push_size(now)
+    }
+}
+
+/// The seat has a pointer, a keyboard, or both.
+priv fn Host.hands(mut h: Host, has: u32) {
+    let seat = h.display[0].seat
+    if has & 1 != 0 && h.display[0].pointer == 0 {
+        let id = h.display[0].make(.Pointer)
+        h.display[0].wire.call(seat, 0, [id])
+        h.display[0].pointer = id
+    }
+    if has & 2 != 0 && h.display[0].keyboard == 0 {
+        let id = h.display[0].make(.Keyboard)
+        h.display[0].wire.call(seat, 1, [id])
+        h.display[0].keyboard = id
+    }
+}
+
+priv fn Host.pointed(mut h: Host, n: Note, now: u64) {
+    let mods = h.display[0].mods()
+    if n.op == 0 {
+        h.display[0].entered = n.u(0)
+        if h.window_of(n.u(1)) is .Some(i) { h.display[0].under = h.wins[i].id }
+        h.display[0].x = n.fixed(2)
+        h.display[0].y = n.fixed(3)
+        h.display[0].point()
+    } else if n.op == 2 {
+        h.display[0].x = n.fixed(1)
+        h.display[0].y = n.fixed(2)
+    }
+    let Some(i) = h.at(h.display[0].under) else { return }
+    let zoom = h.wins[i].zoom
+    let x = (h.display[0].x / zoom * 16.0).to_i32()
+    let y = (h.display[0].y / zoom * 16.0).to_i32()
+    match n.op {
+        0 => h.wins[i].push(ui.engine.EV_MOVE, mods, x, y, now)
+        1 => {
+            h.wins[i].push(ui.engine.EV_MOVE, mods, -16000, -16000, now)
+            h.display[0].under = 0
+        }
+        2 => h.wins[i].push(ui.engine.EV_MOVE, mods, x, y, now)
+        3 => {
+            h.display[0].serial = n.u(0)
+            let button: u32 = match n.u(2) { 0x110 => 0, 0x111 => 1, 0x112 => 2, _ => 3 }
+            h.wins[i].push(if n.u(3) == 1 { ui.engine.EV_DOWN } else { ui.engine.EV_UP }, mods | button << ui.engine.BUTTON_SHIFT, x, y, now)
+        }
+        4 => { if n.u(1) == 0 { h.display[0].wheel.1 += n.fixed(2) } else { h.display[0].wheel.0 += n.fixed(2) } }
+        6 => { h.display[0].fine = n.u(0) == 1 || n.u(0) == 2 }
+        5 => {
+            let (dx, dy) = h.display[0].wheel
+            if dx != 0.0 || dy != 0.0 {
+                // The wheel moves the page; a click of it is worth more than its number says.
+                let k: f32 = if h.display[0].fine { -16.0 } else { -38.4 }
+                h.wins[i].push(ui.engine.EV_SCROLL, mods, (dx * k).to_i32(), (dy * k).to_i32(), now)
+                h.display[0].wheel = (0.0, 0.0)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Host.typed(mut h: Host, n: Note, now: u64) needs { Raw } {
+    match n.op {
+        0 => {
+            let f = h.display[0].wire.file()
+            if f >= 0 {
+                let size = n.u(1).to_u64()
+                let text = std.Vec.zeroed_u8(size)
+                let got = Raw.pread(f, mut text, 0)
+                if got > 0 { h.display[0].keymap = Keymap.read(text) }
+                let _ = Raw.close(f)
+            }
+        }
+        1 => {
+            h.display[0].serial = n.u(0)
+            if h.window_of(n.u(1)) is .Some(i) {
+                h.display[0].focus = h.wins[i].id
+                h.wins[i].push(ui.engine.EV_FOCUS, 0, 0, 0, now)
+            }
+        }
+        2 => {
+            h.display[0].again = 0
+            if h.at(h.display[0].focus) is .Some(i) { h.wins[i].push(ui.engine.EV_BLUR, 0, 0, 0, now) }
+            h.display[0].focus = 0
+        }
+        3 => {
+            h.display[0].serial = n.u(0)
+            let code = n.u(2) + 8
+            if n.u(3) == 1 {
+                h.key(code, false, now)
+                if h.display[0].every > 0 && h.display[0].keymap.repeats(code) {
+                    h.display[0].again = code
+                    h.display[0].again_at = now + h.display[0].delay
+                }
+            } else if h.display[0].again == code { h.display[0].again = 0 }
+        }
+        4 => {
+            h.display[0].held = n.u(1) | n.u(2) | n.u(3)
+            h.display[0].group = n.u(4)
+            let mods = h.display[0].mods()
+            if h.at(h.display[0].focus) is .Some(i) { h.wins[i].push(ui.engine.EV_MODS, mods, 0, 0, now) }
+        }
+        5 => {
+            h.display[0].every = if n.i(0) > 0 { 1_000_000_000 / n.u(0).to_u64() } else { 0 }
+            h.display[0].delay = n.u(1).to_u64() * 1_000_000
+        }
+        _ => {}
+    }
+}
+
+/// A key went down, or is still held.
+priv fn Host.key(mut h: Host, code: u32, again: bool, now: u64) {
+    let Some(i) = h.at(h.display[0].focus) else { return }
+    let mods = h.display[0].mods() | (if again { ui.engine.MOD_REPEAT } else { 0 })
+    let c = h.display[0].keymap.press(code, h.display[0].held, h.display[0].group)
+    if c == 0 { return }
+    if (c >= 0xF700 && c < 0xF900) || c == 9 || c == 13 || c == 27 || c == 127 {
+        h.display[0].accent = 0
+        h.wins[i].push(ui.engine.EV_KEY, mods, c.to_i32(), 0, now)
+        return
+    }
+    if mods & 9 != 0 {
+        // With Ctrl or Super the key counts, not the letter Shift makes of it.
+        let plain = h.display[0].keymap.press(code, h.display[0].held & NUM, h.display[0].group)
+        h.wins[i].push(ui.engine.EV_KEY, mods, plain.to_i32(), 0, now)
+        return
+    }
+    if c >= 0x300 && c < 0x370 {
+        h.display[0].accent = c
+        return
+    }
+    let mark = h.display[0].accent
+    if mark != 0 {
+        h.display[0].accent = 0
+        let one = accented(mark, c)
+        if one != 0 { c = one }
+    }
+    if c == 32 { h.wins[i].push(ui.engine.EV_KEY, mods, 32, 0, now) } else { h.wins[i].push(ui.engine.EV_TEXT, mods, 0, c.to_i32(), now) }
+}
+
+priv fn Host.forget_offers(mut h: Host) {
+    let keep: Vec<Offer> = []
+    for o in move std.mem.take(mut h.display[0].offers) {
+        if o.id == h.display[0].selection { keep.push(move o) } else { h.display[0].wire.call(o.id, 2, []) }
+    }
+    h.display[0].offers = move keep
+}
+
+/// Someone pastes what was copied here, or something else was copied.
+priv fn Host.wanted(mut h: Host, n: Note) needs { std.os.Libc, Raw } {
+    if n.op == 1 {
+        let f = h.display[0].wire.file()
+        if f < 0 { return }
+        let c: view Copied = h.display[0].copied
+        for i in 0..c.kinds.len() { if c.kinds[i].view_of() == n.s(0) { let _ = try std.os.write_raw_all(f, c.bytes[i]) } }
+        let _ = Raw.close(f)
+    } else if n.op == 2 {
+        h.display[0].wire.call(n.object, 1, [])
+        if h.display[0].source == n.object {
+            h.display[0].source = 0
+            h.display[0].copied = Copied { kinds: [], bytes: [] }
+        }
+    }
+}
+
+/// Takes a window off the screen.
+fn Host.unmap(mut h: Host, i: u64) needs { ipc.Messages, Raw } {
+    if h.wins[i].surface == 0 { return }
+    if h.wins[i].scaler != 0 { h.display[0].wire.call(h.wins[i].scaler, 0, []) }
+    if h.wins[i].view != 0 { h.display[0].wire.call(h.wins[i].view, 0, []) }
+    h.display[0].wire.call(h.wins[i].top, 0, [])
+    h.display[0].wire.call(h.wins[i].shell, 0, [])
+    h.display[0].wire.call(h.wins[i].surface, 0, [])
+    for c in h.wins[i].canvases {
+        if c.buffer != 0 { h.display[0].wire.call(c.buffer, 0, []) }
+        c.mem.close()
+    }
+    h.wins[i].canvases.clear()
+    h.wins[i].last = 0
+    h.wins[i].surface = 0
+    h.wins[i].shell = 0
+    h.wins[i].top = 0
+    h.wins[i].view = 0
+    h.wins[i].scaler = 0
+    h.wins[i].frame = 0
+    h.wins[i].waiting = false
+    h.display[0].wire.flush()
+}
+
+fn Host.close(mut h: Host, id: u64) needs { ipc.Messages, Raw } {
+    let Some(i) = h.at(id) else { return }
+    if h.wins[i].headless { for c in h.wins[i].canvases { c.mem.close() } } else { h.unmap(i) }
+    let _ = (try h.wins.remove(i)).ok()
+}
+
+fn Host.visible(mut h: Host, id: u64, on: bool) needs { ipc.Messages, std.os.Libc, Raw, std.sys.Clock } {
+    let Some(i) = h.at(id) else { return }
+    if h.wins[i].headless || h.wins[i].hidden != on { return }
+    h.wins[i].hidden = !on
+    if on { h.map(i) } else { h.unmap(i) }
+    h.wins[i].push_size(std.sys.Clock.now())
+}
+
+fn Host.name(mut h: Host, id: u64, title: [u8]) needs { ipc.Messages } {
+    let Some(i) = h.at(id) else { return }
+    h.wins[i].title = title.to_vec()
+    if h.wins[i].top == 0 { return }
+    h.display[0].wire.begin(h.wins[i].top, 2)
+    h.display[0].wire.s(title)
+    h.display[0].wire.end()
+}
+
+fn Host.fullscreen(mut h: Host, id: u64) needs { ipc.Messages } {
+    let Some(i) = h.at(id) else { return }
+    if h.wins[i].top == 0 { return }
+    if h.wins[i].full { h.display[0].wire.call(h.wins[i].top, 12, []) } else { h.display[0].wire.call(h.wins[i].top, 11, [0]) }
+    h.display[0].wire.flush()
+}
+
+fn Host.least(mut h: Host, id: u64, w: f32, height: f32) {
+    let Some(i) = h.at(id) else { return }
+    if h.wins[i].top != 0 { h.display[0].wire.call(h.wins[i].top, 8, [w.to_u32(), height.to_u32()]) }
+}
+
+fn Host.point_as(mut h: Host, kind: u32) needs { ipc.Messages } {
+    if h.display.len() == 0 || h.display[0].cursor == kind + 1 { return }
+    h.display[0].cursor = kind + 1
+    h.display[0].point()
+    h.display[0].wire.flush()
+}
+
+/// Offers something for pasting.
+pub fn Host.share(mut h: Host, move what: Copied) needs { ipc.Messages } {
+    if h.display.len() == 0 {
+        return
+    }
+    let (m, dev, serial) = (h.display[0].devices, h.display[0].device, h.display[0].serial)
+    if m == 0 || dev == 0 { return }
+    let id = h.display[0].make(.Source)
+    h.display[0].wire.call(m, 0, [id])
+    for k in what.kinds {
+        h.display[0].wire.begin(id, 0)
+        h.display[0].wire.s(k)
+        h.display[0].wire.end()
+    }
+    h.display[0].wire.call(dev, 1, [id, serial])
+    h.display[0].source = id
+    h.display[0].copied = move what
+    h.display[0].wire.flush()
+}
+
+/// What can be pasted, in the first of `kinds` it comes in.
+pub fn Host.paste(mut h: Host, kinds: [str]) -> Vec<u8> needs { ipc.Messages, std.os.Libc, Raw } {
+    if h.display.len() == 0 { return [] }
+    if h.display[0].source != 0 {
+        let c: view Copied = h.display[0].copied
+        for k in kinds { for i in 0..c.kinds.len() { if c.kinds[i].view_of() == std.bytes.of_str(k) { return c.bytes[i].clone() } } }
+        return []
+    }
+    let from = h.display[0].selection
+    let found: Option<Vec<u8>> = .None
+    for k in kinds { for o in h.display[0].offers { if o.id == from && found is .None { for x in o.kinds { if x.view_of() == std.bytes.of_str(k) { found = .Some(x.clone()) } } } } }
+    let Some(kind) = found else { return [] }
+    let ends: [i32; 2] = [-1, -1]
+    if Raw.pipe(mut ends) != 0 { return [] }
+    let (r, w) = (ends[0], ends[1])
+    h.display[0].wire.out_files.push(w)
+    h.display[0].wire.begin(from, 1)
+    h.display[0].wire.s(kind)
+    h.display[0].wire.end()
+    h.display[0].wire.flush()
+    let _ = Raw.close(w)
+    let out: Vec<u8> = []
+    let buf = std.Vec.zeroed_u8(65536)
+    loop {
+        // Whoever copied it has two seconds to start handing it over.
+        let p = std.os.poll_batch(r, std.os.POLLIN)
+        let _ = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), 2000)
+        if p.items[0].revents == 0 { break }
+        let n = (try std.sys.read_raw(r, mut buf)).ok() ?? 0
+        if n == 0 { break }
+        out.push_bytes(buf[0..n])
+    }
+    let _ = Raw.close(r)
+    move out
+}
