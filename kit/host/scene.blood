@@ -1,0 +1,399 @@
+/// A frame, ready to draw: its shapes in pixels, in order, sorted into tiles. Every tile gets a
+/// number that stands for all that is drawn on it, so tiles that look the same are left alone.
+namespace host
+
+pub const TILE: u64 = 64
+
+const QUAD: u8 = 0
+const TRI: u8 = 1
+const IMAGE: u8 = 2
+const STROKE: u8 = 3
+const ICON: u8 = 4
+const RUN: u8 = 5
+const KINDS: u64 = 6
+
+/// Whole pixels: from (x0, y0) up to but without (x1, y1).
+@derive(Copy)
+struct Area { x0: i32, y0: i32, x1: i32, y1: i32 }
+
+@inline
+fn Area.meet(a: Area, b: Area) -> Area { Area { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) } }
+@inline
+fn Area.empty(a: Area) -> bool { a.x1 <= a.x0 || a.y1 <= a.y0 }
+@inline
+fn Area.holds(a: Area, b: Area) -> bool { a.x0 <= b.x0 && a.y0 <= b.y0 && a.x1 >= b.x1 && a.y1 >= b.y1 }
+
+/// One thing to draw. `ix` is its place among those of its kind; `round` its clip with round
+/// corners, or `NO_ROUND`.
+@derive(Copy)
+struct Op { key: u32, kind: u8, ix: u32, round: u32, area: Area, hash: u64 }
+
+const NO_ROUND: u32 = 0xFFFF_FFFF
+
+/// A box in pixels.
+@derive(Copy)
+struct Quad {
+    kind: u32
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+    box: Box4
+    fill: simd<f32, 4>
+    ink: simd<f32, 4>
+    border: f32
+    /// Of the shadow; a gradient has its direction and rim here.
+    sigma: f32
+    dy: f32
+    alpha: f32
+    /// Where it is nothing but `fill`.
+    plain: Area
+    opaque: bool
+}
+
+@derive(Copy)
+struct Tri { x: [f32; 3], y: [f32; 3], a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4> }
+
+@derive(Copy)
+struct Shown { image: u32, x0: f32, y0: f32, u0: f32, v0: f32, du: f32, dv: f32, tint: simd<f32, 4> }
+
+/// Glyphs `from..to` in one colour; `curve` is where its ink curve starts.
+@derive(Copy)
+struct Run { from: u32, to: u32, ink: simd<f32, 4>, curve: u32, moved: bool, fade: f32, top: f32, bottom: f32 }
+
+/// A picture: sRGB bytes, red first, alpha not multiplied in.
+struct Image { id: u32, w: u32, h: u32, made: u64, px: Vec<u8> }
+
+struct Scene {
+    pub w: u32
+    pub h: u32
+    scale: f32
+    across: u64
+    down: u64
+    ops: Vec<Op>
+    order: Vec<u32>
+    /// Tile `t` is drawn with `lists[starts[t]..starts[t + 1]]`.
+    starts: Vec<u32>
+    lists: Vec<u32>
+    /// What each tile looks like.
+    looks: Vec<u64>
+    quads: Vec<Quad>
+    tris: Vec<Tri>
+    shown: Vec<Shown>
+    strokes: Vec<Stroke>
+    runs: Vec<Run>
+    placed: Vec<Placed>
+    rounds: Vec<Round>
+    curves: Vec<f32>
+    curve_of: Vec<u32>
+}
+
+fn Scene.new() -> Scene {
+    Scene { w: 0, h: 0, scale: 1.0, across: 0, down: 0, ops: [], order: [], starts: [], lists: [], looks: [], quads: [], tris: [], shown: [], strokes: [], runs: [], placed: [], rounds: [], curves: [], curve_of: std.Vec.filled<u32>(99, 0xFFFF_FFFF) }
+}
+
+@inline @overflow(wrap)
+priv fn stir(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) * 0x9E37_79B9_7F4A_7C15
+    x ^ (x >> 32)
+}
+@inline
+priv fn stir4(h: u64, v: simd<f32, 4>) -> u64 {
+    let x = std.simd.f32x4.to_array(v)
+    stir(stir(h, x[0].to_bits().to_u64() << 32 | x[1].to_bits().to_u64()), x[2].to_bits().to_u64() << 32 | x[3].to_bits().to_u64())
+}
+@inline
+priv fn stir_half(h: u64, v: simd<f16, 4>) -> u64 {
+    let x = std.simd.f16x4.to_array(v)
+    stir(h, x[0].to_bits().to_u64() << 48 | x[1].to_bits().to_u64() << 32 | x[2].to_bits().to_u64() << 16 | x[3].to_bits().to_u64())
+}
+
+/// Keeps far away places within what whole numbers hold.
+@inline
+priv fn whole(x: f32) -> i32 { std.num.max(std.num.min(x, 100000.0), -100000.0).to_i32() }
+
+priv fn around(x0: f32, y0: f32, x1: f32, y1: f32) -> Area { Area { x0: whole(x0.floor()), y0: whole(y0.floor()), x1: whole(x1.ceil()), y1: whole(y1.ceil()) } }
+
+/// A clip: the pixels it keeps, and its round corners if it has any.
+priv fn Scene.clip(mut s: Scene, rect: simd<f32, 4>, radii: Option<simd<f32, 4>>) -> (Area, u32, u64) {
+    let r = std.simd.f32x4.to_array(rect)
+    let all = Area { x0: 0, y0: 0, x1: s.w.to_i32(), y1: s.h.to_i32() }
+    if r[0] == 0.0 && r[1] == 0.0 && r[2] == 0.0 && r[3] == 0.0 { return (all, NO_ROUND, 0) }
+    let k = s.scale
+    let a = Area { x0: whole((r[0] * k + 0.5).floor()), y0: whole((r[1] * k + 0.5).floor()), x1: whole(((r[0] + r[2]) * k + 0.5).floor()), y1: whole(((r[1] + r[3]) * k + 0.5).floor()) }
+    let h = stir4(1, rect)
+    if radii is .Some(c) {
+        let q = std.simd.f32x4.to_array(c)
+        if std.num.max(std.num.max(q[0], q[1]), std.num.max(q[2], q[3])) > 0.01 {
+            let ix = s.rounds.len().to_u32()
+            s.rounds.push(Round { x0: r[0] * k, y0: r[1] * k, x1: (r[0] + r[2]) * k, y1: (r[1] + r[3]) * k, r: [q[0] * k, q[1] * k, q[2] * k, q[3] * k] })
+            return (a.meet(all), ix, stir4(h, c))
+        }
+    }
+    (a.meet(all), NO_ROUND, h)
+}
+
+priv fn Scene.slot(mut s: Scene, clips: [ui.engine.ClipRect], slot: u32) -> (Area, u32, u64) {
+    let i = slot.to_u64()
+    if slot == ui.engine.NO_CLIP { return s.clip(std.simd.f32x4.splat(0.0), .None) }
+    if i >= clips.len() { return (Area { x0: 0, y0: 0, x1: 0, y1: 0 }, NO_ROUND, 0) }
+    s.clip(clips[i].rect, .Some(clips[i].radii))
+}
+
+priv fn Scene.add(mut s: Scene, over: bool, band: u32, kind: u8, ix: u64, clip: (Area, u32, u64), area: Area, hash: u64) {
+    let a = area.meet(clip.0)
+    if a.empty() { return }
+    let layer: u32 = if over { 256 } else { 0 }
+    s.ops.push(Op { key: (layer + band) * KINDS.to_u32() + kind.to_u32(), kind, ix: ix.to_u32(), round: clip.1, area: a, hash: stir(stir(hash, clip.2), kind.to_u64()) })
+}
+
+priv fn Scene.quad(mut s: Scene, q: ui.engine.QuadInst, clips: [ui.engine.ClipRect]) {
+    let k = s.scale
+    let r = std.simd.f32x4.to_array(q.rect)
+    let c = if q.flags & ui.engine.QUAD_CLIP_INDEX != 0 { s.slot(clips, q.flags >> 16) } else { s.clip(q.clip, .None) }
+    if c.0.empty() || r[2] <= 0.0 || r[3] <= 0.0 { return }
+    let radii = wide(q.radii)
+    let b = wide(q.border)
+    let sh = wide(q.shadow)
+    let fill = wide(q.fill)
+    let ink = wide(q.second_ink)
+    let x0 = r[0] * k
+    let y0 = r[1] * k
+    let x1 = (r[0] + r[2]) * k
+    let y1 = (r[1] + r[3]) * k
+    let rr = std.simd.f32x4.to_array(radii)
+    let most = std.num.max(std.num.max(rr[0], rr[1]), std.num.max(rr[2], rr[3])) * k
+    let hx = (x1 - x0) * 0.5
+    let hy = (y1 - y0) * 0.5
+    let shade = q.kind == 0 && lane(sh, 0) > 0.01 && lane(sh, 3) > 0.001
+    let edge = if lane(ink, 3) > 0.001 { lane(b, 0) * k } else { 0.0 }
+    if q.kind == 0 && !shade && lane(fill, 3) <= 0.0005 && edge <= 0.01 { return }
+    let pad: f32 = if shade { (lane(sh, 0) * 2.4 + lane(sh, 1).abs() + 2.0) * k } else { 1.0 }
+    let solid = lane(fill, 3) >= 0.999
+    // Rows between the corners are plain from side to side, and so are columns; the rows matter more.
+    let inset = std.num.min(most, std.num.min(hx, hy))
+    let room = if edge > 0.01 { edge + 1.0 } else if most <= 0.01 { 0.0 } else { 1.0 }
+    let down = std.num.max(inset, room)
+    let plain = if q.kind == 0 && (solid || !shade) {
+        Area { x0: whole((x0 + room - 0.001).ceil()), y0: whole((y0 + down - 0.001).ceil()), x1: whole((x1 - room + 0.001).floor()), y1: whole((y1 - down + 0.001).floor()) }
+    } else { Area { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    let h = stir_half(stir_half(stir_half(stir_half(stir_half(stir4(stir(7, (q.flags & 0x11).to_u64() << 32 | q.kind.to_u64()), q.rect), q.radii), q.border), q.fill), q.second_ink), q.shadow)
+    s.quads.push(Quad {
+        kind: q.kind, x0, y0, x1, y1
+        box: Box4 { hx, hy, r: [rr[0] * k, rr[1] * k, rr[2] * k, rr[3] * k], most, squircle: q.flags & ui.engine.QUAD_SQUIRCLE != 0 }
+        fill, ink, border: if q.kind == 0 { edge } else { lane(b, 0) * k }
+        sigma: if q.kind == 0 { if shade { lane(sh, 0) * k } else { 0.0 } } else { lane(sh, 0) }
+        dy: if q.kind == 0 { lane(sh, 1) * k } else { lane(sh, 1) }
+        alpha: lane(sh, 3), plain, opaque: solid
+    })
+    let ix = s.quads.len() - 1
+    s.add(q.flags & ui.engine.QUAD_OVERLAY != 0, q.flags >> 8 & 255, QUAD, ix, c, around(x0 - pad, y0 - pad, x1 + pad, y1 + pad), h)
+}
+
+priv fn Scene.tri(mut s: Scene, t: ui.engine.TriInst, clips: [ui.engine.ClipRect]) {
+    let m = std.simd.u32x4.to_array(t.meta)
+    let c = s.slot(clips, m[0])
+    if c.0.empty() { return }
+    let k = s.scale
+    let a = std.simd.f32x2.to_array(t.a)
+    let b = std.simd.f32x2.to_array(t.b)
+    let d = std.simd.f32x2.to_array(t.c)
+    let x = [a[0] * k, b[0] * k, d[0] * k]
+    let y = [a[1] * k, b[1] * k, d[1] * k]
+    let h = stir_half(stir_half(stir_half(stir4(stir(9, x[2].to_bits().to_u64() << 32 | y[2].to_bits().to_u64()), rgba(x[0], y[0], x[1], y[1])), t.ink_a), t.ink_b), t.ink_c)
+    s.tris.push(Tri { x, y, a: wide(t.ink_a), b: wide(t.ink_b), c: wide(t.ink_c) })
+    let ix = s.tris.len() - 1
+    let area = around(std.num.min(x[0], std.num.min(x[1], x[2])), std.num.min(y[0], std.num.min(y[1], y[2])), std.num.max(x[0], std.num.max(x[1], x[2])), std.num.max(y[0], std.num.max(y[1], y[2])))
+    s.add(m[1] & ui.engine.QUAD_OVERLAY != 0, m[1] >> 8 & 255, TRI, ix, c, area, h)
+}
+
+priv fn Scene.image(mut s: Scene, m: ui.engine.ImageInst, images: [Image], clips: [ui.engine.ClipRect]) {
+    let at: Option<u64> = .None
+    for i in 0..images.len() { if images[i].id == m.image { at = .Some(i) } }
+    let Some(i) = at else { return }
+    let c = if m.flags & ui.engine.IMAGE_CLIP_INDEX != 0 { s.slot(clips, m.flags >> 16) } else { s.clip(m.clip, .None) }
+    let r = std.simd.f32x4.to_array(m.rect)
+    let uv = std.simd.f32x4.to_array(m.uv)
+    if c.0.empty() || r[2] <= 0.0 || r[3] <= 0.0 { return }
+    let k = s.scale
+    let iw = images[i].w.to_f32()
+    let ih = images[i].h.to_f32()
+    // Edges on whole pixels, so that a picture of the right size is shown as it is.
+    let x0 = (r[0] * k + 0.5).floor()
+    let y0 = (r[1] * k + 0.5).floor()
+    let x1 = std.num.max(((r[0] + r[2]) * k + 0.5).floor(), x0 + 1.0)
+    let y1 = std.num.max(((r[1] + r[3]) * k + 0.5).floor(), y0 + 1.0)
+    s.shown.push(Shown { image: i.to_u32(), x0, y0, u0: uv[0] * iw, v0: uv[1] * ih, du: (uv[2] - uv[0]) * iw / (x1 - x0), dv: (uv[3] - uv[1]) * ih / (y1 - y0), tint: wide(m.tint) })
+    let ix = s.shown.len() - 1
+    let h = stir_half(stir4(stir4(stir(11, images[i].made << 32 | m.image.to_u64()), m.rect), m.uv), m.tint)
+    s.add(m.flags & 4 != 0, m.flags >> 8 & 255, IMAGE, ix, c, around(x0, y0, x1, y1), h)
+}
+
+priv fn Scene.stroke(mut s: Scene, t: ui.engine.StrokeInst, clips: [ui.engine.ClipRect]) {
+    let m = std.simd.u32x4.to_array(t.meta)
+    let c = s.slot(clips, m[0])
+    if c.0.empty() { return }
+    let k = s.scale
+    let p = std.simd.f32x4.to_array(t.ctrl)
+    let e = std.simd.f32x4.to_array(t.end_w)
+    let arc = std.simd.f32x4.to_array(wide(t.arc))
+    let half = e[2]
+    let long = e[3]
+    if long <= 0.0 { return }
+    let kind = m[3]
+    let x0 = if kind == 2 { p[0] - e[0] } else { std.num.min(p[0], std.num.min(p[2], e[0])) }
+    let x1 = if kind == 2 { p[0] + e[0] } else { std.num.max(p[0], std.num.max(p[2], e[0])) }
+    let y0 = if kind == 2 { p[1] - e[0] } else { std.num.min(p[1], std.num.min(p[3], e[1])) }
+    let y1 = if kind == 2 { p[1] + e[0] } else { std.num.max(p[1], std.num.max(p[3], e[1])) }
+    let pad = half + 1.5
+    s.strokes.push(Stroke {
+        kind, a: (p[0], p[1]), b: (p[2], p[3]), c: (e[0], e[1]), half, long
+        from: arc[0] / long, to: arc[1] / long, feather: arc[2]
+        period: if m[2] & ui.CAP_DASH != 0 { arc[3] } else { 0.0 }, duty: (m[1] & 0xFFFF).to_f32() / 256.0
+        round: m[2] & ui.CAP_ROUND != 0, ink: wide(t.ink)
+    })
+    let ix = s.strokes.len() - 1
+    let h = stir_half(stir_half(stir4(stir4(stir(13, m[1].to_u64() << 32 | (m[2] & 0xFF).to_u64() << 8 | kind.to_u64()), t.ctrl), t.end_w), t.arc), t.ink)
+    s.add(m[2] & ui.engine.QUAD_OVERLAY != 0, m[2] >> 8 & 255, STROKE, ix, c, around((x0 - pad) * k, (y0 - pad) * k, (x1 + pad) * k, (y1 + pad) * k), h)
+}
+
+priv fn Scene.curve(mut s: Scene, luminance: f32, side: u32) -> u32 {
+    let step = (to_srgb(unit(luminance)) * 32.0 + 0.5).to_u64()
+    let i = (if side > 2 { 0 } else { side }).to_u64() * 33 + step
+    if s.curve_of[i] == 0xFFFF_FFFF {
+        s.curve_of[i] = s.curves.len().to_u32()
+        for x in ink_curve(to_linear(step.to_f32() / 32.0), side) { s.curves.push(x) }
+    }
+    s.curve_of[i]
+}
+
+/// The glyphs from `from` on as one thing to draw.
+priv fn Scene.glyphs(mut s: Scene, t: Text, from: u64, rgb: [u8; 4], side: u32, moved: bool, fade: f32, over: bool, band: u32, kind: u8, clip: (Area, u32, u64), hash: u64) {
+    if s.placed.len() == from { return }
+    let a = rgb[3].to_f32() / 255.0
+    let r = to_linear(rgb[0].to_f32() / 255.0)
+    let g = to_linear(rgb[1].to_f32() / 255.0)
+    let b = to_linear(rgb[2].to_f32() / 255.0)
+    if a <= 0.0 { return }
+    let x0: f32 = 1.0e9
+    let y0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    let y1: f32 = -1.0e9
+    for i in from..s.placed.len() {
+        let p = s.placed[i]
+        let q = t.sprites[p.sprite.to_u64()]
+        x0 = std.num.min(x0, p.x)
+        y0 = std.num.min(y0, p.y)
+        x1 = std.num.max(x1, p.x + q.w.to_f32())
+        y1 = std.num.max(y1, p.y + q.h.to_f32())
+    }
+    let curve = s.curve(0.2126 * r + 0.7152 * g + 0.0722 * b, side)
+    s.runs.push(Run { from: from.to_u32(), to: s.placed.len().to_u32(), ink: rgba(r * a, g * a, b * a, a), curve, moved, fade, top: clip.0.y0.to_f32(), bottom: clip.0.y1.to_f32() })
+    let ix = s.runs.len() - 1
+    s.add(over, band, kind, ix, clip, around(x0, y0, x1 + 1.0, y1 + 1.0), hash)
+}
+
+priv fn Scene.run(mut s: Scene, mut t: Text, r: ui.engine.TextRun, bytes: [u8], clips: [ui.engine.ClipRect]) needs { std.os.Libc, std.sys.Env } {
+    if r.byte_len == 0 || r.byte_off.to_u64() + r.byte_len.to_u64() > bytes.len() { return }
+    let band: u32 = 0
+    let c = if r.align & ui.engine.RUN_BANDED != 0 {
+        let x = std.simd.f32x4.to_array(r.clip)
+        band = x[1].to_bits() & 255
+        s.slot(clips, x[0].to_bits())
+    } else if r.align & ui.engine.RUN_CLIP_INDEX != 0 { s.slot(clips, lane(r.clip, 0).to_bits()) } else { s.clip(r.clip, .None) }
+    let box = std.simd.f32x4.to_array(r.rect)
+    let shift = std.simd.f32x2.to_array(r.shift)
+    let k = s.scale
+    // Letters may reach a little above and below the box.
+    let slack = r.size_milli.to_f32() / 32.0
+    c.0 = c.0.meet(around((box[0] + shift[0] - 2.0) * k, (box[1] + shift[1] - slack) * k, (box[0] + shift[0] + box[2] + 2.0) * k, (box[1] + shift[1] + box[3] + slack) * k))
+    if c.0.empty() { return }
+    let from = s.placed.len()
+    t.place(r, bytes, k, mut s.placed)
+    let h = stir4(stir(17, t.changes), r.rect)
+    h = stir(h, r.size_milli.to_u64() << 48 | r.face.to_u64() << 40 | (r.align & 0x37).to_u64() << 32 | std.bytes.load_u32_le(r.rgba, 0).to_u64())
+    h = stir4(h, rgba(shift[0], shift[1], r.loose, r.fade_y))
+    let i = r.byte_off.to_u64()
+    let end = i + r.byte_len.to_u64()
+    while i + 8 <= end {
+        h = stir(h, std.bytes.load_u64_le(bytes, i))
+        i += 8
+    }
+    let last: u64 = 1
+    while i < end {
+        last = last << 8 | bytes[i].to_u64()
+        i += 1
+    }
+    s.glyphs(t, from, r.rgba, (r.align >> 4 & 3).to_u32(), shift[0] != 0.0 || shift[1] != 0.0 || r.loose != 0.0, r.fade_y * k, r.align & 128 != 0, band, RUN, c, stir(h, last))
+}
+
+/// Takes in a whole frame.
+fn Scene.build(mut s: Scene, mut t: Text, images: [Image], w: u32, h: u32, scale: f32, quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], runs: [ui.engine.TextRun], bytes: [u8], strokes: [ui.engine.StrokeInst], shown: [ui.engine.ImageInst], clips: [ui.engine.ClipRect]) needs { std.os.Libc, std.sys.Env } {
+    s.w = w
+    s.h = h
+    s.scale = scale
+    s.across = (w.to_u64() + TILE - 1) / TILE
+    s.down = (h.to_u64() + TILE - 1) / TILE
+    s.ops.clear()
+    s.quads.clear()
+    s.tris.clear()
+    s.shown.clear()
+    s.strokes.clear()
+    s.runs.clear()
+    s.placed.clear()
+    s.rounds.clear()
+    for q in quads { s.quad(q, clips) }
+    for x in tris { s.tri(x, clips) }
+    for m in shown { s.image(m, images, clips) }
+    for x in strokes { s.stroke(x, clips) }
+    for r in runs { s.run(mut t, r, bytes, clips) }
+    s.sort()
+    s.spread()
+}
+
+/// Puts the ops in drawing order; those with the same key stay as they came.
+priv fn Scene.sort(mut s: Scene) {
+    let keys = 512 * KINDS + 1
+    let at: Vec<u32> = std.Vec.filled<u32>(keys, 0)
+    for o in s.ops { at[o.key.to_u64() + 1] += 1 }
+    for i in 1..keys { at[i] += at[i - 1] }
+    s.order = std.Vec.filled<u32>(s.ops.len(), 0)
+    for i in 0..s.ops.len() {
+        let k = s.ops[i].key.to_u64()
+        s.order[at[k].to_u64()] = i.to_u32()
+        at[k] += 1
+    }
+}
+
+/// Sorts the ops into tiles and gives each tile its number.
+priv fn Scene.spread(mut s: Scene) {
+    let tiles = s.across * s.down
+    let side = TILE.to_i32()
+    let starts: Vec<u32> = std.Vec.filled<u32>(tiles + 2, 0)
+    let looks: Vec<u64> = std.Vec.filled<u64>(tiles, 0x5EED)
+    for i in s.order {
+        let o = s.ops[i.to_u64()]
+        for ty in (o.area.y0 / side)..((o.area.y1 - 1) / side + 1) {
+            for tx in (o.area.x0 / side)..((o.area.x1 - 1) / side + 1) {
+                let n = ty.to_u64() * s.across + tx.to_u64()
+                starts[n + 2] += 1
+                looks[n] = stir(looks[n], o.hash)
+            }
+        }
+    }
+    for i in 2..starts.len() { starts[i] += starts[i - 1] }
+    let lists: Vec<u32> = std.Vec.filled<u32>(starts[tiles + 1].to_u64(), 0)
+    for i in s.order {
+        let o = s.ops[i.to_u64()]
+        for ty in (o.area.y0 / side)..((o.area.y1 - 1) / side + 1) {
+            for tx in (o.area.x0 / side)..((o.area.x1 - 1) / side + 1) {
+                let n = ty.to_u64() * s.across + tx.to_u64() + 1
+                lists[starts[n].to_u64()] = i
+                starts[n] += 1
+            }
+        }
+    }
+    s.starts = move starts
+    s.lists = move lists
+    s.looks = move looks
+}
