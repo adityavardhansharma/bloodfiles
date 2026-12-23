@@ -1,0 +1,238 @@
+/// A program that stays: it keeps the indexes in memory and answers `efblood` over a socket.
+///
+/// Request: length (u32), then parts that each end in a NUL: version, what else changes answers
+/// (settings and time zone), working folder, `t` for a terminal and `n` for no colours,
+/// `LS_COLORS`, then the arguments. Reply: exit code, lengths of what goes to stdout and stderr
+/// (u64 each), then both, or, when they are long, a file in memory that holds them.
+///
+/// The one who asked prints the answer itself, so a slow reader never keeps anyone else waiting.
+namespace efblood
+
+const VERSION: str = "efblood 1"
+/// "Run it yourself."
+const NOT_ME: u8 = 254
+/// Answers up to this long come with the reply; a socket holds this much without waiting.
+const SHORT: u64 = 100_000
+const HEAD_LEN: u64 = 17
+const LONGEST_ASK: u64 = 1 << 20
+
+priv fn socket_of(p: settings.Places) -> Vec<u8> { disk.join(p.runtime, "blood_file/keeper.sock") }
+
+/// Commands that start programs, read stdin, wait or take long run where they were called.
+priv fn stays_here(argv: [Vec<u8>]) -> bool {
+    if argv.len() == 0 { return true }
+    match shown(argv[0]) {
+        "wait" | "index" | "batch" | "dupes" | "mark" | "changed" | "serve" | "help" | "version" | "-h" | "-V" | "--help" | "--version" => { return true }
+        "why" | "status" | "related" | "map" | "tree" | "recent" => { return false }
+        _ => {}
+    }
+    for a in argv {
+        if a.len() < 2 || a[0] != '-' { continue }
+        if a[1] == '-' {
+            let s = shown(a)
+            if s == "--" { break }
+            if s == "--live" || s == "--exec" || s == "--exec-batch" || s == "--list-details" || s == "--base-directory" { return true }
+        } else {
+            for c in a { if c == 'x' || c == 'X' || c == 'l' { return true } }
+        }
+    }
+    false
+}
+
+/// What answers depend on besides the question: the same for the keeper and the one who asks.
+priv fn world() -> Vec<u8> needs { std.sys.Env } {
+    let out: Vec<u8> = []
+    for n in ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "TZ"] {
+        out.push_bytes(std.sys.Env.var(n) ?? "")
+        out.push(1)
+    }
+    out
+}
+
+priv fn number_at(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+priv fn push_number(mut b: Vec<u8>, n: u64, size: u64) { for i in 0..size { b.push((n >> (8 * i) & 0xFF).to_u8()) } }
+
+/// Has a running keeper answer. `None` if there is none, or it doesn't want to.
+pub fn answered(argv: [Vec<u8>]) -> Option<u8> needs { std.sys.Host, std.os.Libc, ipc.Messages } {
+    if stays_here(argv) || std.sys.Env.var("EFBLOOD_ALONE") is .Some(_) { return .None }
+    let sock = std.os.into_raw((try std.os.unix_connect(shown(socket_of(settings.Places.find())))).ok()?)
+    let msg: Vec<u8> = [0, 0, 0, 0]
+    for part in [std.bytes.of_str(VERSION), world(), disk.real_dir(".") ?? []] {
+        msg.push_bytes(part)
+        msg.push(0)
+    }
+    if std.sys.Stdio.is_tty(1) { msg.push('t') }
+    if (std.sys.Env.var("NO_COLOR") ?? "") != "" { msg.push('n') }
+    msg.push(0)
+    // Unset and empty are different things here.
+    if std.sys.Env.var("LS_COLORS") is .Some(c) {
+        msg.push('=')
+        msg.push_bytes(std.bytes.of_str(c))
+    }
+    msg.push(0)
+    for a in argv {
+        msg.push_bytes(a)
+        msg.push(0)
+    }
+    let len = msg.len() - 4
+    for i in 0..4u64 { msg[i] = (len >> (8 * i) & 0xFF).to_u8() }
+    if (try std.os.write_raw_all(sock, msg)) is .Err(_) { return .None }
+    let buf: Vec<u8> = std.Vec.zeroed_u8(HEAD_LEN + SHORT)
+    let files: Vec<i32> = []
+    let have: u64 = 0
+    let want = HEAD_LEN
+    while have < want {
+        let n = (try ipc.receive(sock, mut buf[have..buf.len()], mut files, 0)).ok() ?? 0
+        if n == 0 { break }
+        have += n
+        if have >= HEAD_LEN && files.len() == 0 { want = HEAD_LEN + number_at(buf, 1) + number_at(buf, 9) }
+        if want > buf.len() { return .None }
+    }
+    if have < HEAD_LEN || buf[0] == NOT_ME { return .None }
+    let out = number_at(buf, 1)
+    let err = number_at(buf, 9)
+    if files.len() > 0 {
+        let fd = std.os.from_raw(files[0])
+        let m = try std.os.mmap_ro_fd(fd.borrow(), out + err)
+        std.os.close_quiet(move fd)
+        match move m {
+            .Err(_) => { return .None }
+            .Ok(x) => {
+                tell(x.view_of(), out)
+                let _ = try x.close()
+            }
+        }
+    } else { tell(buf[HEAD_LEN..(HEAD_LEN + out + err)], out) }
+    .Some(buf[0])
+}
+
+priv fn tell(all: [u8], out: u64) needs { std.sys.Stdio } {
+    if out > 0 { let _ = try std.sys.Stdio.write_out(all[0..out]) }
+    if out < all.len() { let _ = try std.sys.Stdio.write_err_bytes(all[out..all.len()]) }
+}
+
+/// Settings as last read, and when their file changed.
+struct Known { set: settings.Settings, at: i64 }
+
+priv fn settings_time(p: settings.Places) -> i64 needs { std.os.Libc } { disk.changed_at_path(p.settings_file(), true) }
+
+pub fn serve_main(at: Place) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, ipc.Messages } {
+    let path = socket_of(at.places)
+    let dir = disk.parent(path).to_vec()
+    let served = try {
+        std.os.mkdir_all(shown(dir))?
+        if (try std.os.unix_connect(shown(path))) is .Ok(fd) {
+            std.os.close_quiet(move fd)
+            return failed("a keeper is already running")
+        }
+        std.os.unlink_bytes_quiet(path)
+        let k = search.Keeper.new(at.cache)?
+        for r in at.set.roots(at.places) {
+            if disk.real_dir(r) is .Some(real) { k.add(real, left_out(at, real, false)) }
+        }
+        let l = std.os.into_raw(std.os.unix_listen(shown(path), 64)?)
+        say("keeping ${k.shelf.len()} indexes; listening on ${at.places.short(path)}")
+        keep(mut k, l, at)
+    } catch {
+        std.os.Errno { code } => { return failed("can't listen on ${at.places.short(path)}: error $code") }
+        std.sys.IoError { .. } => { return failed("can't watch folders") }
+    }
+    served
+}
+
+/// How long to wait before making worn indexes again (ms).
+const QUIET: i32 = 2000
+
+priv fn keep(mut k: search.Keeper, l: i32, at: Place) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, ipc.Messages } {
+    let known = Known { set: at.set.clone(), at: settings_time(at.places) }
+    let mine = world()
+    while true {
+        let p = std.os.poll_batch(l, std.os.POLLIN)
+        p.items[1] = std.os.poll_batch(k.watches(), std.os.POLLIN).items[0]
+        let n = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(2), if k.worn() { QUIET } else { -1 })
+        if n is .Ok(ready) && ready == 0 { k.tidy() }
+        if p.items[0].revents == 0 {
+            k.catch_up()
+            continue
+        }
+        let listener = std.os.from_raw(l)
+        let got = try std.os.unix_accept(listener)
+        let _ = std.os.into_raw(move listener)
+        match move got {
+            .Err(_) => {}
+            .Ok(c) => {
+                let ours = (try std.os.unix_peer(c)).ok() is .Some(who) && who.uid() == (std.os.current_euid() ?? 0)
+                let fd = std.os.into_raw(move c)
+                if ours { reply_to(fd, mut k, mut known, mine, at) }
+                std.os.close_quiet(std.os.from_raw(fd))
+            }
+        }
+    }
+    0
+}
+
+priv fn read_ask(fd: i32) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let buf: Vec<u8> = std.Vec.zeroed_u8(8192)
+    let have: u64 = 0
+    let want: u64 = 4
+    while have < want {
+        let n = (try std.sys.read_raw(fd, mut buf[have..buf.len()])).ok() ?? 0
+        if n == 0 { return .None }
+        have += n
+        if have >= 4 { want = 4 + std.bytes.load_u32_le(buf, 0).to_u64() }
+        if want > LONGEST_ASK { return .None }
+        while buf.len() < want { buf.push(0) }
+    }
+    .Some(buf[4..want].to_vec())
+}
+
+priv fn reply_to(fd: i32, mut k: search.Keeper, mut known: Known, mine: Vec<u8>, at: Place) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, ipc.Messages } {
+    let ask = read_ask(fd) ?? []
+    let parts: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while from < ask.len() {
+        let end = ask.view_of().find_byte(from, ask.len(), 0)
+        parts.push(ask[from..end].to_vec())
+        from = end + 1
+    }
+    let head: Vec<u8> = []
+    if parts.len() < 5 || parts[0] != std.bytes.of_str(VERSION) || parts[1] != mine || stays_here(parts[5..parts.len()]) {
+        head.push(NOT_ME)
+        push_number(mut head, 0, 16)
+        let _ = try std.os.write_raw_all(fd, head)
+        return
+    }
+    let now = settings_time(at.places)
+    if now != known.at {
+        known.at = now
+        if (try settings.Settings.load(at.places)) is .Ok(s) { known.set = s.clone() }
+    }
+    k.catch_up()
+    let place = Place {
+        cwd: parts[2].clone(), homes: at.homes.clone(), cache: at.cache.clone(), places: at.places.clone(), set: known.set.clone(),
+        tty: parts[3].contains('t'), no_color: parts[3].contains('n'),
+        ls_colors: if parts[4].len() > 0 { .Some(shown(parts[4][1..parts[4].len()])) } else { .None }, shelf: k.shelf
+    }
+    provide { Keeping } {
+        let code = run(parts[5..parts.len()], place)
+        head.push(code)
+        let out = Kept.printed()
+        let err = Kept.said()
+        push_number(mut head, out.len(), 8)
+        push_number(mut head, err.len(), 8)
+        if out.len() + err.len() <= SHORT {
+            head.append_move(move out)
+            head.append_move(move err)
+            let _ = try std.os.write_raw_all(fd, head)
+        } else {
+            let m = try ipc.memory_file()
+            if m is .Ok(file) {
+                let _ = try std.os.write_raw_all(file, out)
+                let _ = try std.os.write_raw_all(file, err)
+                let _ = try ipc.send(fd, head, [file], 0)
+                std.os.close_quiet(std.os.from_raw(file))
+            }
+        }
+    }
+}
