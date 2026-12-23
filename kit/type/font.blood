@@ -1,0 +1,252 @@
+/// A TrueType font at one weight: characters to glyphs, widths, kerning and outlines.
+///
+/// Damaged fonts must not stop the program: every read outside the file gives zero, and every
+/// loop over something the file counts has a bound.
+namespace type
+
+@inline
+fn u8_at(d: [u8], at: u64) -> u64 { if at < d.len() { d[at].to_u64() } else { 0 } }
+@inline
+fn u16_at(d: [u8], at: u64) -> u64 { if at + 2 <= d.len() { d[at].to_u64() << 8 | d[at + 1].to_u64() } else { 0 } }
+@inline
+fn u32_at(d: [u8], at: u64) -> u64 { u16_at(d, at) << 16 | u16_at(d, at + 2) }
+@inline
+fn i8_at(d: [u8], at: u64) -> i64 {
+    let x = u8_at(d, at).to_i64()
+    if x > 127 { x - 256 } else { x }
+}
+@inline
+fn i16_at(d: [u8], at: u64) -> i64 {
+    let x = u16_at(d, at).to_i64()
+    if x > 32767 { x - 65536 } else { x }
+}
+/// A fraction in 14 bits.
+@inline
+fn f2_at(d: [u8], at: u64) -> f32 { i16_at(d, at).to_f32() / 16384.0 }
+
+/// Where the tables that are used start, 0 for none.
+@derive(Copy)
+struct Tables {
+    cmap: u64 = 0
+    glyf: u64 = 0
+    loca: u64 = 0
+    head: u64 = 0
+    hhea: u64 = 0
+    hmtx: u64 = 0
+    maxp: u64 = 0
+    os2: u64 = 0
+    gpos: u64 = 0
+    fvar: u64 = 0
+    avar: u64 = 0
+    gvar: u64 = 0
+    hvar: u64 = 0
+}
+
+pub struct Font {
+    data: Vec<u8>
+    t: Tables
+    /// Font units per em.
+    pub units: f32
+    glyphs: u64
+    long_loca: bool
+    wide: u64
+    /// The chosen character map, and its format.
+    map: u64
+    map_format: u64
+    /// Where on each axis of a variable font we are, -1 to 1.
+    coords: Vec<f32>
+    /// The pair kerning lookups, already resolved.
+    kerns: Vec<u64>
+    pub ascent: f32
+    pub descent: f32
+    pub gap: f32
+    pub cap: f32
+}
+
+/// Opens a font file. `weight` (400 is regular) picks the weight of a variable font.
+pub fn Font.open(move data: Vec<u8>, weight: f32) -> Option<Font> {
+    let d = data.view_of()
+    let start: u64 = if u32_at(d, 0) == 0x7474_6366 { u32_at(d, 12) } else { 0 }
+    let t = Tables {}
+    for i in 0..u16_at(d, start + 4) {
+        let e = start + 12 + 16 * i
+        let at = u32_at(d, e + 8)
+        match u32_at(d, e) {
+            0x636D_6170 => { t.cmap = at }
+            0x676C_7966 => { t.glyf = at }
+            0x6C6F_6361 => { t.loca = at }
+            0x6865_6164 => { t.head = at }
+            0x6868_6561 => { t.hhea = at }
+            0x686D_7478 => { t.hmtx = at }
+            0x6D61_7870 => { t.maxp = at }
+            0x4F53_2F32 => { t.os2 = at }
+            0x4750_4F53 => { t.gpos = at }
+            0x6676_6172 => { t.fvar = at }
+            0x6176_6172 => { t.avar = at }
+            0x6776_6172 => { t.gvar = at }
+            0x4856_4152 => { t.hvar = at }
+            _ => {}
+        }
+    }
+    let units = u16_at(d, t.head + 18).to_f32()
+    if t.cmap == 0 || t.glyf == 0 || t.loca == 0 || t.head == 0 || t.hhea == 0 || t.hmtx == 0 || t.maxp == 0 || units == 0.0 { return .None }
+    // The best character map: all of Unicode, else its first 65,536.
+    let map: u64 = 0
+    let map_format: u64 = 0
+    for i in 0..u16_at(d, t.cmap + 2) {
+        let at = t.cmap + u32_at(d, t.cmap + 4 + 8 * i + 4)
+        let f = u16_at(d, at)
+        if f == 12 || (f == 4 && map_format != 12) {
+            map = at
+            map_format = f
+        }
+    }
+    if map == 0 { return .None }
+    let cap: f32 = if t.os2 != 0 && u16_at(d, t.os2) >= 2 { i16_at(d, t.os2 + 88).to_f32() } else { units * 0.7 }
+    let coords = coords_for(d, t, weight)
+    let kerns = kern_lookups(d, t.gpos)
+    let glyphs = u16_at(d, t.maxp + 4)
+    let long_loca = u16_at(d, t.head + 50) != 0
+    let wide = u16_at(d, t.hhea + 34)
+    let ascent = i16_at(d, t.hhea + 4).to_f32()
+    let descent = -i16_at(d, t.hhea + 6).to_f32()
+    let gap = i16_at(d, t.hhea + 8).to_f32()
+    .Some(Font { data: move data, t, units, glyphs, long_loca, wide, map, map_format, coords, kerns, ascent, descent, gap, cap })
+}
+
+/// The place on every axis: `weight` on the weight axis, the default on others, bent by `avar`.
+priv fn coords_for(d: [u8], t: Tables, weight: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if t.fvar == 0 { return out }
+    let n = u16_at(d, t.fvar + 8)
+    let size = u16_at(d, t.fvar + 10)
+    let map = t.avar + 8
+    for i in 0..n {
+        let a = t.fvar + u16_at(d, t.fvar + 4) + size * i
+        let lo = fixed_at(d, a + 4)
+        let mid = fixed_at(d, a + 8)
+        let hi = fixed_at(d, a + 12)
+        let x = if u32_at(d, a) == 0x7767_6874 { std.num.min(std.num.max(weight, lo), hi) } else { mid }
+        let v: f32 = if x < mid && mid > lo { (x - mid) / (mid - lo) } else if x > mid && hi > mid { (x - mid) / (hi - mid) } else { 0.0 }
+        if t.avar != 0 {
+            let count = u16_at(d, map)
+            for k in 1..std.num.max(count, 1) {
+                let from = f2_at(d, map + 2 + 4 * (k - 1))
+                let to = f2_at(d, map + 2 + 4 * k)
+                if v >= from && v <= to && to > from {
+                    let a0 = f2_at(d, map + 4 + 4 * (k - 1))
+                    let a1 = f2_at(d, map + 4 + 4 * k)
+                    v = a0 + (a1 - a0) * (v - from) / (to - from)
+                    break
+                }
+            }
+            map += 2 + 4 * count
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn fixed_at(d: [u8], at: u64) -> f32 { i16_at(d, at).to_f32() + u16_at(d, at + 2).to_f32() / 65536.0 }
+
+/// The glyph for a character; 0 is the box for a missing one.
+pub fn Font.glyph(f: Font, c: u32) -> u32 {
+    let d = f.data.view_of()
+    let x = c.to_u64()
+    if f.map_format == 12 {
+        let lo: u64 = 0
+        let hi = u32_at(d, f.map + 12)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let g = f.map + 16 + 12 * mid
+            if x < u32_at(d, g) { hi = mid } else if x > u32_at(d, g + 4) { lo = mid + 1 } else { return (u32_at(d, g + 8) + x - u32_at(d, g)).to_u32() }
+        }
+        return 0
+    }
+    if x > 0xFFFF { return 0 }
+    let n = u16_at(d, f.map + 6) / 2
+    let ends = f.map + 14
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if u16_at(d, ends + 2 * mid) < x { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= n { return 0 }
+    let starts = ends + 2 * n + 2
+    let from = u16_at(d, starts + 2 * lo)
+    if x < from { return 0 }
+    let delta = u16_at(d, starts + 2 * n + 2 * lo)
+    let slot = starts + 4 * n + 2 * lo
+    let off = u16_at(d, slot)
+    if off == 0 { return ((x + delta) & 0xFFFF).to_u32() }
+    let g = u16_at(d, slot + off + 2 * (x - from))
+    if g == 0 { 0 } else { ((g + delta) & 0xFFFF).to_u32() }
+}
+
+/// How far a glyph moves the pen, in font units.
+pub fn Font.advance(f: Font, g: u32) -> f32 {
+    let d = f.data.view_of()
+    let i = std.num.min(g.to_u64(), std.num.max(f.wide, 1) - 1)
+    let w = u16_at(d, f.t.hmtx + 4 * i).to_f32()
+    if f.t.hvar == 0 || f.at_default() { w } else { w + f.width_change(g.to_u64()) }
+}
+
+fn Font.at_default(f: Font) -> bool {
+    for c in f.coords { if c != 0.0 { return false } }
+    true
+}
+
+/// `HVAR`: how much wider a glyph is at this weight.
+priv fn Font.width_change(f: Font, g: u64) -> f32 {
+    let d = f.data.view_of()
+    let store = f.t.hvar + u32_at(d, f.t.hvar + 4)
+    let map = u32_at(d, f.t.hvar + 8)
+    let outer: u64 = 0
+    let inner = g
+    if map != 0 {
+        let m = f.t.hvar + map
+        let format = u8_at(d, m + 1)
+        let long = u8_at(d, m) != 0
+        let count = if long { u32_at(d, m + 2) } else { u16_at(d, m + 2) }
+        if count == 0 { return 0.0 }
+        let size = (format >> 4 & 3) + 1
+        let at = m + (if long { 6 } else { 4 }) + size * std.num.min(g, count - 1)
+        let x: u64 = 0
+        for i in 0..size { x = x << 8 | u8_at(d, at + i) }
+        let bits = (format & 15) + 1
+        outer = x >> bits
+        inner = x & ((1 << bits) - 1)
+    }
+    f.variation(store, outer, inner)
+}
+
+/// A value from an item variation store, for where we are on the axes.
+priv fn Font.variation(f: Font, store: u64, outer: u64, inner: u64) -> f32 {
+    let d = f.data.view_of()
+    if outer >= u16_at(d, store + 6) { return 0.0 }
+    let regions = store + u32_at(d, store + 2)
+    let item = store + u32_at(d, store + 8 + 4 * outer)
+    if inner >= u16_at(d, item) { return 0.0 }
+    let words = u16_at(d, item + 2) & 0x7FFF
+    let n = u16_at(d, item + 4)
+    let row = item + 6 + 2 * n + inner * (n + words)
+    let axes = u16_at(d, regions)
+    let sum: f32 = 0.0
+    for r in 0..n {
+        let reg = regions + 4 + u16_at(d, item + 6 + 2 * r) * axes * 6
+        let k: f32 = 1.0
+        for a in 0..std.num.min(axes, f.coords.len()) { k *= tent(f.coords[a], f2_at(d, reg + 6 * a), f2_at(d, reg + 6 * a + 2), f2_at(d, reg + 6 * a + 4)) }
+        if k == 0.0 { continue }
+        let delta = if r < words { i16_at(d, row + 2 * r) } else { i8_at(d, row + 2 * words + (r - words)) }
+        sum += k * delta.to_f32()
+    }
+    sum
+}
+
+/// How much a change that peaks at `peak` counts at `x`.
+fn tent(x: f32, from: f32, peak: f32, to: f32) -> f32 {
+    if peak == 0.0 || x == peak { return 1.0 }
+    if x <= from || x >= to { return 0.0 }
+    if x < peak { (x - from) / (peak - from) } else { (to - x) / (to - peak) }
+}

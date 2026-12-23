@@ -1,0 +1,158 @@
+/// Turns outlines into pixels: how much of each pixel the glyph covers, exactly.
+namespace type
+
+/// A drawn glyph. `left` and `top` say where its first pixel is, from the pen, with y down.
+pub struct Drawn { pub left: i32, pub top: i32, pub w: u32, pub h: u32, pub cover: Vec<u8> }
+
+/// The area to the right of the edges seen so far, per pixel, as differences between neighbours.
+struct Sheet { w: u64, h: u64, a: Vec<f32> }
+
+/// Adds the edge from (x0, y0) to (x1, y1).
+priv fn Sheet.line(mut s: Sheet, x0: f32, y0: f32, x1: f32, y1: f32) {
+    if y0 == y1 { return }
+    let (dir, ax, ay, bx, by): (f32, f32, f32, f32, f32) = if y0 < y1 { (1.0, x0, y0, x1, y1) } else { (-1.0, x1, y1, x0, y0) }
+    let slope = (bx - ax) / (by - ay)
+    let x = ax
+    let row = ay.floor().to_u64()
+    while row < s.h && row.to_f32() < by {
+        let top = std.num.max(ay, row.to_f32())
+        let end = std.num.min(by, row.to_f32() + 1.0)
+        let dy = end - top
+        let next = x + slope * dy
+        let d = dir * dy
+        let lo = std.num.min(x, next)
+        let hi = std.num.max(x, next)
+        let base = row * s.w
+        let first = lo.floor().to_u64()
+        let past = hi.ceil().to_u64()
+        if past <= first + 1 {
+            // Within one pixel.
+            let mid = (x + next) * 0.5 - first.to_f32()
+            s.a[base + first] += d * (1.0 - mid)
+            s.a[base + first + 1] += d * mid
+        } else {
+            let per = 1.0 / (hi - lo)
+            let into = lo - first.to_f32()
+            let a0 = 0.5 * per * (1.0 - into) * (1.0 - into)
+            let left = hi - past.to_f32() + 1.0
+            let am = 0.5 * per * left * left
+            s.a[base + first] += d * a0
+            if past == first + 2 {
+                s.a[base + first + 1] += d * (1.0 - a0 - am)
+            } else {
+                let a1 = per * (1.5 - into)
+                s.a[base + first + 1] += d * (a1 - a0)
+                for i in (first + 2)..(past - 1) { s.a[base + i] += d * per }
+                let a2 = a1 + (past - first - 3).to_f32() * per
+                s.a[base + past - 1] += d * (1.0 - a2 - am)
+            }
+            s.a[base + past] += d * am
+        }
+        x = next
+        row += 1
+    }
+}
+
+priv fn Sheet.curve(mut s: Sheet, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32) {
+    // As many straight pieces as keep it within a tenth of a pixel.
+    let bend = (x0 - 2.0 * cx + x1).abs() + (y0 - 2.0 * cy + y1).abs()
+    let n = std.num.min((bend * 1.25).sqrt().ceil(), 32.0)
+    let steps = std.num.max(n, 1.0).to_u64()
+    let px = x0
+    let py = y0
+    for i in 1..(steps + 1) {
+        let t = i.to_f32() / steps.to_f32()
+        let m = 1.0 - t
+        let x = m * m * x0 + 2.0 * m * t * cx + t * t * x1
+        let y = m * m * y0 + 2.0 * m * t * cy + t * t * y1
+        s.line(px, py, x, y)
+        px = x
+        py = y
+    }
+}
+
+/// Larger glyphs than this many pixels on a side aren't drawn.
+const LARGEST: f32 = 2048.0
+
+/// Draws an outline `scale` pixels per font unit, moved right by `dx` pixels.
+pub fn draw(points: Vec<Point>, scale: f32, dx: f32) -> Drawn {
+    let none = Drawn { left: 0, top: 0, w: 0, h: 0, cover: [] }
+    if points.len() == 0 { return none }
+    let x0: f32 = 1.0e9
+    let y0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    let y1: f32 = -1.0e9
+    for p in points {
+        let x = p.x * scale + dx
+        let y = -p.y * scale
+        x0 = std.num.min(x0, x)
+        x1 = std.num.max(x1, x)
+        y0 = std.num.min(y0, y)
+        y1 = std.num.max(y1, y)
+    }
+    let left = x0.floor()
+    let top = y0.floor()
+    let wide = x1.ceil() - left
+    let high = y1.ceil() - top
+    if !(wide > 0.0 && high > 0.0 && wide < LARGEST && high < LARGEST) { return none }
+    let w = wide.to_u64()
+    let h = high.to_u64()
+    // Two more columns: an edge on the right border still writes past it.
+    let s = Sheet { w: w + 2, h, a: std.Vec.filled<f32>((w + 2) * h, 0.0) }
+    let first: u64 = 0
+    for i in 0..points.len() {
+        if !points[i].last && i + 1 < points.len() { continue }
+        s.contour(points, first, i, scale, dx - left, -top)
+        first = i + 1
+    }
+    let cover: Vec<u8> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let sum: f32 = 0.0
+        for x in 0..w {
+            sum += s.a[y * s.w + x]
+            cover.push(std.num.min(sum.abs() * 255.0 + 0.5, 255.0).to_u8())
+        }
+    }
+    Drawn { left: left.to_i32(), top: top.to_i32(), w: w.to_u32(), h: h.to_u32(), cover: move cover }
+}
+
+/// Where a point is on the sheet.
+@inline
+priv fn spot(p: Point, scale: f32, dx: f32, dy: f32) -> (f32, f32) { (std.num.max(p.x * scale + dx, 0.0), std.num.max(dy - p.y * scale, 0.0)) }
+
+priv fn Sheet.contour(mut s: Sheet, points: Vec<Point>, first: u64, last: u64, scale: f32, dx: f32, dy: f32) {
+    let n = last + 1 - first
+    if n < 2 { return }
+    // Start on the curve: at a point on it, or halfway between two that aren't.
+    let start: u64 = 0
+    while start < n && !points[first + start].on { start += 1 }
+    let begin = if start < n { spot(points[first + (start) % n], scale, dx, dy) } else {
+        start = 0
+        let a = spot(points[first + (0) % n], scale, dx, dy)
+        let b = spot(points[first + (n - 1) % n], scale, dx, dy)
+        ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5)
+    }
+    let all_off = !points[first + start].on
+    let pen = begin
+    let bend: Option<(f32, f32)> = if all_off { .Some(spot(points[first + (0) % n], scale, dx, dy)) } else { .None }
+    for k in 1..n {
+        let p = spot(points[first + (start + k) % n], scale, dx, dy)
+        let on = points[first + (start + k) % n].on
+        match bend {
+            .None => { if on {
+                s.line(pen.0, pen.1, p.0, p.1)
+                pen = p
+            } else { bend = .Some(p) } }
+            .Some(c) => {
+                let to = if on { p } else { ((c.0 + p.0) * 0.5, (c.1 + p.1) * 0.5) }
+                s.curve(pen.0, pen.1, c.0, c.1, to.0, to.1)
+                pen = to
+                bend = if on { .None } else { .Some(p) }
+            }
+        }
+    }
+    match bend {
+        .Some(c) => { s.curve(pen.0, pen.1, c.0, c.1, begin.0, begin.1) }
+        .None => { s.line(pen.0, pen.1, begin.0, begin.1) }
+    }
+}
