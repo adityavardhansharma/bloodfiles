@@ -290,7 +290,7 @@ Virtual list, grid, columns, tabs, split panes, sidebar, path bar, menus, dialog
 
 ## 8. Protocols and services, all written in Blood
 
-**Rule: every custom protocol is designed again, not ported.** EchoProto, EchoFS and the `echofiles.*` packets are the bar to beat, on speed, on round trips and on features. Between blood_file and echoblood we control both ends, so nothing has to stay as it was. The old protocols are only kept where today's phone app or KDE Connect must still be able to talk to us. Where nothing good enough exists, we make it.
+**Rule: every custom protocol is designed again, not ported.** EchoProto, EchoFS and the `echofiles.*` packets are the bar to beat, on speed, on round trips and on features. Between blood_file and echoblood we control both ends, so nothing has to stay as it was. The old protocols are only kept where today's phone app or KDE Connect must still be able to talk to us. Where nothing good enough exists, we make it. The same goes for the small things below them: system calls, file system formats, mounts, disks and desktop services are ours, in Blood, down to the kernel's own interface.
 
 ### The phone link
 
