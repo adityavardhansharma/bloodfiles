@@ -440,6 +440,7 @@ Everything on the laptop (the app, `efblood` and every protocol) is written for 
 - Parsers read bytes in place and copy only what they keep.
 - Each search command is timed against `ef` and `fd` on the same folders when it lands. If it is slower, find out why before moving on, or write the reason here.
 - A change that makes a measured number worse doesn't go in without a reason.
+- Keep going until a part can't be made faster: the UI, the command line and everything behind them. A part has reached its ceiling when a measurement shows that the time left is the kernel's or the hardware's, and that measurement goes in the scoreboard.
 
 Measure both projects on the same machine, with the same method, at the end of every phase.
 
