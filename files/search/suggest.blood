@@ -1,0 +1,107 @@
+/// "Did you mean ...?": names close to one that wasn't found.
+namespace search
+
+/// Changes (a letter more, less or different) from `a` to `b`, if there are at most `max`.
+/// Myers' method: 64 letters of the shorter name at a time, one step per letter of the longer.
+@overflow(wrap)
+pub fn distance(a: [u8], b: [u8], max: u64) -> Option<u64> {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) }
+    if long.len() - short.len() > max { return .None }
+    if short.len() == 0 { return .Some(long.len()) }
+    // Only names of up to 64 bytes can be mistyped by a few letters and still be told apart.
+    if short.len() > 64 { return if short == long { .Some(0) } else { .None } }
+    let at: [u64; 256] = [0; 256]
+    for i in 0..short.len() { at[short[i].to_u64()] |= 1u64 << i }
+    let plus = std.u64.MAX
+    let minus: u64 = 0
+    let score = short.len()
+    let top = 1u64 << (short.len() - 1)
+    for c in long {
+        let eq = at[c.to_u64()]
+        let xv = eq | minus
+        let xh = (((eq & plus) + plus) ^ plus) | eq
+        let ph = minus | ~(xh | plus)
+        let mh = plus & xh
+        if ph & top != 0 { score += 1 } else if mh & top != 0 { score -= 1 }
+        ph = (ph << 1) | 1
+        mh = mh << 1
+        plus = mh | ~(xv | ph)
+        minus = ph & xv
+    }
+    if score <= max { .Some(score) } else { .None }
+}
+
+/// Typing mistakes forgiven in a word this long.
+priv fn allowed(len: u64) -> u64 { if len <= 3 { 0 } else if len <= 5 { 1 } else if len <= 9 { 2 } else { 3 } }
+
+priv fn nearer(best: Option<u64>, d: Option<u64>) -> Option<u64> {
+    if d is .Some(x) { if best is .Some(b) && b <= x { best } else { d } } else { best }
+}
+
+/// How near a folded name is to the folded query: the whole name, the name without its ending,
+/// each word in it, and each two words written as one.
+fn nearness(q: [u8], name: [u8], max: u64) -> Option<u64> {
+    let end = match name.rfind_byte('.') { .Some(i) => if i > 0 { i } else { name.len() }, .None => name.len() }
+    let best = nearer(distance(q, name[0..end], max), if end < name.len() { distance(q, name, max) } else { .None })
+    let last: (u64, u64) = (0, 0)
+    let i: u64 = 0
+    while i < end {
+        while i < end && !std.text.is_ascii_alnum(name[i]) && name[i] < 0x80 { i += 1 }
+        let from = i
+        while i < end && (std.text.is_ascii_alnum(name[i]) || name[i] >= 0x80) { i += 1 }
+        if i == from { break }
+        best = nearer(best, distance(q, name[from..i], max))
+        let both = last.1 - last.0 + i - from
+        if last.1 > 0 && both + max >= q.len() && both <= q.len() + max {
+            let joined = name[last.0..last.1].to_vec()
+            joined.push_bytes(name[from..i])
+            best = nearer(best, distance(q, joined, max))
+        }
+        last = (from, i)
+    }
+    best
+}
+
+@derive(Copy)
+struct Near { off: u64, len: u64, row: u64 }
+
+priv fn before(a: Near, b: Near) -> bool { if a.off != b.off { a.off < b.off } else if a.len != b.len { a.len < b.len } else { a.row < b.row } }
+
+/// Up to `k` different names among `h` close to `query`, closest first.
+pub fn similar(h: Hits, query: str, k: u64) -> Vec<str> needs { std.os.Libc, std.tasks.Tasks } {
+    let q: Vec<u8> = []
+    fold.fold_into(std.bytes.of_str(query.trim()), mut q)
+    let max = allowed(q.len())
+    if max == 0 { return [] }
+    let n = h.len()
+    let width = if n < 4096 { 1 } else { crew_size() }
+    let next = std.sync.Atomic.new<u64>(0)
+    let near: Vec<Near> = []
+    for part in std.tasks.run_workers<Vec<Near>>(width, |_i: u64| -> Vec<Near> {
+        let out: Vec<Near> = []
+        let folded: Vec<u8> = []
+        while true {
+            let from = next.fetch_add(2048, .Relaxed)
+            if from >= n { break }
+            for i in from..std.num.min(from + 2048, n) {
+                let name = h.name(h.rows[i])
+                if name.len() + max < q.len() { continue }
+                folded.clear()
+                fold.fold_into(name, mut folded)
+                if nearness(q, folded, max) is .Some(off) && folded != q { out.push(Near { off, len: name.len(), row: i }) }
+            }
+        }
+        out
+    }) { for x in part { near.push(x) } }
+    let _ = std.sync.Atomic.into_inner(move next)
+    near.sort_unstable_by(|a: Near, b: Near| -> std.Ordering { if before(a, b) { .Less } else if before(b, a) { .Greater } else { .Equal } })
+    let out: Vec<str> = []
+    for x in near {
+        let name = std.text.from_utf8_lossy(h.name(h.rows[x.row]))
+        let again = false
+        for o in out { if o == name { again = true } }
+        if !again { out.push(name) }
+        if out.len() == k { break }
+    }
+    out
+}
