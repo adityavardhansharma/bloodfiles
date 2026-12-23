@@ -1,0 +1,77 @@
+/// Who may read, write and run things, and how much folders hold.
+namespace ops
+
+/// `644`, `+x`, `go-w`, `u+rw`: the bits to set, and which bits it's about.
+pub fn mode_of(word: str) -> Option<(u32, u32)> {
+    let w = std.bytes.of_str(word)
+    if w.len() == 0 { return .None }
+    if w[0] >= '0' && w[0] <= '7' {
+        let n: u32 = 0
+        if w.len() > 4 { return .None }
+        for c in w {
+            if c < '0' || c > '7' { return .None }
+            n = n * 8 + (c - '0').to_u32()
+        }
+        return .Some((n, if w.len() == 4 { 0o7777 } else { 0o777 }))
+    }
+    let who: u32 = 0
+    let i: u64 = 0
+    while i < w.len() {
+        match w[i] { 'u' => who |= 0o700, 'g' => who |= 0o070, 'o' => who |= 0o007, 'a' => who |= 0o777, _ => break }
+        i += 1
+    }
+    if who == 0 { who = 0o777 }
+    if i + 1 >= w.len() || w[i] != '+' && w[i] != '-' { return .None }
+    let on = w[i] == '+'
+    let what: u32 = 0
+    for c in w[(i + 1)..w.len()] { match c { 'r' => what |= 0o444, 'w' => what |= 0o222, 'x' => what |= 0o111, _ => { return .None } } }
+    .Some((if on { who & what } else { 0 }, who & what))
+}
+
+/// Changes the bits in `mask` to those of `set`. Links are left alone: what they lead to isn't
+/// what was meant.
+pub fn set_mode(paths: Vec<Vec<u8>>, set: u32, mask: u32) -> Report needs { kernel.Calls, std.os.Libc } {
+    let r = Report.new()
+    for p in paths {
+        let Some(m) = disk.lstat(p) else {
+            r.blame(p, 2)
+            continue
+        }
+        if m.kind == .Symlink { continue }
+        let was = m.mode & 0o7777
+        let to = was & (0o7777 ^ mask) | set & mask
+        if to == was { continue }
+        let done = try kernel.Calls.fchmodat(kernel.HERE, kernel.z(p), to, 0)
+        match done { .Ok(_) => r.deeds.push(.Mode { path: p.clone(), was }), .Err(e) => r.blame(p, e.code) }
+    }
+    move r
+}
+
+/// What things come to with everything in them.
+@derive(Copy)
+pub struct Weight { pub bytes: u64, pub files: u64, pub folders: u64 }
+
+/// Adds up `paths`. It stops when `meter` is stopped. The paths themselves count.
+pub fn weigh(paths: Vec<Vec<u8>>, meter: Meter) -> Weight needs { std.os.Libc } {
+    let w = Weight { bytes: 0, files: 0, folders: 0 }
+    let todo: Vec<Vec<u8>> = []
+    for p in paths { if disk.lstat(p) is .Some(m) { if m.kind == .Dir { todo.push(p.clone()) } else {
+        w.files += 1
+        w.bytes += m.size
+    } } }
+    while todo.len() > 0 && !meter.stopped() {
+        let next = (try todo.pop()).ok()
+        let Some(dir) = move next else { break }
+        w.folders += 1
+        let read = try disk.list_path(dir, false)
+        let Ok(l) = move read else { continue }
+        for e in l.entries {
+            let p = disk.join(dir, l.name(e))
+            if e.kind == .Dir { todo.push(move p) } else if disk.lstat(p) is .Some(m) {
+                w.files += 1
+                w.bytes += m.size
+            }
+        }
+    }
+    w
+}
