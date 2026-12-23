@@ -1,0 +1,209 @@
+/// Which programs open a file: `mimeapps.list`, `mimeinfo.cache` and the `.desktop` files, read as
+/// the freedesktop specifications say.
+namespace programs
+
+pub struct Program {
+    /// `org.gnome.Loupe.desktop`.
+    pub id: str
+    pub name: str
+    pub exec: str
+    pub terminal: bool
+    /// It opens this kind when nothing else is said.
+    pub usual: bool
+}
+
+/// Where desktop files are, the user's own first.
+pub struct Shelves { pub home: Vec<u8>, pub config: Vec<u8> }
+
+priv fn text_of(path: [u8]) -> str needs { std.os.Libc } { std.text.from_utf8_lossy(disk.read(path) ?? []) }
+
+priv fn app_dirs(s: Shelves) -> Vec<Vec<u8>> {
+    [disk.join(s.home, ".local/share/applications"), disk.join(s.home, ".local/share/flatpak/exports/share/applications"), std.bytes.of_str("/var/lib/flatpak/exports/share/applications"), std.bytes.of_str("/usr/local/share/applications"), std.bytes.of_str("/usr/share/applications")]
+}
+
+/// The kinds a name can be, the most telling first: `image/png`, then what it's also taken for.
+pub fn kinds_of(name: [u8], dir: bool) -> Vec<str> needs { std.os.Libc } {
+    if dir { return ["inode/directory"] }
+    let low = std.text.from_utf8_lossy(name).lower()
+    let best: str = ""
+    let (weight, long): (u64, u64) = (0, 0)
+    for l in text_of("/usr/share/mime/globs2").lines() {
+        if l.starts_with("#") { continue }
+        let p = l.split(":")
+        if p.len() < 3 { continue }
+        let glob = p[2].lower()
+        let w = (try std.num.parse_u64(p[0])).ok() ?? 50
+        let fits = if glob.starts_with("*") { !glob[1..glob.len()].contains("*") && low.len() > glob.len() - 1 && low.ends_with(glob[1..glob.len()]) } else { glob == low }
+        if fits && (w > weight || w == weight && glob.len() > long) {
+            best = p[1].clone()
+            weight = w
+            long = glob.len()
+        }
+    }
+    let out: Vec<str> = []
+    if best.len() > 0 {
+        out.push(best.clone())
+        for l in text_of("/usr/share/mime/subclasses").lines() {
+            let p = l.split(" ")
+            if p.len() == 2 && p[0] == best { out.push(p[1].clone()) }
+        }
+        if best.starts_with("text/") { out.push("text/plain") }
+    }
+    out.push("application/octet-stream")
+    out
+}
+
+/// The ids given to `kind` in one section of an ini-like file: `kind=a.desktop;b.desktop;`.
+priv fn ids_in(text: str, section: str, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let on = false
+    for l in text.lines() {
+        if l.starts_with("[") {
+            on = l.trim() == section
+            continue
+        }
+        if !on || !l.starts_with(kind) || l.len() <= kind.len() || l.byte(kind.len()) != '=' { continue }
+        let rest = l[(kind.len() + 1)..l.len()].clone()
+        for id in rest.split(";") {
+            let one = id.trim().clone()
+            if one.len() > 0 { out.push(move one) }
+        }
+    }
+    out
+}
+
+/// A program by its id, if it's there to be used.
+pub fn find(s: Shelves, id: str) -> Option<Program> needs { std.os.Libc } {
+    for d in app_dirs(s) {
+        let Some(raw) = disk.read(disk.join(d, std.bytes.of_str(id))) else { continue }
+        let p = Program { id: id.clone(), name: "", exec: "", terminal: false, usual: false }
+        let on = false
+        for l in std.text.from_utf8_lossy(raw).lines() {
+            if l.starts_with("[") { on = l.trim() == "[Desktop Entry]" }
+            if !on { continue }
+            if l.starts_with("Name=") { p.name = l[5..l.len()].trim().clone() }
+            if l.starts_with("Exec=") { p.exec = l[5..l.len()].trim().clone() }
+            if l.starts_with("Terminal=true") { p.terminal = true }
+            if l.starts_with("Hidden=true") { return .None }
+        }
+        return if p.exec.len() > 0 { .Some(p) } else { .None }
+    }
+    .None
+}
+
+/// The programs that open a file with this name, the usual one first.
+pub fn for_name(s: Shelves, name: [u8], dir: bool) -> Vec<Program> needs { std.os.Libc } {
+    let lists: Vec<str> = [text_of(disk.join(s.config, b"mimeapps.list")), text_of(disk.join(s.home, ".local/share/applications/mimeapps.list")), text_of("/usr/share/applications/mimeapps.list")]
+    let ids: Vec<str> = []
+    let gone: Vec<str> = []
+    let first = ""
+    for k in kinds_of(name, dir) {
+        for l in lists {
+            for id in ids_in(l, "[Default Applications]", k) {
+                if first.len() == 0 { first = id.clone() }
+                ids.push(id.clone())
+            }
+            for id in ids_in(l, "[Removed Associations]", k) { gone.push(id.clone()) }
+        }
+        for l in lists { for id in ids_in(l, "[Added Associations]", k) { ids.push(id.clone()) } }
+        for d in app_dirs(s) { for id in ids_in(text_of(disk.join(d, "mimeinfo.cache")), "[MIME Cache]", k) { ids.push(id.clone()) } }
+    }
+    let out: Vec<Program> = []
+    for id in ids {
+        let had = gone.contains(id)
+        for p in out { if p.id == id { had = true } }
+        if had { continue }
+        if find(s, id) is .Some(p) {
+            let q = p.clone()
+            q.usual = out.len() == 0
+            out.push(move q)
+        }
+    }
+    out
+}
+
+/// The words to start a program with, for these files. `%f` and `%u` stand for one, so without
+/// `%F` or `%U` only the first goes in.
+pub fn words(p: Program, files: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let word: Vec<u8> = []
+    let quoted = false
+    let any = false
+    let put = false
+    let e = std.bytes.of_str(p.exec)
+    let i: u64 = 0
+    while i <= e.len() {
+        let c: u8 = if i < e.len() { e[i] } else { ' ' }
+        if c == '"' {
+            quoted = !quoted
+            any = true
+        } else if c == ' ' && !quoted {
+            if any || word.len() > 0 { out.push(std.mem.take(mut word)) }
+            any = false
+        } else if c == '\\' && i + 1 < e.len() {
+            i += 1
+            word.push(e[i])
+        } else if c == '%' && i + 1 < e.len() {
+            i += 1
+            match e[i] {
+                '%' => word.push('%')
+                'f' | 'u' => {
+                    if files.len() > 0 { word.push_bytes(files[0]) }
+                    put = true
+                }
+                'F' | 'U' => {
+                    for f in files { out.push(f.clone()) }
+                    put = true
+                }
+                'c' => word.push_bytes(std.bytes.of_str(p.name))
+                _ => {}
+            }
+        } else { word.push(c) }
+        i += 1
+    }
+    if !put { for f in files { out.push(f.clone()) } }
+    out
+}
+
+test "a command line from a desktop file" {
+    let p = Program { id: "x", name: "Ex", exec: "\"/opt/my app/x\" --new %U --title=%c 100%%", terminal: false, usual: false }
+    let w = words(p, [std.bytes.of_str("/a b"), std.bytes.of_str("/c")])
+    let t: Vec<str> = []
+    for x in w { t.push(std.text.from_utf8_lossy(x)) }
+    assert std.text.join(t, "|") == "/opt/my app/x|--new|/a b|/c|--title=Ex|100%"
+    assert ids_in("[A]\nimage/png=no;\n[B]\nimage/png=a.desktop;b.desktop;\n", "[B]", "image/png") == ["a.desktop", "b.desktop"]
+}
+
+/// Makes `id` the program that opens files of this kind. The rest of the file stays as it is.
+pub fn set_usual(s: Shelves, name: [u8], dir: bool, id: str) needs { std.os.Libc } {
+    let kind = kinds_of(name, dir)[0].clone()
+    let path = disk.join(s.config, b"mimeapps.list")
+    let _ = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(path), std.bytes.of_str(with_usual(text_of(path), kind, id)))
+}
+
+priv fn with_usual(text: str, kind: str, id: str) -> str {
+    let out: Vec<str> = []
+    let on = false
+    let done = false
+    for l in text.lines() {
+        if on && l.starts_with(kind) && l.len() > kind.len() && l.byte(kind.len()) == '=' { continue }
+        out.push(l.clone())
+        if l.starts_with("[") {
+            on = l.trim() == "[Default Applications]"
+            if on && !done {
+                out.push("$kind=$id")
+                done = true
+            }
+        }
+    }
+    if !done {
+        out.push("[Default Applications]")
+        out.push("$kind=$id")
+    }
+    "${std.text.join(out, "\n")}\n"
+}
+
+test "a program becomes the usual one, and nothing else changes" {
+    assert with_usual("# mine\n[Default Applications]\nimage/png=a.desktop\ntext/plain=t.desktop\n[X]\nimage/png=k\n", "image/png", "b.desktop") == "# mine\n[Default Applications]\nimage/png=b.desktop\ntext/plain=t.desktop\n[X]\nimage/png=k\n"
+    assert with_usual("", "a/b", "c") == "[Default Applications]\na/b=c\n"
+}
