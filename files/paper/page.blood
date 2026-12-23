@@ -52,16 +52,26 @@ pub struct Painter {
     letters: Vec<Letter>
     base: Turn
     steps: u64
+    /// Only the letters count: nothing is drawn.
+    blind: bool
 }
 
 pub fn Painter.new() -> Painter {
-    Painter { names: Names.new(), fonts: [], sheet: Sheet.new(), layers: [], masks: [], spaces: [], inks: [], letters: [], base: SAME, steps: 0 }
+    Painter { names: Names.new(), fonts: [], sheet: Sheet.new(), layers: [], masks: [], spaces: [], inks: [], letters: [], base: SAME, steps: 0, blind: false }
 }
 
 /// Forms in forms stop here.
 const NEST: u32 = 24
 /// So many steps are made for one page at most.
 const LONG: u64 = 20_000_000
+
+/// Only the letters of page `n`, without drawing it: many times faster.
+pub fn Painter.words(mut p: Painter, mut doc: Doc, n: u64, scale: f64) -> Vec<Letter> needs { std.os.Libc } {
+    p.blind = true
+    let d = p.page(mut doc, n, scale)
+    p.blind = false
+    std.mem.take(mut d.letters)
+}
 
 /// Draws page `n`, `scale` pixels to a point.
 pub fn Painter.page(mut p: Painter, mut doc: Doc, n: u64, scale: f64) -> Drawn needs { std.os.Libc } {
@@ -79,7 +89,7 @@ pub fn Painter.page(mut p: Painter, mut doc: Doc, n: u64, scale: f64) -> Drawn n
         _ => Turn { a: 0.0, b: -s, c: -s, d: 0.0, e: (y + ph) * s, f: (x + pw) * s }
     }
     let all = Area { x0: 0, y0: 0, x1: wide, y1: high }
-    p.layers = [Layer.new(all, 255)]
+    p.layers = [Layer.new(if p.blind { Area { x0: 0, y0: 0, x1: 1, y1: 1 } } else { all }, 255)]
     p.masks = []
     p.inks = []
     p.letters = []
@@ -155,7 +165,7 @@ priv fn Painter.form(mut p: Painter, mut doc: Doc, o: Obj, outer: Obj, mut s: St
     let res = doc.at(o, b"Resources")
     let m = doc.nums(o, b"Matrix")
     let g = doc.at(o, b"Group")
-    let alone = g.raw(b"S").is_name(b"Transparency") && (s.fill_alpha < 1.0 || s.soft != NONE || s.blend != 0)
+    let alone = g.raw(b"S").is_name(b"Transparency") && (s.fill_alpha < 1.0 || s.soft != NONE || s.blend != 0) && !p.blind
     let i = s.clone()
     if m.len() >= 6 { i.turn = turn_from(m).then(s.turn) }
     let box = doc.nums(o, b"BBox")
@@ -197,12 +207,14 @@ priv fn Painter.lift(mut p: Painter) -> Layer {
 
 /// Keeps what's drawn from now on within a shape.
 priv fn Painter.cut(mut p: Painter, path: Path, even: bool, mut s: State) {
+    if p.blind { return }
     let l = Lines.new()
     path.flat(s.turn, mut l)
     p.cut_lines(l, even, mut s)
 }
 
 priv fn Painter.cut_lines(mut p: Painter, l: Lines, even: bool, mut s: State) {
+    if p.blind { return }
     // A plain box needs no mask.
     if box_of(l) is .Some(a) {
         s.clip = s.clip.with(a)
@@ -316,6 +328,7 @@ priv fn Painter.shade(mut p: Painter, mut doc: Doc, o: Obj, res: Obj, turn: Turn
 
 /// Draws a picture where the unit square is.
 priv fn Painter.show(mut p: Painter, mut doc: Doc, o: Obj, res: Obj, s: State) {
+    if p.blind { return }
     let size = drawn_size(s.turn)
     let got = doc.picture(o, res, size, s.fill, 0)
     let .Some(i) = move got else { return }
@@ -329,7 +342,7 @@ priv fn Painter.show(mut p: Painter, mut doc: Doc, o: Obj, res: Obj, s: State) {
 
 /// Fills and lines a shape. `how`: 1 fills, 2 fills with holes, 4 draws the line.
 priv fn Painter.draw(mut p: Painter, mut doc: Doc, path: Path, s: State, how: u64, deep: u32) needs { std.os.Libc } {
-    if path.steps.len() == 0 || s.clip.none() { return }
+    if p.blind || path.steps.len() == 0 || s.clip.none() { return }
     let l = Lines.new()
     path.flat(s.turn, mut l)
     if how & 3 != 0 {
@@ -517,7 +530,7 @@ fn Painter.run(mut p: Painter, mut doc: Doc, d: [u8], res: Obj, mut s: State, de
             0x7368 => { if n >= 1 && see && !s.clip.none() {
                 let all = doc.at(res, b"Shading")
                 let o = doc.at(all, args[0].bytes())
-                if p.shade(mut doc, o, res, s.turn, s.clip) is .Some(ink) {
+                if p.blind {} else if p.shade(mut doc, o, res, s.turn, s.clip) is .Some(ink) {
                     let c = Cover { at: s.clip, a: std.Vec.filled<u8>(((s.clip.x1 - s.clip.x0) * (s.clip.y1 - s.clip.y0)).to_u64(), 255) }
                     let k = p.layers.len() - 1
                     p.layers[k].paint(c, p.masks, s.mask, s.soft, ink, (s.fill_alpha * 255.0 + 0.5).to_u32(), s.blend)
@@ -746,6 +759,7 @@ priv fn Painter.write(mut p: Painter, mut doc: Doc, b: [u8], s: State, mut text:
     let (down, spare, slant) = (p.fonts[s.font].down, p.fonts[s.font].spare, p.fonts[s.font].slant)
     let drawn = p.fonts[s.font].face is .Drawn { procs: _, res: _, turn: _ }
     // From one em to the text's own measure.
+    let see = see && !p.blind
     let em = Turn { a: s.size * s.stretch, b: 0.0, c: if slant { 0.2 * s.size } else { 0.0 }, d: s.size, e: 0.0, f: s.rise }
     let flat = Lines.new()
     // One color for all of it can go down at once, as long as letters don't lie on each other.
