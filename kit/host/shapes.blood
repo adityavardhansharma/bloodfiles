@@ -1,0 +1,186 @@
+/// The shapes a frame is made of, one pixel at a time. They look the same as in the `ui`
+/// package's own shaders.
+namespace host
+
+/// A box around the origin: its half size and corner radii (top left, top right, bottom right,
+/// bottom left).
+@derive(Copy)
+struct Box4 { hx: f32, hy: f32, r: [f32; 4], most: f32, squircle: bool }
+
+@inline
+fn step_smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = std.num.max(std.num.min((x - lo) / (hi - lo), 1.0), 0.0)
+    t * t * (3.0 - 2.0 * t)
+}
+@inline
+fn unit(x: f32) -> f32 { std.num.max(std.num.min(x, 1.0), 0.0) }
+@inline
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+@inline
+fn length(x: f32, y: f32) -> f32 { (x * x + y * y).sqrt() }
+
+/// How far outside the box a point is; negative inside.
+fn Box4.distance(b: Box4, x: f32, y: f32) -> f32 {
+    let r = if x > 0.0 { if y > 0.0 { b.r[2] } else { b.r[1] } } else if y > 0.0 { b.r[3] } else { b.r[0] }
+    let small = std.num.min(b.hx, b.hy)
+    let rad = std.num.min(std.num.max(r, 0.0), small)
+    let qx = x.abs() - (b.hx - rad)
+    let qy = y.abs() - (b.hy - rad)
+    if qx <= 0.0 || qy <= 0.0 { return std.num.max(qx, qy) - rad }
+    if b.squircle && rad > 1.5 && rad < small * 0.95 {
+        let p = mix(2.7, 2.0, step_smooth(0.55, 0.95, rad / std.num.max(small, 0.0001)))
+        return ((qx / rad).pow(p) + (qy / rad).pow(p)).pow(1.0 / p) * rad - rad
+    }
+    length(qx, qy) - rad
+}
+
+/// The error function, within 1.5e-7.
+fn erf(x: f32) -> f32 {
+    let a = x.abs()
+    let t = 1.0 / (1.0 + 0.3275911 * a)
+    let y = 1.0 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-a * a).exp()
+    if x < 0.0 { -y } else { y }
+}
+
+/// A blurred box: its shadow.
+fn Box4.shadow(b: Box4, x: f32, y: f32, sigma: f32) -> f32 {
+    let s = std.num.max(sigma * 0.5, 0.5)
+    let inv = 1.0 / (1.41421356 * s)
+    let ax = x.abs()
+    let ay = y.abs()
+    if b.most <= 0.01 {
+        let gx = 0.5 * (erf((b.hx - ax) * inv) + erf((b.hx + ax) * inv))
+        let gy = 0.5 * (erf((b.hy - ay) * inv) + erf((b.hy + ay) * inv))
+        return unit(gx * gy)
+    }
+    let tx = step_smooth(-s, s, x)
+    let up = mix(std.num.max(b.r[0], 0.0), std.num.max(b.r[1], 0.0), tx)
+    let down = mix(std.num.max(b.r[3], 0.0), std.num.max(b.r[2], 0.0), tx)
+    let rad = std.num.max(std.num.min(mix(up, down, step_smooth(-s, s, y)), std.num.min(b.hx, b.hy)), 0.0)
+    let qx = ax - (b.hx - rad)
+    let qy = ay - (b.hy - rad)
+    let d = length(std.num.max(qx, 0.0), std.num.max(qy, 0.0)) + std.num.min(std.num.max(qx, qy), 0.0) - rad
+    let base = 0.5 * (1.0 - erf(d * inv))
+    // Round corners cast less shadow than straight edges.
+    let bend = 3.0 * s * s / (2.0 * std.num.max(rad, 0.001))
+    let arc = 0.6666667 * base + 0.3333333 * (0.5 * (1.0 - erf((d + bend) * inv)))
+    let corner: f32 = if qx > 0.0 && qy > 0.0 { 1.0 } else if qy > 0.0 { unit(0.5 + qx * (0.5 / s)) } else if qx > 0.0 { unit(0.5 + qy * (0.5 / s)) } else { 0.0 }
+    unit(mix(base, arc, corner))
+}
+
+/// Noise smaller than one step of colour, so that soft ramps don't show bands.
+@inline
+fn dither(px: f32, py: f32) -> f32 {
+    let n = 52.9829189 * (px * 0.06711056 + py * 0.00583715).fract()
+    (n.fract() - 0.5) / 255.0
+}
+
+/// Adds the noise to a colour, weaker where sRGB steps are close together.
+fn dithered(c: simd<f32, 4>, px: f32, py: f32) -> simd<f32, 4> {
+    let x = std.simd.f32x4.to_array(c)
+    let d = dither(px, py) * x[3]
+    let k = 1.0 / std.num.max(x[3], 0.000001)
+    for i in 0..3u64 {
+        let slope = std.num.max(std.num.min(2.27488 * std.num.max(x[i] * k, 0.0031308).pow(7.0 / 12.0), 1.0), 1.0 / 12.92)
+        x[i] = std.num.max(x[i] + d * slope, 0.0)
+    }
+    std.simd.f32x4.from_array(x)
+}
+
+/// A clip with round corners, in points.
+@derive(Copy)
+struct Round { x0: f32, y0: f32, x1: f32, y1: f32, r: [f32; 4] }
+
+fn Round.cover(c: Round, x: f32, y: f32, aa: f32) -> f32 {
+    let (cx, cy, r): (f32, f32, f32) = if y < c.y0 + c.r[0] && x < c.x0 + c.r[0] { (c.x0 + c.r[0], c.y0 + c.r[0], c.r[0]) }
+        else if y < c.y0 + c.r[1] && x > c.x1 - c.r[1] { (c.x1 - c.r[1], c.y0 + c.r[1], c.r[1]) }
+        else if y > c.y1 - c.r[2] && x > c.x1 - c.r[2] { (c.x1 - c.r[2], c.y1 - c.r[2], c.r[2]) }
+        else if y > c.y1 - c.r[3] && x < c.x0 + c.r[3] { (c.x0 + c.r[3], c.y1 - c.r[3], c.r[3]) }
+        else { return 1.0 }
+    unit(0.5 - (length(x - cx, y - cy) - r) / (2.0 * aa))
+}
+
+/// A canvas stroke: a straight line, a bent one, or part of a circle.
+@derive(Copy)
+struct Stroke {
+    kind: u32
+    a: (f32, f32)
+    b: (f32, f32)
+    c: (f32, f32)
+    half: f32
+    long: f32
+    from: f32
+    to: f32
+    feather: f32
+    period: f32
+    duty: f32
+    round: bool
+    ink: simd<f32, 4>
+}
+
+priv fn Stroke.at(s: Stroke, t: f32) -> (f32, f32) {
+    if s.kind == 2 {
+        let ang = s.b.0 + (s.b.1 - s.b.0) * t
+        return (s.a.0 + s.c.0 * ang.cos(), s.a.1 + s.c.0 * ang.sin())
+    }
+    let m = 1.0 - t
+    (m * m * s.a.0 + 2.0 * m * t * s.b.0 + t * t * s.c.0, m * m * s.a.1 + 2.0 * m * t * s.b.1 + t * t * s.c.1)
+}
+
+/// The colour of a stroke at a point, `scale` pixels per point. Along a bent line, places are
+/// measured by the curve's own parameter: close enough for the short curves a user interface has.
+fn Stroke.colour(s: Stroke, x: f32, y: f32, scale: f32) -> Option<simd<f32, 4>> {
+    let aa = 0.75 / std.num.max(scale, 1.0)
+    let t: f32 = 0.0
+    let d: f32 = 0.0
+    if s.kind == 2 {
+        let vx = x - s.a.0
+        let vy = y - s.a.1
+        d = (length(vx, vy) - s.c.0).abs()
+        if d > s.half + aa + 1.0 && !s.round { return .None }
+        let sweep = s.b.1 - s.b.0
+        let turn: f32 = 6.2831853
+        let rel = (vy.atan2(vx) - s.b.0) % turn
+        if sweep >= 0.0 { if rel < 0.0 { rel += turn } } else if rel > 0.0 { rel -= turn }
+        t = if sweep == 0.0 { 0.0 } else { rel / sweep }
+    } else {
+        if s.kind == 0 {
+            let dx = s.c.0 - s.a.0
+            let dy = s.c.1 - s.a.1
+            t = unit(((x - s.a.0) * dx + (y - s.a.1) * dy) / (dx * dx + dy * dy + 0.00001))
+        } else {
+            t = 0.5
+            for _ in 0..5 {
+                let p = s.at(t)
+                let m = 1.0 - t
+                let gx = 2.0 * m * (s.b.0 - s.a.0) + 2.0 * t * (s.c.0 - s.b.0)
+                let gy = 2.0 * m * (s.b.1 - s.a.1) + 2.0 * t * (s.c.1 - s.b.1)
+                t = unit(t - ((p.0 - x) * gx + (p.1 - y) * gy) / (gx * gx + gy * gy + 0.00001))
+            }
+        }
+        let p = s.at(t)
+        d = length(x - p.0, y - p.1)
+        if !s.round && (t <= 0.0 || t >= 1.0) {
+            // A flat end: nothing past it.
+            let q = if t <= 0.0 { s.at(0.02) } else { s.at(0.98) }
+            if (x - p.0) * (q.0 - p.0) + (y - p.1) * (q.1 - p.1) < 0.0 { return .None }
+        }
+    }
+    if t < s.from || t > s.to {
+        if !s.round { return .None }
+        let e0 = s.at(s.from)
+        let e1 = s.at(s.to)
+        let d0 = length(x - e0.0, y - e0.1)
+        let d1 = length(x - e1.0, y - e1.1)
+        d = std.num.min(d0, d1)
+        t = if d0 <= d1 { s.from } else { s.to }
+    }
+    let cover = unit((s.half + 0.5 * aa - d) / aa)
+    if cover <= 0.002 { return .None }
+    if s.feather > 0.01 {
+        let f = unit((t - s.from) * std.num.max(s.long * scale, 0.001) / s.feather)
+        cover *= f * f
+    }
+    if s.period > 0.01 && (t * s.long / s.period).fract() > s.duty { return .None }
+    .Some(s.ink * std.simd.f32x4.splat(cover))
+}

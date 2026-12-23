@@ -1,0 +1,70 @@
+/// Colours: the `ui` package gives them linear and multiplied by their alpha; screens want sRGB.
+namespace host
+
+
+@inline
+fn rgba(r: f32, g: f32, b: f32, a: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([r, g, b, a]) }
+@inline
+fn wide(v: simd<f16, 4>) -> simd<f32, 4> {
+    let x = std.simd.f16x4.to_array(v)
+    rgba(x[0].to_f32(), x[1].to_f32(), x[2].to_f32(), x[3].to_f32())
+}
+@inline
+fn lane(v: simd<f32, 4>, i: u64) -> f32 { std.simd.f32x4.lane(v, i) }
+
+pub fn to_linear(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) } }
+pub fn to_srgb(l: f32) -> f32 { if l <= 0.0031308 { l * 12.92 } else { 1.055 * (l).pow(1.0 / 2.4) - 0.055 } }
+
+/// Tables both ways. Encoding looks a colour up by its linear value in 16 bits: dark colours lie
+/// close together there, and 16 bits still tell them apart.
+pub struct Tables { linear: Vec<f32>, srgb: Vec<u8> }
+
+pub fn Tables.new() -> Tables {
+    let linear: Vec<f32> = Vec.with_capacity(256)
+    for i in 0..256u64 { linear.push(to_linear(i.to_f32() / 255.0)) }
+    let srgb: Vec<u8> = Vec.with_capacity(65536)
+    for i in 0..65536u64 { srgb.push((to_srgb(i.to_f32() / 65535.0) * 255.0 + 0.5).to_u8()) }
+    Tables { linear: move linear, srgb: move srgb }
+}
+
+@inline
+priv fn Tables.code(t: Tables, l: f32) -> u32 { t.srgb[(std.num.max(std.num.min(l, 1.0), 0.0) * 65535.0).to_u64()].to_u32() }
+
+/// A pixel as the screen takes it: alpha, red, green, blue from the top.
+@inline
+fn Tables.pixel(t: Tables, c: simd<f32, 4>) -> u32 {
+    let x = std.simd.f32x4.to_array(c)
+    let a = std.num.max(std.num.min(x[3], 1.0), 0.0)
+    if a >= 0.999 { return 0xFF00_0000 | t.code(x[0]) << 16 | t.code(x[1]) << 8 | t.code(x[2]) }
+    if a <= 0.0005 { return 0 }
+    // Wayland multiplies after encoding.
+    let k = 1.0 / a
+    let r = (t.code(x[0] * k).to_f32() * a + 0.5).to_u32()
+    let g = (t.code(x[1] * k).to_f32() * a + 0.5).to_u32()
+    let b = (t.code(x[2] * k).to_f32() * a + 0.5).to_u32()
+    (a * 255.0 + 0.5).to_u32() << 24 | r << 16 | g << 8 | b
+}
+
+/// How much ink a glyph's coverage stands for, so that light on dark and dark on light look
+/// equally heavy. `side`: 1 on something light, 2 on something dark, 0 when that isn't known.
+fn ink_curve(luminance: f32, side: u32) -> Vec<f32> {
+    let ink = std.num.max(std.num.min(luminance, 1.0), 0.0)
+    let shown = to_srgb(ink)
+    let out: Vec<f32> = Vec.with_capacity(256)
+    let x = std.num.max(std.num.min((shown - 0.35) / 0.3, 1.0), 0.0)
+    let t = x * x * (3.0 - 2.0 * x)
+    for i in 0..256u64 {
+        let a = i.to_f32() / 255.0
+        out.push(if side == 1 { heavier(a, ink, shown, 0.94) } else if side == 2 { heavier(a, ink, shown, 0.06) } else {
+            let light = heavier(a, ink, shown, 0.94)
+            light + (heavier(a, ink, shown, 0.06) - light) * t
+        })
+    }
+    out
+}
+
+priv fn heavier(a: f32, ink: f32, shown: f32, behind: f32) -> f32 {
+    let back = to_linear(behind)
+    if (ink - back).abs() < 0.02 { return a }
+    std.num.max(std.num.min((to_linear(behind + (shown - behind) * a) - back) / (ink - back), 1.0), 0.0)
+}
