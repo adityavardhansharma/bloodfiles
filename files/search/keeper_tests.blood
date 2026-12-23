@@ -65,3 +65,64 @@ test "a keeper notices every change" {
         std.os.remove_all(std.text.from_utf8_lossy(root))?
     }
 }
+
+/// Files changed after `at`, with their sizes.
+priv fn changed(k: Keeper, root: [u8], at: Time) -> str needs { std.os.Libc, std.tasks.Tasks } {
+    let found = std.sync.Atomic.new<u64>(0)
+    let got = Found {}
+    let s = Search {}
+    s.filters.newer = .Some(at)
+    s.filters.want_meta = true
+    s.filters.types.file = true
+    let homes = Homes { home: std.bytes.of_str("/nowhere"), config: std.bytes.of_str("/nowhere") }
+    provide { Taker.Keep } { assert search_folder(s, k.shelf, "/nowhere", root, root, 0, homes, found, mut got) }
+    let h = got.joined()
+    h.sort(.Path)
+    let out: Vec<str> = []
+    for r in h.rows { if h.meta(r) is .Some(m) { out.push("${std.text.from_utf8_lossy(disk.below(h.path(r), root))}:${m.size}") } }
+    std.text.join(out, " ")
+}
+
+test "a keeper notices every write" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.bytes.of_str("/tmp/blood-writes-${std.perf.now_ns()}")
+        std.os.mkdir_all("${std.text.from_utf8_lossy(root)}/a/b")?
+        for f in ["one", "a/two", "a/b/three"] { write_file(disk.join(root, f), "1") }
+        std.sys.Clock.sleep(std.time.millis(30))
+        let k = Keeper.new("/nowhere")?
+        k.add(root, LeaveOut {})
+        k.tidy()
+        assert k.shelf[0].metas.len() == 6
+        assert k.watching[0].unsure.len() == 0
+        std.sys.Clock.sleep(std.time.millis(30))
+        let t = Time.now()
+        std.sys.Clock.sleep(std.time.millis(30))
+        k.catch_up()
+        assert changed(k, root, t) == ""
+        write_file(disk.join(root, "a/two"), "22")
+        k.catch_up()
+        assert k.watching[0].stale == 0
+        assert k.watching[0].unsure.len() == 1
+        assert changed(k, root, t) == "a/two:2"
+        k.tidy_now()
+        assert k.watching[0].unsure.len() == 0
+        write_file(disk.join(root, "a/b/four"), "4444")
+        k.catch_up()
+        assert changed(k, root, t) == "a/b/four:4 a/two:2"
+        k.tidy_now()
+        write_file(disk.join(root, "a/b/three"), "333")
+        write_file(disk.join(root, "a/b/four"), "")
+        k.catch_up()
+        assert changed(k, root, t) == "a/b/four:0 a/b/three:3 a/two:2"
+        // Known times move along when folders come and go.
+        std.os.rename_bytes(disk.join(root, "a"), disk.join(root, "z"))?
+        std.os.mkdir_all("${std.text.from_utf8_lossy(root)}/a/c")?
+        k.catch_up()
+        k.tidy_now()
+        assert changed(k, root, t) == "z/b/four:0 z/b/three:3 z/two:2"
+        write_file(disk.join(root, "one"), "4321")
+        k.catch_up()
+        assert changed(k, root, t) == "one:4 z/b/four:0 z/b/three:3 z/two:2"
+        std.os.remove_all(std.text.from_utf8_lossy(root))?
+    }
+}

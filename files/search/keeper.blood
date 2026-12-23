@@ -8,7 +8,11 @@ namespace search
 
 /// Entries made, removed or moved, the folder itself removed or moved; folders only, links not
 /// followed, nothing from files that were already deleted.
-const NEWS: u32 = 0x100 | 0x200 | 0x40 | 0x80 | 0x400 | 0x800 | 0x0100_0000 | 0x0200_0000 | 0x0400_0000
+const NEWS: u32 = 0x100 | 0x200 | 0x40 | 0x80 | 0x400 | 0x800 | 0x0100_0000 | 0x0200_0000 | 0x0400_0000 | TOUCHED
+/// Something in the folder was written to, or its rights or times were set.
+const TOUCHED: u32 = 0x2 | 0x4 | 0x8
+/// In `Watching.place`: this watch is on a rule file of the folder.
+const ON_RULES: u32 = 0x8000_0000
 const MISSED_SOME: u32 = 0x4000
 /// Removed, moved or unmounted.
 const GONE: u32 = 0x400 | 0x800 | 0x2000
@@ -27,6 +31,11 @@ struct Watching {
     /// Since when it has been behind, or 0, and how many folders stayed so last time.
     behind: u64 = 0
     stuck: u64 = 0
+    /// Folders in which not every entry's times and size are known, and since when.
+    unsure: Vec<u32> = []
+    /// Per folder, whether it is in `unsure`.
+    noted: Vec<u8> = []
+    since: u64 = 0
 }
 
 pub struct Keeper {
@@ -61,7 +70,7 @@ pub fn Keeper.add(mut k: Keeper, root: [u8], leave: LeaveOut) needs { std.os.Lib
     }
     if image.len() == 0 { image = build_index(root, leave) }
     k.watching.push(move w)
-    k.shelf.push(Kept { root: root.to_vec(), image: move image, fresh: [], ruled: [], rules: [] })
+    k.shelf.push(Kept { root: root.to_vec(), image: move image, fresh: [], ruled: [], rules: [], metas: [] })
     k.watch(k.shelf.len() - 1)
 }
 
@@ -90,9 +99,9 @@ priv fn Placed.take_rules(mut p: Placed, ifd: i32, v: View, id: u32, path: [u8])
     p.rules = .Some(DirRules.load(path, has, IgnoreOptions {}) ?? DirRules {})
 }
 
-priv fn put_place(mut place: Vec<u32>, wd: i32, k: u32) {
+priv fn put_place(mut place: Vec<u32>, wd: i32, k: u32, on: u32) {
     while place.len() <= wd.to_u64() { place.push(0) }
-    place[wd.to_u64()] = k + 1
+    place[wd.to_u64()] = (k + 1) | on
 }
 
 /// Watches every folder of index `i` and only then checks it, so no change can fall between.
@@ -109,6 +118,8 @@ priv fn Keeper.watch(mut k: Keeper, i: u64) needs { std.os.Libc, std.sys.Fs, std
     k.shelf[i].ruled = []
     k.shelf[i].rules = []
     k.watching[i].place = []
+    k.shelf[i].metas = []
+    k.watching[i].unsure = []
     k.watch_some(i, all)
 }
 
@@ -152,8 +163,8 @@ priv fn Keeper.watch_some(mut k: Keeper, i: u64, some: Vec<u32>) needs { std.os.
         }) {
             for p in part {
                 if p.same { fresh[p.k.to_u64()] = if p.rules is .Some(_) { 2 } else { 1 } }
-                if p.wd >= 0 { put_place(mut place, p.wd, p.k) }
-                for wd in p.files { put_place(mut place, wd, p.k) }
+                if p.wd >= 0 { put_place(mut place, p.wd, p.k, 0) }
+                for wd in p.files { put_place(mut place, wd, p.k, ON_RULES) }
                 if p.rules is .Some(d) { if d.any() { with_rules.push((p.k, d.clone())) } }
             }
         }
@@ -199,8 +210,8 @@ priv fn Keeper.renew(mut k: Keeper, i: u64) needs { std.os.Libc, std.sys.Fs, std
     for wd in 0..k.watching[i].place.len() {
         let old = k.watching[i].place[wd]
         if old == 0 { continue }
-        let at = now_at[old.to_u64() - 1]
-        k.watching[i].place[wd] = if at == NONE || fresh[at.to_u64()] == 0 { 0 } else { at + 1 }
+        let at = now_at[(old & ~ON_RULES).to_u64() - 1]
+        k.watching[i].place[wd] = if at == NONE || fresh[at.to_u64()] == 0 { 0 } else { (at + 1) | (old & ON_RULES) }
     }
     let ruled: Vec<u32> = []
     let rules: Vec<DirRules> = []
@@ -215,25 +226,141 @@ priv fn Keeper.renew(mut k: Keeper, i: u64) needs { std.os.Libc, std.sys.Fs, std
     }
     k.shelf[i].ruled = move ruled
     k.shelf[i].rules = move rules
+    if k.shelf[i].metas.len() > 0 {
+        k.shelf[i].metas = moved(k.shelf[i], image, order, some)
+        // Still not known where they weren't.
+        let not_yet = some.clone()
+        for old in k.watching[i].unsure { if now_at[old.to_u64()] != NONE { not_yet.push(now_at[old.to_u64()]) } }
+        let noted: Vec<u8> = std.Vec.zeroed_u8(order.len())
+        for at in not_yet { noted[at.to_u64()] = 1 }
+        k.watching[i].unsure = move not_yet
+        k.watching[i].noted = move noted
+    }
     k.shelf[i].image = move image
     k.shelf[i].fresh = move fresh
     k.watch_some(i, some)
 }
 
+/// The times and sizes known in `old`, in the order of the new index `image`.
+priv fn moved(old: Kept, image: Vec<u8>, order: Vec<u32>, some: Vec<u32>) -> Vec<disk.Meta> {
+    let out: Vec<disk.Meta> = []
+    if View.of(old.image) is .Some(a) && View.of(image) is .Some(b) {
+        out = blanks(b.l.n)
+        for at in 0..order.len() {
+            let was = order[at].to_u64()
+            if was >= a.l.folders { continue }
+            let c = a.folder(was)
+            let d = b.folder(at)
+            out[d.to_u64()] = old.metas[c.to_u64()]
+            if old.fresh[was] == 0 { continue }
+            // The same entries in the same order.
+            let stop = b.end(d)
+            c += 1
+            d += 1
+            while d < stop {
+                out[d.to_u64()] = old.metas[c.to_u64()]
+                c = a.end(c)
+                d = b.end(d)
+            }
+        }
+        for at in some { out[b.folder(at.to_u64()).to_u64()].nlink = 0 }
+    }
+    out
+}
+
+priv fn blanks(n: u64) -> Vec<disk.Meta> {
+    let out: Vec<disk.Meta> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(disk.Meta { kind: .Unknown, size: 0, mtime: 0, mtime_ns: 0, mode: 0, uid: 0, gid: 0, nlink: 0, dev: 0, ino: 0 }) }
+    out
+}
+
+/// Whether an entry's times can change without news: those of a file with other names, and of a
+/// folder that isn't watched.
+priv fn shifty(v: View, id: u32, m: disk.Meta) -> bool { m.nlink > 1 && m.kind != .Dir || v.is_dir(id) && v.changed(v.folder_from(id)) == UNREAD }
+
+/// Forgets the times and sizes in the folder at place `at`, and its own.
+priv fn Keeper.forget(mut k: Keeper, i: u64, at: u64) {
+    if k.shelf[i].metas.len() == 0 || k.watching[i].noted[at] != 0 { return }
+    if View.of(k.shelf[i].image) is .Some(v) {
+        let id = v.folder(at)
+        k.shelf[i].metas[id.to_u64()].nlink = 0
+        let c = id + 1
+        while c < v.end(id) {
+            k.shelf[i].metas[c.to_u64()].nlink = 0
+            c = v.end(c)
+        }
+    }
+    k.watching[i].unsure.push(at.to_u32())
+    k.watching[i].noted[at] = 1
+}
+
+/// Reads the times and sizes that aren't known.
+priv fn Keeper.learn(mut k: Keeper, i: u64) needs { std.os.Libc, std.tasks.Tasks } {
+    let some: Vec<u32> = std.mem.replace(mut k.watching[i].unsure, [])
+    some.sort_unstable()
+    let metas: Vec<disk.Meta> = std.mem.replace(mut k.shelf[i].metas, [])
+    if View.of(k.shelf[i].image) is .Some(v) {
+        if metas.len() == 0 {
+            metas = blanks(v.l.n)
+            some = []
+            for f in 0..v.l.folders { some.push(f.to_u32()) }
+        }
+        let next = std.sync.Atomic.new<u64>(0)
+        let n = some.len()
+        for part in move std.tasks.run_workers<Vec<(u32, disk.Meta)>>(if n < 64 { 1 } else { crew_size() }, |_w: u64| -> Vec<(u32, disk.Meta)> {
+            let out: Vec<(u32, disk.Meta)> = []
+            let path: Vec<u8> = []
+            while true {
+                let from = next.fetch_add(64, .Relaxed)
+                if from >= n { break }
+                for x in from..std.num.min(from + 64, n) {
+                    if x > 0 && some[x] == some[x - 1] { continue }
+                    let id = v.folder(some[x].to_u64())
+                    path.clear()
+                    v.path_into(id, mut path)
+                    if disk.lstat(path) is .Some(m) && !shifty(v, id, m) { out.push((id, m)) }
+                    if path[path.len() - 1] != '/' { path.push('/') }
+                    let stem = path.len()
+                    let c = id + 1
+                    while c < v.end(id) {
+                        if metas[c.to_u64()].nlink == 0 {
+                            path.truncate(stem)
+                            path.push_bytes(v.name(c))
+                            if disk.lstat(path) is .Some(m) && !shifty(v, c, m) { out.push((c, m)) }
+                        }
+                        c = v.end(c)
+                    }
+                }
+            }
+            out
+        }) { for (id, m) in part { metas[id.to_u64()] = m } }
+        let _ = std.sync.Atomic.into_inner(move next)
+    }
+    k.watching[i].noted = std.Vec.zeroed_u8(k.shelf[i].fresh.len())
+    k.shelf[i].metas = move metas
+}
+
 priv fn Keeper.doubt_at(mut k: Keeper, i: u64, at: u64) {
+    k.forget(i, at)
     if k.shelf[i].fresh[at] == 0 { return }
     k.shelf[i].fresh[at] = 0
     k.watching[i].stale += 1
 }
 
-/// `whole`: the folder itself is gone from its place, and everything in it with it.
-priv fn Keeper.doubt(mut k: Keeper, wd: u32, whole: bool) {
+/// Takes in one piece of news. A folder gone from its place takes everything in it along.
+priv fn Keeper.doubt(mut k: Keeper, wd: u32, mask: u32) {
     for i in 0..k.shelf.len() {
         if wd.to_u64() >= k.watching[i].place.len() { continue }
         let at = k.watching[i].place[wd.to_u64()].to_u64()
         if at == 0 { continue }
+        let on_rules = at & ON_RULES.to_u64() != 0
+        at = at & ~ON_RULES.to_u64()
+        if mask & ~(TOUCHED | 0x4000_0000) == 0 && !on_rules {
+            k.forget(i, at - 1)
+            continue
+        }
         let to = at
-        if whole && View.of(k.shelf[i].image) is .Some(v) { to = v.folder_from(v.end(v.folder(at - 1))) }
+        if mask & GONE != 0 && !on_rules && View.of(k.shelf[i].image) is .Some(v) { to = v.folder_from(v.end(v.folder(at - 1))) }
         for f in (at - 1)..to { k.doubt_at(i, f) }
     }
 }
@@ -248,7 +375,7 @@ pub fn Keeper.catch_up(mut k: Keeper) needs { std.os.Libc, std.sys.Fs, std.tasks
         while at + 16 <= n.to_u64() {
             let wd = std.bytes.load_u32_le(k.news, at)
             let mask = std.bytes.load_u32_le(k.news, at + 4)
-            if mask & MISSED_SOME != 0 { again = true } else { k.doubt(wd, mask & GONE != 0) }
+            if mask & MISSED_SOME != 0 { again = true } else { k.doubt(wd, mask) }
             at += 16 + std.bytes.load_u32_le(k.news, at + 12).to_u64()
         }
     }
@@ -271,7 +398,8 @@ const SAVE_EVERY: u64 = 900_000_000_000
 
 /// Whether [`Keeper.tidy`] has something to do, now or later.
 pub fn Keeper.worn(k: Keeper) -> bool {
-    for w in k.watching { if w.stale > w.stuck { return true } }
+    for i in 0..k.shelf.len() { if k.shelf[i].metas.len() == 0 { return true } }
+    for w in k.watching { if w.stale > w.stuck || w.unsure.len() > 0 { return true } }
     false
 }
 
@@ -279,13 +407,21 @@ pub fn Keeper.worn(k: Keeper) -> bool {
 fn Keeper.tidy_now(mut k: Keeper) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     // The index doesn't rely on the times of folders that changed as it was made.
     std.sys.Clock.sleep(std.time.millis(30))
-    for i in 0..k.shelf.len() { k.renew(i) }
+    for i in 0..k.shelf.len() {
+        k.renew(i)
+        k.learn(i)
+    }
 }
 
-/// Brings indexes up to date that have been behind for a while.
+/// Brings indexes up to date that have been behind for a while, and reads what times and sizes
+/// aren't known.
 pub fn Keeper.tidy(mut k: Keeper) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     for i in 0..k.shelf.len() {
         let now = std.sys.Clock.now()
+        if k.shelf[i].metas.len() == 0 || (k.watching[i].unsure.len() > 0 && now - k.watching[i].since > PATIENT) {
+            k.learn(i)
+            k.watching[i].since = now
+        }
         if k.watching[i].stale <= k.watching[i].stuck {
             k.watching[i].behind = 0
             continue
