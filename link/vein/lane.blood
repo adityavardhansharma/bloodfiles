@@ -1,0 +1,131 @@
+/// A connection once the handshake is over: records that are sealed one after another.
+///
+/// A record is its length, its bytes and a tag. The tag covers the length and the record's number,
+/// so nothing can be changed, dropped, repeated or put in another order without the reader noticing.
+namespace vein
+
+/// The longest record.
+pub const MOST: u64 = 1 << 20
+/// What a record takes besides its bytes.
+pub const EXTRA: u64 = 20
+
+pub struct Way { key: std.crypto.AesGcmKey, n: u64 }
+
+pub fn Way.new(key: [u8; 32]) -> Way {
+    let k = try std.crypto.AesGcmKey.new(key)
+    match move k {
+        .Ok(x) => Way { key: move x, n: 0 }
+        // A key of 32 bytes is always taken.
+        .Err(_) => Way.new([0; 32])
+    }
+}
+
+priv fn number(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    std.bytes.store_u32_le_slice(mut out, 0, (n & 0xffff_ffff).to_u32())
+    std.bytes.store_u32_le_slice(mut out, 4, (n >> 32).to_u32())
+    out
+}
+
+/// Seals `plain` into the front of `out`, which has room for it; how much of `out` it took.
+pub fn Way.seal(mut w: Way, plain: [u8], mut out: [u8]) -> u64 {
+    let len: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut len, 0, plain.len().to_u32())
+    for i in 0..4u64 { out[i] = len[i] }
+    let _ = try w.key.seal_into(number(w.n), len, plain, mut out[4..(plain.len() + EXTRA)])
+    w.n += 1
+    plain.len() + EXTRA
+}
+
+pub fn Way.sealed(mut w: Way, plain: [u8]) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(plain.len() + EXTRA)
+    let _ = w.seal(plain, mut out)
+    move out
+}
+
+/// How long the record is that starts with these four bytes, all of it. `None` if it can't be one.
+pub fn long(head: [u8]) -> Option<u64> {
+    let n = std.bytes.load_u32_le(head, 0).to_u64()
+    if n > MOST { .None } else { .Some(n + EXTRA) }
+}
+
+/// Opens a whole record onto the end of `out`.
+pub fn Way.open(mut w: Way, rec: [u8], mut out: std.bytes.Bytes) -> bool {
+    if rec.len() < EXTRA { return false }
+    let r = try w.key.open(number(w.n), rec[0..4], rec[4..rec.len()], mut out)
+    w.n += 1
+    r is .Ok(_)
+}
+
+/// The keys of an extra lane of a connection. A lane's number is used once.
+pub fn lane(k: Keys, n: u64, caller: bool) -> Keys {
+    let p = Pen.new()
+    p.n(n)
+    let there = derive(k.session, "lane there", p.b)
+    let back = derive(k.session, "lane back", p.b)
+    Keys { mine: if caller { there } else { back }, theirs: if caller { back } else { there }, session: derive(k.session, "lane", p.b) }
+}
+
+const LANE: [u8; 5] = [0x76, 0x65, 0x69, 0x6e, 2]
+pub const LANE_HEAD: u64 = 37
+
+/// The first bytes of a lane: which connection it belongs to, its number, and proof.
+pub fn lane_head(k: Keys, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = LANE.to_vec()
+    out.push_bytes(name_of(k))
+    let num: [u8; 8] = [0; 8]
+    std.bytes.store_u32_le_slice(mut num, 0, (n & 0xffff_ffff).to_u32())
+    std.bytes.store_u32_le_slice(mut num, 4, (n >> 32).to_u32())
+    out.push_bytes(num)
+    out.push_bytes(tag(k.session, "lane head", num))
+    move out
+}
+
+/// A connection's name, which says nothing about its keys.
+pub fn name_of(k: Keys) -> [u8; 8] {
+    let t = tag(k.session, "name", "")
+    let out: [u8; 8] = [0; 8]
+    for i in 0..8u64 { out[i] = t[i] }
+    out
+}
+
+pub fn is_lane(head: [u8]) -> bool {
+    if head.len() < 5 { return false }
+    for i in 0..5u64 { if head[i] != LANE[i] { return false } }
+    true
+}
+
+/// The number of a lane that belongs to `k`.
+pub fn lane_of(k: Keys, head: [u8]) -> Option<u64> {
+    if head.len() < LANE_HEAD || !is_lane(head) { return .None }
+    let name = name_of(k)
+    if !std.crypto.ct_eq(name, head[5..13]) || !std.crypto.ct_eq(tag(k.session, "lane head", head[13..21]), head[21..37]) { return .None }
+    .Some(std.bytes.load_u32_le(head, 13).to_u64() | std.bytes.load_u32_le(head, 17).to_u64() << 32)
+}
+
+test "records keep their order and their bytes" {
+    let k = Keys { mine: seed(1), theirs: seed(2), session: seed(3) }
+    let (a, b) = (Way.new(k.mine), Way.new(k.mine))
+    let one = a.sealed("one")
+    let two = a.sealed("")
+    let three = a.sealed("three")
+    assert long(one) == .Some(23) && one.len() == 23 && two.len() == 20
+    let out = std.bytes.Bytes.new()
+    assert b.open(one, mut out) && b.open(two, mut out) && b.open(three, mut out) && out.view_of().to_vec() == std.bytes.of_str("onethree")
+    let c = Way.new(k.mine)
+    assert !c.open(two, mut out)
+    let d = Way.new(k.mine)
+    let bent = one.clone()
+    bent[0] = 2
+    assert !d.open(bent, mut out)
+}
+
+test "a lane belongs to one connection" {
+    let k = Keys { mine: seed(1), theirs: seed(2), session: seed(3) }
+    let other = Keys { mine: seed(1), theirs: seed(2), session: seed(4) }
+    let h = lane_head(k, 7)
+    assert h.len() == LANE_HEAD && lane_of(k, h) == .Some(7) && lane_of(other, h) == .None
+    h[14] = 1
+    assert lane_of(k, h) == .None
+    assert lane(k, 7, true).mine == lane(k, 7, false).theirs && lane(k, 7, true).mine != lane(k, 8, true).mine
+}

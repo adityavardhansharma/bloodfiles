@@ -1,0 +1,146 @@
+/// Two devices that don't know each other yet.
+///
+/// With a code to scan, the phone learns the laptop's key and a secret for one use, and the usual
+/// handshake does the rest. Without one, both show a number, and the user looks whether it's the
+/// same. The phone first promises its key and only shows it once the laptop's is on the table, so
+/// someone in between has one guess in a million.
+namespace vein
+
+/// What a scanned code says.
+pub struct Card { pub name: str, pub key: [u8; 32], pub secret: [u8; 16], pub port: u64, pub at: Vec<Vec<u8>> }
+
+const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+fn sixty(b: [u8]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let v = b[i].to_u64() << 16 | (if i + 1 < b.len() { b[i + 1].to_u64() } else { 0 }) << 8 | (if i + 2 < b.len() { b[i + 2].to_u64() } else { 0 })
+        for k in 0..std.num.min(b.len() - i, 3) + 1 { out.push(LETTERS[((v >> (18 - 6 * k)) & 63)..((v >> (18 - 6 * k) & 63) + 1)]) }
+        i += 3
+    }
+    out
+}
+
+fn unsixty(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let (v, bits): (u64, u64) = (0, 0)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let at: u64 = 64
+        for k in 0..64u64 { if LETTERS.byte(k) == c { at = k } }
+        if at == 64 { return .None }
+        v = (v << 6 | at) & 0xffff
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push((v >> bits & 255).to_u8())
+        }
+    }
+    .Some(move out)
+}
+
+const LINK: str = "echoblood://pair/"
+
+pub fn Card.code(c: Card) -> str {
+    let p = Pen.new()
+    p.n(1)
+    for b in c.key { p.b.push(b) }
+    for b in c.secret { p.b.push(b) }
+    p.n(c.port)
+    p.n(c.at.len())
+    for a in c.at { p.bytes(a) }
+    p.text(c.name)
+    "$LINK${sixty(p.b)}"
+}
+
+pub fn Card.read(s: str) -> Option<Card> {
+    if !s.starts_with(LINK) { return .None }
+    let b = unsixty(s[LINK.len()..s.len()])?
+    if b.len() < 52 || b[0] != 1 { return .None }
+    let secret: [u8; 16] = [0; 16]
+    for i in 0..16u64 { secret[i] = b[33 + i] }
+    let r = Slip.of(b.view_range(49, b.len()))
+    let port = r.n()
+    let at: Vec<Vec<u8>> = []
+    for _ in 0..r.many() { at.push(r.bytes()) }
+    let name = r.text()
+    if r.bad || port == 0 || port > 65535 { return .None }
+    .Some(Card { name, key: arr(b.view_range(1, 33)), secret, port, at: move at })
+}
+
+/// The handshake's secret from the short one in the code.
+pub fn once(secret: [u8; 16]) -> [u8; 32] { sha([std.bytes.of_str("vein pairing"), secret.to_vec()]) }
+
+/// What both keep after pairing: from this connection's own secret, so the code is worth nothing
+/// afterwards.
+pub fn lasting(k: Keys) -> [u8; 32] { derive(k.session, "pair", "") }
+
+const PROMISE: [u8; 5] = [0x76, 0x65, 0x69, 0x6e, 3]
+
+pub fn is_promise(b: [u8]) -> bool {
+    if b.len() != 37 { return false }
+    for i in 0..5u64 { if b[i] != PROMISE[i] { return false } }
+    true
+}
+
+/// The phone's first message: a promise of the keys it will show.
+pub fn promise(s: [u8; 32], e: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = PROMISE.to_vec()
+    out.push_bytes(sha([std.bytes.of_str("vein promise"), show(s, e)]))
+    move out
+}
+
+/// The keys that are shown: the lasting one and the one for this time.
+pub fn show(s: [u8; 32], e: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = std.crypto.x25519_public(s).to_vec()
+    out.push_bytes(std.crypto.x25519_public(e))
+    move out
+}
+
+/// Whether shown keys are the promised ones.
+pub fn kept(said: [u8], shown: [u8]) -> bool { is_promise(said) && std.crypto.ct_eq(sha([std.bytes.of_str("vein promise"), shown.to_vec()]), said[5..37]) }
+
+/// What both come to: the number to compare, and the secret to keep. `phone`: whether we're the
+/// one who promised.
+pub fn compare(s: [u8; 32], e: [u8; 32], theirs: [u8], phone: bool) -> Option<(u32, [u8; 32])> {
+    if theirs.len() != 64 { return .None }
+    let (ts, te) = (arr(theirs[0..32]), arr(theirs[32..64]))
+    let ee = (try std.crypto.x25519_shared(e, te)).ok()?
+    // Each lasting key with the other's fresh one: the phone's first.
+    let a = (try std.crypto.x25519_shared(if phone { s } else { e }, if phone { te } else { ts })).ok()?
+    let b = (try std.crypto.x25519_shared(if phone { e } else { s }, if phone { ts } else { te })).ok()?
+    let mine = show(s, e)
+    let all: Vec<u8> = ee.to_vec()
+    all.push_bytes(a)
+    all.push_bytes(b)
+    all.push_bytes(if phone { mine.view_of() } else { theirs })
+    all.push_bytes(if phone { theirs } else { mine.view_of() })
+    let root = sha([std.bytes.of_str("vein compare"), move all])
+    let n = derive(root, "number", "")
+    .Some((std.bytes.load_u32_le(n, 0) % 1_000_000, derive(root, "pair", "")))
+}
+
+test "a scanned code says it all" {
+    let c = Card { name: "omarchy", key: seed(1), secret: [7; 16], port: 1760, at: [[192, 168, 1, 20], [10, 0, 0, 3]] }
+    let code = c.code()
+    let Some(d) = Card.read(code) else { return }
+    assert d.name == "omarchy" && d.key == c.key && d.secret == c.secret && d.port == 1760 && d.at.len() == 2 && d.at[0][3] == 20
+    assert code.len() < 130 && Card.read("echoblood://pair/AAAA") is .None && Card.read("https://a.b") is .None && Card.read(code[0..(code.len() - 9)]) is .None
+    for n in 0..9u64 {
+        let b: Vec<u8> = []
+        for i in 0..n { b.push((i * 77 + 200 & 255).to_u8()) }
+        assert unsixty(sixty(b)) == .Some(b.clone())
+    }
+}
+
+test "both see the same number, and someone in between doesn't" {
+    let (ps, pe, ls, le) = (seed(1), seed(2), seed(3), seed(4))
+    let said = promise(ps, pe)
+    assert kept(said, show(ps, pe)) && !kept(said, show(ps, seed(9)))
+    let Some((n1, k1)) = compare(ps, pe, show(ls, le), true) else { return }
+    let Some((n2, k2)) = compare(ls, le, show(ps, pe), false) else { return }
+    assert n1 == n2 && k1 == k2
+    let Some((n3, k3)) = compare(ps, pe, show(seed(5), seed(6)), true) else { return }
+    assert n3 != n1 && k3 != k1
+}

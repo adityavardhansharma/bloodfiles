@@ -1,0 +1,230 @@
+/// The handshake: `Noise_IKpsk0_25519_AESGCM_SHA256`, one trip there and one back.
+///
+/// Whoever calls knows the other's key and a secret both have. A caller without the secret gets no
+/// answer at all, so a stranger can't even learn that something listens here. What is said later
+/// can't be read by someone who steals the keys afterwards.
+namespace vein
+
+const NAME: str = "Noise_IKpsk0_25519_AESGCM_SHA256"
+/// Before the first message, in the clear: who we are is only said in a tag that needs the secret.
+const HELLO: [u8; 5] = [0x76, 0x65, 0x69, 0x6e, 1]
+pub const HINT: u64 = 21
+
+/// Two keys, one for each way, and one that tells this connection from all others.
+@derive(Copy)
+pub struct Keys { pub mine: [u8; 32], pub theirs: [u8; 32], pub session: [u8; 32] }
+
+struct Mix { ck: [u8; 32], h: [u8; 32], k: [u8; 32], n: u64 }
+
+priv fn arr(b: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..std.num.min(b.len(), 32) { out[i] = b[i] }
+    out
+}
+
+fn sha(parts: [Vec<u8>]) -> [u8; 32] {
+    let s = std.crypto.Sha256.new()
+    for p in parts { s.update(p) }
+    s.finish()
+}
+
+/// Two keys, or three, from what is known and something new.
+priv fn kdf(ck: [u8; 32], ikm: [u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+    let prk = std.crypto.hmac_sha256(ck, ikm)
+    let a = std.crypto.hmac_sha256(prk, [1])
+    let two: Vec<u8> = a.to_vec()
+    two.push(2)
+    let b = std.crypto.hmac_sha256(prk, two)
+    let three: Vec<u8> = b.to_vec()
+    three.push(3)
+    (a, b, std.crypto.hmac_sha256(prk, three))
+}
+
+priv fn Mix.new(them: [u8; 32], head: [u8]) -> Mix {
+    let m = Mix { ck: arr(std.bytes.of_str(NAME)), h: arr(std.bytes.of_str(NAME)), k: [0; 32], n: 0 }
+    m.hash(head)
+    m.hash(them)
+    m
+}
+
+priv fn Mix.hash(mut m: Mix, b: [u8]) { m.h = sha([m.h.to_vec(), b.to_vec()]) }
+
+priv fn Mix.key(mut m: Mix, b: [u8]) {
+    let (ck, k, _) = kdf(m.ck, b)
+    m.ck = ck
+    m.k = k
+    m.n = 0
+}
+
+priv fn Mix.secret(mut m: Mix, b: [u8]) {
+    let (ck, t, k) = kdf(m.ck, b)
+    m.ck = ck
+    m.hash(t)
+    m.k = k
+    m.n = 0
+}
+
+/// Noise counts from the big end.
+priv fn nonce(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..8u64 { out[4 + i] = (n >> (56 - 8 * i) & 255).to_u8() }
+    out
+}
+
+priv fn Mix.lock(mut m: Mix, plain: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let _ = try std.crypto.aes_gcm_seal(m.k, nonce(m.n), m.h, plain, mut out)
+    m.n += 1
+    let v = out.view_of().to_vec()
+    m.hash(v)
+    move v
+}
+
+priv fn Mix.unlock(mut m: Mix, sealed: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let r = try std.crypto.aes_gcm_open(m.k, nonce(m.n), m.h, sealed, mut out)
+    let Ok(_) = r else { return .None }
+    m.n += 1
+    m.hash(sealed)
+    .Some(out.view_of().to_vec())
+}
+
+/// Mixes in what two keys share. A key made to share nothing is refused.
+priv fn Mix.share(mut m: Mix, mine: [u8; 32], theirs: [u8; 32]) -> bool {
+    let s = try std.crypto.x25519_shared(mine, theirs)
+    let Ok(x) = s else { return false }
+    m.key(x)
+    true
+}
+
+priv fn Mix.split(m: Mix, caller: bool) -> Keys {
+    let (a, b, c) = kdf(m.ck, [])
+    // The third is ours, not Noise's: for the lanes and the number of this connection.
+    if caller { Keys { mine: a, theirs: b, session: c } } else { Keys { mine: b, theirs: a, session: c } }
+}
+
+/// A tag only someone with the secret can make or know.
+pub fn tag(secret: [u8; 32], what: str, b: [u8]) -> [u8; 16] {
+    let all: Vec<u8> = std.bytes.of_str(what)
+    all.push(0)
+    all.push_bytes(b)
+    let t = std.crypto.hmac_sha256(secret, all)
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = t[i] }
+    out
+}
+
+/// A secret for one use from another.
+pub fn derive(secret: [u8; 32], what: str, b: [u8]) -> [u8; 32] {
+    let all: Vec<u8> = std.bytes.of_str(what)
+    all.push(0)
+    all.push_bytes(b)
+    std.crypto.hmac_sha256(secret, all)
+}
+
+/// The side that calls, until the answer is there.
+pub struct Caller { m: Mix, e: [u8; 32], s: [u8; 32] }
+
+/// Starts a call. `s` is our key, `e` a fresh one for this call alone, `them` theirs, `secret`
+/// what both know. What comes back is to be sent.
+pub fn call(s: [u8; 32], e: [u8; 32], them: [u8; 32], secret: [u8; 32], says: [u8]) -> Option<(Caller, Vec<u8>)> {
+    let pe = std.crypto.x25519_public(e)
+    let out: Vec<u8> = HELLO.to_vec()
+    out.push_bytes(tag(secret, "hint", pe))
+    let m = Mix.new(them, HELLO)
+    m.secret(secret)
+    m.hash(pe)
+    m.key(pe)
+    out.push_bytes(pe)
+    if !m.share(e, them) { return .None }
+    out.push_bytes(m.lock(std.crypto.x25519_public(s)))
+    if !m.share(s, them) { return .None }
+    out.push_bytes(m.lock(says))
+    .Some((Caller { m: move m, e, s }, move out))
+}
+
+/// Takes the answer: the keys, and what they said with it.
+pub fn Caller.hears(move c: Caller, answer: [u8]) -> Option<(Keys, Vec<u8>)> {
+    if answer.len() < 48 { return .None }
+    let Caller { m, e, s } = c
+    let pe = arr(answer[0..32])
+    m.hash(pe)
+    m.key(pe)
+    if !m.share(e, pe) || !m.share(s, pe) { return .None }
+    let says = m.unlock(answer[32..answer.len()])?
+    .Some((m.split(true), move says))
+}
+
+/// Whether a first message was made with `secret`.
+pub fn knows(hello: [u8], secret: [u8; 32]) -> bool {
+    if hello.len() < HINT + 32 { return false }
+    for i in 0..5u64 { if hello[i] != HELLO[i] { return false } }
+    std.crypto.ct_eq(tag(secret, "hint", hello[21..53]), hello[5..21])
+}
+
+/// Someone who called: their key, what they said, and what is needed to answer.
+pub struct Called { pub them: [u8; 32], pub says: Vec<u8>, m: Mix, pe: [u8; 32] }
+
+pub fn hear(s: [u8; 32], secret: [u8; 32], hello: [u8]) -> Option<Called> {
+    if !knows(hello, secret) || hello.len() < HINT + 32 + 48 + 16 { return .None }
+    let m = Mix.new(std.crypto.x25519_public(s), HELLO)
+    let pe = arr(hello[21..53])
+    m.secret(secret)
+    m.hash(pe)
+    m.key(pe)
+    if !m.share(s, pe) { return .None }
+    let them = arr(m.unlock(hello[53..101])?)
+    if !m.share(s, them) { return .None }
+    let says = m.unlock(hello[101..hello.len()])?
+    .Some(Called { them, says: move says, m: move m, pe })
+}
+
+pub fn Called.answer(move c: Called, e: [u8; 32], says: [u8]) -> Option<(Keys, Vec<u8>)> {
+    let Called { them, says: _, m, pe } = c
+    let mine = std.crypto.x25519_public(e)
+    let out: Vec<u8> = mine.to_vec()
+    m.hash(mine)
+    m.key(mine)
+    if !m.share(e, pe) || !m.share(e, them) { return .None }
+    out.push_bytes(m.lock(says))
+    .Some((m.split(false), move out))
+}
+
+fn seed(n: u8) -> [u8; 32] { sha([[n, 77, 3]]) }
+
+test "a call goes through, and only with the secret and the right keys" {
+    let (a, b, k) = (seed(1), seed(2), seed(3))
+    let pb = std.crypto.x25519_public(b)
+    let Some((c, m1)) = call(a, seed(4), pb, k, "I am the phone") else { return }
+    assert knows(m1, k) && !knows(m1, seed(9)) && hear(b, seed(9), m1) is .None && hear(seed(8), k, m1) is .None
+    let Some(h) = hear(b, k, m1) else { return }
+    assert h.them == std.crypto.x25519_public(a) && h.says == std.bytes.of_str("I am the phone")
+    let Some((kb, m2)) = h.answer(seed(5), "and I the laptop") else { return }
+    let Some((ka, says)) = c.hears(m2) else { return }
+    assert says == std.bytes.of_str("and I the laptop")
+    // The same as another program makes of the same keys.
+    let both: Vec<u8> = ka.mine.to_vec()
+    both.push_bytes(ka.theirs)
+    assert hex(sha([m1.clone()])) == "6b3e43939407d1b22c6d19de8258871c4e22abf94829e57170af62387ac1d7e7"
+    assert hex(sha([m2.clone()])) == "be4e08f549eb1937490d313f74cce14245f43f914e44168a57b94d2c8b6b6376"
+    assert hex(sha([move both])) == "b6ceeb66f4c606cc723122ee2ab819af4b0d81534b3ef39939c440356954087f"
+    assert ka.mine == kb.theirs && ka.theirs == kb.mine && ka.session == kb.session && ka.mine != ka.theirs
+}
+
+test "every changed bit is noticed" {
+    let (a, b, k) = (seed(1), seed(2), seed(3))
+    let Some((_c, m1)) = call(a, seed(4), std.crypto.x25519_public(b), k, "hi") else { return }
+    let heard: u64 = 0
+    for i in 0..m1.len() {
+        let m = m1.clone()
+        m[i] = m[i] ^ 1
+        if hear(b, k, m) is .Some(_) { heard += 1 }
+    }
+    assert heard == 0 && hear(b, k, m1) is .Some(_)
+}
+
+fn hex(b: [u8]) -> str {
+    let out = ""
+    for c in b { out.push(std.text.fmt_hex_u64(c.to_u64(), 2)) }
+    out
+}
