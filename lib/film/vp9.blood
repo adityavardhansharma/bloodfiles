@@ -1,0 +1,526 @@
+/// VP9: the frames that stand on their own (VP9 Bitstream & Decoding Process Specification).
+namespace film
+
+/// Yes or no, each as likely as it's said to be, in 256ths. `value` has `ahead` bits below the
+/// eight that count.
+struct Bool { at: u64 = 0, end: u64 = 0, value: u64 = 0, ahead: u32 = 0, range: u32 = 255 }
+
+/// What's said of a stretch of the picture with its own fineness.
+@derive(Copy)
+struct Zone { level: u8 = 0, skip: bool = false, steps: [i64; 4] = [0; 4] }
+
+/// A frame being read. The picture is one row of numbers: brightness, then both colours, each
+/// `wide` points to a line, starting at `base`.
+struct Vp {
+    d: Vec<u8>
+    b: Bool = Bool {}
+    w: u64
+    h: u64
+    cols: u64
+    rows: u64
+    bits: u32
+    top: i32
+    px: Vec<u16>
+    base: [u64; 3]
+    wide: [u64; 3]
+    fw: [u64; 3]
+    fh: [u64; 3]
+    lossless: bool = false
+    /// The largest square, or that it's said for each block.
+    tx: u32 = 0
+    tx_said: bool = false
+    zones: [Zone; 8] = [Zone {}; 8]
+    map: bool = false
+    map_likely: [u8; 7] = [255; 7]
+    likely: Vec<u8>
+    skips: [u8; 3] = [192, 128, 64]
+    tx8: [u8; 2] = [100, 66]
+    tx16: [u8; 4] = [20, 152, 15, 101]
+    tx32: [u8; 6] = [3, 136, 37, 5, 52, 13]
+    /// What lies above, by eights (modes and numbers: by fours), and to the left.
+    up_split: Vec<u8>
+    up_skip: Vec<u8>
+    up_tx: Vec<u8>
+    up_mode: Vec<u8>
+    up_some: [Vec<u8>; 3]
+    le_split: [u8; 8] = [0; 8]
+    le_skip: [u8; 8] = [0; 8]
+    le_tx: [u8; 8] = [0; 8]
+    le_mode: [u8; 16] = [0; 16]
+    le_some: [[u8; 16]; 3] = [[0; 16]; 3]
+    /// For smoothing: how strongly, and the squares' sizes, by eights.
+    level: Vec<u8>
+    size: Vec<u8>
+    co: Vec<i32>
+    seen: Vec<u8>
+}
+
+fn Bool.start(mut b: Bool, d: Vec<u8>, from: u64, to: u64) -> bool {
+    b.at = from
+    b.end = to
+    b.value = 0
+    b.ahead = 0
+    b.range = 255
+    while b.ahead <= 48 { b.more(d) }
+    b.ahead -= 8
+    // The first is always a no.
+    !b.yes(d, 128)
+}
+
+@inline
+fn Bool.more(mut b: Bool, d: Vec<u8>) {
+    b.value = b.value << 8 | (if b.at < b.end { d[b.at].to_u64() } else { 0 })
+    b.at += 1
+    b.ahead += 8
+}
+
+@inline
+fn Bool.yes(mut b: Bool, d: Vec<u8>, p: u8) -> bool {
+    let part = 1 + ((b.range - 1) * p.to_u32() >> 8)
+    let line = part.to_u64() << b.ahead.to_u64()
+    let v = b.value >= line
+    if v {
+        b.value -= line
+        b.range -= part
+    } else { b.range = part }
+    if b.range < 128 {
+        let by = b.range.leading_zeros() - 24
+        b.range = b.range << by
+        b.ahead -= by
+        while b.ahead < 8 { while b.ahead <= 40 { b.more(d) } }
+    }
+    v
+}
+
+fn Bool.n(mut b: Bool, d: Vec<u8>, n: u32) -> u32 {
+    let v: u32 = 0
+    for _ in 0..n { v = v << 1 | (if b.yes(d, 128) { 1u32 } else { 0 }) }
+    v
+}
+
+/// A likelihood said anew, or left as it is.
+priv fn Bool.renew(mut b: Bool, d: Vec<u8>, mut p: u8) {
+    if !b.yes(d, 252) { return }
+    let v = if b.n(d, 1) == 0 { b.n(d, 4) } else if b.n(d, 1) == 0 { b.n(d, 4) + 16 } else if b.n(d, 1) == 0 { b.n(d, 5) + 32 } else {
+        let k = b.n(d, 7)
+        64 + (if k < 65 { k } else { (k << 1) - 65 + b.n(d, 1) })
+    }
+    // Twenty far apart come first, then the rest in order.
+    let far = if v < 20 { 7 + v * 13 } else {
+        let r = v - 20
+        std.num.min(r + 1 + (r + 6) / 12, 253)
+    }
+    let m = p.to_u32() - 1
+    p = (if m * 2 <= 255 { 1 + around(far, m) } else { 255 - around(far, 254 - m) }).to_u8()
+}
+
+priv fn around(v: u32, m: u32) -> u32 { if v > 2 * m { v } else if v & 1 == 1 { m - (v + 1 >> 1) } else { m + (v >> 1) } }
+
+priv fn signed(mut b: Bits, n: u64) -> i32 {
+    let v = b.n(n).to_i32()
+    if b.flag() { -v } else { v }
+}
+
+/// Several frames may come in one piece: the first of them.
+priv fn first(d: [u8]) -> [u8] {
+    if d.len() < 4 { return d }
+    let m = d[d.len() - 1].to_u64()
+    if m >> 5 != 6 { return d }
+    let (n, k) = ((m & 7) + 1, (m >> 3 & 3) + 1)
+    let all = 2 + n * k
+    if all > d.len() || d[d.len() - all].to_u64() != m { return d }
+    let size: u64 = 0
+    for i in 0..k { size |= d[d.len() - all + 1 + i].to_u64() << (8 * i) }
+    if size == 0 || size > d.len() - all { d } else { d[0..size] }
+}
+
+pub fn vp9(whole: [u8]) -> Frame fails { Trouble } {
+    let d = first(whole)
+    let h = Bits { d: copy9(d) }
+    let h = move h
+    if h.n(2) != 2 { fail Trouble.Broken }
+    let profile = h.bit() | h.bit() << 1
+    if profile == 3 && h.flag() { fail Trouble.Unsupported }
+    // Only frames that need no others.
+    if h.flag() || h.flag() { fail Trouble.Unsupported }
+    let _ = h.flag()
+    let calm = h.flag()
+    if h.n(24) != 0x498342 { fail Trouble.Broken }
+    let bits: u32 = if profile < 2 { 8 } else if h.flag() { 12 } else { 10 }
+    let space = h.n(3)
+    // Colour in full, or halved only one way, isn't read.
+    if space == 7 || profile & 1 == 1 { fail Trouble.Unsupported }
+    let full = h.flag()
+    let w = h.n(16).to_u64() + 1
+    let high = h.n(16).to_u64() + 1
+    if w * high > 100_000_000 { fail Trouble.Unsupported }
+    if h.flag() { h.skip(32) }
+    if !calm { h.skip(2) }
+    h.skip(2)
+    let (cols, rows) = ((w + 7) / 8, (high + 7) / 8)
+    let (sw, sh) = ((cols + 7) / 8 * 64, (rows + 7) / 8 * 64)
+    let s = Vp {
+        d: copy9(d), w, h: high, cols, rows, bits, top: (1i32 << bits.to_i32()) - 1
+        px: std.Vec.filled(sw * sh * 3 / 2, 0u16), base: [0, sw * sh, sw * sh + sw * sh / 4], wide: [sw, sw / 2, sw / 2]
+        fw: [cols * 8, cols * 4, cols * 4], fh: [rows * 8, rows * 4, rows * 4]
+        likely: std.slice.to_vec(COEFS)
+        up_split: std.Vec.zeroed_u8(sw / 8), up_skip: std.Vec.zeroed_u8(sw / 8), up_tx: std.Vec.zeroed_u8(sw / 8), up_mode: std.Vec.zeroed_u8(sw / 4)
+        up_some: [std.Vec.zeroed_u8(sw / 4), std.Vec.zeroed_u8(sw / 8), std.Vec.zeroed_u8(sw / 8)]
+        level: std.Vec.zeroed_u8(cols * rows), size: std.Vec.zeroed_u8(cols * rows)
+        co: std.Vec.filled(1024, 0i32), seen: std.Vec.zeroed_u8(1024)
+    }
+    let s = move s
+    let strength = h.n(6).to_i32()
+    let sharp = h.n(3)
+    let more: i32 = 0
+    if h.flag() {
+        more = 1
+        if h.flag() { for i in 0..6u64 { if h.flag() {
+            let v = signed(mut h, 6)
+            if i == 0 { more = v }
+        } } }
+    }
+    let step = h.n(8).to_i32()
+    let off: [i32; 3] = [0; 3]
+    for i in 0..3u64 { if h.flag() { off[i] = signed(mut h, 4) } }
+    s.lossless = step == 0 && off[0] == 0 && off[1] == 0 && off[2] == 0
+    // Zones: their own fineness, smoothing, and whether they have numbers at all.
+    let zoned = h.flag()
+    let plainly = false
+    let said: [[i32; 2]; 8] = [[0; 2]; 8]
+    let has: [[bool; 2]; 8] = [[false; 2]; 8]
+    if zoned {
+        s.map = h.flag()
+        if s.map {
+            for i in 0..7u64 { if h.flag() { s.map_likely[i] = h.n(8).to_u8() } }
+            if h.flag() { for _ in 0..3u64 { if h.flag() { h.skip(8) } } }
+        }
+        if h.flag() {
+            plainly = h.flag()
+            for i in 0..8u64 {
+                for k in 0..2u64 { if h.flag() {
+                    has[i][k] = true
+                    said[i][k] = signed(mut h, if k == 0 { 8 } else { 6 })
+                } }
+                if h.flag() { h.skip(2) }
+                s.zones[i].skip = h.flag()
+            }
+        }
+    }
+    let table = (bits - 8 >> 1).to_u64() * 256
+    for i in 0..8u64 {
+        let q = if has[i][0] { clamp(0, 255, if plainly { said[i][0] } else { step + said[i][0] }) } else { step }
+        s.zones[i].steps = [steps(DC_STEPS, table, q + off[0]), steps(AC_STEPS, table, q), steps(DC_STEPS, table, q + off[1]), steps(AC_STEPS, table, q + off[2])]
+        let l = if has[i][1] { clamp(0, 63, if plainly { said[i][1] } else { strength + said[i][1] }) } else { strength }
+        s.zones[i].level = (if strength == 0 { 0 } else { clamp(0, 63, l + more * (1i32 << (strength >> 5))) }).to_u8()
+    }
+    // Tiles.
+    let supers = (cols + 7) / 8
+    let (least, most): (u64, u64) = (0, 1)
+    while 64u64 << least < supers { least += 1 }
+    while supers >> most >= 4 { most += 1 }
+    most -= 1
+    let across = least
+    while across < most && h.flag() { across += 1 }
+    let down: u64 = 0
+    if h.flag() { down = 1 + h.bit().to_u64() }
+    let size = h.n(16).to_u64()
+    if h.over() || size == 0 { fail Trouble.Broken }
+    let at = (h.at + 7) / 8
+    if at + size > s.d.len() { fail Trouble.Broken }
+    s.head(at, at + size)?
+    at += size
+    let tiles = 1u64 << across + down
+    let sr = (rows + 7) / 8
+    for n in 0..tiles {
+        let len = s.d.len() - at
+        if n + 1 < tiles {
+            if len < 4 { fail Trouble.Broken }
+            len = be(s.d, at, 4)
+            at += 4
+        }
+        if len == 0 || at + len > s.d.len() { fail Trouble.Broken }
+        let (r, c) = (n >> across, n & (1u64 << across) - 1)
+        s.tile(at, at + len, (r * sr >> down) * 8, ((r + 1) * sr >> down) * 8, (c * supers >> across) * 8, ((c + 1) * supers >> across) * 8)?
+        at += len
+    }
+    if strength > 0 { s.smooth(sharp) }
+    let u = std.slice.to_vec(s.px[s.base[1]..s.base[2]])
+    let v = std.slice.to_vec(s.px[s.base[2]..s.px.len()])
+    s.px.truncate(s.base[1])
+    Frame { w: sw, h: sh, y: std.mem.take(mut s.px), u: move u, v: move v, grey: false, bits, bits_c: bits, crop: [0, sw - w, 0, sh - high], full, matrix: match space { 1 | 3 => 6, 2 => 1, 5 => 9, _ => 2 } }
+}
+
+priv fn steps(t: [u16; 768], from: u64, q: i32) -> i64 { t[from + clamp(0, 255, q).to_u64()].to_i64() }
+
+/// Which sizes there are, and likelihoods that differ from the usual.
+priv fn Vp.head(mut s: Vp, from: u64, to: u64) fails { Trouble } {
+    if !s.b.start(s.d, from, to) { fail Trouble.Broken }
+    if !s.lossless {
+        s.tx = s.b.n(s.d, 2)
+        if s.tx == 3 { if s.b.n(s.d, 1) == 1 { s.tx_said = true } }
+    }
+    if s.tx_said {
+        for i in 0..2u64 { s.b.renew(s.d, mut s.tx8[i]) }
+        for i in 0..4u64 { s.b.renew(s.d, mut s.tx16[i]) }
+        for i in 0..6u64 { s.b.renew(s.d, mut s.tx32[i]) }
+    }
+    for t in 0..=s.tx.to_u64() {
+        if s.b.n(s.d, 1) == 0 { continue }
+        for i in 0..4u64 { for band in 0..6u64 { for c in 0..(if band == 0 { 3u64 } else { 6 }) { for k in 0..3u64 {
+            let j = (((t * 4 + i) * 6 + band) * 6 + c) * 3 + k
+            s.b.renew(s.d, mut s.likely[j])
+        } } } }
+    }
+    for i in 0..3u64 { s.b.renew(s.d, mut s.skips[i]) }
+    if s.b.at > to + 16 { fail Trouble.Broken }
+}
+
+priv fn Vp.tile(mut s: Vp, from: u64, to: u64, r0: u64, r1: u64, c0: u64, c1: u64) fails { Trouble } {
+    if !s.b.start(s.d, from, to) { fail Trouble.Broken }
+    for rs in 0..steps_to(std.num.min(r0, s.rows), std.num.min(r1, s.rows), 8) { let r = std.num.min(r0, s.rows) + rs * 8
+        s.le_split = [0; 8]
+        s.le_skip = [0; 8]
+        s.le_tx = [0; 8]
+        s.le_mode = [0; 16]
+        s.le_some = [[0; 16]; 3]
+        for cs in 0..steps_to(c0, std.num.min(c1, s.cols), 8) { let c = c0 + cs * 8
+            s.split(r, c, 3, c0)
+            if s.b.at > to + 16 { fail Trouble.Broken }
+        }
+    }
+}
+
+/// A square of 8 << `l`, whole, halved or quartered.
+priv fn Vp.split(mut s: Vp, r: u64, c: u64, l: u64, left: u64) {
+    if r >= s.rows || c >= s.cols { return }
+    let half = 1u64 << l >> 1
+    let (down, across) = (r + half < s.rows, c + half < s.cols)
+    let k = (l * 4 + (s.le_split[r & 7] >> l.to_u8() & 1).to_u64() * 2 + (s.up_split[c] >> l.to_u8() & 1).to_u64()) * 3
+    // 0 whole, 1 halves above each other, 2 side by side, 3 quarters.
+    let how: u32 = if down && across {
+        if !s.b.yes(s.d, KEY_SPLITS[k]) { 0 } else if !s.b.yes(s.d, KEY_SPLITS[k + 1]) { 1 } else if !s.b.yes(s.d, KEY_SPLITS[k + 2]) { 2 } else { 3 }
+    } else if across { if s.b.yes(s.d, KEY_SPLITS[k + 1]) { 3 } else { 1 } } else if down { if s.b.yes(s.d, KEY_SPLITS[k + 2]) { 3 } else { 2 } } else { 3 }
+    let (wl, hl) = (if how >= 2 { l } else { l + 1 }, if how & 1 == 1 { l } else { l + 1 })
+    if l == 0 {
+        s.block(r, c, wl, hl, left)
+    } else if how == 3 {
+        s.split(r, c, l - 1, left)
+        s.split(r, c + half, l - 1, left)
+        s.split(r + half, c, l - 1, left)
+        s.split(r + half, c + half, l - 1, left)
+        return
+    } else {
+        s.block(r, c, wl, hl, left)
+        if how == 1 && down { s.block(r + half, c, wl, hl, left) }
+        if how == 2 && across { s.block(r, c + half, wl, hl, left) }
+    }
+    let (a, b) = ((15u32 << wl.to_u32() & 15).to_u8(), (15u32 << hl.to_u32() & 15).to_u8())
+    for i in 0..(1u64 << l) {
+        s.up_split[c + i] = a
+        s.le_split[r + i & 7] = b
+    }
+}
+
+/// Which way of guessing, from the ways above and to the left.
+priv fn Vp.way(mut s: Vp, t: [u8], k: u64) -> u8 {
+    if !s.b.yes(s.d, t[k]) { return 0 }
+    if !s.b.yes(s.d, t[k + 1]) { return 9 }
+    if !s.b.yes(s.d, t[k + 2]) { return 1 }
+    if !s.b.yes(s.d, t[k + 3]) {
+        if !s.b.yes(s.d, t[k + 4]) { return 2 }
+        return if s.b.yes(s.d, t[k + 5]) { 5 } else { 4 }
+    }
+    if !s.b.yes(s.d, t[k + 6]) { return 3 }
+    if !s.b.yes(s.d, t[k + 7]) { return 8 }
+    if s.b.yes(s.d, t[k + 8]) { 7 } else { 6 }
+}
+
+/// A block of 4 << `wl` by 4 << `hl` points.
+priv fn Vp.block(mut s: Vp, r: u64, c: u64, wl: u64, hl: u64, left: u64) {
+    let (bw, bh) = (std.num.max(1u64 << wl >> 1, 1), std.num.max(1u64 << hl >> 1, 1))
+    let small = wl == 0 || hl == 0
+    let (up, le) = (r > 0, c > left)
+    let ly = r & 7
+    let zone: u64 = 0
+    if s.map {
+        let a: u64 = if s.b.yes(s.d, s.map_likely[0]) { 1 } else { 0 }
+        let b: u64 = if s.b.yes(s.d, s.map_likely[1 + a]) { 1 } else { 0 }
+        zone = a * 4 + b * 2 + (if s.b.yes(s.d, s.map_likely[3 + a * 2 + b]) { 1u64 } else { 0 })
+    }
+    let skip = s.zones[zone].skip || s.b.yes(s.d, s.skips[(s.up_skip[c] + s.le_skip[ly]).to_u64()])
+    let most = std.num.min(std.num.min(wl, hl), 3)
+    let tx = std.num.min(most, s.tx.to_u64())
+    if s.tx_said && !small {
+        let a = if up && s.up_skip[c] == 0 { s.up_tx[c].to_u64() } else { most }
+        let b = if le && s.le_skip[ly] == 0 { s.le_tx[ly].to_u64() } else { most }
+        if !le { b = a }
+        if !up { a = b }
+        let k: u64 = if a + b > most { 1 } else { 0 }
+        tx = 0
+        while tx < most {
+            let p = match most { 1 => s.tx8[k], 2 => s.tx16[k * 2 + tx], _ => s.tx32[k * 3 + tx] }
+            if !s.b.yes(s.d, p) { break }
+            tx += 1
+        }
+    }
+    let ways: [u8; 4] = [0; 4]
+    let (dx, dy) = (if wl == 0 { 1u64 } else { 2 }, if hl == 0 { 1u64 } else { 2 })
+    for ys in 0..steps_to(0, 2u64, dy) { let y = ys * dy
+    for xs in 0..steps_to(0, 2u64, dx) { let x = xs * dx
+        let m = s.way(KEY_MODES, (s.up_mode[c * 2 + x].to_u64() * 10 + s.le_mode[ly * 2 + y].to_u64()) * 9)
+        for j in y..(y + dy) { for i in x..(x + dx) { ways[j * 2 + i] = m } }
+        for i in 0..(if small { dx } else { bw * 2 }) { s.up_mode[c * 2 + x + i] = m }
+        for i in 0..(if small { dy } else { bh * 2 }) { s.le_mode[ly * 2 + y + i] = m }
+    } }
+    let uv = s.way(KEY_MODES_UV, ways[3].to_u64() * 9)
+    for i in 0..bw {
+        s.up_skip[c + i] = if skip { 1 } else { 0 }
+        s.up_tx[c + i] = tx.to_u8()
+    }
+    for i in 0..bh {
+        s.le_skip[ly + i] = if skip { 1 } else { 0 }
+        s.le_tx[ly + i] = tx.to_u8()
+    }
+    let txc = if small { 0 } else { std.num.min(tx, std.num.min(wl, hl) - 1) }
+    for j in r..std.num.min(r + bh, s.rows) { for i in c..std.num.min(c + bw, s.cols) {
+        s.level[j * s.cols + i] = s.zones[zone].level
+        s.size[j * s.cols + i] = (tx | txc << 2).to_u8()
+    } }
+    for p in 0..3u64 {
+        let half: u64 = if p == 0 { 0 } else { 1 }
+        let t = if p == 0 { tx } else { txc }
+        // All in fours: the block, where it lies, and how much of it is in the picture.
+        let (nw, nh) = (bw * 2 >> half, bh * 2 >> half)
+        let (x0, y0) = (c * 2 >> half, r * 2 >> half)
+        let (iw, ih) = (std.num.min(nw, (s.cols - c) * 2 >> half), std.num.min(nh, (s.rows - r) * 2 >> half))
+        let ly4 = y0 & (15 >> half)
+        if skip {
+            for i in 0..nw { s.up_some[p][x0 + i] = 0 }
+            for i in 0..nh { s.le_some[p][ly4 + i] = 0 }
+        }
+        let n = 1u64 << t
+        for ys in 0..steps_to(0, ih, n) { let y = ys * n
+    for xs in 0..steps_to(0, iw, n) { let x = xs * n
+            let way = if p > 0 { uv } else if small { ways[y * 2 + x] } else { ways[0] }
+            let at = s.base[p] + (y0 + y) * 4 * s.wide[p] + (x0 + x) * 4
+            guess9(mut s.px, at, s.wide[p], t, way, x > 0 || le, y > 0 || up, x + n < nw, s.fw[p] - (x0 + x) * 4, s.fh[p] - (y0 + y) * 4, s.bits)
+            if skip { continue }
+            // What's beside says how many numbers to expect.
+            let (a, b): (u8, u8) = (0, 0)
+            for i in 0..n {
+                a |= s.up_some[p][x0 + x + i]
+                b |= s.le_some[p][ly4 + y + i]
+            }
+            let kind: u64 = if p > 0 || s.lossless { 0 } else { match way { 1 | 5 | 8 => 1, 2 | 6 | 7 => 2, 4 | 9 => 3, _ => 0 } }
+            let many = s.numbers(t, if p == 0 { 0 } else { 1 }, zone, (a + b).to_u64(), if kind == 3 || t == 3 { 0 } else { kind })
+            let some: u8 = if many > 0 { 1 } else { 0 }
+            for i in 0..n {
+                s.up_some[p][x0 + x + i] = if x + i < iw { some } else { 0 }
+                s.le_some[p][ly4 + y + i] = if y + i < ih { some } else { 0 }
+            }
+            if many > 0 { add9(mut s.px, at, s.wide[p], mut s.co, t, if t == 3 { 0 } else { kind }, many, s.lossless, s.top) }
+        } }
+    }
+}
+
+const MANY: [u8; 14] = [254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+
+/// The numbers of a square into `co`, and how many places were gone through.
+priv fn Vp.numbers(mut s: Vp, t: u64, colour: u64, zone: u64, beside: u64, order: u64) -> u64 {
+    let all = 16u64 << (t * 2)
+    let from = match t { 0 => order * 16, 1 => 48 + order * 64, 2 => 240 + order * 256, _ => 1008u64 }
+    let z = s.zones[zone].steps
+    let (dc, ac) = (z[colour * 2], z[colour * 2 + 1])
+    let set = (t * 4 + colour * 2) * 108
+    let k = beside
+    let i: u64 = 0
+    // No number may be larger, whatever a broken file says.
+    let far = (1i64 << (s.bits + 8).to_i64()) - 1
+    // Whether an end may come here: not after a zero.
+    let ends = true
+    while i < all {
+        let band: u64 = if i == 0 { 0 } else if i < 3 { 1 } else if i < 6 { 2 } else if i < 10 { 3 } else if i < (if t == 0 { 13u64 } else { 21 }) { 4 } else { 5 }
+        let q = set + (band * 6 + k) * 3
+        if ends { if !s.b.yes(s.d, s.likely[q]) { return i } }
+        let place = SCANS[from + i].to_u64()
+        if !s.b.yes(s.d, s.likely[q + 1]) {
+            s.seen[place] = 0
+            ends = false
+        } else {
+            ends = true
+            let v: i64 = 1
+            let class: u8 = 1
+            if s.b.yes(s.d, s.likely[q + 2]) {
+                let g = (s.likely[q + 2].to_u64() - 1) * 8
+                if !s.b.yes(s.d, PARETO[g]) {
+                    v = 2
+                    class = 2
+                    if s.b.yes(s.d, PARETO[g + 1]) {
+                        class = 3
+                        v = if s.b.yes(s.d, PARETO[g + 2]) { 4 } else { 3 }
+                    }
+                } else if !s.b.yes(s.d, PARETO[g + 3]) {
+                    class = 4
+                    v = if !s.b.yes(s.d, PARETO[g + 4]) { 5 + s.rest([159]) } else { 7 + s.rest([165, 145]) }
+                } else {
+                    class = 5
+                    v = if !s.b.yes(s.d, PARETO[g + 5]) {
+                        if !s.b.yes(s.d, PARETO[g + 6]) { 11 + s.rest([173, 148, 140]) } else { 19 + s.rest([176, 155, 140, 135]) }
+                    } else if !s.b.yes(s.d, PARETO[g + 7]) { 35 + s.rest([180, 157, 141, 134, 130]) } else {
+                        let v: i64 = 0
+                        for _ in 0..(s.bits - 8) { v = v << 1 | (if s.b.yes(s.d, 255) { 1i64 } else { 0 }) }
+                        67 + (v << 14 | s.rest(MANY))
+                    }
+                }
+            }
+            s.seen[place] = class
+            v = std.num.min(v * (if i == 0 { dc } else { ac }) >> (if t == 3 { 1i64 } else { 0 }), far)
+            s.co[place] = (if s.b.yes(s.d, 128) { -v } else { v }).to_i32()
+        }
+        i += 1
+        if i < all {
+            let j = (from + i) * 2
+            k = (1 + s.seen[BESIDE[j].to_u64()] + s.seen[BESIDE[j + 1].to_u64()] >> 1).to_u64()
+        }
+    }
+    all
+}
+
+@inline
+priv fn Vp.rest(mut s: Vp, p: [u8]) -> i64 {
+    let v: i64 = 0
+    for k in p { v = v << 1 | (if s.b.yes(s.d, k) { 1i64 } else { 0 }) }
+    v
+}
+
+/// The two places each is judged by: above it and to its left, or twice the one along the way.
+const BESIDE: [u16; 4064] = beside()
+
+priv fn beside() -> [u16; 4064] {
+    let out: [u16; 4064] = [0; 4064]
+    let from: u64 = 0
+    for t in 0..4u64 {
+        let l = 4u64 << t
+        for order in 0..(if t < 3 { 3u64 } else { 1 }) {
+            for i in 1..(l * l) {
+                let p = SCANS[from + i]
+                let (x, y) = (p.to_u64() % l, p.to_u64() / l)
+                let (a, b) = (if y > 0 { p - l.to_u16() } else { p - 1 }, if x > 0 { p - 1 } else { p - l.to_u16() })
+                out[(from + i) * 2] = if order == 1 { b } else { a }
+                out[(from + i) * 2 + 1] = if order == 2 { a } else { b }
+            }
+            from += l * l
+        }
+    }
+    out
+}
+
+priv fn copy9(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    out.push_bytes(d)
+    move out
+}
+
+/// How many steps of `by` there are from `a` to before `b`.
+fn steps_to(a: u64, b: u64, by: u64) -> u64 { if b > a { (b - a + by - 1) / by } else { 0 } }
