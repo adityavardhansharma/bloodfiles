@@ -1,0 +1,494 @@
+/// A conversation nobody else understands, for one who reads and writes in turn.
+namespace veil
+
+/// How much is taken off the line at a time.
+const ROOM: u64 = 256 * 1024
+
+pub struct Veil {
+    pub cord: reach.Cord
+    up: Way
+    down: Way
+    /// What down turns into once the server says so (the older version).
+    soon: Option<Way>
+    /// Records as they came, from `from` to `to`.
+    raw: Vec<u8>
+    from: u64
+    to: u64
+    /// What the last record held, read up to `at`.
+    plain: std.bytes.Bytes
+    at: u64
+    /// Pieces of messages of the handshake.
+    words: Vec<u8>
+    /// The server said goodbye, or something went wrong.
+    over: bool
+    alert: u8
+    new: bool
+    later: Vec<u8>
+    /// The certificate's print, for the next connection to the same server.
+    pub print: Vec<u8>
+    /// To take this conversation up again; there may never be one.
+    pub ticket: Option<Ticket>
+    /// What both sides agreed to speak, if they talked about it, and whether this took up an
+    /// earlier conversation.
+    pub speech: str
+    pub resumed: bool
+    pub version: str
+}
+
+/// What to know about the server beforehand. `print` and `ticket` come from an earlier connection.
+pub struct Wish { pub host: str, pub port: u64, pub alpn: Vec<str> = [], pub print: Vec<u8> = [], pub ticket: Option<Ticket> = .None }
+
+priv fn Veil.need(mut v: Veil, n: u64) -> bool needs { line.Net } {
+    while v.to - v.from < n {
+        if v.from + n > v.raw.len() || v.from > 0 && v.from == v.to {
+            let left = v.to - v.from
+            v.raw.copy_within(0, v.from, left)
+            v.from = 0
+            v.to = left
+        }
+        let (c, to) = (v.cord, v.to)
+        let got = c.some_from(mut v.raw, to)
+        if got == 0 { return false }
+        v.to += got
+    }
+    true
+}
+
+/// Opens the next record into `plain`: its kind.
+priv fn Veil.record(mut v: Veil) -> Option<u8> needs { line.Net } {
+    v.plain.clear()
+    v.at = 0
+    if v.over { return .None }
+    if !v.need(5) {
+        v.over = true
+        return .None
+    }
+    let n = (v.raw[v.from + 3].to_u64() << 8 | v.raw[v.from + 4].to_u64()) + 5
+    if v.raw[v.from + 1] != 3 || n > PIECE + 5 + 256 + 2048 || !v.need(n) {
+        v.over = true
+        return .None
+    }
+    let at = v.from
+    let kind = v.down.open(v.raw.view_of()[at..(at + n)], mut v.plain)
+    v.from += n
+    match kind {
+        .None => {
+            v.warn(20)
+            v.over = true
+        }
+        .Some(21) => {
+            let p = v.plain.view_of()
+            if p.len() > 1 { v.alert = p[1] }
+            // Other warnings only the older version has, and they mean nothing.
+            v.over = p.len() < 2 || p[0] == 2 || p[1] == 0 || v.new
+            if v.over { return .None }
+            return v.record()
+        }
+        _ => {}
+    }
+    kind
+}
+
+priv fn Veil.say(mut v: Veil, kind: u8, d: [u8]) -> bool needs { line.Net } {
+    let out = std.bytes.Bytes.with_capacity(d.len() + 64)
+    v.up.seal(kind, d, mut out)
+    v.cord.send(out)
+}
+
+priv fn Veil.warn(mut v: Veil, what: u8) needs { line.Net } { let _ = v.say(21, [2, what]) }
+
+/// The next message of the handshake, with its head.
+priv fn Veil.word(mut v: Veil) -> Vec<u8> needs { line.Net } fails { reach.Unreached } {
+    loop {
+        if v.words.len() >= 4 {
+            let n = 4 + (v.words[1].to_u64() << 16 | v.words[2].to_u64() << 8 | v.words[3].to_u64())
+            if n > 1 << 18 { fail no("The server makes no sense") }
+            if v.words.len() >= n {
+                let m = v.words.view_of()[0..n].to_vec()
+                let _ = v.words.drop_front(n)
+                return m
+            }
+        }
+        match v.record() {
+            .Some(22) => v.words.push_bytes(v.plain.view_of())
+            .Some(20) => if v.soon is .Some(_) {
+                if v.words.len() > 0 { fail no("The server makes no sense") }
+                if std.mem.replace(mut v.soon, .None) is .Some(w) { v.down = w }
+            }
+            .Some(_) => fail no("The server makes no sense")
+            .None => fail v.parting()
+        }
+    }
+}
+
+priv fn Veil.parting(v: Veil) -> reach.Unreached {
+    no(match v.alert {
+        0 => "The server hung up while agreeing on keys"
+        40 | 71 => "The server and blood_file have no way to encrypt in common"
+        70 => "The server's TLS is too old"
+        112 => "The server doesn't go by that name"
+        116 => "The server wants a certificate of yours, and blood_file has none"
+        _ => "The server broke off while agreeing on keys (${v.alert})"
+    })
+}
+
+priv fn Veil.expect(mut v: Veil, kind: u8, mut said: Vec<u8>) -> Vec<u8> needs { line.Net } fails { reach.Unreached } {
+    let m = v.word()?
+    if m[0] != kind { fail no("The server makes no sense") }
+    said.push_bytes(m)
+    m
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// Agrees on keys over a new connection. Asks about a server nobody vouches for.
+pub fn Veil.over(cord: reach.Cord, w: Wish, home: [u8]) -> Veil needs { line.Net, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    let v = Veil {
+        cord, up: Way.open_one(), down: Way.open_one(), soon: .None, raw: std.Vec.zeroed_u8(ROOM), from: 0, to: 0, plain: std.bytes.Bytes.with_capacity(PIECE + 512), at: 0, words: [], over: false, alert: 0, new: true, later: []
+        print: w.print.clone(), ticket: .None, speech: "", resumed: false, version: ""
+    }
+    let ticket = w.ticket
+    let name = if ticket is .Some(t) && t.name.len() > 0 { t.name.clone() } else { dice(32)? }
+    let ask = Ask { host: w.host.clone(), alpn: w.alpn.clone(), random: dice(32)?, name: move name }
+    let half = Half.new(X25519)?
+    let hello = ask.write(half, [], ticket, now_ms(), [])
+    let said = hello.clone()
+    if !v.say(22, hello) { fail no("The server hung up") }
+    let m = v.word()?
+    if m[0] != 2 { fail no("The server makes no sense") }
+    let a = Answer.read(m.view_of()[4..m.len()])?
+    if a.random.view_of() == AGAIN[0..32] {
+        // It wants the other half of another group.
+        let h = a.suite.hash
+        let sum = hash(h, said)
+        said = message(254, sum)
+        said.push_bytes(m)
+        if a.has(51) is .Some(g) {
+            let group = number(g)
+            if group != P256 && group != P384 { fail no("The server makes no sense") }
+            half = Half.new(group)?
+        }
+        // The old ticket only goes along with its own kind of sums.
+        let same = if ticket is .Some(t) && suite_of(t.suite) is .Some(s) { s.hash == h } else { false }
+        let hello = ask.write(half, a.has(44) ?? [], if same { ticket } else { .None }, now_ms(), said)
+        said.push_bytes(hello)
+        if !v.say(20, [1]) || !v.say(22, hello) { fail no("The server hung up") }
+        let m = v.word()?
+        if m[0] != 2 { fail no("The server makes no sense") }
+        a = Answer.read(m.view_of()[4..m.len()])?
+        if a.random.view_of() == AGAIN[0..32] { fail no("The server makes no sense") }
+        said.push_bytes(m)
+    } else { said.push_bytes(m) }
+    let new = if a.has(43) is .Some(x) { x == [3, 4] } else { false }
+    if new != a.suite.is_new() { fail no("The server makes no sense") }
+    v.new = new
+    if new { v.finish_new(w, home, move said, a, half, ticket)? } else {
+        // Someone in between who pretends that the server is an old one.
+        if a.random.view_of()[24..31] == b"DOWNGRD" { fail no("Someone is meddling with the connection") }
+        v.finish_old(w, home, move said, a, ask, ticket)?
+    }
+    v
+}
+
+/// The certificates in a message; `new`: there's more to each.
+priv fn chain(m: [u8], new: bool) -> Option<Vec<Vec<u8>>> {
+    let e = Eye.new()
+    if new { let _ = e.long(m, 1) }
+    let all = e.long(m, 3)
+    if e.bad { return .None }
+    let out: Vec<Vec<u8>> = []
+    let i = Eye.new()
+    while i.at < all.len() {
+        let c = i.long(all, 3)
+        if new { let _ = i.long(all, 2) }
+        if i.bad || out.len() > 15 { return .None }
+        out.push(copy_of(c))
+    }
+    .Some(move out)
+}
+
+priv fn Veil.finish_new(mut v: Veil, w: Wish, home: [u8], move said: Vec<u8>, a: Answer, half: Half, ticket: Option<Ticket>) needs { line.Net, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    let s = a.suite
+    let h = s.hash
+    let n = h.len()
+    let nothing = std.Vec.zeroed_u8(n)
+    v.version = "1.3"
+    let seed = nothing.clone()
+    if a.has(41) is .Some(_) {
+        let Some(t) = ticket else { fail no("The server makes no sense") }
+        let Some(was) = suite_of(t.suite) else { fail no("The server makes no sense") }
+        if was.hash != h { fail no("The server makes no sense") }
+        seed = t.secret.clone()
+        v.print = t.print.clone()
+        v.resumed = true
+    }
+    let Some(share) = a.has(51) else { fail no("The server makes no sense") }
+    let e = Eye.new()
+    let group = e.n(share, 2)
+    let theirs = e.long(share, 2)
+    if e.bad || group != half.group { fail no("The server makes no sense") }
+    let Some(shared) = half.meet(theirs) else { fail no("The server makes no sense") }
+    let empty = hash(h, [])
+    let early = stir(h, nothing, seed)
+    let main = stir(h, grow(h, early, "derived", empty, n), shared)
+    let sum = hash(h, said)
+    let mine = grow(h, main, "c hs traffic", sum, n)
+    let its = grow(h, main, "s hs traffic", sum, n)
+    if v.words.len() > 0 { fail no("The server makes no sense") }
+    v.down = Way.from(s, its.clone())
+    let m = v.expect(8, mut said)?
+    let e = Eye.new()
+    let b = m.view_of()[4..m.len()]
+    let Some(more) = extras(e.long(b, 2)) else { fail no("The server makes no sense") }
+    for (k, x) in more { if k == 16 {
+        let e = Eye.new()
+        let l = e.long(x, 2)
+        v.speech = std.text.from_utf8_lossy(lead(l, 1))
+    } }
+    let wanted: Option<Vec<u8>> = .None
+    if !v.resumed {
+        let m = v.word()?
+        if m[0] == 13 {
+            wanted = .Some(copy_of(lead(m.view_of()[4..m.len()], 1)))
+            said.push_bytes(m)
+            m = v.word()?
+        }
+        if m[0] != 11 { fail no("The server makes no sense") }
+        said.push_bytes(m)
+        let Some(all) = chain(m.view_of()[4..m.len()], true) else { fail no("The server makes no sense") }
+        let key = check(all, w.host, w.port, w.print, home)?
+        let sum = hash(h, said)
+        let m = v.expect(15, mut said)?
+        let b = m.view_of()[4..m.len()]
+        let e = Eye.new()
+        let code = e.n(b, 2)
+        let sig = e.long(b, 2)
+        let what: Vec<u8> = []
+        for _ in 0..64u64 { what.push(32) }
+        what.push_bytes(b"TLS 1.3, server CertificateVerify")
+        what.push(0)
+        what.push_bytes(sum)
+        if e.bad || !proven(code, key, all[0], what, sig, true) { fail no("The server can't prove that it's the one it says it is") }
+        v.print = print_of(all[0])
+    }
+    let sum = hash(h, said)
+    let m = v.expect(20, mut said)?
+    if !std.crypto.ct_eq(mac(h, grow(h, its, "finished", [], n), sum), m.view_of()[4..m.len()]) { fail no("Someone is meddling with the connection") }
+    let last = stir(h, grow(h, main, "derived", empty, n), nothing)
+    let sum = hash(h, said)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_bytes([20u8, 3, 3, 0, 1, 1])
+    v.up = Way.from(s, mine.clone())
+    if wanted is .Some(c) {
+        // We have none.
+        let p = Pen { b: [] }
+        p.long(1, c)
+        p.long(3, [])
+        let m = message(11, p.b)
+        said.push_bytes(m)
+        v.up.seal(22, m, mut out)
+    }
+    let m = message(20, mac(h, grow(h, mine, "finished", [], n), hash(h, said)))
+    said.push_bytes(m)
+    v.up.seal(22, m, mut out)
+    if !v.cord.send(out) { fail no("The server hung up") }
+    v.up = Way.from(s, grow(h, last, "c ap traffic", sum, n))
+    v.down = Way.from(s, grow(h, last, "s ap traffic", sum, n))
+    v.later = grow(h, last, "res master", hash(h, said), n)
+}
+
+priv fn Veil.finish_old(mut v: Veil, w: Wish, home: [u8], move said: Vec<u8>, a: Answer, ask: Ask, ticket: Option<Ticket>) needs { line.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    let s = a.suite
+    let h = s.hash
+    let bound = a.has(23) is .Some(_)
+    let both: Vec<u8> = []
+    both.push_bytes(ask.random)
+    both.push_bytes(a.random)
+    v.version = "1.2"
+    if a.has(16) is .Some(x) {
+        let l = copy_of(lead(x, 2))
+        v.speech = std.text.from_utf8_lossy(lead(l, 1))
+    }
+    let secret: Vec<u8> = []
+    if ticket is .Some(t) && t.suite == s.code && a.name.len() > 0 && a.name == ask.name {
+        secret = t.secret.clone()
+        v.print = t.print.clone()
+        v.resumed = true
+    }
+    let note: Option<Vec<u8>> = .None
+    if v.resumed {
+        v.ways(s, secret, both, a, ask)
+        note = v.its_end(h, secret, mut said, a.has(35) is .Some(_))?
+        if !v.my_end(h, secret, mut said) { fail no("The server hung up") }
+    } else {
+        let m = v.expect(11, mut said)?
+        let Some(all) = chain(m.view_of()[4..m.len()], false) else { fail no("The server makes no sense") }
+        let key = check(all, w.host, w.port, w.print, home)?
+        v.print = print_of(all[0])
+        let m = v.word()?
+        // Word from whoever vouches for it that it's still good; we didn't ask.
+        if m[0] == 22 {
+            said.push_bytes(m)
+            m = v.word()?
+        }
+        if m[0] != 12 { fail no("The server makes no sense") }
+        said.push_bytes(m)
+        let b = m.view_of()[4..m.len()]
+        let e = Eye.new()
+        let kind = e.n(b, 1)
+        let group = e.n(b, 2)
+        let theirs = e.long(b, 1)
+        let end = e.at
+        let code = e.n(b, 2)
+        let sig = e.long(b, 2)
+        if e.bad || kind != 3 || group != X25519 && group != P256 && group != P384 { fail no("The server makes no sense") }
+        let what = both.clone()
+        what.push_bytes(b[0..end])
+        if !proven(code, key, all[0], what, sig, false) { fail no("The server can't prove that it's the one it says it is") }
+        let asked = false
+        loop {
+            let m = v.word()?
+            said.push_bytes(m)
+            if m[0] == 13 { asked = true } else if m[0] == 14 { break } else { fail no("The server makes no sense") }
+        }
+        let half = Half.new(group)?
+        let Some(shared) = half.meet(theirs) else { fail no("The server makes no sense") }
+        if asked {
+            let m = message(11, [0, 0, 0])
+            said.push_bytes(m)
+            if !v.say(22, m) { fail no("The server hung up") }
+        }
+        let p = Pen { b: [] }
+        p.long(1, half.shown)
+        let m = message(16, p.b)
+        said.push_bytes(m)
+        if !v.say(22, m) { fail no("The server hung up") }
+        secret = if bound { spread(h, shared, "extended master secret", hash(h, said), 48) } else { spread(h, shared, "master secret", both, 48) }
+        v.ways(s, secret, both, a, ask)
+        if !v.my_end(h, secret, mut said) { fail no("The server hung up") }
+        note = v.its_end(h, secret, mut said, a.has(35) is .Some(_))?
+    }
+    // Without the binding, an old conversation can be mistaken for another one.
+    if bound {
+        let old = if v.resumed && note is .None && ticket is .Some(t) { t.note.clone() } else { [] }
+        let note = move note ?? move old
+        if note.len() > 0 || a.name.len() > 0 { v.ticket = .Some(Ticket { suite: s.code, secret: move secret, note: move note, name: a.name.clone(), add: 0, born: now_ms(), print: v.print.clone() }) }
+    }
+}
+
+/// The older version's keys, all four at once.
+priv fn Veil.ways(mut v: Veil, s: Suite, secret: [u8], both: [u8], a: Answer, ask: Ask) {
+    let other: Vec<u8> = []
+    other.push_bytes(a.random)
+    other.push_bytes(ask.random)
+    let _ = both
+    let iv: u64 = if s.gcm { 4 } else { 12 }
+    let b = spread(s.hash, secret, "key expansion", other, 2 * (s.key + iv))
+    let k = s.key
+    v.soon = .Some(Way.with(s, b.view_of()[k..(2 * k)], b.view_of()[(2 * k + iv)..(2 * k + 2 * iv)], []))
+    v.later = b.view_of()[0..k].to_vec()
+    v.later.push_bytes(b.view_of()[(2 * k)..(2 * k + iv)])
+}
+
+priv fn Veil.my_end(mut v: Veil, h: tls.HashAlg, secret: [u8], mut said: Vec<u8>) -> bool needs { line.Net } {
+    let m = message(20, spread(h, secret, "client finished", hash(h, said), 12))
+    said.push_bytes(m)
+    if !v.say(20, [1]) { return false }
+    let key = std.mem.take(mut v.later)
+    let s = if v.soon is .Some(w) { w.suite } else { v.down.suite }
+    v.up = Way.with(s, key.view_of()[0..s.key], key.view_of()[s.key..key.len()], [])
+    v.say(22, m)
+}
+
+/// The server's last word, and a ticket if it has one for us.
+priv fn Veil.its_end(mut v: Veil, h: tls.HashAlg, secret: [u8], mut said: Vec<u8>, ticket: bool) -> Option<Vec<u8>> needs { line.Net } fails { reach.Unreached } {
+    let note: Option<Vec<u8>> = .None
+    let m = v.word()?
+    if m[0] == 4 && ticket {
+        said.push_bytes(m)
+        let b = m.view_of()[4..m.len()]
+        let e = Eye.new()
+        let _ = e.n(b, 4)
+        note = .Some(copy_of(e.long(b, 2)))
+        m = v.word()?
+    }
+    // It has to come sealed already.
+    if m[0] != 20 || v.soon is .Some(_) || !std.crypto.ct_eq(spread(h, secret, "server finished", hash(h, said), 12), m.view_of()[4..m.len()]) { fail no("Someone is meddling with the connection") }
+    said.push_bytes(m)
+    note
+}
+
+/// Messages that come in between, later on.
+priv fn Veil.aside(mut v: Veil) -> bool needs { line.Net, std.sys.Clock } {
+    v.words.push_bytes(v.plain.view_of())
+    while v.words.len() >= 4 {
+        let n = 4 + (v.words[1].to_u64() << 16 | v.words[2].to_u64() << 8 | v.words[3].to_u64())
+        if n > 1 << 17 { return false }
+        if v.words.len() < n { break }
+        let m = v.words.view_of()[0..n].to_vec()
+        let _ = v.words.drop_front(n)
+        if !v.new { continue }
+        let b = m.view_of()[4..n]
+        match m[0] {
+            4 => {
+                let e = Eye.new()
+                let _ = e.n(b, 4)
+                let add = e.n(b, 4)
+                let salt = e.long(b, 1)
+                let note = e.long(b, 2)
+                let s = v.down.suite
+                if !e.bad { v.ticket = .Some(Ticket { suite: s.code, secret: grow(s.hash, v.later, "resumption", salt, s.hash.len()), note: copy_of(note), name: [], add, born: now_ms(), print: v.print.clone() }) }
+            }
+            24 => {
+                v.down.turn()
+                if b.len() > 0 && b[0] == 1 {
+                    if !v.say(22, [24u8, 0, 0, 1, 0]) { return false }
+                    v.up.turn()
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// What has arrived, at least one byte; 0 at the end.
+pub fn Veil.some(mut v: Veil, mut b: [u8]) -> u64 needs { line.Net, std.sys.Clock } {
+    while v.at >= v.plain.len() {
+        match v.record() {
+            .Some(23) => {}
+            .Some(22) => {
+                if !v.aside() { v.over = true }
+                v.plain.clear()
+            }
+            .Some(20) => v.plain.clear()
+            .Some(_) => {
+                v.over = true
+                return 0
+            }
+            .None => return 0
+        }
+    }
+    let n = std.num.min(b.len(), v.plain.len() - v.at)
+    let _ = std.slice.copy_bytes(mut b[0..n], v.plain.view_of()[v.at..(v.at + n)])
+    v.at += n
+    n
+}
+
+pub fn Veil.send(mut v: Veil, d: [u8]) -> bool needs { line.Net } {
+    let from: u64 = 0
+    while from < d.len() {
+        let end = std.num.min(d.len(), from + 64 * PIECE)
+        let out = std.bytes.Bytes.with_capacity(end - from + 64 * 64)
+        while from < end {
+            let to = std.num.min(end, from + PIECE)
+            v.up.seal(23, d[from..to], mut out)
+            from = to
+        }
+        if !v.cord.send(out) { return false }
+    }
+    true
+}
+
+/// Says goodbye, so that nobody takes what was sent for cut short.
+pub fn Veil.bye(mut v: Veil) needs { line.Net } { let _ = v.say(21, [1, 0]) }

@@ -1,0 +1,173 @@
+/// Keys: how they grow, and records locked with them.
+namespace veil
+
+/// A way of sealing, by its number.
+@derive(Copy)
+struct Suite { code: u64, hash: tls.HashAlg, key: u64, gcm: bool }
+
+/// The ones we take, the best for a chip with AES first. None without fresh keys for every
+/// conversation, and none that seals and signs separately.
+const SUITES: [Suite; 9] = [
+    Suite { code: 0x1301, hash: .Sha256, key: 16, gcm: true }, Suite { code: 0x1302, hash: .Sha384, key: 32, gcm: true }, Suite { code: 0x1303, hash: .Sha256, key: 32, gcm: false }
+    Suite { code: 0xC02B, hash: .Sha256, key: 16, gcm: true }, Suite { code: 0xC02F, hash: .Sha256, key: 16, gcm: true }, Suite { code: 0xC02C, hash: .Sha384, key: 32, gcm: true }
+    Suite { code: 0xC030, hash: .Sha384, key: 32, gcm: true }, Suite { code: 0xCCA9, hash: .Sha256, key: 32, gcm: false }, Suite { code: 0xCCA8, hash: .Sha256, key: 32, gcm: false }
+]
+
+fn suite_of(code: u64) -> Option<Suite> {
+    for s in SUITES { if s.code == code { return .Some(s) } }
+    .None
+}
+fn Suite.is_new(s: Suite) -> bool { s.code < 0x1400 }
+
+fn hash(h: tls.HashAlg, d: [u8]) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(h.len())
+    tls.hash_into(h, d, mut out)
+    move out
+}
+
+fn mac(h: tls.HashAlg, key: [u8], d: [u8]) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(h.len())
+    tls.hmac_into(h, key, d, mut out)
+    move out
+}
+
+/// The newer version's way from one secret to the next.
+fn grow(h: tls.HashAlg, secret: [u8], label: str, about: [u8], n: u64) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(n)
+    tls.hkdf_expand_label(h, secret, label, about, mut out)
+    move out
+}
+fn stir(h: tls.HashAlg, salt: [u8], secret: [u8]) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(h.len())
+    tls.hkdf_extract(h, salt, secret, mut out)
+    move out
+}
+
+/// The older version's way.
+fn spread(h: tls.HashAlg, secret: [u8], label: str, about: [u8], n: u64) -> Vec<u8> {
+    let seed: Vec<u8> = []
+    seed.push_bytes(std.bytes.of_str(label))
+    seed.push_bytes(about)
+    let out: Vec<u8> = []
+    let a = mac(h, secret, seed)
+    while out.len() < n {
+        let d = a.clone()
+        d.push_bytes(seed)
+        out.push_bytes(mac(h, secret, d))
+        a = mac(h, secret, a)
+    }
+    out.truncate(n)
+    move out
+}
+
+enum Lock { Open, Gcm { key: std.crypto.AesGcmKey }, Cha { key: [u8; 32] } }
+
+/// One direction. `new`: by the rules of the newer version.
+struct Way { lock: Lock, iv: [u8; 12], seq: u64, new: bool, suite: Suite, secret: Vec<u8> }
+
+fn Way.open_one() -> Way { Way { lock: .Open, iv: [0; 12], seq: 0, new: false, suite: SUITES[0], secret: [] } }
+
+fn Way.with(suite: Suite, key: [u8], iv: [u8], move secret: Vec<u8>) -> Way {
+    let w = Way { lock: .Open, iv: [0; 12], seq: 0, new: suite.is_new(), suite, secret: move secret }
+    for i in 0..iv.len() { w.iv[i] = iv[i] }
+    if suite.gcm {
+        // A key of 16 or 32 bytes is always taken.
+        let made = try std.crypto.AesGcmKey.new(key)
+        if move made is .Ok(k) { w.lock = .Gcm { key: move k } }
+    } else {
+        let k: [u8; 32] = [0; 32]
+        for i in 0..32u64 { k[i] = key[i] }
+        w.lock = .Cha { key: k }
+    }
+    w
+}
+
+/// The newer version: everything from one secret.
+fn Way.from(suite: Suite, move secret: Vec<u8>) -> Way {
+    let key = grow(suite.hash, secret, "key", [], suite.key)
+    let iv = grow(suite.hash, secret, "iv", [], 12)
+    Way.with(suite, key, iv, move secret)
+}
+
+/// The next secret, when one side wants fresh keys.
+fn Way.turn(mut w: Way) {
+    let s = w.suite
+    let next = grow(s.hash, w.secret, "traffic upd", [], s.hash.len())
+    w = Way.from(s, move next)
+}
+
+priv fn Way.nonce(w: Way) -> [u8; 12] {
+    let n = w.iv
+    if !w.new && w.suite.gcm {
+        for i in 0..8u64 { n[4 + i] = (w.seq >> (56 - 8 * i) & 255).to_u8() }
+    } else { for i in 0..8u64 { n[4 + i] = n[4 + i] ^ (w.seq >> (56 - 8 * i) & 255).to_u8() } }
+    n
+}
+
+priv fn about(seq: u64, kind: u8, n: u64) -> [u8; 13] {
+    let a: [u8; 13] = [0; 13]
+    std.bytes.store_u64_be_slice(mut a, 0, seq)
+    a[8] = kind
+    a[9] = 3
+    a[10] = 3
+    a[11] = (n >> 8).to_u8()
+    a[12] = (n & 255).to_u8()
+    a
+}
+
+/// The most one record holds.
+const PIECE: u64 = 16384
+
+/// Adds a record with `d` to `out`.
+fn Way.seal(mut w: Way, kind: u8, d: [u8], mut out: std.bytes.Bytes) {
+    let n = d.len()
+    let long = match w.lock { .Open => n, _ => n + 16 + if w.new { 1 } else if w.suite.gcm { 8 } else { 0 } }
+    let shows = if w.new && !(w.lock is .Open) { 23 } else { kind }
+    let head: [u8; 5] = [shows, 3, 3, (long >> 8).to_u8(), (long & 255).to_u8()]
+    out.push_bytes(head)
+    let non = w.nonce()
+    match w.lock {
+        .Open => out.push_bytes(d)
+        .Gcm { key } => if w.new { let _ = try key.seal_spans(non, head, d, [kind], [], mut out) } else {
+            out.push_bytes(non[4..12])
+            let _ = try key.seal(non, about(w.seq, kind, n), d, mut out)
+        }
+        .Cha { key } => if w.new { let _ = try std.crypto.chacha20_poly1305_seal_spans(key, non, head, d, [kind], [], mut out) } else { let _ = try std.crypto.chacha20_poly1305_seal(key, non, about(w.seq, kind, n), d, mut out) }
+    }
+    w.seq += 1
+}
+
+/// Opens the record `r` into `out`, which is empty: what kind it is, or none when someone meddled
+/// with it.
+fn Way.open(mut w: Way, r: [u8], mut out: std.bytes.Bytes) -> Option<u8> {
+    let kind = r[0]
+    if w.lock is .Open {
+        out.push_bytes(r[5..r.len()])
+        return .Some(kind)
+    }
+    // They go in between, and mean nothing.
+    if w.new && kind == 20 { return .Some(kind) }
+    let non = w.nonce()
+    let from: u64 = if !w.new && w.suite.gcm { 13 } else { 5 }
+    if r.len() < from + 16 { return .None }
+    // It says itself what it was locked with.
+    if from == 13 { for i in 0..8u64 { non[4 + i] = r[5 + i] } }
+    let d = r[from..r.len()]
+    let old = about(w.seq, kind, d.len() - 16)
+    let extra: [u8] = if w.new { r[0..5] } else { old }
+    let ok = match w.lock {
+        .Gcm { key } => (try key.open(non, extra, d, mut out)) is .Ok(_)
+        .Cha { key } => (try std.crypto.chacha20_poly1305_open(key, non, extra, d, mut out)) is .Ok(_)
+        .Open => false
+    }
+    w.seq += 1
+    if !ok { return .None }
+    if !w.new { return .Some(kind) }
+    // The kind is the last byte that isn't padding.
+    let n = out.len()
+    while n > 0 && out.view_of()[n - 1] == 0 { n -= 1 }
+    if n == 0 { return .None }
+    let real = out.view_of()[n - 1]
+    out.truncate(n - 1)
+    .Some(real)
+}

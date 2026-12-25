@@ -1,0 +1,276 @@
+/// The first words of both sides.
+namespace veil
+
+fn no(why: str) -> reach.Unreached { reach.Unreached { why: why.clone() } }
+
+/// A message while it's written.
+struct Pen { b: Vec<u8> }
+
+fn Pen.n16(mut p: Pen, v: u64) {
+    p.b.push((v >> 8 & 255).to_u8())
+    p.b.push((v & 255).to_u8())
+}
+/// Bytes with their length before them, in 1, 2 or 3 bytes.
+fn Pen.long(mut p: Pen, size: u64, d: [u8]) {
+    for i in 0..size { p.b.push((d.len() >> (8 * (size - 1 - i)) & 255).to_u8()) }
+    p.b.push_bytes(d)
+}
+fn Pen.more(mut p: Pen, what: u64, d: [u8]) {
+    p.n16(what)
+    p.long(2, d)
+}
+/// A message of the handshake.
+fn message(kind: u8, d: [u8]) -> Vec<u8> {
+    let p = Pen { b: [kind] }
+    p.long(3, d)
+    p.b
+}
+
+/// Reads a message; `bad` once it asked for more than there is.
+struct Eye { at: u64, bad: bool }
+fn Eye.new() -> Eye { Eye { at: 0, bad: false } }
+fn Eye.n(mut e: Eye, d: [u8], size: u64) -> u64 {
+    if d.len() < e.at + size {
+        e.bad = true
+        return 0
+    }
+    let v: u64 = 0
+    for i in 0..size { v = v << 8 | d[e.at + i].to_u64() }
+    e.at += size
+    v
+}
+fn Eye.take(mut e: Eye, d: [u8], n: u64) -> [u8] from { d } {
+    if d.len() < e.at + n {
+        e.bad = true
+        return d[0..0]
+    }
+    e.at += n
+    d[(e.at - n)..e.at]
+}
+fn Eye.long(mut e: Eye, d: [u8], size: u64) -> [u8] from { d } {
+    let n = e.n(d, size)
+    e.take(d, n)
+}
+
+/// The bytes that begin with their own length, and the number in the first two.
+fn lead(d: [u8], size: u64) -> [u8] from { d } {
+    let e = Eye.new()
+    e.long(d, size)
+}
+fn number(d: [u8]) -> u64 {
+    let e = Eye.new()
+    e.n(d, 2)
+}
+
+const X25519: u64 = 29
+const P256: u64 = 23
+const P384: u64 = 24
+
+/// Our half of a secret for a group, and what they get to see of it.
+struct Half { group: u64, mine: Vec<u8>, shown: Vec<u8> }
+
+priv fn first32(d: [u8]) -> [u8; 32] {
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32u64 { k[i] = d[i] }
+    k
+}
+priv fn first48(d: [u8]) -> [u8; 48] {
+    let k: [u8; 48] = [0; 48]
+    for i in 0..48u64 { k[i] = d[i] }
+    k
+}
+
+fn dice(n: u64) -> Vec<u8> needs { std.sys.Random } fails { reach.Unreached } {
+    let got = try std.sys.Random.bytes(n)
+    match move got { .Ok(b) => b, .Err(_) => fail no("There's no randomness to be had") }
+}
+
+fn Half.new(group: u64) -> Half needs { std.sys.Random } fails { reach.Unreached } {
+    loop {
+        let mine = dice(if group == P384 { 48 } else { 32 })?
+        if group == X25519 {
+            let shown: Vec<u8> = []
+            shown.push_bytes(std.crypto.x25519_public(first32(mine)))
+            return Half { group, mine: move mine, shown: move shown }
+        }
+        let shown = std.Vec.zeroed_u8(if group == P384 { 97 } else { 65 })
+        if group == P384 {
+            if !tls.p384_scalar_valid(first48(mine)) { continue }
+            tls.p384_public_into(first48(mine), mut shown)
+        } else {
+            if !tls.p256_scalar_valid(first32(mine)) { continue }
+            tls.p256_public_into(first32(mine), mut shown)
+        }
+        return Half { group, mine: move mine, shown: move shown }
+    }
+}
+
+/// The secret both halves make.
+fn Half.meet(h: Half, theirs: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if h.group == X25519 {
+        if theirs.len() != 32 { return .None }
+        let s = (try std.crypto.x25519_shared(first32(h.mine), first32(theirs))).ok()?
+        out.push_bytes(s)
+    } else if h.group == P256 {
+        let got = try tls.p256_shared(first32(h.mine), theirs)
+        match move got {
+            .Ok(s) => {
+                out.push_bytes(s.expose())
+                s.wipe()
+            }
+            .Err(_) => return .None
+        }
+    } else {
+        let got = try tls.p384_shared(first48(h.mine), theirs)
+        match move got {
+            .Ok(s) => {
+                out.push_bytes(s.expose())
+                s.wipe()
+            }
+            .Err(_) => return .None
+        }
+    }
+    .Some(move out)
+}
+
+/// What takes up an earlier conversation again, with the same server.
+pub struct Ticket {
+    suite: u64
+    secret: Vec<u8>
+    note: Vec<u8>
+    /// The name of the conversation, for older servers that keep it themselves.
+    name: Vec<u8>
+    add: u64
+    born: u64
+    /// Of the certificate that was checked back then.
+    print: Vec<u8>
+}
+
+/// Whom to greet and what to say.
+struct Ask { host: str, alpn: Vec<str>, random: Vec<u8>, name: Vec<u8> }
+
+/// The kinds of signatures we can check.
+const PROOFS: [u64; 12] = [0x0403, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b, 0x0401, 0x0501, 0x0601]
+
+/// Our first message. `before`: what was said already, when the server wanted another one.
+fn Ask.write(a: Ask, h: Half, biscuit: [u8], ticket: Option<Ticket>, now: u64, before: [u8]) -> Vec<u8> {
+    let x = Pen { b: [] }
+    // Numbers aren't names.
+    if (try tls.ServerName.parse(a.host)) is .Ok(tls.ServerName.Dns { name }) {
+        let n = Pen { b: [0] }
+        n.long(2, std.bytes.of_str(name))
+        let l = Pen { b: [] }
+        l.long(2, n.b)
+        x.more(0, l.b)
+    }
+    let p = Pen { b: [] }
+    for g in [X25519, P256, P384] { p.n16(g) }
+    let l = Pen { b: [] }
+    l.long(2, p.b)
+    x.more(10, l.b)
+    x.more(11, [1, 0])
+    let p = Pen { b: [] }
+    for s in PROOFS { p.n16(s) }
+    let l = Pen { b: [] }
+    l.long(2, p.b)
+    x.more(13, l.b)
+    x.more(23, [])
+    x.more(0xff01, [0])
+    let old: Vec<u8> = if ticket is .Some(t) && t.suite >= 0x1400 { t.note.clone() } else { [] }
+    x.more(35, old)
+    if a.alpn.len() > 0 {
+        let p = Pen { b: [] }
+        for s in a.alpn { p.long(1, std.bytes.of_str(s)) }
+        let l = Pen { b: [] }
+        l.long(2, p.b)
+        x.more(16, l.b)
+    }
+    x.more(43, [4, 3, 4, 3, 3])
+    let p = Pen { b: [] }
+    p.n16(h.group)
+    p.long(2, h.shown)
+    let l = Pen { b: [] }
+    l.long(2, p.b)
+    x.more(51, l.b)
+    if biscuit.len() > 0 { x.more(44, biscuit) }
+    x.more(45, [1, 1])
+    let short: u64 = 0
+    if ticket is .Some(t) && t.suite < 0x1400 && suite_of(t.suite) is .Some(s) {
+        // It comes last: it vouches for all the rest.
+        let p = Pen { b: [] }
+        p.long(2, t.note)
+        let age = now.saturating_sub(t.born) + t.add & 0xffff_ffff
+        p.n16(age >> 16)
+        p.n16(age & 0xffff)
+        let l = Pen { b: [] }
+        l.long(2, p.b)
+        let blank = Pen { b: [] }
+        blank.long(1, std.Vec.zeroed_u8(s.hash.len()))
+        l.long(2, blank.b)
+        x.more(41, l.b)
+        short = s.hash.len()
+    }
+    let m = Pen { b: [3, 3] }
+    m.b.push_bytes(a.random)
+    m.long(1, a.name)
+    let p = Pen { b: [] }
+    for s in SUITES { p.n16(s.code) }
+    m.long(2, p.b)
+    m.b.push_bytes([1, 0])
+    m.long(2, x.b)
+    let out = message(1, m.b)
+    if short > 0 && ticket is .Some(t) && suite_of(t.suite) is .Some(s) {
+        let all: Vec<u8> = []
+        all.push_bytes(before)
+        all.push_bytes(out.view_of()[0..(out.len() - short - 3)])
+        let root = grow(s.hash, stir(s.hash, std.Vec.zeroed_u8(short), t.secret), "res binder", hash(s.hash, []), short)
+        let proof = mac(s.hash, grow(s.hash, root, "finished", [], short), hash(s.hash, all))
+        out.truncate(out.len() - short)
+        out.push_bytes(proof)
+    }
+    move out
+}
+
+/// The server's first message.
+struct Answer { random: Vec<u8>, name: Vec<u8>, suite: Suite, more: Vec<(u64, Vec<u8>)> }
+
+fn Answer.has(a: Answer, what: u64) -> Option<Vec<u8>> {
+    for (k, v) in a.more { if k == what { return .Some(v.clone()) } }
+    .None
+}
+
+fn copy_of(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.with_capacity(d.len())
+    out.push_bytes(d)
+    move out
+}
+
+/// Things with a number each, as they come at the end of messages.
+fn extras(d: [u8]) -> Option<Vec<(u64, Vec<u8>)>> {
+    let out: Vec<(u64, Vec<u8>)> = []
+    let e = Eye.new()
+    while e.at < d.len() {
+        let k = e.n(d, 2)
+        let v = e.long(d, 2)
+        if e.bad { return .None }
+        out.push((k, copy_of(v)))
+    }
+    .Some(move out)
+}
+
+fn Answer.read(m: [u8]) -> Answer fails { reach.Unreached } {
+    let e = Eye.new()
+    let old = e.n(m, 2)
+    let random = copy_of(e.take(m, 32))
+    let name = copy_of(e.long(m, 1))
+    let code = e.n(m, 2)
+    let _ = e.n(m, 1)
+    let more: Option<Vec<(u64, Vec<u8>)>> = if e.at < m.len() { extras(e.long(m, 2)) } else { .Some([]) }
+    if e.bad || old < 0x0303 { fail no("The server only encrypts in ways that are out of date") }
+    let (Some(suite), Some(more)) = (suite_of(code), move more) else { fail no("The server makes no sense") }
+    Answer { random: move random, name: move name, suite, more: move more }
+}
+
+/// What a server that wants another first message has for its random number.
+const AGAIN: [u8; 32] = [0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C]

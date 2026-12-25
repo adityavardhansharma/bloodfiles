@@ -1,0 +1,96 @@
+/// Whether the server is the one it says it is.
+namespace veil
+
+/// The certificates we've been told to trust: `~/.local/share/blood_file/known_servers`, a line for
+/// each server.
+priv fn book(home: [u8]) -> Vec<u8> { disk.join(home, ".local/share/blood_file/known_servers") }
+
+fn print_of(leaf: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.crypto.sha256(leaf))
+    move out
+}
+
+priv fn shown(print: [u8]) -> str {
+    let s = std.enc.base64_str(print, .Standard)
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == 61 { n -= 1 }
+    "SHA256:${s[0..n]}"
+}
+
+priv fn reason(e: tls.CertError) -> str {
+    match e {
+        .Expired => "it ran out"
+        .NotYetValid => "it isn't valid yet"
+        .NameMismatch => "it's for another name"
+        .UnknownIssuer | .CaAsLeaf | .BadSignature => "nobody this computer knows vouches for it"
+        _ => "it isn't made the way it should be"
+    }
+}
+
+/// The key of a server whose certificate is right, or that someone trusts. `sure`: the print of a
+/// certificate that was checked a moment ago, for another connection to the same server.
+fn check(all: Vec<Vec<u8>>, host: str, port: u64, sure: [u8], home: [u8]) -> tls.PublicKey needs { std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    if all.len() == 0 { fail no("The server has no certificate") }
+    let print = print_of(all[0])
+    let read = try tls.Cert.parse(all[0])
+    // Some that nobody signs are signed in a way that's out of date. That's no matter here.
+    let read = if read is .Err(_) { try tls.Cert.parse_anchor(all[0]) } else { read }
+    let Ok(leaf) = read else { fail no("The server's certificate is too old, or of a kind blood_file doesn't know") }
+    if sure.len() > 0 {
+        if sure != print.view_of() { fail no("The server turned into another one") }
+        return leaf.key
+    }
+    let id = "$host:$port"
+    let file = book(home)
+    let known: Option<str> = .None
+    let keep = ""
+    for l in std.text.from_utf8_lossy(disk.read_upto(file, 1 << 20) ?? []).split("\n") {
+        if l.starts_with("$id ") { known = .Some("${l[(id.len() + 1)..l.len()]}") } else if l != "" { keep = "$keep$l\n" }
+    }
+    let mine = shown(print)
+    if known is .Some(k) && k == mine { return leaf.key }
+    let src: Vec<u8> = []
+    let spans: Vec<std.bytes.Span> = []
+    for c in all {
+        spans.push(std.bytes.Span { off: src.len().to_u32(), len: c.len().to_u32() })
+        src.push_bytes(c)
+    }
+    let named = try tls.ServerName.parse(host)
+    let why = match move named {
+        .Err(_) => "it's for another name"
+        .Ok(n) => {
+            let roots = try tls.TrustStore.system()
+            match move roots {
+                .Err(_) => "this computer has no list of who may vouch for it"
+                .Ok(r) => {
+                    let went = try tls.verify_server_chain(r, src, spans, n, std.sys.Clock.wall())
+                    match went { .Ok(_) => return leaf.key, .Err(e) => reason(e.fault) }
+                }
+            }
+        }
+    }
+    let other = if known is .Some(_) { ", ANOTHER ONE THAN LAST TIME" } else { "" }
+    if !reach.Doorman.trust(host, "$mine$other ($why)") { fail no("You didn't trust $host") }
+    if (try std.os.mkdir_all(std.text.from_utf8_lossy(disk.parent(file)))) is .Ok(_) { let _ = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(file), std.bytes.of_str("$keep$id $mine\n")) }
+    leaf.key
+}
+
+/// Whether whoever has the key made `sig` over `said`. `new`: the newer version doesn't take
+/// everything any more.
+fn proven(code: u64, key: tls.PublicKey, leaf: [u8], said: [u8], sig: [u8], new: bool) -> bool {
+    let how: tls.SigAlg = match code {
+        0x0403 => .Ecdsa { hash: .Sha256 }
+        0x0503 => .Ecdsa { hash: .Sha384 }
+        0x0807 => .Ed25519
+        0x0804 | 0x0809 => .RsaPss { hash: .Sha256 }
+        0x0805 | 0x080a => .RsaPss { hash: .Sha384 }
+        0x0806 | 0x080b => .RsaPss { hash: .Sha512 }
+        0x0401 => .RsaPkcs1 { hash: .Sha256 }
+        0x0501 => .RsaPkcs1 { hash: .Sha384 }
+        0x0601 => .RsaPkcs1 { hash: .Sha512 }
+        _ => return false
+    }
+    if new && how is .RsaPkcs1 { .. } { return false }
+    (try tls.verify_signature(how, key, leaf, said, sig)) is .Ok(_)
+}
