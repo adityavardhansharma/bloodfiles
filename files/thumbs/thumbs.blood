@@ -1,4 +1,5 @@
-/// Small pictures of files, made in Blood: photos (JPEG, PNG, WebP, GIF, BMP, QOI, PPM, HEIC),
+/// Small pictures of files, made in Blood: photos (JPEG, PNG, WebP, GIF, BMP, QOI, PPM,
+/// TIFF, HEIC, AVIF and what cameras keep in raw files),
 /// drawings (SVG), a moment of films, and the first page of PDFs and documents.
 namespace thumbs
 
@@ -8,7 +9,12 @@ pub struct Shot { w: u32, h: u32, full_w: u32, full_h: u32, px: Vec<u8>, ms: u64
 
 /// Files with these endings are pictures.
 pub fn picture(name: [u8]) -> bool {
-    match std.text.from_utf8_lossy(kinds.ending(name)) { "jpg" | "jpeg" | "jfif" | "png" | "webp" | "gif" | "bmp" | "qoi" | "ppm" | "svg" => true, _ => packed(name) }
+    match std.text.from_utf8_lossy(kinds.ending(name)) { "jpg" | "jpeg" | "jfif" | "png" | "webp" | "gif" | "bmp" | "qoi" | "ppm" | "svg" => true, _ => packed(name) || plated(name) }
+}
+
+/// TIFFs and raw photos, which are built the same way.
+pub fn plated(name: [u8]) -> bool {
+    match std.text.from_utf8_lossy(kinds.ending(name)) { "tif" | "tiff" | "cr2" | "nef" | "nrw" | "arw" | "sr2" | "dng" | "orf" | "rw2" | "raf" | "pef" | "srw" => true, _ => false }
 }
 
 /// These have pages, and the first is worth showing.
@@ -17,6 +23,22 @@ pub fn paged(name: [u8]) -> bool {
 }
 
 pub fn can(name: [u8]) -> bool { picture(name) || moving(name) || paged(name) }
+
+/// The picture in a TIFF, or the one a camera put in a raw file for looking at.
+pub fn plate(bytes: [u8], name: [u8], most: u32) -> Option<Shot> needs { std.tasks.Tasks } {
+    let turn = tiff.turn(bytes)
+    let plain = match std.text.from_utf8_lossy(kinds.ending(name)) { "tif" | "tiff" => true, _ => false }
+    let kept: Option<(u64, u64)> = if plain { .None } else { tiff.inside(bytes, most.to_u64()) }
+    let Some(r) = kept else {
+        let got = try tiff.decode(bytes)
+        let Ok(i) = move got else { return .None }
+        let i = move i
+        let (w, h) = (i.w, i.h)
+        return (try sized(move i, w, h, turn, most)).ok()
+    }
+    let b = bytes[r.0..(r.0 + r.1)]
+    (try jpeg(b, if turn == 1 { turned(b) } else { turn }, most)).ok()
+}
 
 /// Larger files than this aren't read for a small picture.
 const HEAVY: u64 = 96 << 20
@@ -31,6 +53,7 @@ pub fn of(path: [u8], most: u32) -> Option<Shot> needs { std.os.Libc, std.tasks.
         let bytes = disk.read_upto(path, HEAVY) ?? []
         if bytes.len() == 0 || bytes.len() >= HEAVY { return .None }
         if kinds.ending(name) == b"svg" { return drawing(bytes, most) }
+        if plated(name) || tiff.is_tiff(bytes) { return plate(bytes, name, most) }
         // Phones call theirs whatever they like.
         if film.holds(bytes) == .Photo { return provide { Held(bytes) } { shot_of(most) } }
         return (try shrink(bytes, most)).ok()
@@ -73,23 +96,32 @@ priv fn first_page(move bytes: Vec<u8>, most: u32) -> Option<Shot> needs { std.o
 
 /// The same from the bytes of a file.
 pub fn shrink(bytes: [u8], most: u32) -> Shot fails { image.Error } {
-    // A JPEG can be read at a half, a quarter or an eighth, which costs that much less.
+    let head = image.inspect(bytes, image.Caps { max_pixels: 400_000_000 })?
+    if head.format == .Jpeg { return jpeg(bytes, turned(bytes), most)? }
+    let whole = image.decode(bytes, image.Caps { max_pixels: MOST })?
+    sized(move whole, head.w, head.h, 1, most)?
+}
+
+/// A JPEG can be read at a half, a quarter or an eighth, which costs that much less.
+priv fn jpeg(bytes: [u8], turn: u32, most: u32) -> Shot fails { image.Error } {
     let huge = image.Caps { max_pixels: 400_000_000 }
     let head = image.inspect(bytes, huge)?
     let long = std.num.max(head.w, head.h)
-    let whole = if head.format == .Jpeg {
-        let part: u32 = 8
-        // Twice as large as wanted at least: the rest is smoothed.
-        while part > 1 && long * (part / 2) / 8 >= most * 2 { part /= 2 }
-        if head.w.to_u64() * head.h.to_u64() * part.to_u64() * part.to_u64() / 64 > MOST { fail image.Error.Unsupported }
-        image.jpeg_decode(bytes, huge, part)?
-    } else { image.decode(bytes, image.Caps { max_pixels: MOST })? }
-    let turn = if head.format == .Jpeg { turned(bytes) } else { 1 }
+    let part: u32 = 8
+    // Twice as large as wanted at least: the rest is smoothed.
+    while part > 1 && long * (part / 2) / 8 >= most * 2 { part /= 2 }
+    if head.w.to_u64() * head.h.to_u64() * part.to_u64() * part.to_u64() / 64 > MOST { fail image.Error.Unsupported }
+    let whole = image.jpeg_decode(bytes, huge, part)?
+    sized(move whole, head.w, head.h, turn, most)?
+}
+
+/// Made as large as asked and turned. `full_w`, `full_h`: how large the original is as it lies.
+priv fn sized(move whole: image.Image, full_w: u32, full_h: u32, turn: u32, most: u32) -> Shot fails { image.Error } {
     let (w, h) = fit(whole.w, whole.h, most)
     let small = if w == whole.w && h == whole.h { move whole } else { image.resample(whole, w, h, .Box)? }
     let across = turn >= 5
     let px = if turn == 1 { std.mem.take(mut small.pixels) } else { turned_by(small, turn) }
-    Shot { w: if across { h } else { w }, h: if across { w } else { h }, full_w: if across { head.h } else { head.w }, full_h: if across { head.w } else { head.h }, px: move px }
+    Shot { w: if across { h } else { w }, h: if across { w } else { h }, full_w: if across { full_h } else { full_w }, full_h: if across { full_w } else { full_h }, px: move px }
 }
 
 /// As large as it fits, never larger than it is.
