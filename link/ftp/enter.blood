@@ -1,0 +1,142 @@
+/// Getting in, and the whole as any server.
+namespace ftp
+
+/// Connects and logs in: as nobody in particular first, when the address doesn't say who.
+pub fn connect(a: reach.Address, home: [u8], me: str) -> Host needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    let h = Host {
+        host: a.host.clone(), port: a.at(), ip: std.sync.Mutex.new<str>(""), home_: home.to_vec(), begin: std.sync.Mutex.new<Vec<u8>>([47]), sealed: std.sync.Atomic.new(if a.speech == .Ftps { 1u32 } else { 0u32 }), at_once: a.speech == .Ftps && a.at() == 990
+        login: std.sync.Mutex.new(Login { user: a.user.clone(), word: "" }), can: std.sync.Mutex.new(Can { facts: false, times: false, plainer: false }), print: std.sync.Mutex.new<Vec<u8>>([]), ticket: std.sync.Mutex.new<Option<veil.Ticket>>(.None)
+        idle: std.sync.Mutex.new<Vec<Talk>>([]), spare: std.sync.Semaphore.new(0), count: std.sync.Atomic.new(0u64), most: std.sync.Atomic.new(MOST), files: std.sync.Mutex.new<Vec<Open>>([]), names: std.sync.Atomic.new(0u64)
+        lists: std.sync.Mutex.new<Vec<(Vec<u8>, u64, Vec<reach.Thing>)>>([]), alive: std.sync.Atomic.new(1u32), over: std.sync.Semaphore.new(0)
+    }
+    let went = try h.first(a, me)
+    if went is .Err(e) {
+        let why = e.why.clone()
+        h.leave()
+        h.end()
+        fail no(why)
+    }
+    h
+}
+
+priv fn Host.first(h: Host, a: reach.Address, me: str) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    let t = h.greet(true)?
+    let user = if a.user != "" { a.user.clone() } else { "anonymous" }
+    let asked: u64 = 0
+    loop {
+        if user != "anonymous" {
+            let word = reach.Doorman.password("$user on ${a.host}", asked > 0)
+            let Some(word) = word else {
+                t.wire.shut()
+                fail no("No password, no files")
+            }
+            asked += 1
+            h.login.with(|mut l: Login| -> () { l = Login { user: user.clone(), word: word.clone() } })
+        } else { h.login.with(|mut l: Login| -> () { l = Login { user: "anonymous", word: "anonymous@" } }) }
+        let got = try h.enter(mut t)
+        if got is .Err(_) {
+            // They hang up after a few wrong ones, or when it took too long to type.
+            t.wire.shut()
+            t = h.greet(false)?
+            got = try h.enter(mut t)
+        }
+        match got {
+            .Ok(s) => {
+                if s.code == 230 || s.code == 202 { break }
+                if s.code != 530 && s.code / 100 != 4 && s.code != 501 && s.code != 503 || asked == 5 {
+                    t.wire.shut()
+                    fail no(if asked == 5 { "The password isn't right" } else { "The server says ${s.text}" })
+                }
+                if user == "anonymous" { user = me.clone() }
+            }
+            .Err(e) => {
+                t.wire.shut()
+                fail e
+            }
+        }
+    }
+    let went = try h.learn(mut t)
+    if went is .Err(e) {
+        t.wire.shut()
+        fail e
+    }
+    let _ = h.count.fetch_add(1, .AcqRel)
+    h.give(move t)
+}
+
+/// What the server can do, and where its user begins.
+priv fn Host.learn(h: Host, mut t: Talk) needs { line.Net, std.sys.Clock } fails { reach.Unreached } {
+    let Some(s) = t.ask(b"FEAT") else { fail no("The server hung up") }
+    let all = "\n${std.text.ascii_upper_str("${s.text}")}".replace("\n ", "\n")
+    let facts = s.code == 211 && all.contains("\nMLST")
+    let times = s.code == 211 && all.contains("\nMFMT")
+    h.can.with(|mut c: Can| -> () { c = Can { facts, times, plainer: false } })
+    h.settle_in(mut t)?
+    let Some(s) = t.ask(b"PWD") else { fail no("The server hung up") }
+    let b = std.bytes.of_str(s.text)
+    let i = b.view_of().find_byte(0, b.len(), 34) + 1
+    let out: Vec<u8> = []
+    while s.code == 257 && i < b.len() {
+        if b[i] == 34 {
+            if i + 1 >= b.len() || b[i + 1] != 34 { break }
+            i += 1
+        }
+        out.push(b[i])
+        i += 1
+    }
+    if out.len() > 1 && out[0] == 47 { h.begin.with(|mut x: Vec<u8>| -> () { x = out.clone() }) }
+}
+
+/// Nobody listens to a server that only answers: this waits for the end.
+pub fn Host.listen(h: Host) { h.over.acquire(1) }
+
+pub fn Host.leave(h: Host) needs { line.Net } {
+    h.alive.store(0, .Release)
+    h.over.release(1)
+    let all = h.idle.with(|mut x: Vec<Talk>| -> Vec<Talk> { std.mem.take(mut x) })
+    for x in mut all {
+        let _ = x.say(b"QUIT")
+        x.wire.shut()
+    }
+}
+pub fn Host.alive(h: Host) -> bool { h.alive.load(.Acquire) != 0 }
+
+pub fn Host.end(move h: Host) {
+    let Host { ip, begin, login, can, print, ticket, idle, files, lists, .. } = move h
+    let _ = std.sync.Mutex.into_inner(move ip)
+    let _ = std.sync.Mutex.into_inner(move begin)
+    let _ = std.sync.Mutex.into_inner(move login)
+    let _ = std.sync.Mutex.into_inner(move can)
+    let _ = std.sync.Mutex.into_inner(move print)
+    let _ = std.sync.Mutex.into_inner(move ticket)
+    let _ = std.sync.Mutex.into_inner(move idle)
+    let _ = std.sync.Mutex.into_inner(move files)
+    let _ = std.sync.Mutex.into_inner(move lists)
+}
+
+priv fn let_go(move s: std.sync.Shared<Host>) { std.sync.Shared.release_with(move s) { move x => x.end() } }
+
+/// It as any server.
+pub layer Far.Ftp(move s: std.sync.Shared<Host>): reach.Far needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } {
+    defer let_go(move s)
+    fn habit() -> reach.Habit { .Stream }
+    fn list(k: u64, path: [u8]) -> Vec<reach.Thing> fails { std.os.Errno } { reach.back(s.with(|x: Host| -> Result<Vec<reach.Thing>, std.os.Errno> { try x.list(path) }))? }
+    fn look(k: u64, path: [u8]) -> reach.Look fails { std.os.Errno } { reach.back(s.with(|x: Host| -> Result<reach.Look, std.os.Errno> { try x.look(path) }))? }
+    fn open(k: u64, path: [u8], how: reach.How) -> Vec<u8> fails { std.os.Errno } { reach.back(s.with(|x: Host| -> Result<Vec<u8>, std.os.Errno> { try x.open(path, how) }))? }
+    fn read(k: u64, file: [u8], at: u64, mut out: [u8]) -> u64 fails { std.os.Errno } { reach.back(s.with(|x: Host| -> Result<u64, std.os.Errno> { try x.read(file, at, mut out) }))? }
+    fn write(k: u64, file: [u8], at: u64, data: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Host| -> Result<(), std.os.Errno> { try x.write(file, at, data) }))? }
+    fn carry(k: u64, from: [u8], at: u64, to: [u8], to_at: u64, long: u64) -> u64 fails { std.os.Errno } { fail std.os.Errno { code: 95 } }
+    fn settle(k: u64, file: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Host| -> Result<(), std.os.Errno> { try x.settle(file) }))? }
+    fn shut(k: u64, file: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Host| -> Result<(), std.os.Errno> { try x.shut(file) }))? }
+    fn make_dir(k: u64, path: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Host| -> Result<(), std.os.Errno> { try x.make_dir(path) }))? }
+    fn remove(k: u64, path: [u8], dir: bool) fails { std.os.Errno } { reach.back(s.with(|x: Host| -> Result<(), std.os.Errno> { try x.remove(path, dir) }))? }
+    fn rename(k: u64, from: [u8], to: [u8], over: bool) fails { std.os.Errno } { reach.back(s.with(|x: Host| -> Result<(), std.os.Errno> { try x.rename(from, to, over) }))? }
+    fn change(k: u64, path: [u8], to: reach.Change) fails { std.os.Errno } { reach.back(s.with(|x: Host| -> Result<(), std.os.Errno> { try x.change(path, to) }))? }
+    fn link(k: u64, path: [u8], to: [u8]) fails { std.os.Errno } { fail std.os.Errno { code: 95 } }
+    fn target(k: u64, path: [u8]) -> Vec<u8> fails { std.os.Errno } { reach.back(s.with(|x: Host| -> Result<Vec<u8>, std.os.Errno> { try x.target(path) }))? }
+    fn room(k: u64) -> Option<reach.Room> { .None }
+    fn listen() { s.with(|x: Host| -> () { x.listen() }) }
+    fn leave() { s.with(|x: Host| -> () { x.leave() }) }
+    fn alive() -> bool { s.with(|x: Host| -> bool { x.alive() }) }
+    fn home() -> Vec<u8> { s.with(|x: Host| -> Vec<u8> { x.begin.with(|mut b: Vec<u8>| -> Vec<u8> { b.clone() }) }) }
+}

@@ -103,7 +103,7 @@ priv fn Server.changed(s: Server, up: u64) { s.tree.with(|mut t: Tree| -> () { l
 /// The number for a file that was opened.
 priv fn Server.opened(s: Server, node: u64, move far: Vec<u8>, l: reach.Look, writes: bool) -> (u64, bool) {
     let id = s.next.fetch_add(1, .Relaxed)
-    s.files.with(|mut f: Map<u64, File>| -> () { f.insert(id, File { node, far: std.mem.take(mut far), size: l.size, writes, blocks: [], count: 0, wants: [], next: 0, run: 0, busy: 0, wrong: 0, out: [], ends: [], over: false }) })
+    s.files.with(|mut f: Map<u64, File>| -> () { f.insert(id, File { node, far: std.mem.take(mut far), size: l.size, writes, blocks: [], count: 0, wants: [], next: 0, run: 0, busy: 0, wrong: 0, out: [], ends: [], over: false, lane: [], going: false }) })
     let same = s.tree.with(|mut t: Tree| -> bool {
         let same = false
         t.with(node, |mut n: Node| -> () {
@@ -273,8 +273,14 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             s.quiet_if(a.node)
             let jobs: Vec<Job> = []
             let got: Option<(Vec<u8>, i32)> = .None
-            let there = s.files.with(|mut f: Map<u64, File>| -> bool { with(mut f, file, |mut x: File| -> () { got = x.read(file, w, mut jobs) }) })
+            let stream = reach.Far.habit() == .Stream
+            let start = false
+            let there = s.files.with(|mut f: Map<u64, File>| -> bool { with(mut f, file, |mut x: File| -> () {
+                got = x.read(file, w, stream, mut jobs)
+                if stream { start = x.line_up(mut jobs) }
+            }) })
             if !there { fail no(9) }
+            if start { jobs.push(.Lane { file }) }
             s.give(jobs)
             if got is .Some((d, e)) { s.reply(w, d, e) }
         }
@@ -302,7 +308,12 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             s.tree.with(|mut t: Tree| -> () { t.with(a.node, |mut n: Node| -> () { n.wrote = std.num.max(n.wrote, at + long) }) })
             let data = std.Vec.with_capacity(long)
             data.push_bytes(b[40..(40 + long)])
-            let _ = std.sync.Channel.send(s.jobs, .Store { file, at, data: move data })
+            if reach.Far.habit() == .Stream {
+                let jobs: Vec<Job> = [.Store { file, at, data: move data }]
+                let start = false
+                s.files.with(|mut f: Map<u64, File>| -> () { let _ = with(mut f, file, |mut x: File| -> () { start = x.line_up(mut jobs) }) })
+                if start { let _ = std.sync.Channel.send(s.jobs, .Lane { file }) }
+            } else { let _ = std.sync.Channel.send(s.jobs, .Store { file, at, data: move data }) }
             let p = fuse.Pen.to(a.id)
             p.n32(long.to_u32())
             p.n32(0)
@@ -472,43 +483,55 @@ priv fn Server.toil(s: Server, k: u64) needs { reach.Far, std.os.Libc } {
     loop {
         let got = try std.sync.Channel.recv(s.jobs)
         let Ok(job) = move got else { return }
-        match move job {
-            .Fetch { file, n: piece, at, long } => {
-                let Some(far) = s.far(file) else { continue }
-                let out = std.Vec.zeroed_u8(long)
-                let went = try reach.Far.read(k, far, at, mut out)
-                let (n, wrong) = match went { .Ok(n) => (n, 0i32), .Err(e) => (0u64, e.code) }
-                out.truncate(n)
-                let all = s.files.with(|mut f: Map<u64, File>| -> Vec<(Want, Vec<u8>, i32)> {
-                    let ready: Vec<(Want, Vec<u8>, i32)> = []
-                    let _ = with(mut f, file, |mut x: File| -> () { ready = x.came(piece, std.mem.take(mut out), wrong) })
-                    move ready
-                })
-                for (w, d, e) in all { s.reply(w, d, e) }
+        s.work(k, move job)
+    }
+}
+
+priv fn Server.work(s: Server, k: u64, move job: Job) needs { reach.Far, std.os.Libc } {
+    match move job {
+        .Lane { file } => loop {
+            let next = s.files.with(|mut f: Map<u64, File>| -> Option<Job> {
+                let j: Option<Job> = .None
+                let _ = with(mut f, file, |mut x: File| -> () { j = x.next_up() })
+                move j
+            })
+            match move next { .Some(j) => s.work(k, move j), .None => return }
+        }
+        .Fetch { file, n: piece, at, long } => {
+            let Some(far) = s.far(file) else { return }
+            let out = std.Vec.zeroed_u8(long)
+            let went = try reach.Far.read(k, far, at, mut out)
+            let (n, wrong) = match went { .Ok(n) => (n, 0i32), .Err(e) => (0u64, e.code) }
+            out.truncate(n)
+            let all = s.files.with(|mut f: Map<u64, File>| -> Vec<(Want, Vec<u8>, i32)> {
+                let ready: Vec<(Want, Vec<u8>, i32)> = []
+                let _ = with(mut f, file, |mut x: File| -> () { ready = x.came(piece, std.mem.take(mut out), wrong) })
+                move ready
+            })
+            for (w, d, e) in all { s.reply(w, d, e) }
+        }
+        .Store { file, at, data } => {
+            let wrong: i32 = 9
+            if s.far(file) is .Some(far) {
+                let went = try reach.Far.write(k, far, at, data)
+                wrong = if went is .Err(e) { e.code } else { 0 }
             }
-            .Store { file, at, data } => {
-                let wrong: i32 = 9
-                if s.far(file) is .Some(far) {
-                    let went = try reach.Far.write(k, far, at, data)
-                    wrong = if went is .Err(e) { e.code } else { 0 }
-                }
-                s.credit.release(1)
-                s.stored(file, at, data.len(), wrong)
-            }
-            .Safe { file, id } => {
-                let wrong: i32 = 0
-                if s.far(file) is .Some(far) { if (try reach.Far.settle(k, far)) is .Err(e) { wrong = e.code } }
-                fuse.say(s.fd, id, wrong)
-            }
-            .Shut { file } => {
-                let gone = s.files.with(|mut f: Map<u64, File>| -> Option<File> { f.remove(file) })
-                if move gone is .Some(x) {
-                    let _ = try reach.Far.shut(k, x.far)
-                    if x.writes { s.tree.with(|mut t: Tree| -> () { t.with(x.node, |mut n: Node| -> () {
-                        n.writers = n.writers.saturating_sub(1)
-                        if n.writers == 0 { n.wrote = 0 }
-                    }) }) }
-                }
+            s.credit.release(1)
+            s.stored(file, at, data.len(), wrong)
+        }
+        .Safe { file, id } => {
+            let wrong: i32 = 0
+            if s.far(file) is .Some(far) { if (try reach.Far.settle(k, far)) is .Err(e) { wrong = e.code } }
+            fuse.say(s.fd, id, wrong)
+        }
+        .Shut { file } => {
+            let gone = s.files.with(|mut f: Map<u64, File>| -> Option<File> { f.remove(file) })
+            if move gone is .Some(x) {
+                let _ = try reach.Far.shut(k, x.far)
+                if x.writes { s.tree.with(|mut t: Tree| -> () { t.with(x.node, |mut n: Node| -> () {
+                    n.writers = n.writers.saturating_sub(1)
+                    if n.writers == 0 { n.wrote = 0 }
+                }) }) }
             }
         }
     }

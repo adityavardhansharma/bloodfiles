@@ -1,0 +1,139 @@
+/// What servers write into their lists. The newer way was made to be read by programs; the older
+/// one is whatever `ls -l` or DOS printed.
+namespace ftp
+
+priv fn digits(b: [u8], from: u64, n: u64) -> i64 {
+    let v: i64 = 0
+    for i in from..(from + n) {
+        if i >= b.len() || b[i] < 48 || b[i] > 57 { return -1 }
+        v = v * 10 + (b[i] - 48).to_i64()
+    }
+    v
+}
+
+/// Seconds since 1970.
+fn when(y: i64, m: i64, d: i64, h: i64, min: i64, s: i64) -> i64 {
+    if y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31 || h < 0 || h > 23 || min < 0 || min > 59 || s < 0 || s > 60 { return 0 }
+    let day = std.time.days_from_civil(std.time.Date { year: y.to_i32(), month: std.time.Month(m.to_u8()), day: std.time.Day(d.to_u8()) })
+    day * 86400 + h * 3600 + min * 60 + s
+}
+
+/// `20261225101500`, with or without parts of a second.
+fn stamp(b: [u8]) -> i64 { when(digits(b, 0, 4), digits(b, 4, 2), digits(b, 6, 2), digits(b, 8, 2), digits(b, 10, 2), digits(b, 12, 2)) }
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// And back.
+fn stamped(t: i64) -> str {
+    let d = std.time.utc(std.time.Timestamp { ns: t * 1_000_000_000 })
+    "${d.date.year}${two(d.date.month.to_u64())}${two(d.date.day.to_u64())}${two(d.time.hour.to_u64())}${two(d.time.minute.to_u64())}${two(d.time.second.to_u64())}"
+}
+
+priv fn octal(s: str) -> u32 {
+    let v: u32 = 0
+    for c in std.bytes.of_str(s) { if c >= 48 && c < 56 { v = (v << 3 | (c - 48).to_u32()) & 0o7777 } }
+    v
+}
+
+/// `type=file;size=5;modify=20261225101500; name`: what it says of a file, and whether it's the
+/// folder itself or the one above.
+fn facts(l: [u8]) -> (reach.Look, bool) {
+    let at = l.find_byte(0, l.len(), 32)
+    let look = reach.Look { kind: .File }
+    let own = false
+    for f in std.text.from_utf8_lossy(l[0..at]).split(";") {
+        let Some(eq) = (try f.find("=")).ok() else { continue }
+        let v = f[(eq + 1)..f.len()]
+        match std.text.ascii_lower_str("${f[0..eq]}") {
+            "type" => {
+                let k = std.text.ascii_lower_str("$v")
+                if k == "cdir" || k == "pdir" { own = true }
+                if k.ends_with("dir") { look.kind = .Dir } else if k.starts_with("os.unix=s") { look.kind = .Symlink }
+            }
+            "size" => look.size = (try std.num.parse_u64(v)).ok() ?? 0
+            "modify" => look.changed = stamp(std.bytes.of_str("$v"))
+            "unix.mode" => look.mode = octal("$v") & 0o777
+            _ => {}
+        }
+    }
+    (look, own)
+}
+
+/// A line of such a list.
+fn fact(l: [u8]) -> Option<reach.Thing> {
+    let at = l.find_byte(0, l.len(), 32)
+    if at + 1 >= l.len() { return .None }
+    let (look, own) = facts(l)
+    // Some have the whole way there.
+    let name = disk.name_of(l[(at + 1)..l.len()])
+    if own || name.len() == 0 || name == b"." || name == b".." { return .None }
+    .Some(reach.Thing { name: name.to_vec(), look })
+}
+
+const MONTHS: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+
+priv fn month(w: [u8]) -> i64 {
+    if w.len() != 3 { return 0 }
+    let i = (try MONTHS.find(std.text.ascii_lower_str(std.text.from_utf8_lossy(w)))).ok() ?? 1
+    if i % 3 == 0 { (i / 3 + 1).to_i64() } else { 0 }
+}
+
+/// A line of `ls -l`, or of DOS. `now`: the year isn't written when it's this one or the last.
+priv fn cut_(l: [u8], w: (u64, u64)) -> [u8] from { l } { l[w.0..w.1] }
+
+fn listed(l: [u8], now: i64) -> Option<reach.Thing> {
+    if l.len() < 20 { return .None }
+    let w: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < l.len() && w.len() < 9 {
+        while i < l.len() && l[i] == 32 { i += 1 }
+        let from = i
+        while i < l.len() && l[i] != 32 { i += 1 }
+        if i > from { w.push((from, i)) }
+    }
+        if l[0] >= 48 && l[0] <= 57 {
+        // 12-25-26  10:15AM       <DIR>          name
+        if w.len() < 4 { return .None }
+        let d = cut_(l, w[0])
+        let t = cut_(l, w[1])
+        let long = d.len() == 10
+        let y = digits(d, 6, if long { 4 } else { 2 })
+        let y = if long { y } else if y < 70 { y + 2000 } else { y + 1900 }
+        let h = digits(t, 0, 2)
+        let pm = t.len() > 5 && (t[5] == 80 || t[5] == 112)
+        let h = if t.len() > 5 { h % 12 + if pm { 12 } else { 0 } } else { h }
+        let look = reach.Look { kind: .File, changed: when(y, digits(d, 0, 2), digits(d, 3, 2), h, digits(t, 3, 2), 0) }
+        if cut_(l, w[2]) == b"<DIR>" { look.kind = .Dir } else { look.size = (try std.num.parse_u64(std.text.from_utf8_lossy(cut_(l, w[2])))).ok()? }
+        return .Some(reach.Thing { name: l[w[3].0..l.len()].to_vec(), look })
+    }
+    let kind: disk.Kind = match l[0] { 'd' => .Dir, 'l' => .Symlink, '-' => .File, 'p' => .Fifo, 's' => .Socket, 'b' => .Block, 'c' => .Char, _ => return .None }
+    // The group is left out by some: the month tells where we are.
+    let m: u64 = 0
+    for k in 3..std.num.min(w.len(), 7) { if m == 0 && month(cut_(l, w[k])) > 0 && cut_(l, w[k - 1]).len() > 0 && digits(cut_(l, w[k - 1]), 0, cut_(l, w[k - 1]).len()) >= 0 { m = k } }
+    if m == 0 || w.len() < m + 3 { return .None }
+    let look = reach.Look { kind, size: digits(cut_(l, w[m - 1]), 0, cut_(l, w[m - 1]).len()).to_u64() }
+    let bits: u32 = 0
+    for k in 1..10u64 { bits = bits << 1 | if l[k] == 45 || l[k] == 83 || l[k] == 84 { 0 } else { 1 } }
+    look.mode = bits
+    let day = digits(cut_(l, w[m + 1]), 0, cut_(l, w[m + 1]).len())
+    let t = cut_(l, w[m + 2])
+    let colon = t.find_byte(0, t.len(), 58)
+    look.changed = if colon < t.len() {
+        let year = std.time.utc(std.time.Timestamp { ns: now * 1_000_000_000 }).date.year.to_i64()
+        let h = digits(t, 0, colon)
+        let min = digits(t, colon + 1, 2)
+        let at = when(year, month(cut_(l, w[m])), day, h, min, 0)
+        // Not in the future, but for clocks that differ.
+        if at > now + 86400 { when(year - 1, month(cut_(l, w[m])), day, h, min, 0) } else { at }
+    } else { when(digits(t, 0, t.len()), month(cut_(l, w[m])), day, 0, 0, 0) }
+    // One space, and then the name as it is, spaces and all.
+    let from = w[m + 2].1 + 1
+    if from >= l.len() { return .None }
+    let name = l[from..l.len()]
+    if kind == .Symlink {
+        let arrow = (try std.text.from_utf8_lossy(name).find(" -> ")).ok() ?? name.len()
+        name = name[0..std.num.min(arrow, name.len())]
+    }
+    if name.len() == 0 || name == b"." || name == b".." { return .None }
+    .Some(reach.Thing { name: name.to_vec(), look })
+}

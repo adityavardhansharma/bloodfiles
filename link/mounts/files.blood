@@ -36,10 +36,13 @@ struct File {
     ends: Vec<Done>
     /// Nobody uses it any more; close it once everything is written.
     over: bool
+    /// Where files flow, one thing is done after another: what's to do, and whether someone is at it.
+    lane: Vec<Job>
+    going: bool
 }
 
 /// Work for the ones who talk to the server.
-enum Job { Fetch { file: u64, n: u64, at: u64, long: u64 }, Store { file: u64, at: u64, data: Vec<u8> }, Safe { file: u64, id: u64 }, Shut { file: u64 } }
+enum Job { Fetch { file: u64, n: u64, at: u64, long: u64 }, Store { file: u64, at: u64, data: Vec<u8> }, Safe { file: u64, id: u64 }, Shut { file: u64 }, Lane { file: u64 } }
 
 const BIG: u64 = 1 << 20
 const SMALL: u64 = 1 << 17
@@ -95,10 +98,16 @@ priv fn File.fetch(mut f: File, file: u64, from: u64, to: u64, step: u64, mut jo
 }
 
 /// The kernel wants to read. What it gets, if it's there; and the work there is now.
-fn File.read(mut f: File, file: u64, w: Want, mut jobs: Vec<Job>) -> Option<(Vec<u8>, i32)> {
+fn File.read(mut f: File, file: u64, w: Want, stream: bool, mut jobs: Vec<Job>) -> Option<(Vec<u8>, i32)> {
     let end = std.num.min(w.at + w.long, std.num.max(f.size, w.at + 1))
     let along = w.at + BIG >= f.next && w.at <= f.next + BIG && f.next > 0
     if along { f.run = std.num.clamp(f.run * 2, 1, AHEAD) } else { f.run = 0 }
+    if stream && !along {
+        // Elsewhere now: what nobody waits for would only hold it up.
+        let wants = std.mem.take(mut f.wants)
+        f.blocks.retain(|b: Block| b.data is .Some(_) || wants.any(|x: Want| x.at < b.at + b.long && b.at < x.at + x.long))
+        f.wants = move wants
+    }
     // A small file comes whole.
     let step = if f.run > 0 || f.size <= BIG { BIG } else { SMALL }
     f.fetch(file, w.at, end, step, mut jobs)
@@ -140,3 +149,23 @@ fn File.came(mut f: File, n: u64, move data: Vec<u8>, wrong: i32) -> Vec<(Want, 
 
 /// Someone writes: what was read before is worth nothing, and what's on its way neither.
 fn File.stale(mut f: File) { f.blocks.clear() }
+
+/// Puts work into the file's lane; whether someone has to start on it.
+fn File.line_up(mut f: File, mut jobs: Vec<Job>) -> bool {
+    for j in jobs { f.lane.push(j.clone()) }
+    jobs.clear()
+    if f.going || f.lane.len() == 0 { return false }
+    f.going = true
+    true
+}
+
+/// What's next in the lane. A piece nobody has a place for any more is left out.
+fn File.next_up(mut f: File) -> Option<Job> {
+    while f.lane.len() > 0 {
+        let j = (try f.lane.remove(0)).ok()?
+        if j is .Fetch { n, .. } && !f.blocks.any(|b: Block| b.n == n) { continue }
+        return .Some(move j)
+    }
+    f.going = false
+    .None
+}

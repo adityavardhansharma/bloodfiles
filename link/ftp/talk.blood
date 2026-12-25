@@ -1,0 +1,358 @@
+/// Talking to the server: words back and forth, and connections next to them for what's in files.
+namespace ftp
+
+fn no(why: str) -> reach.Unreached { reach.Unreached { why: why.clone() } }
+
+/// What the server says: a number, and words for people.
+struct Said { code: u64, text: str }
+
+/// One who's logged in. `last`: when anything was said last.
+struct Talk { wire: veil.Wire, last: u64 }
+
+/// What the server is able to do beyond the oldest things.
+@derive(Copy)
+struct Can { facts: bool, times: bool, plainer: bool }
+
+fn Talk.hear(mut t: Talk) -> Option<Said> needs { line.Net, std.sys.Clock } {
+    let l = t.wire.words()?
+    t.last = std.sys.Clock.now()
+    let code = if l.len() >= 3 { (try std.num.parse_u64(l[0..3])).ok()? } else { return .None }
+    let text = l.clone()
+    if l.len() > 3 && l.byte(3) == 45 {
+        let end = "${l[0..3]} "
+        loop {
+            let m = t.wire.words()?
+            text = "$text\n$m"
+            if m.starts_with(end) { break }
+            if text.len() > 1 << 20 { return .None }
+        }
+    }
+    .Some(Said { code, text })
+}
+
+fn Talk.say(mut t: Talk, what: [u8]) -> bool needs { line.Net } {
+    let l: Vec<u8> = std.Vec.with_capacity(what.len() + 2)
+    l.push_bytes(what)
+    l.push_bytes(b"\r\n")
+    t.wire.send(l)
+}
+
+fn Talk.ask(mut t: Talk, what: [u8]) -> Option<Said> needs { line.Net, std.sys.Clock } {
+    if !t.say(what) { return .None }
+    t.hear()
+}
+
+fn words(what: str, path: [u8]) -> Vec<u8> {
+    let l = std.bytes.of_str("$what ")
+    l.push_bytes(path)
+    move l
+}
+
+struct Login { user: str, word: str }
+
+pub struct Host {
+    host: str
+    port: u64
+    /// The number of the machine we talked to first: the rest goes there too.
+    ip: std.sync.Mutex<str>
+    home_: Vec<u8>
+    /// Where the user's files begin on the server.
+    begin: std.sync.Mutex<Vec<u8>>
+    /// Encrypted, and so from the first word on.
+    sealed: std.sync.Atomic<u32>
+    at_once: bool
+    login: std.sync.Mutex<Login>
+    can: std.sync.Mutex<Can>
+    print: std.sync.Mutex<Vec<u8>>
+    ticket: std.sync.Mutex<Option<veil.Ticket>>
+    idle: std.sync.Mutex<Vec<Talk>>
+    spare: std.sync.Semaphore
+    /// How many talk, and how many the server lets.
+    count: std.sync.Atomic<u64>
+    most: std.sync.Atomic<u64>
+    files: std.sync.Mutex<Vec<Open>>
+    names: std.sync.Atomic<u64>
+    lists: std.sync.Mutex<Vec<(Vec<u8>, u64, Vec<reach.Thing>)>>
+    alive: std.sync.Atomic<u32>
+    over: std.sync.Semaphore
+}
+
+/// More than this at the same time is impolite.
+const MOST: u64 = 8
+
+priv fn Host.last_ticket(h: Host) -> Option<veil.Ticket> { h.ticket.with(|mut t: Option<veil.Ticket>| -> Option<veil.Ticket> { t.clone() }) }
+
+fn Host.veil_over(h: Host, cord: reach.Cord, ticket: Option<veil.Ticket>) -> veil.Veil needs { line.Net, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    let print = h.print.with(|mut p: Vec<u8>| -> Vec<u8> { p.clone() })
+    let v = veil.Veil.over(cord, veil.Wish { host: h.host.clone(), port: h.port, print: move print, ticket: ticket.clone() }, h.home_)?
+    let p = v.print.clone()
+    h.print.with(|mut x: Vec<u8>| -> () { x = p.clone() })
+    v
+}
+
+/// Connects and gets as far as the login. `first`: finds out whether the server encrypts, and asks
+/// if it doesn't.
+fn Host.greet(h: Host, first: bool) -> Talk needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    let ip = h.ip.with(|mut x: str| -> str { x.clone() })
+    let (cord, ip) = reach.Cord.found(if ip == "" { h.host.clone() } else { ip }, h.port)?
+    h.ip.with(|mut x: str| -> () { x = ip.clone() })
+    cord.patience(60000)
+    let t = Talk { wire: veil.Wire.new(cord), last: 0 }
+    let went = try h.greeted(mut t, first)
+    if went is .Err(e) {
+        t.wire.shut()
+        fail e
+    }
+    t
+}
+
+priv fn Host.greeted(h: Host, mut t: Talk, first: bool) needs { line.Net, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    if h.at_once {
+        let v = h.veil_over(t.wire.cord, h.last_ticket())?
+        t.wire.seal(move v)
+    }
+    loop {
+        let Some(s) = t.hear() else { fail no("The server hung up") }
+        if s.code == 120 { continue }
+        if s.code != 220 { fail no(if s.code == 421 { "The server is busy: ${s.text}" } else { "The server makes no sense" }) }
+        break
+    }
+    if h.at_once || h.sealed.load(.Acquire) == 0 && !first { return }
+    let Some(s) = t.ask(b"AUTH TLS") else { fail no("The server hung up") }
+    if s.code == 234 {
+        let v = h.veil_over(t.wire.cord, h.last_ticket())?
+        t.wire.seal(move v)
+        h.sealed.store(1, .Release)
+        return
+    }
+    if !first || h.sealed.load(.Acquire) != 0 { fail no("The server doesn't encrypt") }
+    if h.host != "localhost" && !h.host.starts_with("127.") && h.host != "::1" { veil.bare(h.host, h.port, h.home_)? }
+}
+
+/// Logs in; whether that worked.
+fn Host.enter(h: Host, mut t: Talk) -> Said needs { line.Net, std.sys.Clock } fails { reach.Unreached } {
+    let l = h.login.with(|mut l: Login| -> Login { Login { user: l.user.clone(), word: l.word.clone() } })
+    let Some(s) = t.ask(std.bytes.of_str("USER ${l.user}")) else { fail no("The server hung up") }
+    if s.code != 331 && s.code != 332 { return s }
+    let Some(s) = t.ask(std.bytes.of_str("PASS ${l.word}")) else { fail no("The server hung up") }
+    s
+}
+
+/// The same for everyone, once they're in. All of it at once: the server is far away.
+fn Host.settle_in(h: Host, mut t: Talk) needs { line.Net, std.sys.Clock } fails { reach.Unreached } {
+    let sealed = t.wire.sealed()
+    let all = if sealed { "PBSZ 0\r\nPROT P\r\nTYPE I\r\nOPTS UTF8 ON" } else { "TYPE I\r\nOPTS UTF8 ON" }
+    if !t.say(std.bytes.of_str(all)) { fail no("The server hung up") }
+    if sealed {
+        let _ = t.hear()
+        let p = t.hear()
+        if !(p is .Some(s) && s.code == 200) { fail no("The server would send files without encryption") }
+    }
+    let Some(s) = t.hear() else { fail no("The server hung up") }
+    if s.code != 200 { fail no("The server says ${s.text}") }
+    if t.hear() is .None { fail no("The server hung up") }
+}
+
+/// One that's free, a new one, or the first that gets free.
+fn Host.take(h: Host) -> Talk needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let missed: u64 = 0
+    for _ in 0..200u64 {
+        if h.alive.load(.Acquire) == 0 { fail std.os.Errno { code: 107 } }
+        if h.spare.try_acquire(1) {
+            let got = h.idle.with(|mut all: Vec<Talk>| -> Option<Talk> { (try all.pop()).ok() })
+            if move got is .Some(t) {
+                let t = move t
+                // It may have been sent away for saying nothing.
+                if std.sys.Clock.now() - t.last < 20_000_000_000 || t.ask(b"NOOP") is .Some(s) && s.code == 200 { return t }
+                h.drop_(move t)
+            }
+            continue
+        }
+        if h.count.load(.Acquire) < h.most.load(.Acquire) {
+            let _ = h.count.fetch_add(1, .AcqRel)
+            let got = try h.another()
+            match move got {
+                .Ok(t) => return t
+                .Err(_) => {
+                    let n = h.count.fetch_sub(1, .AcqRel) - 1
+                    if n == 0 {
+                        // Not even one. It may still be counting some that are gone.
+                        missed += 1
+                        if missed == 8 { fail std.os.Errno { code: 107 } }
+                        std.sys.Clock.sleep(std.time.millis((50 * missed).to_i64()))
+                    }
+                    // That's all it lets us have.
+                    h.most.store(std.num.max(n, 1), .Release)
+                }
+            }
+            continue
+        }
+        if h.rob() { continue }
+        if h.spare.acquire_timeout(1, std.time.millis(300)) { h.spare.release(1) }
+    }
+    fail std.os.Errno { code: 11 }
+}
+
+priv fn Host.another(h: Host) -> Talk needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    let t = h.greet(false)?
+    let s = h.enter(mut t)?
+    if s.code != 230 && s.code != 202 {
+        t.wire.shut()
+        fail no(s.text)
+    }
+    h.settle_in(mut t)?
+    t
+}
+
+fn Host.give(h: Host, move t: Talk) {
+    let k = t.wire.ticket()
+    if k is .Some(_) { h.ticket.with(|mut x: Option<veil.Ticket>| -> () { x = k.clone() }) }
+    let box: Vec<Talk> = [move t]
+    h.idle.with(|mut all: Vec<Talk>| -> () { if (try box.pop()) is .Ok(x) { all.push(move x) } })
+    h.spare.release(1)
+}
+
+fn Host.drop_(h: Host, move t: Talk) needs { line.Net } {
+    t.wire.shut()
+    let _ = h.count.fetch_sub(1, .AcqRel)
+}
+
+/// Whether a name has the end of a line in it: it would be two commands.
+fn one_line(b: [u8]) -> bool {
+    for c in b { if c == 13 || c == 10 || c == 0 { return false } }
+    true
+}
+
+/// Says one thing and gives the talk back.
+fn Host.tell(h: Host, what: [u8]) -> Said needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    if !one_line(what) { fail std.os.Errno { code: 22 } }
+    for _ in 0..2u64 {
+        let t = h.take()?
+        if t.ask(what) is .Some(s) && s.code != 421 {
+            h.give(move t)
+            return s
+        }
+        h.drop_(move t)
+    }
+    fail std.os.Errno { code: 107 }
+}
+
+/// What flows next to a talk. `at`: how far it is; `up`: from us to them.
+struct Flow { talk: Talk, data: veil.Wire, at: u64, up: bool }
+
+/// Opens a connection for data and says what's to flow through it. `folder`: where to go before,
+/// if anywhere; `from`: where to start.
+fn Host.flow(h: Host, folder: [u8], what: [u8], from: u64, up: bool) -> Flow needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    if !one_line(what) || !one_line(folder) { fail std.os.Errno { code: 22 } }
+    let t = h.take()?
+    let went = try h.start(mut t, folder, what, from)
+    match move went {
+        .Ok(d) => Flow { talk: move t, data: move d, at: from, up }
+        .Err(e) => {
+            if e.code == 107 || e.code == 71 { h.drop_(move t) } else { h.give(move t) }
+            fail e
+        }
+    }
+}
+
+priv fn number_in(s: str, open: u8, close: u8) -> Vec<u64> {
+    let b = std.bytes.of_str(s)
+    let from = b.view_of().find_byte(0, b.len(), open)
+    let to = b.view_of().find_byte(std.num.min(from + 1, b.len()), b.len(), close)
+    let out: Vec<u64> = []
+    if to >= b.len() { return [] }
+    let inner = "${s[(from + 1)..to]}"
+    for x in inner.replace("|", ",").split(",") { if x != "" { out.push((try std.num.parse_u64(x)).ok() ?? 0) } }
+    move out
+}
+
+priv fn Host.start(h: Host, mut t: Talk, folder: [u8], what: [u8], from: u64) -> veil.Wire needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let gone = std.os.Errno { code: 107 }
+    if folder.len() > 0 {
+        let Some(s) = t.ask(words("CWD", folder)) else { fail gone }
+        if s.code / 100 != 2 { fail meaning(s, 2) }
+    }
+    let port: u64 = 0
+    let old = h.can.with(|mut c: Can| -> bool { c.plainer })
+    if !old {
+        let Some(s) = t.ask(b"EPSV") else { fail gone }
+        if s.code == 229 {
+            let n = number_in(s.text, 40, 41)
+            if n.len() == 1 { port = n[0] }
+        } else { h.can.with(|mut c: Can| -> () { c.plainer = true }) }
+    }
+    if port == 0 {
+        let Some(s) = t.ask(b"PASV") else { fail gone }
+        let n = number_in(s.text, 40, 41)
+        // It says a number for itself as well, which is wrong behind many routers, and could be
+        // someone else's on purpose.
+        if s.code == 227 && n.len() == 6 { port = n[4] * 256 + n[5] }
+    }
+    if port == 0 || port > 65535 { fail std.os.Errno { code: 71 } }
+    if from > 0 && !what.starts_with(b"APPE") {
+        let Some(s) = t.ask(std.bytes.of_str("REST $from")) else { fail gone }
+        if s.code != 350 { fail std.os.Errno { code: 95 } }
+    }
+    // Said before there's a connection: it's a whole way there and back less.
+    if !t.say(what) { fail gone }
+    let ip = h.ip.with(|mut x: str| -> str { x.clone() })
+    let made = try reach.Cord.to(ip, port)
+    let Ok(cord) = made else { fail gone }
+    cord.patience(60000)
+    let d = veil.Wire.new(cord)
+    let went = try h.begin_flow(mut t, mut d)
+    if went is .Err(e) {
+        cord.close()
+        fail e
+    }
+    d
+}
+
+priv fn Host.begin_flow(h: Host, mut t: Talk, mut d: veil.Wire) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let gone = std.os.Errno { code: 107 }
+    let Some(s) = t.hear() else { fail gone }
+    if s.code != 150 && s.code != 125 { fail meaning(s, 5) }
+    if t.wire.sealed() {
+        // Taking up the talk's own secret shows that both come from the same one.
+        let made = try h.veil_over(d.cord, t.wire.ticket())
+        match move made { .Ok(v) => d.seal(move v), .Err(_) => fail gone }
+    }
+}
+
+/// Ends a flow. `all`: everything has gone through, and the server has to say so.
+fn Host.finish(h: Host, move f: Flow, all: bool) needs { line.Net, std.sys.Clock } fails { std.os.Errno } {
+    let Flow { talk, data, up, .. } = move f
+    let d = move data
+    let t = move talk
+    if up {
+        // Only our side: hanging up altogether could throw away what's still on its way.
+        d.done()
+    } else { d.shut() }
+    // One that's broken off gets a word about it too.
+    let s = t.hear()
+    if up { d.cord.close() }
+    if s is .None || !all && !t.quiet() {
+        h.drop_(move t)
+        if all { fail std.os.Errno { code: 107 } }
+        return
+    }
+    h.give(move t)
+    if all && s is .Some(x) && x.code / 100 != 2 { fail meaning(x, 5) }
+}
+
+/// Whether nothing more comes than the answer to a question that always has one.
+priv fn Talk.quiet(mut t: Talk) -> bool needs { line.Net, std.sys.Clock } {
+    if !t.say(b"NOOP") { return false }
+    for _ in 0..3u64 {
+        let Some(s) = t.hear() else { return false }
+        if s.code == 200 { return true }
+    }
+    false
+}
+
+/// What a no means, as far as the words tell. `else_`: when they don't.
+fn meaning(s: Said, else_: i32) -> std.os.Errno {
+    let t = std.text.ascii_lower_str(s.text)
+    let code = if s.code == 421 { 107 } else if s.code == 452 || s.code == 552 || t.contains("space") || t.contains("quota") { 28 } else if t.contains("not empty") { 39 } else if t.contains("no such") || t.contains("not found") || t.contains("doesn't exist") || t.contains("does not exist") || t.contains("cannot find") || t.contains("can't find") { 2 } else if t.contains("denied") || t.contains("permission") || t.contains("not enough privileges") || s.code == 530 || s.code == 532 { 13 } else if t.contains("exists") { 17 } else if t.contains("is a directory") { 21 } else if t.contains("not a directory") { 20 } else { else_ }
+    std.os.Errno { code }
+}

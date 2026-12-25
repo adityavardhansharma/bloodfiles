@@ -1,0 +1,648 @@
+/// Files on the server. They flow: reading goes on where the last read ended, writing too. What
+/// doesn't fit that is gathered here first, in a file without a name, and goes over as a whole.
+namespace ftp
+
+/// A file someone has open. `fresh`: it's empty, but the server doesn't know yet; `fd`: where it's
+/// gathered, if it is, and `dirty`: newer there than theirs. `busy`: someone is at it.
+struct Open { id: u64, users: u64, path: Vec<u8>, writes: bool, flow: Vec<Flow>, fd: i32, size: u64, fresh: bool, new: bool, dirty: bool, gone: bool, busy: bool, wrong: i32, changed: i64, mode: Option<u32>, time: Option<i64> }
+
+/// Reading on over this much is faster than starting anew.
+const SKIP: u64 = 1 << 20
+
+priv fn wrong(code: i32) -> std.os.Errno { std.os.Errno { code } }
+priv fn number(file: [u8]) -> u64 { if file.len() == 8 { std.bytes.load_u64_le(file, 0) } else { 0 } }
+priv fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Does something with an open file.
+priv fn one(mut o: Vec<Open>, id: u64, how: |mut Open| -> () from { how }) { for x in mut o { if x.id == id { how(mut x) } } }
+
+/// Waits until nobody else is at a file, and then is.
+priv fn Host.hold(h: Host, id: u64) needs { std.sys.Clock } fails { std.os.Errno } {
+    loop {
+        let got: i32 = -1
+        h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () { if x.busy { got = 0 } else {
+            x.busy = true
+            got = 1
+        } }) })
+        if got == 1 { return }
+        if got < 0 { fail wrong(9) }
+        std.sys.Clock.sleep(std.time.nanos(200000))
+    }
+}
+priv fn Host.free(h: Host, id: u64) { h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () { x.busy = false }) }) }
+
+priv fn Host.flow_of(h: Host, id: u64) -> Option<Flow> { h.files.with(|mut o: Vec<Open>| -> Option<Flow> {
+    for x in mut o { if x.id == id { return (try x.flow.pop()).ok() } }
+    .None
+}) }
+priv fn Host.put(h: Host, id: u64, move f: Flow) {
+    let box: Vec<Flow> = [move f]
+    h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () { x.flow = std.mem.take(mut box) }) })
+}
+
+/// Ends the flow of a file nobody is at right now, to have its connection. It goes on later with
+/// another one. Rather one that reads: that's nothing to the server.
+fn Host.rob(h: Host) -> bool needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } {
+    let id: u64 = 0
+    h.files.with(|mut o: Vec<Open>| -> () {
+        for up in [false, true] { for x in mut o { if id == 0 && !x.busy && x.flow.len() > 0 && x.flow[0].up == up {
+            x.busy = true
+            id = x.id
+        } } }
+    })
+    if id == 0 { return false }
+    let went = try h.stop(id)
+    if went is .Err(e) { h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () { x.wrong = e.code }) }) }
+    h.free(id)
+    true
+}
+
+/// Ends whatever flows. What was being written is then there.
+priv fn Host.stop(h: Host, id: u64) needs { line.Net, std.sys.Clock } fails { std.os.Errno } {
+    let f = h.flow_of(id)
+    if move f is .Some(f) {
+        let up = f.up
+        h.finish(move f, up)?
+        if up { h.forget() }
+    }
+}
+
+/// The lists that were kept aren't right any more.
+priv fn Host.forget(h: Host) { h.lists.with(|mut l: Vec<(Vec<u8>, u64, Vec<reach.Thing>)>| -> () { l.clear() }) }
+
+/// What to know of an open file.
+@derive(Copy)
+priv struct State { fd: i32, size: u64, fresh: bool, dirty: bool, gone: bool }
+priv fn Host.about(h: Host, id: u64) -> (Vec<u8>, State) {
+    let out: Vec<u8> = []
+    let s = State { fd: -1, size: 0, fresh: false, dirty: false, gone: false }
+    h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () {
+        out = x.path.clone()
+        s = State { fd: x.fd, size: x.size, fresh: x.fresh, dirty: x.dirty, gone: x.gone }
+    }) })
+    (move out, s)
+}
+
+/// The lines of a list, as they came.
+priv fn Host.lines(h: Host, path: [u8]) -> Vec<Vec<u8>> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let can = h.can.with(|mut c: Can| -> Can { c })
+    let f = if can.facts { h.flow(b"", words("MLSD", path), 0, false)? } else {
+        let made = try h.flow(path, b"LIST -a", 0, false)
+        match move made { .Ok(f) => f, .Err(e) => if e.code == 107 || e.code == 2 || e.code == 13 { fail e } else { h.flow(path, b"LIST", 0, false)? } }
+    }
+    let f = move f
+    let out: Vec<Vec<u8>> = []
+    loop {
+        let l = f.data.line()
+        if move l is .Some(x) { out.push(move x) } else { break }
+    }
+    h.finish(move f, true)?
+    move out
+}
+
+/// What's in a folder on the server. Kept for a moment where it's the only way to look at a file.
+priv fn Host.theirs(h: Host, path: [u8]) -> Vec<reach.Thing> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let can = h.can.with(|mut c: Can| -> Can { c })
+    let all = h.lines(path)?
+    let now = seconds()
+    let out: Vec<reach.Thing> = []
+    for l in all { if (if can.facts { fact(l) } else { listed(l, now) }) is .Some(t) { if t.name.view_of().find_byte(0, t.name.len(), 47) == t.name.len() { out.push(reach.Thing { name: t.name.clone(), look: t.look }) } } }
+    if !can.facts {
+        let kept: Vec<reach.Thing> = []
+        for t in out { kept.push(reach.Thing { name: t.name.clone(), look: t.look }) }
+        let at = std.sys.Clock.now()
+        h.lists.with(|mut l: Vec<(Vec<u8>, u64, Vec<reach.Thing>)>| -> () {
+            l.retain(|x: (Vec<u8>, u64, Vec<reach.Thing>)| at - x.1 < 3_000_000_000 && x.0.view_of() != path)
+            l.push((path.to_vec(), at, std.mem.take(mut kept)))
+        })
+    }
+    move out
+}
+
+pub fn Host.list(h: Host, path: [u8]) -> Vec<reach.Thing> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let out = h.theirs(path)?
+    // What's being written isn't there yet, or was shorter.
+    h.files.with(|mut o: Vec<Open>| -> () {
+        for x in o {
+            if !x.writes || x.gone || disk.parent(x.path) != path || !(x.fresh || x.dirty || x.flow.len() > 0) { continue }
+            let name = disk.name_of(x.path)
+            let found = false
+            for t in mut out { if t.name == name {
+                t.look.size = x.size
+                found = true
+            } }
+            if !found { out.push(reach.Thing { name: name.to_vec(), look: reach.Look { kind: .File, size: x.size, changed: x.changed } }) }
+        }
+    })
+    move out
+}
+
+pub fn Host.look(h: Host, path: [u8]) -> reach.Look needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    if path == b"/" { return reach.Look { kind: .Dir } }
+    let mine = h.files.with(|mut o: Vec<Open>| -> Option<reach.Look> {
+        for x in o { if x.writes && !x.gone && x.path.view_of() == path && (x.fresh || x.dirty || x.flow.len() > 0 || x.busy) { return .Some(reach.Look { kind: .File, size: x.size, changed: x.changed, mode: x.mode ?? 0 }) } }
+        .None
+    })
+    if mine is .Some(l) { return l }
+    h.there(path)?
+}
+
+/// What the server says about one file.
+priv fn Host.there(h: Host, path: [u8]) -> reach.Look needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    if path == b"/" { return reach.Look { kind: .Dir } }
+    let can = h.can.with(|mut c: Can| -> Can { c })
+    if can.facts {
+        let s = h.tell(words("MLST", path))?
+        if s.code != 250 { fail meaning(s, 2) }
+        for l in s.text.split("\n") { if l.contains(";") && l.contains("=") && !l.starts_with("250") { return facts(std.bytes.of_str(l.trim())).0 } }
+        fail wrong(71)
+    }
+    let up = disk.parent(path).to_vec()
+    let name = disk.name_of(path)
+    let at = std.sys.Clock.now()
+    let had = h.lists.with(|mut l: Vec<(Vec<u8>, u64, Vec<reach.Thing>)>| -> Option<Option<reach.Look>> {
+        for x in l { if x.0 == up && at - x.1 < 3_000_000_000 {
+            for t in x.2 { if t.name == name { return .Some(.Some(t.look)) } }
+            return .Some(.None)
+        } }
+        .None
+    })
+    if had is .Some(x) { match x { .Some(l) => return l, .None => fail wrong(2) } }
+    for t in h.theirs(up)? { if t.name == name { return t.look } }
+    fail wrong(2)
+}
+
+/// Where a link leads, if the list says.
+pub fn Host.target(h: Host, path: [u8]) -> Vec<u8> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let can = h.can.with(|mut c: Can| -> Can { c })
+    let name = disk.name_of(path)
+    let now = seconds()
+    for l in h.lines(disk.parent(path))? {
+        let t = if can.facts { fact(l) } else { listed(l, now) }
+        if !(t is .Some(x) && x.name == name) { continue }
+        let s = std.text.from_utf8_lossy(l)
+        if can.facts {
+            let Some(i) = (try s.find("slink:")).ok() else { break }
+            let end = l.view_of().find_byte(i, l.len(), 59)
+            return l.view_of()[(i + 6)..end].to_vec()
+        }
+        let Some(i) = (try s.find(" -> ")).ok() else { break }
+        return l.view_of()[(i + 4)..l.len()].to_vec()
+    }
+    fail wrong(22)
+}
+
+/// A file without a name, on the disk rather than in memory: it may be big.
+priv fn Host.scratch(h: Host) -> i32 needs { kernel.Calls } fails { std.os.Errno } {
+    let dir = std.text.from_utf8_lossy(disk.join(h.home_, ".cache"))
+    for d in [dir, "/var/tmp", "/tmp"] { if (try kernel.Calls.openat(kernel.HERE, kernel.z(std.bytes.of_str(d)), 0o20200000 | 2 | 0x80000, 0o600)) is .Ok(fd) { return fd } }
+    fail wrong(28)
+}
+
+pub fn Host.open(h: Host, path: [u8], how: reach.How) -> Vec<u8> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let id: u64 = 0
+    // Whoever writes a file and whoever reads it meanwhile see the same.
+    h.files.with(|mut o: Vec<Open>| -> () { for x in mut o { if id == 0 && x.writes && !x.gone && x.path.view_of() == path && !how.only_new {
+        x.users += 1
+        id = x.id
+    } } })
+    let had = id != 0
+    if !had {
+        let size: u64 = 0
+        let new = false
+        if how.write {
+            let there = try h.there(path)
+            match there {
+                .Ok(l) => {
+                    if how.only_new { fail wrong(17) }
+                    if l.kind == .Dir { fail wrong(21) }
+                    size = l.size
+                }
+                .Err(e) => {
+                    if e.code != 2 || !how.make { fail e }
+                    new = true
+                }
+            }
+        }
+        let empty = new || how.empty
+        id = h.names.fetch_add(1, .Relaxed) + 1
+        let now = seconds()
+        h.files.with(|mut o: Vec<Open>| -> () { o.push(Open { id, users: 1, path: path.to_vec(), writes: how.write, flow: [], fd: -1, size: if empty { 0 } else { size }, fresh: empty, new, dirty: false, gone: false, busy: false, wrong: 0, changed: now, mode: .None, time: .None }) })
+    } else if how.empty {
+        let went = try h.cut(id, 0)
+        if went is .Err(e) {
+            let _ = try h.shut(number_of(id))
+            fail e
+        }
+    }
+    number_of(id)
+}
+
+priv fn number_of(id: u64) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(8)
+    std.bytes.store_u64_le_slice(mut out, 0, id)
+    move out
+}
+
+/// Makes an open file as long as this.
+priv fn Host.cut(h: Host, id: u64, size: u64) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    h.hold(id)?
+    let went = try h.cut_held(id, size)
+    h.free(id)
+    if went is .Err(e) { fail e }
+}
+priv fn Host.cut_held(h: Host, id: u64, size: u64) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let (_, s) = h.about(id)
+    if s.size == size { return }
+    h.stop(id)?
+    if size == 0 && s.fd < 0 {
+        h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () {
+            x.fresh = true
+            x.size = 0
+        }) })
+        return
+    }
+    let fd = h.here(id)?
+    let _ = kernel.Calls.ftruncate(fd, size.to_i64())?
+    let now = seconds()
+    h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () {
+        x.size = size
+        x.dirty = true
+        x.changed = now
+    }) })
+}
+
+/// Has all of a file here.
+priv fn Host.here(h: Host, id: u64) -> i32 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let (path, s) = h.about(id)
+    if s.fd >= 0 { return s.fd }
+    h.stop(id)?
+    let fd = h.scratch()?
+    let n: u64 = 0
+    if !s.fresh {
+        let went = try h.fetch(path, fd)
+        match went { .Ok(x) => n = x, .Err(e) => {
+            let _ = kernel.Calls.close(fd)
+            fail e
+        } }
+    }
+    h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () {
+        x.fd = fd
+        x.size = n
+        x.dirty = x.fresh
+        x.fresh = false
+    }) })
+    fd
+}
+
+priv fn Host.fetch(h: Host, path: [u8], fd: i32) -> u64 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let f = h.flow(b"", words("RETR", path), 0, false)?
+    let b = std.Vec.zeroed_u8(1 << 18)
+    let bad: i32 = 0
+    loop {
+        let n = f.data.some(mut b)
+        if n == 0 { break }
+        if (try put_all(fd, b.view_of()[0..n], f.at)) is .Err(e) {
+            bad = e.code
+            break
+        }
+        f.at += n
+    }
+    let all = f.at
+    h.finish(move f, bad == 0)?
+    if bad != 0 { fail wrong(bad) }
+    all
+}
+
+priv fn put_all(fd: i32, b: [u8], at: u64) needs { kernel.Calls } fails { std.os.Errno } {
+    let n: u64 = 0
+    while n < b.len() { n += kernel.Calls.pwrite(fd, b[n..b.len()], (at + n).to_i64())?.to_u64() }
+}
+
+pub fn Host.read(h: Host, file: [u8], at: u64, mut out: [u8]) -> u64 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let id = number(file)
+    h.hold(id)?
+    let went = try h.read_held(id, at, mut out)
+    h.free(id)
+    match went { .Ok(n) => n, .Err(e) => fail e }
+}
+
+priv fn Host.read_held(h: Host, id: u64, at: u64, mut out: [u8]) -> u64 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let (path, s) = h.about(id)
+    let end = out.len()
+    let n: u64 = 0
+    if s.fresh { return 0 }
+    let fd = s.fd
+    // Once more when a connection was gone: nobody may have used it for a while.
+    let tries: u64 = 0
+    while fd < 0 && n < end {
+        let had = h.flow_of(id)
+        let f: Vec<Flow> = []
+        if move had is .Some(x) { if !x.up && x.at <= at + n && at + n - x.at <= SKIP { f.push(move x) } else {
+            let up = x.up
+            h.finish(move x, up)?
+        } }
+        if f.len() == 0 {
+            let made = try h.flow(b"", words("RETR", path), at + n, false)
+            match move made {
+                .Ok(x) => f.push(move x)
+                .Err(e) => {
+                    // Not every server starts in the middle.
+                    if e.code == 95 {
+                        fd = h.here(id)?
+                        break
+                    }
+                    // Past the end is no mistake.
+                    if at + n > 0 && e.code != 107 && (try h.there(path)) is .Ok(l) && l.size <= at + n { return n }
+                    fail e
+                }
+            }
+        }
+        let f = (try f.pop()).ok()
+        let Some(f) = move f else { fail wrong(5) }
+        let f = move f
+        let ended = false
+        if f.at < at + n {
+            let b = std.Vec.zeroed_u8(65536)
+            while f.at < at + n {
+                let long = std.num.min(b.len(), at + n - f.at)
+                let got = f.data.some(mut b[0..long])
+                if got == 0 {
+                    ended = true
+                    break
+                }
+                f.at += got
+            }
+        }
+        while !ended && n < end {
+            let got = f.data.some(mut out[n..end])
+            if got == 0 { ended = true }
+            n += got
+            f.at += got
+        }
+        if !ended {
+            h.put(id, move f)
+            return n
+        }
+        let went = try h.finish(move f, true)
+        if went is .Ok(_) { return n }
+        tries += 1
+        if tries == 3 { if went is .Err(e) { fail e } }
+    }
+    while fd >= 0 && n < end {
+        let got = kernel.Calls.pread(fd, mut out[n..end], (at + n).to_i64())?
+        if got <= 0 { break }
+        n += got.to_u64()
+    }
+    n
+}
+
+pub fn Host.write(h: Host, file: [u8], at: u64, data: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let id = number(file)
+    h.hold(id)?
+    let went = try h.write_held(id, at, data)
+    h.free(id)
+    if went is .Err(e) { fail e }
+}
+
+/// What went wrong while nobody asked.
+priv fn Host.due(h: Host, id: u64) fails { std.os.Errno } {
+    let bad: i32 = 0
+    h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () { bad = std.mem.replace(mut x.wrong, 0) }) })
+    if bad != 0 { fail wrong(bad) }
+}
+
+priv fn Host.write_held(h: Host, id: u64, at: u64, data: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    h.due(id)?
+    let (path, s) = h.about(id)
+    let now = seconds()
+    let fd = s.fd
+    if fd < 0 {
+        let had = h.flow_of(id)
+        let f: Vec<Flow> = []
+        if move had is .Some(x) { if x.up && x.at == at { f.push(move x) } else {
+            let up = x.up
+            h.finish(move x, up)?
+        } }
+        if f.len() == 0 && at == s.size && (at > 0 || s.fresh) {
+            f.push(h.flow(b"", words(if at == 0 { "STOR" } else { "APPE" }, path), at, true)?)
+            h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () { x.fresh = false }) })
+        }
+        if (try f.pop()) is .Ok(x) {
+            let x = move x
+            if !x.data.send(data) {
+                // The server says why, if it still can.
+                h.finish(move x, true)?
+                fail wrong(5)
+            }
+            x.at += data.len()
+            h.put(id, move x)
+        } else { fd = h.here(id)? }
+    }
+    if fd >= 0 { put_all(fd, data, at)? }
+    h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () {
+        x.size = std.num.max(x.size, at + data.len())
+        x.dirty = fd >= 0
+        x.changed = now
+    }) })
+}
+
+pub fn Host.settle(h: Host, file: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } { h.hand_over(number(file))? }
+
+/// Everything written is on the server after this.
+priv fn Host.hand_over(h: Host, id: u64) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    h.hold(id)?
+    let went = try h.over_held(id)
+    h.free(id)
+    if went is .Err(e) { fail e }
+}
+
+priv fn Host.over_held(h: Host, id: u64) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    h.due(id)?
+    let up = false
+    h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () { up = x.flow.len() > 0 && x.flow[0].up }) })
+    if up { h.stop(id)? }
+    let (path, s) = h.about(id)
+    if s.gone { return }
+    if s.fresh || s.dirty {
+        let f = h.flow(b"", words("STOR", path), 0, true)?
+        let f = move f
+        let bad: i32 = 0
+        if s.dirty {
+            let b = std.Vec.zeroed_u8(1 << 18)
+            loop {
+                let got = try kernel.Calls.pread(s.fd, mut b, f.at.to_i64())
+                match got {
+                    .Ok(n) => {
+                        if n <= 0 || !f.data.send(b.view_of()[0..n.to_u64()]) { break }
+                        f.at += n.to_u64()
+                    }
+                    .Err(e) => {
+                        bad = e.code
+                        break
+                    }
+                }
+            }
+        }
+        let sent = f.at
+        h.finish(move f, true)?
+        if bad != 0 || s.dirty && sent < s.size { fail wrong(if bad != 0 { bad } else { 5 }) }
+        h.forget()
+    }
+    let mode: Option<u32> = .None
+    let time: Option<i64> = .None
+    h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () {
+        x.fresh = false
+        x.new = false
+        x.dirty = false
+        mode = x.mode
+        time = x.time
+        x.mode = .None
+        x.time = .None
+    }) })
+    // The mode a new file gets is a wish.
+    if mode is .Some(m) { let _ = try h.mode(path, m) }
+    if time is .Some(t) { h.time(path, t)? }
+}
+
+pub fn Host.shut(h: Host, file: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let id = number(file)
+    let went = try h.hand_over(id)
+    let last = false
+    h.hold(id)?
+    h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () {
+        x.users -= 1
+        last = x.users == 0
+        // Nobody joins it now any more.
+        if last { x.gone = true }
+    }) })
+    if last {
+        let _ = try h.stop(id)
+        let fd: i32 = -1
+        h.files.with(|mut o: Vec<Open>| -> () {
+            let i: u64 = 0
+            while i < o.len() && o[i].id != id { i += 1 }
+            if i == o.len() { return }
+            fd = o[i].fd
+            let _ = try o.remove(i)
+        })
+        if fd >= 0 { let _ = kernel.Calls.close(fd) }
+    } else { h.free(id) }
+    if went is .Err(e) { fail e }
+}
+
+pub fn Host.make_dir(h: Host, path: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let s = h.tell(words("MKD", path))?
+    h.forget()
+    if s.code / 100 == 2 { return }
+    let e = meaning(s, 13)
+    if (try h.there(path)) is .Ok(_) { fail wrong(17) }
+    fail e
+}
+
+pub fn Host.remove(h: Host, path: [u8], dir: bool) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let only_here = false
+    if !dir { h.files.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.path.view_of() == path {
+        x.gone = true
+        only_here = x.new && x.fresh
+    } } }) }
+    if only_here { return }
+    let s = h.tell(words(if dir { "RMD" } else { "DELE" }, path))?
+    h.forget()
+    if s.code / 100 == 2 { return }
+    let e = meaning(s, 13)
+    if e.code == 13 {
+        // Some say no and nothing else.
+        let there = try h.there(path)
+        if there is .Err(x) { fail x }
+        if dir && h.theirs(path)?.len() > 0 { fail wrong(39) }
+    }
+    fail e
+}
+
+priv fn Host.renamed(h: Host, from: [u8], to: [u8]) -> Said needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    if !one_line(from) || !one_line(to) { fail wrong(22) }
+    let t = h.take()?
+    let s = t.ask(words("RNFR", from))
+    if s is .Some(x) && x.code == 350 { s = t.ask(words("RNTO", to)) }
+    match s {
+        .Some(x) => {
+            h.give(move t)
+            x
+        }
+        .None => {
+            h.drop_(move t)
+            fail wrong(107)
+        }
+    }
+}
+
+pub fn Host.rename(h: Host, from: [u8], to: [u8], over: bool) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let mine: Vec<u64> = []
+    h.files.with(|mut o: Vec<Open>| -> () { for x in o { if x.writes && !x.gone && (x.path.view_of() == from || disk.is_under(x.path, from)) { mine.push(x.id) } } })
+    for id in mine { h.hand_over(id)? }
+    let s = h.renamed(from, to)?
+    if s.code / 100 != 2 {
+        let e = meaning(s, 13)
+        if e.code == 2 || e.code == 107 || !over { fail e }
+        // Not every server lets one give way to another.
+        let was = h.there(to)?
+        let _ = h.there(from)?
+        let gone = h.tell(words(if was.kind == .Dir { "RMD" } else { "DELE" }, to))?
+        if gone.code / 100 != 2 { fail if was.kind == .Dir { wrong(39) } else { e } }
+        let s = h.renamed(from, to)?
+        if s.code / 100 != 2 { fail meaning(s, 13) }
+    }
+    h.forget()
+    h.files.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.path.view_of() == to { x.gone = true } else if x.path.view_of() == from { x.path = to.to_vec() } else if disk.is_under(x.path, from) {
+        let p = to.to_vec()
+        p.push_bytes(x.path.view_of()[from.len()..x.path.len()])
+        x.path = move p
+    } } })
+}
+
+priv fn Host.mode(h: Host, path: [u8], mode: u32) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let m = mode & 0o777
+    let s = h.tell(words("SITE CHMOD ${m >> 6 & 7}${m >> 3 & 7}${m & 7}", path))?
+    h.forget()
+    if s.code / 100 == 2 { return }
+    // Servers without such things have nothing to set.
+    if s.code == 500 || s.code == 501 || s.code == 502 || s.code == 504 || s.code == 202 { return }
+    fail meaning(s, 13)
+}
+
+priv fn Host.time(h: Host, path: [u8], t: i64) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    if !h.can.with(|mut c: Can| -> bool { c.times }) { return }
+    let _ = h.tell(words("MFMT ${stamped(t)}", path))?
+    h.forget()
+}
+
+pub fn Host.change(h: Host, path: [u8], to: reach.Change) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let id: u64 = 0
+    h.files.with(|mut o: Vec<Open>| -> () { for x in o { if x.writes && !x.gone && x.path.view_of() == path { id = x.id } } })
+    if to.size is .Some(n) {
+        if id != 0 { h.cut(id, n)? } else {
+            let f = h.open(path, reach.How { read: true, write: true })?
+            let went = try h.cut(number(f), n)
+            let done = try h.shut(f)
+            if went is .Err(e) { fail e }
+            if done is .Err(e) { fail e }
+        }
+    }
+    if id != 0 {
+        // Not there yet: it gets both when it is.
+        let later = false
+        h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () { if x.fresh {
+            later = true
+            if to.mode is .Some(m) { x.mode = .Some(m) }
+            if to.changed is .Some(t) {
+                x.time = .Some(t)
+                x.changed = t
+            }
+        } }) })
+        if later { return }
+        if to.mode is .Some(_) || to.changed is .Some(_) { h.hand_over(id)? }
+    }
+    if to.mode is .Some(m) { h.mode(path, m)? }
+    if to.changed is .Some(t) { h.time(path, t)? }
+}
