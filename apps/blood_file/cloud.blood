@@ -1,0 +1,508 @@
+/// Google Drive in the window: signing in, the accounts and their shared places, and what one does
+/// with files that are there. Whatever asks Google does so on a thread.
+namespace blood_file
+
+const DRIVE_PAGE: u64 = 4
+const CONSOLE: str = "https://console.cloud.google.com/auth/clients"
+
+struct Cloud {
+    /// Whether there's a Google app to sign in with, and a file of one lying in Downloads.
+    app: bool
+    found: Vec<u8>
+    /// The accounts whose keys are here.
+    keys: Vec<str>
+    /// Which signing in goes on, 0 for none, and the page for it.
+    signing: u64
+    count: u64
+    url: str
+    /// What didn't work.
+    why: str
+    /// The drives teams share with the account `teams_of`: their ids and names.
+    teams: Vec<(str, str)>
+    teams_of: str
+    asking: bool
+    /// How much of what was read is kept here.
+    kept: u64
+    /// Where to go once the Drive it's on is connected.
+    after: Vec<u8>
+}
+
+fn Cloud.none() -> Cloud { Cloud { app: false, found: [], keys: [], signing: 0, count: 0, url: "", why: "", teams: [], teams_of: "", asking: false, kept: 0, after: [] } }
+
+enum CloudIt { Console, Type, Found, Sign { id: str, read: bool }, CopyPage, GiveUp, Teams { id: str }, Place { of: str, team: str, name: str }, Clear, Refresh }
+
+/// What a thread is to do.
+enum CloudJob {
+    Look
+    App { file: Vec<u8>, text: str }
+    Sign { ticket: u64, id: str, read: bool }
+    SignOut { id: str }
+    Rename { id: str, name: str }
+    Teams { id: str }
+    Place { of: str, team: str, name: str }
+    Clear
+    Refresh { drop: bool }
+}
+
+/// What came of it.
+enum CloudSays {
+    Now { app: bool, found: Vec<u8>, keys: Vec<str>, kept: u64, accounts: Vec<settings.Account> }
+    Page { ticket: u64, url: str }
+    In { ticket: u64, name: str }
+    Teams { id: str, all: Vec<(str, str)> }
+    No { ticket: u64, why: str }
+    Said { text: str }
+}
+
+fn drive_address(id: str) -> str { "drive://$id/" }
+
+/// The account behind an address, if that's what it is.
+fn App.account(a: App, address: str) -> Option<settings.Account> {
+    for x in a.set.cloud.accounts { if drive_address(x.id) == address { return .Some(x.clone()) } }
+    .None
+}
+
+/// The Drive a path is on, by its number in the list of servers.
+fn App.drive_of(a: App, path: [u8]) -> Option<u64> {
+    let i = a.server_of(path)?
+    if a.net.all[i].cloud { .Some(i) } else { .None }
+}
+
+/// One of Google's own documents: a small page here, that leads there.
+fn is_paper(path: [u8]) -> bool { path.ends_with(std.bytes.of_str(gdrive.PAGE)) }
+
+/// `drive:NAME/way`: found on a Drive that isn't connected. `drive:/dev/x` is a disk.
+fn off_drive(path: [u8]) -> Option<(str, Vec<u8>)> {
+    if !path.starts_with(b"drive:") || path.len() < 7 || path[6] == '/' { return .None }
+    let cut = path.find_byte(6, path.len(), '/')
+    .Some((std.text.from_utf8_lossy(path[6..cut]), path[cut..path.len()].to_vec()))
+}
+
+/// Connects the Drive something was found on, and goes there then.
+fn App.go_off(mut a: App, path: [u8]) needs { kernel.Calls } {
+    let Some((name, way)) = off_drive(path) else { return }
+    for x in a.set.cloud.accounts.clone() { if x.name == name {
+        let there = drive_address(x.id)
+        for s in a.net.all.clone() { if s.address == there && s.root.len() > 0 {
+            let to = s.root.clone()
+            to.push_bytes(way)
+            return a.open(disk.parent(to), true, disk.name_of(to))
+        } }
+        a.connect(there)
+        a.cloud.after = way.clone()
+        return
+    } }
+    a.sorry("$name isn't signed in any more")
+}
+
+/// The first thing chosen that's on a Drive that isn't connected.
+fn App.chosen_off(a: App) -> Option<Vec<u8>> {
+    if real(a.pane().path) || !(where_of(a.pane().path) is .Found { .. }) { return .None }
+    for x in a.pane().chosen() { if off_drive(x) is .Some(_) { return .Some(x.clone()) } }
+    .None
+}
+
+fn App.cloud_do(mut a: App, move do: CloudIt, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc } {
+    a.cloud.why = ""
+    match move do {
+        .Console => a.views.push(.Visit { url: CONSOLE })
+        .Type => {
+            a.entry = "cloud.app"
+            a.start_typing(.Entry, "", mut cmds)
+        }
+        .Found => a.views.push(.Cloud { do: .App { file: a.cloud.found.clone(), text: "" } })
+        .Sign { id, read } => {
+            a.cloud.count += 1
+            a.cloud.signing = a.cloud.count
+            a.cloud.url = ""
+            a.views.push(.Cloud { do: .Sign { ticket: a.cloud.count, id, read } })
+        }
+        .CopyPage => {
+            a.clip = Clip { paths: [], cut: false, plain: true, text: std.bytes.of_str(a.cloud.url) }
+            a.share = true
+            a.said_so("The page's address is on the clipboard", false, mut cmds)
+        }
+        .GiveUp => a.cloud.signing = 0
+        .Teams { id } => {
+            if a.cloud.teams_of == id {
+                a.cloud.teams_of = ""
+                return
+            }
+            a.cloud.teams_of = id.clone()
+            a.cloud.teams = []
+            a.cloud.asking = true
+            a.views.push(.Cloud { do: .Teams { id } })
+        }
+        .Place { of, team, name } => a.hands.push(.Cloud { do: .Place { of, team, name } })
+        .Clear => a.hands.push(.Cloud { do: .Clear })
+        .Refresh => a.views.push(.Cloud { do: .Refresh { drop: false } })
+    }
+}
+
+/// What was typed for the app: its file, or its ID and secret.
+fn App.cloud_typed(mut a: App, said: str) {
+    if said == "" { return }
+    let app = said.contains(".apps.googleusercontent.com") && !said.contains("/")
+    a.views.push(.Cloud { do: .App { file: if app { [] } else { a.places.expand(std.bytes.of_str(said)) }, text: if app { said.clone() } else { "" } } })
+}
+
+fn App.cloud_said(mut a: App, move s: CloudSays, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls } {
+    match move s {
+        .Now { app, found, keys, kept, accounts } => {
+            a.cloud.app = app
+            a.cloud.found = move found
+            a.cloud.keys = move keys
+            a.cloud.kept = kept
+            a.set.cloud.accounts = move accounts
+            a.views.push(.Servers)
+        }
+        .Page { ticket, url } => if ticket == a.cloud.signing { a.cloud.url = move url }
+        .In { ticket, name } => {
+            if ticket == a.cloud.signing { a.cloud.signing = 0 }
+            a.said_so("$name is signed in", false, mut cmds)
+        }
+        .Teams { id, all } => if id == a.cloud.teams_of {
+            a.cloud.teams = move all
+            a.cloud.asking = false
+        }
+        .No { ticket, why } => {
+            if ticket != 0 && ticket != a.cloud.signing { return }
+            if ticket != 0 { a.cloud.signing = 0 }
+            a.cloud.asking = false
+            // On its own page it stays until something else is done there.
+            if where_of(a.pane().path) is .Setup { page } && page == DRIVE_PAGE { a.cloud.why = first_up(why) } else { a.said_so(first_up(why), true, mut cmds) }
+        }
+        .Said { text } => a.said_so(text, false, mut cmds)
+    }
+}
+
+/// Something with the Drive that's meant, or with what's chosen on it.
+fn App.cloud_act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc } {
+    if act == .Cloud { return a.open(settings_path(DRIVE_PAGE), true, "") }
+    let who = std.mem.replace(mut a.net.on, "")
+    let menu = who != ""
+    if who == "" && a.drive_of(a.pane().path) is .Some(i) { who = a.net.all[i].address.clone() }
+    let one = if a.pane().cursor < a.pane().len() { a.pane().folder.path_of(a.pane().entry(a.pane().cursor)) } else { a.pane().path.clone() }
+    if who == "" && a.drive_of(one) is .Some(i) { who = a.net.all[i].address.clone() }
+    let (Some(x), Some(i)) = (a.account(who), a.server(who)) else { return a.said_so("This isn't on Google Drive", true, mut cmds) }
+    let root = a.net.all[i].root.clone()
+    match act {
+        .DriveUp => a.connect(who)
+        .DriveDown => a.leave_server(who, false)
+        .CloudTrash => if root.len() == 0 { a.said_so("Connect ${x.name} first", true, mut cmds) } else { a.open(disk.join(root, std.bytes.of_str(gdrive.TRASH)), true, "") }
+        .CloudPage => if menu || root.len() == 0 { a.views.push(.Visit { url: "https://drive.google.com/" }) } else { a.views.push(.Page { id: x.id, way: way_on(root, one) }) }
+        .SavePaper | .SavePdf => {
+            let all: Vec<Vec<u8>> = []
+            for p in a.pane().chosen() { if is_paper(p) { all.push(way_on(root, p)) } }
+            if all.len() == 0 { return a.said_so("These aren't Google's own documents: copy them as they are", true, mut cmds) }
+            // Beside, when that's a folder here; otherwise to the downloads.
+            let into: Vec<u8> = []
+            for p in a.tabs[a.at].panes { if real(p.path) && a.server_of(p.path) is .None { into = p.path.clone() } }
+            if into.len() == 0 {
+                into = disk.join(a.home, "Downloads")
+                if !disk.is_dir(into) { into = a.home.clone() }
+            }
+            a.work("Saving from Google Drive", .Papers { id: x.id, ways: move all, form: if act == .SavePdf { "pdf" } else { "" }, into: move into })
+        }
+        .SignAgain => {
+            a.open(settings_path(DRIVE_PAGE), true, "")
+            a.cloud_do(move .Sign { id: efblood.key_of(x), read: x.access == "read" }, mut cmds)
+        }
+        .SignOut | .DropPlace => {
+            let part = x.under is .Some(_)
+            a.doubt = .Some(Doubt { title: if part { "Take ${x.name} out of the list?" } else { "Sign ${x.name} out?" }, text: if part { "It stays where it is on Google Drive, and can be added again." } else { "Google forgets this computer. Your files stay on Google Drive, and nothing here is deleted." }, yes: if part { "Take it out" } else { "Sign out" }, name: "", work: .SignOut { id: x.id } })
+            a.over = .Doubt
+        }
+        .NameDrive => {
+            a.ask_server(x.name, mut cmds)
+            a.net.naming = who
+        }
+        _ => {}
+    }
+}
+
+priv fn way_on(root: [u8], path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = ['/']
+    if path != root { out.push_bytes(disk.below(path, root)) }
+    move out
+}
+
+/// The menu of an account in the sidebar.
+fn App.cloud_menu(a: App, i: u64) -> Vec<Option<Act>> {
+    let up = a.net.all[i].root.len() > 0
+    let out: Vec<Option<Act>> = [.Some(if up { .DriveDown } else { .DriveUp })]
+    if up { out.push(.Some(.CloudTrash)) }
+    out.push(.Some(.CloudPage))
+    out.push(.None)
+    out.push(.Some(.NameDrive))
+    if a.account(a.net.all[i].address) is .Some(x) && x.under is .Some(_) { out.push(.Some(.DropPlace)) } else { for x in [Act.SignAgain, Act.SignOut] { out.push(.Some(x)) } }
+    move out
+}
+
+/// The threads' side.
+priv fn Desk.settings(d: Desk) -> settings.Settings needs { std.os.Libc } { (try settings.Settings.load(d.places)).ok() ?? settings.Settings {} }
+
+priv fn Desk.cloud_now(d: Desk) needs { std.os.Libc } {
+    let set = d.settings()
+    let keys: Vec<str> = []
+    for x in set.cloud.accounts { if gdrive.signed_in(d.places.state, efblood.key_of(x)) { keys.push(x.id.clone()) } }
+    let app = gdrive.App.kept(d.places.state) is .Some(_)
+    // Google's console names its file after the app: it needn't be looked for.
+    let found: Vec<u8> = []
+    if !app {
+        let dir = disk.join(d.home, "Downloads")
+        let read = try disk.list_path(dir, false)
+        if move read is .Ok(l) { for e in l.entries {
+            let name = l.name(e)
+            if name.starts_with(b"client_secret") && name.ends_with(b".json") {
+                let path = disk.join(dir, name)
+                if disk.read(path) is .Some(b) && gdrive.App.read(b) is .Some(_) { found = move path }
+            }
+        } }
+    }
+    d.tell(.Cloud { says: .Now { app, found, keys, kept: gdrive.shelf_size(d.places.cache), accounts: set.cloud.accounts.clone() } })
+}
+
+priv fn Desk.cloud_no(d: Desk, ticket: u64, why: str) needs { std.os.Libc } { d.tell(.Cloud { says: .No { ticket, why: why.clone() } }) }
+
+priv fn Desk.keep_accounts(d: Desk, all: Vec<settings.Account>) needs { std.os.Libc, std.sys.Random } {
+    settings.keep_accounts(d.places, all) catch { settings.Unreadable { why } => d.cloud_no(0, why) }
+    d.cloud_now()
+}
+
+fn Desk.cloud(d: Desk, move do: CloudJob) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, kernel.Calls } {
+    match move do {
+        .Look => d.cloud_now()
+        .App { file, text } => {
+            let app = if text != "" {
+                let parts: Vec<str> = []
+                for w in text.split(" ") { if w != "" { parts.push(w.clone()) } }
+                if parts.len() == 2 { Option.Some(gdrive.App { id: parts[0].clone(), secret: parts[1].clone() }) } else { Option<gdrive.App>.None }
+            } else if disk.read(file) is .Some(b) { gdrive.App.read(b) } else { Option<gdrive.App>.None }
+            match app {
+                .Some(x) => if x.good() && x.keep(d.places.state) { d.cloud_now() } else { d.cloud_no(0, "That app can't be used") }
+                .None => d.cloud_no(0, if text != "" { "Type the app's ID, a space, and its secret" } else { "That isn't the file of a desktop app from Google's console" })
+            }
+        }
+        .Sign { ticket, id, read } => {
+            let went = try d.sign(ticket, id, read)
+            if went is .Err(e) { d.cloud_no(ticket, e.why) }
+        }
+        .SignOut { id } => {
+            let set = d.settings()
+            for x in set.cloud.accounts { if x.id == id {
+                let (all, why) = efblood.signed_out(d.places, set, x, false)
+                if why.starts_with("!") { return d.cloud_no(0, "${why[1..why.len()]}") }
+                d.keep_accounts(all)
+                return if why != "" { d.cloud_no(0, why) } else { d.tell(.Cloud { says: .Said { text: "${x.name} is signed out" } }) }
+            } }
+        }
+        .Rename { id, name } => {
+            let all = d.settings().cloud.accounts.clone()
+            let others: Vec<settings.Account> = []
+            for x in all { if x.id != id { others.push(x.clone()) } }
+            for i in 0..all.len() { if all[i].id == id { all[i].name = efblood.free_title(others, name) } }
+            d.keep_accounts(all)
+        }
+        .Teams { id } => {
+            let made = try gdrive.Google.of(d.places.state, id, d.home)
+            match move made {
+                .Err(e) => d.cloud_no(0, e.why)
+                .Ok(g) => {
+                    let g = move g
+                    let got = try g.teams()
+                    g.end()
+                    match move got { .Ok(all) => d.tell(.Cloud { says: .Teams { id, all: move all } }), .Err(e) => d.cloud_no(0, e.why) }
+                }
+            }
+        }
+        .Place { of, team, name } => {
+            let all = d.settings().cloud.accounts.clone()
+            for x in all.clone() { if x.id == of {
+                let new = efblood.shared_place(x, team, name)
+                if all.any(|y: settings.Account| y.id == new.id) { return d.cloud_no(0, "That's in the list already") }
+                new.name = efblood.free_title(all, new.name)
+                all.push(move new)
+                return d.keep_accounts(all)
+            } }
+        }
+        .Clear => {
+            let _ = gdrive.tidy_shelf(d.places.cache, 0)
+            d.cloud_now()
+        }
+        .Refresh { drop } => {
+            let set = d.settings()
+            if drop {
+                for x in set.cloud.accounts { gdrive.drop_catalog(d.places.cache, x.id) }
+                return
+            }
+            let n: u64 = 0
+            for x in set.cloud.accounts {
+                let made = try gdrive.connect(gdrive.Wish.of(set, x.id), d.places)
+                match move made {
+                    .Err(e) => return d.cloud_no(0, "${x.name}: ${e.why}")
+                    .Ok(g) => {
+                        let g = move g
+                        let went = try g.refresh()
+                        g.end()
+                        match went { .Ok(k) => n += k, .Err(e) => return d.cloud_no(0, "${x.name}: ${e.why}") }
+                    }
+                }
+            }
+            d.tell(.Cloud { says: .Said { text: "Searches know $n things on Google Drive" } })
+        }
+    }
+}
+
+/// Signs in, for as long as the window wants it. `id`: signs that one in again.
+priv fn Desk.sign(d: Desk, ticket: u64, id: str, read: bool) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, kernel.Calls } fails { gdrive.Trouble } {
+    let Some(app) = gdrive.App.kept(d.places.state) else { return d.cloud_no(ticket, "Google needs to know an app first") }
+    let (w, s) = gdrive.begin(app, read, "")?
+    d.tell(.Cloud { says: .Page { ticket, url: s.url.clone() } })
+    efblood.open_page(s.url)
+    let word = ""
+    let why: Option<gdrive.Trouble> = .None
+    // In short waits, so that giving up is heard at once.
+    let end = std.sys.Clock.now() + 600_000_000_000
+    while word == "" && why is .None {
+        if d.signing.load(.Relaxed) != ticket { break }
+        let got = try w.word(s, 250)
+        match move got {
+            .Ok(x) => word = move x
+            .Err(e) => if e.code != 110 || std.sys.Clock.now() > end { why = .Some(e) }
+        }
+    }
+    w.close()
+    if why is .Some(e) { return d.cloud_no(ticket, e.why) }
+    if word == "" { return }
+    let new = id == ""
+    let r = (try std.sys.Random.bytes(4)).ok() ?? []
+    let id = if new { "g${std.enc.hex_str(r)}" } else { id.clone() }
+    let who = gdrive.finish(d.places.state, id, d.home, app, s, word)?
+    let name = who.mail.clone()
+    if new {
+        let all = d.settings().cloud.accounts.clone()
+        name = efblood.free_title(all, who.mail)
+        all.push(settings.Account { id, name: name.clone(), access: if read { "read" } else { "full" } })
+        d.keep_accounts(all)
+    } else { d.cloud_now() }
+    d.tell(.Cloud { says: .In { ticket, name: move name } })
+}
+
+/// Shows something's own page on Google Drive.
+fn Desk.show_page(d: Desk, id: str, way: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, kernel.Calls } {
+    let made = try gdrive.connect(gdrive.Wish.of(d.settings(), id), d.places)
+    match move made {
+        .Err(e) => d.cloud_no(0, e.why)
+        .Ok(g) => {
+            let g = move g
+            let got = try g.find(way)
+            g.end()
+            match got { .Ok(x) => efblood.open_page(if x.web == "" { "https://drive.google.com/open?id=${x.id}" } else { x.web }), .Err(e) => d.cloud_no(0, e.why) }
+        }
+    }
+}
+
+/// Saves Google's documents as files here.
+fn Desk.papers(d: Desk, id: str, ways: Vec<Vec<u8>>, form: str, into: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, kernel.Calls } {
+    let r = ops.Report.new()
+    let why = ""
+    let made = try gdrive.connect(gdrive.Wish.of(d.settings(), id), d.places)
+    match move made {
+        .Err(e) => why = e.why.clone()
+        .Ok(g) => {
+            let g = move g
+            for w in ways {
+                if d.meter.stopped() { break }
+                let got = try g.save_as(w, form, into)
+                match got { .Ok(p) => r.deeds.push(.Made { path: p.clone() }), .Err(e) => why = e.why.clone() }
+            }
+            g.end()
+        }
+    }
+    let n = r.deeds.len()
+    let first: Vec<u8> = if n > 0 && r.deeds[0] is .Made { path } { path.clone() } else { [] }
+    if n > 0 { d.keep(move r, "Saved ${if n == 1 { std.text.from_utf8_lossy(disk.name_of(first)) } else { things(n) }} in ${std.text.from_utf8_lossy(disk.name_of(into))}", [], false) } else { d.tell(.Worked { note: first_up(why), bad: true, seek: [], edit: false, undoable: false }) }
+}
+
+/// A numbered step, for what the user has to do on Google's pages.
+priv fn step(mut v: ui.View<Msg>, n: u64, what: str, k: Looks) {
+    v.row_at("step", n, ui.Box { h: .Fixed(26.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.row("n", ui.Box { w: .Fixed(18.0) }) { mut v => v.text("t", "$n", k.name) }
+        v.text_box("t", what, .Fill, .Fixed(18.0), k.about)
+    }
+}
+
+/// The upper part of the page: the accounts, or how to get to the first.
+fn cloud_body(a: App, k: Looks, mut v: ui.View<Msg>) {
+    let c: view Cloud = a.cloud
+    if !c.app {
+        v.row("head", ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v => v.text("t", "Once, before the first account", k.section) }
+        v.row("why", ui.Box { h: .Hug, pad: ui.Insets.xy(10.0, 6.0) }) { mut v => v.text("t", "Google only lets programs in that it knows, and nobody has registered this one. You make a key of your own, for free. Everything then goes from here to Google directly, and nowhere else.", k.about) }
+        step(mut v, 1, "Make a project in Google's console, and turn on the Google Drive API", k)
+        step(mut v, 2, "Under Clients, make one for a desktop app", k)
+        step(mut v, 3, "Download its file. If it's in Downloads, it's found here", k)
+        v.row("do", ui.Box { h: .Fixed(50.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            if c.found.len() > 0 { press(mut v, 0, "Use the file in Downloads", true, .Cloud { do: .Found }, k) }
+            press(mut v, 1, "Open Google's console", c.found.len() == 0, .Cloud { do: .Console }, k)
+            press(mut v, 2, "I have it already", false, .Cloud { do: .Type }, k)
+        }
+        if a.typing == .Entry && a.entry == "cloud.app" { v.row("add:cloud.app", ui.Box { h: .Fixed(42.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => line(a, "The file, or the app's ID and its secret", k, mut v) } }
+    }
+    let all = a.set.cloud.accounts
+    if c.app || all.len() > 0 {
+        v.row("head2", ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v => v.text("t", "Accounts", k.section) }
+        for i in 0..all.len() { account_row(a, all[i], i, k, mut v) }
+        if all.len() == 0 && c.signing == 0 { v.row("none", ui.Box { h: .Hug, pad: ui.Insets.xy(10.0, 8.0) }) { mut v => v.text("t", "Sign in, and your Drive is a folder in the sidebar that every program can use. Files come when they're read; nothing is copied before.", k.about) } }
+    }
+    if c.app { v.row("sign", ui.Box { h: .Fixed(50.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        if c.signing != 0 {
+            v.text_box("t", if c.url == "" { "Asking Google…" } else { "Google's page is open in your browser. Come back when you're done there." }, .Fill, .Fixed(18.0), k.foot)
+            if c.url != "" { press(mut v, 0, "Copy its address", false, .Cloud { do: .CopyPage }, k) }
+            press(mut v, 1, "Cancel", false, .Cloud { do: .GiveUp }, k)
+        } else {
+            press(mut v, 2, "Sign in with Google", true, .Cloud { do: .Sign { id: "", read: false } }, k)
+            press(mut v, 3, "Sign in to read only", false, .Cloud { do: .Sign { id: "", read: true } }, k)
+        }
+    } }
+    if c.why != "" { v.row("wrong", ui.Box { h: .Hug, pad: ui.Insets.xy(10.0, 6.0) }) { mut v => v.text("t", c.why, k.body) } }
+    v.spacer("end", .Fill, .Fixed(16.0))
+}
+
+priv fn account_row(a: App, x: settings.Account, i: u64, k: Looks, mut v: ui.View<Msg>) {
+    let who = drive_address(x.id)
+    let up = false
+    for s in a.net.all { if s.address == who && s.root.len() > 0 { up = true } }
+    let key = false
+    for y in a.cloud.keys { if y == x.id { key = true } }
+    let part = x.under is .Some(_)
+    let says = if !key { "Google wants you to sign in again" } else if a.net.going == who { "Connecting…" } else if up { "Connected" } else { "Not connected" }
+    if x.access == "read" { says = "$says, only for reading" }
+    v.row_at("account", i, ui.Box { h: .Fixed(52.0), align: .Center, gap: 14.0, pad: ui.Insets { left: if part { 34.0 } else { 10.0 }, right: 10.0 }, style: k.row }) { mut v =>
+        v.system_symbol("i", if part { "folder.line" } else { "cloud" }, 20.0, 18.0, 1, .Color(ink(if up { RED } else { DIM })))
+        v.col("t", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("n", x.name, .Fill, .Fixed(18.0), k.name)
+            v.text_box("s", says, .Fill, .Fixed(16.0), k.about)
+        }
+        if !part && key { press(mut v, 0, if a.cloud.teams_of == x.id { "Fewer" } else { "Shared drives" }, false, .Cloud { do: .Teams { id: x.id.clone() } }, k) }
+        if key { press(mut v, 1, if up { "Open" } else { "Connect" }, false, .Net { do: .Click { address: who.clone() } }, k) } else { press(mut v, 2, "Sign in", true, .Cloud { do: .Sign { id: efblood.key_of(x), read: x.access == "read" } }, k) }
+        v.row("more", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: k.button }) { mut v => v.system_symbol("i", "more", 15.0, 15.0, 1, .Color(ink(SOFT))) }
+        let address = who.clone()
+        v.on_input(|move e: ui.InputEvent| match e.kind { .Down { button: _, clicks: _ } => .Send(.Net { do: .Menu { address: address.clone(), at: (e.rect.x + e.rect.w - MENU_W, e.rect.y + e.rect.h + 4.0) } }), _ => .Pass })
+    }
+    if a.cloud.teams_of != x.id { return }
+    offer(a, x.id, 1000 * (i + 1), "", "What others shared with you", k, mut v)
+    for n in 0..a.cloud.teams.len() { offer(a, x.id, 1000 * (i + 1) + n + 1, a.cloud.teams[n].0, a.cloud.teams[n].1, k, mut v) }
+    if a.cloud.asking || a.cloud.teams.len() == 0 { v.row_at("offer", 1000 * (i + 1) + 999, ui.Box { h: .Fixed(34.0), align: .Center, pad: ui.Insets { left: 44.0 } }) { mut v => v.text("t", if a.cloud.asking { "Asking Google for the drives of your teams…" } else { "No team shares a drive with this account" }, k.about) } }
+}
+
+/// A shared place that can be added.
+priv fn offer(a: App, of: str, i: u64, team: str, name: str, k: Looks, mut v: ui.View<Msg>) {
+    let new = efblood.shared_place(settings.Account { id: of.clone(), name: "" }, team, name)
+    for x in a.set.cloud.accounts { if x.id == new.id { return } }
+    v.row_at("offer", i, ui.Box { h: .Fixed(38.0), align: .Center, gap: 14.0, pad: ui.Insets { left: 34.0, right: 10.0 }, style: k.button_off }) { mut v =>
+        v.system_symbol("i", "folder.line", 16.0, 16.0, 1, .Color(ink(DIM)))
+        v.text_box("n", name, .Fill, .Fixed(18.0), k.foot)
+        press(mut v, 0, "Add", false, .Cloud { do: .Place { of: of.clone(), team: team.clone(), name: name.clone() } }, k)
+    }
+}

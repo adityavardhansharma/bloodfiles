@@ -46,7 +46,7 @@ priv fn account(at: Place, name: str) -> Option<settings.Account> {
     .None
 }
 
-priv fn key_of(a: settings.Account) -> str { "${a.under ?? a.id}" }
+pub fn key_of(a: settings.Account) -> str { "${a.under ?? a.id}" }
 
 /// The accounts that are signed in, as people see them.
 pub fn cloud_names(at: Place) -> str {
@@ -60,8 +60,45 @@ priv fn missing(at: Place, name: str) -> u8 needs { std.sys.Stdio } {
     failed(if all == "" { "no Google account is signed in: efblood drive add" } else if name == "" { "which one? $all" } else { "there's no Google account called $name, only $all" })
 }
 
+/// A name no other account has, and that can be a folder's.
+pub fn free_title(all: [settings.Account], name: str) -> str {
+    let base = name.trim().replace("/", "-").replace(":", "-")
+    if base == "" { base = "Google Drive" }
+    let title = base.clone()
+    for i in 2..100u64 { if all.any(|a: settings.Account| a.name == title) { title = "$base $i" } }
+    title
+}
+
+/// What others shared with an account, or a team's drive, as a place of its own.
+pub fn shared_place(a: settings.Account, team: str, name: str) -> settings.Account {
+    let key = key_of(a)
+    if team == "" { return settings.Account { id: "${key}s", name: "Shared with me", access: a.access.clone(), under: .Some(key), place: .Some("shared") } }
+    settings.Account { id: "${key}t${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(team))[0..3])}", name: name.clone(), access: a.access.clone(), under: .Some(key), place: .Some("team"), drive: .Some(team.clone()) }
+}
+
+/// Signs an account out, here and at Google: the accounts that are left, and what there is to say.
+/// It starts with a `!` when nothing was done.
+pub fn signed_out(p: settings.Places, set: settings.Settings, a: settings.Account, force: bool) -> (Vec<settings.Account>, str) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, kernel.Calls } {
+    let all: Vec<settings.Account> = []
+    let going: Vec<settings.Account> = []
+    for x in set.cloud.accounts { if x.id != a.id && (x.under ?? "") != a.id { all.push(x.clone()) } else { going.push(x.clone()) } }
+    for x in going { for m in mounts.mounted() { if m.address == "drive://${x.id}/" && !mounts.leave(m.at, force) { return (move all, "!something on ${x.name} is still in use; close it first") } } }
+    for x in going { gdrive.drop_catalog(p.cache, x.id) }
+    let why = ""
+    if a.under is .None {
+        let there = try gdrive.Google.of(p.state, a.id, p.home)
+        if move there is .Ok(g) {
+            let g = move g
+            if !g.revoke() { why = "Google couldn't be told; take blood_file's access away at https://myaccount.google.com/connections" }
+            g.end()
+        }
+        gdrive.forget(p.state, a.id)
+    }
+    (move all, why)
+}
+
 /// Opens a page in the user's browser.
-priv fn open_page(url: str) needs { std.sys.Process } {
+pub fn open_page(url: str) needs { std.sys.Process } {
     let words: Vec<std.bytes.Bytes> = []
     for w in ["setsid", "-f", "xdg-open", url.clone()] { words.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
     let _ = try std.sys.run_raw_inherit(std.sys.RawCommand.new(move words), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })
@@ -73,7 +110,7 @@ priv fn keep_all(at: Place, to: Vec<settings.Account>) -> u8 needs { std.os.Libc
 }
 
 /// Signs in: opens the browser, waits, and says who it is.
-priv fn sign(at: Place, id: str, app: gdrive.App, read: bool, quiet: bool) -> Option<gdrive.Owner> needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } {
+priv fn sign(at: Place, id: str, app: gdrive.App, read: bool, quiet: bool) -> Option<gdrive.Owner> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, kernel.Calls } {
     let got = try gdrive.begin(app, read, "")
     let (w, s) = match move got {
         .Ok(x) => x
@@ -125,7 +162,7 @@ priv fn on_drive(at: Place, p: [u8]) -> Option<(settings.Account, Vec<u8>)> need
 }
 
 /// Does something with a Drive that needn't be connected.
-priv fn with_drive<E>(at: Place, a: settings.Account, what: |gdrive.Drive| -> u8 from { what } fails E) -> u8 needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } fails E {
+priv fn with_drive<E>(at: Place, a: settings.Account, what: |gdrive.Drive| -> u8 from { what } fails E) -> u8 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, kernel.Calls } fails E {
     let made = try gdrive.connect(gdrive.Wish.of(at.set, a.id), at.places)
     let d = match move made { .Ok(d) => d, .Err(e) => return failed(e.why) }
     let d = move d
@@ -141,7 +178,7 @@ priv fn field(mut out: Vec<u8>, key: str, v: str) {
     push_json(mut out, std.bytes.of_str(v))
 }
 
-pub fn cloud_main(argv: [Vec<u8>], at: Place) -> u8 needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls, std.tasks.Tasks, ipc.Messages } {
+pub fn cloud_main(argv: [Vec<u8>], at: Place) -> u8 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, kernel.Calls, std.tasks.Tasks, ipc.Messages } {
     let words: Vec<str> = []
     for w in plain(argv, ["--app", "--in"]) { words.push(shown(w)) }
     let verb = if words.len() > 0 { words[0].clone() } else { "" }
@@ -173,8 +210,7 @@ pub fn cloud_main(argv: [Vec<u8>], at: Place) -> u8 needs { line.Net, std.sys.Ho
             let Some(who) = sign(at, id, app, flag(argv, "--read"), flag(argv, "--no-browser")) else { return 1 }
             let all = at.set.cloud.accounts.clone()
             let title = if name != "" { name } else if who.mail != "" { who.mail.clone() } else { "Google Drive" }
-            title = title.replace("/", "-").replace(":", "-")
-            for i in 2..100u64 { if all.any(|a: settings.Account| a.name == title) { title = "${if name != "" { name } else { who.mail }} $i" } }
+            title = free_title(all, title)
             all.push(settings.Account { id, name: title.clone(), access: if flag(argv, "--read") { "read" } else { "full" } })
             let code = keep_all(at, all)
             if code == 0 { say("${who.name} is signed in as $title, ${size_of(who)}. efblood drive connect '$title' makes it a folder") }
@@ -189,24 +225,9 @@ pub fn cloud_main(argv: [Vec<u8>], at: Place) -> u8 needs { line.Net, std.sys.Ho
         }
         "remove" => {
             let Some(a) = account(at, name) else { return missing(at, name) }
-            let all: Vec<settings.Account> = []
-            for x in at.set.cloud.accounts {
-                if x.id != a.id && (x.under ?? "") != a.id {
-                    all.push(x.clone())
-                    continue
-                }
-                for m in mounts.mounted() { if m.address == "drive://${x.id}/" && !mounts.leave(m.at, flag(argv, "--force")) { return failed("something on ${x.name} is still in use; close it, or --force") } }
-                gdrive.drop_catalog(at.cache, x.id)
-            }
-            if a.under is .None {
-                let there = try gdrive.Google.of(at.places.state, a.id, at.places.home)
-                if move there is .Ok(g) {
-                    let g = move g
-                    if !g.revoke() { say("Google couldn't be told; take blood_file's access away at https://myaccount.google.com/connections") }
-                    g.end()
-                }
-                gdrive.forget(at.places.state, a.id)
-            }
+            let (all, why) = signed_out(at.places, at.set, a, flag(argv, "--force"))
+            if why.starts_with("!") { return failed("${why[1..why.len()]}") }
+            if why != "" { say(why) }
             let code = keep_all(at, all)
             if code == 0 { say("${a.name} is gone from here") }
             code
@@ -229,7 +250,7 @@ pub fn cloud_main(argv: [Vec<u8>], at: Place) -> u8 needs { line.Net, std.sys.Ho
             if words.len() < 3 { return failed("which place? efblood drive places $name") }
             let Some(a) = account(at, name) else { return missing(at, name) }
             let what = words[2].clone()
-            let new = settings.Account { id: "${key_of(a)}s", name: "Shared with me", access: a.access.clone(), under: .Some(key_of(a)), place: .Some("shared") }
+            let new = shared_place(a, "", "")
             if what != "shared" {
                 let teams: Vec<(str, str)> = []
                 let code = drive_done(try with_drive<gdrive.Trouble>(at, a, |d: gdrive.Drive| -> u8 {
@@ -240,17 +261,13 @@ pub fn cloud_main(argv: [Vec<u8>], at: Place) -> u8 needs { line.Net, std.sys.Ho
                 let found = false
                 for (id, n) in teams { if n == what || id == what {
                     found = true
-                    new.name = n.replace("/", "-").replace(":", "-")
-                    new.place = .Some("team")
-                    new.drive = .Some(id.clone())
-                    new.id = "${key_of(a)}t${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(id))[0..3])}"
+                    new = shared_place(a, id, n)
                 } }
                 if !found { return failed("no team shares a drive called $what with this account") }
             }
             let all = at.set.cloud.accounts.clone()
             if all.any(|x: settings.Account| x.id == new.id) { return failed("that place is there already") }
-            let title = new.name.clone()
-            for i in 2..100u64 { if all.any(|x: settings.Account| x.name == title) { title = "${new.name} $i" } }
+            let title = free_title(all, new.name)
             new.name = title.clone()
             all.push(move new)
             let code = keep_all(at, all)
@@ -295,7 +312,7 @@ pub fn cloud_main(argv: [Vec<u8>], at: Place) -> u8 needs { line.Net, std.sys.Ho
     }
 }
 
-priv fn cloud_list(at: Place, json: bool) -> u8 needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } {
+priv fn cloud_list(at: Place, json: bool) -> u8 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, kernel.Calls } {
     let all = at.set.cloud.accounts
     if all.len() == 0 && !json {
         say(if gdrive.App.kept(at.places.state) is .Some(_) { "nobody is signed in: efblood drive add" } else { "nobody is signed in: efblood drive help says how" })
@@ -349,7 +366,7 @@ priv fn cloud_list(at: Place, json: bool) -> u8 needs { line.Net, std.sys.Host, 
 }
 
 /// Brings every list up to date that's older than `age` seconds.
-pub fn cloud_refresh(at: Place, age: i64, loud: bool) -> u8 needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } {
+pub fn cloud_refresh(at: Place, age: i64, loud: bool) -> u8 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, kernel.Calls } {
     let code: u8 = 0
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     for a in at.set.cloud.accounts {
@@ -378,7 +395,7 @@ pub fn cloud_refresh(at: Place, age: i64, loud: bool) -> u8 needs { line.Net, st
     code
 }
 
-priv fn cloud_index(at: Place, what: str) -> u8 needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } {
+priv fn cloud_index(at: Place, what: str) -> u8 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, kernel.Calls } {
     match what {
         "" => {
             print(if !at.set.cloud.index { "off" } else if !at.set.agents.gdrive { "on, but not for the command line: efblood settings agents.gdrive true" } else { "on" })
@@ -400,7 +417,7 @@ priv fn cloud_index(at: Place, what: str) -> u8 needs { line.Net, std.sys.Host, 
 }
 
 /// Asks Google itself. What it finds is shown where it is when that's known, or with its page.
-priv fn cloud_find(argv: [Vec<u8>], words: Vec<str>, at: Place, json: bool) -> u8 needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } {
+priv fn cloud_find(argv: [Vec<u8>], words: Vec<str>, at: Place, json: bool) -> u8 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, kernel.Calls } {
     let ask = gdrive.Asked { words: [], inside: flag(argv, "--inside") }
     for i in 1..words.len() { for w in words[i].split(" ") { if w != "" { ask.words.push("$w") } } }
     if ask.words.len() == 0 { return failed("which words?") }
@@ -439,8 +456,8 @@ priv fn cloud_find(argv: [Vec<u8>], words: Vec<str>, at: Place, json: bool) -> u
 }
 
 /// `--drive-live`: the lists as they are now, and what Google finds inside of documents.
-priv fn ask_drives(argv: [Vec<u8>], mut at: Place) needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } {
-    if !at.set.cloud.index || !at.set.agents.gdrive { return say("--drive-live needs the list of Google Drive: efblood drive index on") }
+fn ask_drives(argv: [Vec<u8>], mut at: Place, window: bool) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, kernel.Calls } {
+    if !at.set.cloud.index || !window && !at.set.agents.gdrive { return say("--drive-live needs the list of Google Drive: efblood drive index on") }
     let _ = cloud_refresh(at, 5, false)
     if !at.set.cloud.fulltext { return }
     let ask = gdrive.Asked { words: [], inside: true }
