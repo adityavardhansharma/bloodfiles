@@ -98,7 +98,7 @@ priv fn Server.late(s: Server, node: u64, l: reach.Look) -> reach.Look {
 }
 
 /// Another name in a folder, or one less.
-priv fn Server.changed(s: Server, up: u64) { s.tree.with(|mut t: Tree| -> () { let _ = t.seen.remove(up) }) }
+priv fn Server.changed(s: Server, up: u64) { s.tree.with(|mut t: Tree| -> () { t.changed(up) }) }
 
 /// The number for a file that was opened.
 priv fn Server.opened(s: Server, node: u64, move far: Vec<u8>, l: reach.Look, writes: bool) -> (u64, bool) {
@@ -130,10 +130,9 @@ priv fn Server.quiet(s: Server, node: u64) needs { std.sys.Clock } {
 
 priv fn Server.give(s: Server, all: Vec<Job>) { for j in all { let _ = std.sync.Channel.send(s.jobs, j.clone()) } }
 
-priv fn Server.reply(s: Server, w: Want, d: [u8], wrong: i32) needs { std.os.Libc } {
+priv fn Server.reply(s: Server, w: Want, mut d: Vec<u8>, wrong: i32) needs { std.os.Libc } {
     if wrong != 0 { return fuse.say(s.fd, w.id, wrong) }
-    let p = fuse.Pen.to(w.id)
-    p.b.push_bytes(d)
+    let p = fuse.Pen { b: std.mem.take(mut d) }
     p.go(s.fd)
 }
 
@@ -282,7 +281,11 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             if !there { fail no(9) }
             if start { jobs.push(.Lane { file }) }
             s.give(jobs)
-            if got is .Some((d, e)) { s.reply(w, d, e) }
+            if move got is .Some(x) {
+                let (d, e) = move x
+                let d = move d
+                s.reply(w, mut d, e)
+            }
         }
         fuse.WRITE => {
             let file = fuse.n64(b, 0)
@@ -367,9 +370,10 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             fuse.say(s.fd, a.id, 0)
         }
         fuse.OPENDIR => {
+            let turn = s.tree.with(|mut t: Tree| -> u64 { t.turn })
             let all = reach.Far.list(k, s.path(a.node)?)?
             let now = std.sys.Clock.now()
-            s.tree.with(|mut t: Tree| -> () { t.see(a.node, all, now) })
+            s.tree.with(|mut t: Tree| -> () { t.see(a.node, all, now, turn) })
             let lines: Vec<(Vec<u8>, reach.Look)> = []
             for x in all { lines.push((x.name.clone(), x.look)) }
             let id = s.next.fetch_add(1, .Relaxed)
@@ -508,7 +512,7 @@ priv fn Server.work(s: Server, k: u64, move job: Job) needs { reach.Far, std.os.
                 let _ = with(mut f, file, |mut x: File| -> () { ready = x.came(piece, std.mem.take(mut out), wrong) })
                 move ready
             })
-            for (w, d, e) in all { s.reply(w, d, e) }
+            for x in mut all { s.reply(x.0, mut x.1, x.2) }
         }
         .Store { file, at, data } => {
             let wrong: i32 = 9
@@ -528,10 +532,11 @@ priv fn Server.work(s: Server, k: u64, move job: Job) needs { reach.Far, std.os.
             let gone = s.files.with(|mut f: Map<u64, File>| -> Option<File> { f.remove(file) })
             if move gone is .Some(x) {
                 let _ = try reach.Far.shut(k, x.far)
+                let up = s.up(x.node)
                 if x.writes { s.tree.with(|mut t: Tree| -> () { t.with(x.node, |mut n: Node| -> () {
                     n.writers = n.writers.saturating_sub(1)
                     if n.writers == 0 { n.wrote = 0 }
-                }) }) }
+                }); t.changed(up) }) }
             }
         }
     }
