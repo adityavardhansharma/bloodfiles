@@ -25,11 +25,15 @@ pub struct Drive {
     open: std.sync.Mutex<Vec<Open>>
     count: std.sync.Atomic<u64>
     over: std.sync.Semaphore
+    /// What was thrown away from here, by the name it got in the trash.
+    thrown: std.sync.Mutex<Map<str, str>>
 }
 
 /// Google's trash, as a folder at the top that isn't listed. Moving something in there throws it
 /// away, moving it out brings it back, and deleting it there is for good.
 pub const TRASH: str = ".trash"
+/// Something in the trash that's given this name there goes back to where it was.
+const BACK: str = ".back"
 priv const TRASHED: str = "*trash"
 const SHARED: str = "*shared"
 
@@ -40,7 +44,7 @@ fn wrong(code: i32) -> std.os.Errno { std.os.Errno { code } }
 fn as_errno<T>(move r: Result<T, Trouble>) -> T fails { std.os.Errno } { match move r { .Ok(x) => x, .Err(e) => fail wrong(e.code) } }
 
 pub fn Drive.new(move g: Google, w: Wish, cache: [u8]) -> Drive needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } {
-    let d = Drive { g: move g, wish: w.clone(), root: "", cache: cache.to_vec(), shelf: Shelf.of(cache, w.gb), folders: std.sync.Mutex.new<Map<str, Folder>>(Map.new()), open: std.sync.Mutex.new<Vec<Open>>([]), count: std.sync.Atomic.new(0u64), over: std.sync.Semaphore.new(0) }
+    let d = Drive { g: move g, wish: w.clone(), root: "", cache: cache.to_vec(), shelf: Shelf.of(cache, w.gb), folders: std.sync.Mutex.new<Map<str, Folder>>(Map.new()), open: std.sync.Mutex.new<Vec<Open>>([]), count: std.sync.Atomic.new(0u64), over: std.sync.Semaphore.new(0), thrown: std.sync.Mutex.new<Map<str, str>>(Map.new()) }
     d
 }
 
@@ -54,12 +58,13 @@ pub fn Drive.start(mut d: Drive) needs { line.Net, std.sys.Dns, std.sys.Random, 
 }
 
 pub fn Drive.end(move d: Drive) needs { line.Net } {
-    let Drive { g, shelf, folders, open, .. } = move d
+    let Drive { g, shelf, folders, open, thrown, .. } = move d
     let g = move g
     g.end()
     let Shelf { slabs, .. } = move shelf
     let _ = std.sync.Mutex.into_inner(move slabs)
     let _ = std.sync.Mutex.into_inner(move folders)
+    let _ = std.sync.Mutex.into_inner(move thrown)
     let _ = std.sync.Mutex.into_inner(move open)
 }
 
@@ -143,7 +148,9 @@ pub fn Drive.find(d: Drive, path: [u8]) -> Item needs { line.Net, std.sys.Dns, s
         let part = std.bytes.of_str(one)
         if first && one == TRASH { at = trash_item() } else {
             if !at.is_dir() { fail no("That's not a folder", 20) }
-            let Some(x) = d.seek(at.real, part)? else { fail no("There's no ${std.text.from_utf8_lossy(path)} on Google Drive", 2) }
+            let got = d.seek(at.real, part)?
+            if got is .None && at.real == TRASHED && d.thrown.with(|mut t: Map<str, str>| -> Option<str> { t.get_cloned("$one") }) is .Some(id) { got = .Some(d.by_id(id)?) }
+            let Some(x) = move got else { fail no("There's no ${std.text.from_utf8_lossy(path)} on Google Drive", 2) }
             at = move x
         }
         first = false
@@ -578,8 +585,16 @@ pub fn Drive.rename(d: Drive, from: [u8], to: [u8], over: bool) needs { line.Net
     let new = d.find(disk.parent(to))?
     if new.real == SHARED { fail no("Nothing can be put here", 13) }
     if new.real == TRASHED {
-        if old.real == TRASHED { return }
+        if old.real == TRASHED {
+            // Back to where it was.
+            if !disk.name_of(to).starts_with(std.bytes.of_str(BACK)) { return }
+            let _ = d.patch(x.id, "", "{\"trashed\":false}")?
+            d.drop(TRASHED, x.id)
+            d.forget_folder(x.up)
+            return
+        }
         d.throw(x, old.real)?
+        d.thrown.with(|mut t: Map<str, str>| -> () { t.insert(std.text.from_utf8_lossy(disk.name_of(to)), x.id.clone()) })
         d.open.with(|mut o: Vec<Open>| -> () { for y in mut o { if y.path.view_of() == from { y.gone = true } } })
         return
     }
@@ -591,7 +606,7 @@ pub fn Drive.rename(d: Drive, from: [u8], to: [u8], over: bool) needs { line.Net
     }
     let name = std.text.from_utf8_lossy(disk.name_of(to))
     // A name that only looks different here stays as Google has it.
-    let body = if disk.name_of(from) == disk.name_of(to) { "" } else { "\"name\":${quoted(if x.is_paper() && name.ends_with(PAGE) { "${name[0..(name.len() - PAGE.len())]}" } else { name })}" }
+    let body = if disk.name_of(from) == disk.name_of(to) || x.plain() == name { "" } else { "\"name\":${quoted(if x.is_paper() && name.ends_with(PAGE) { "${name[0..(name.len() - PAGE.len())]}" } else { name })}" }
     if old.real == TRASHED { body = if body == "" { "\"trashed\":false" } else { "$body,\"trashed\":false" } }
     let from_up = if old.real == TRASHED || old.real == SHARED { x.up.clone() } else { old.real.clone() }
     let more = if from_up == new.real { "" } else { "&addParents=${reach.escape(std.bytes.of_str(new.real), false)}${if from_up == "" { "" } else { "&removeParents=${reach.escape(std.bytes.of_str(from_up), false)}" }}" }
