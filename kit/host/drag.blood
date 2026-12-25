@@ -1,0 +1,266 @@
+/// Dragging between programs. What comes over a window is a guest: the app hears where it is and
+/// says whether it's welcome. What leaves the window becomes the compositor's to carry.
+namespace host
+
+/// Something held over a window, let go on it, or gone again. `list`: the addresses of files, one
+/// to a line. `moves`: whoever it comes from would give it away.
+pub struct Guest { pub dropped: bool, pub gone: bool, pub x: f32, pub y: f32, pub list: Vec<u8>, pub moves: bool }
+
+struct Drag {
+    /// Rung whenever a guest does something.
+    bell: i32
+    /// What's over a window, and the number it came in with.
+    offer: u32
+    serial: u32
+    window: u64
+    x: f32
+    y: f32
+    list: Vec<u8>
+    news: bool
+    dropped: bool
+    gone: bool
+    /// What its giver allows, what the compositor chose, and what we said last: 1 to copy, 2 to move.
+    allowed: u32
+    chosen: u32
+    said: u32
+    /// What we carry out ourselves, and the picture under the pointer.
+    source: u32
+    carried: Copied
+    icon: u32
+    view: u32
+    canvas: Vec<Canvas>
+}
+
+fn Drag.none() -> Drag { Drag { bell: -1, offer: 0, serial: 0, window: 0, x: 0.0, y: 0.0, list: [], news: false, dropped: false, gone: false, allowed: 0, chosen: 0, said: 9, source: 0, carried: Copied { kinds: [], bytes: [] }, icon: 0, view: 0, canvas: [] } }
+
+const LIST: str = "text/uri-list"
+
+priv fn Host.tell_guest(mut h: Host) needs { std.os.Libc } {
+    h.display[0].drag.news = true
+    if h.display[0].drag.bell >= 0 { let _ = try std.os.Libc.write(h.display[0].drag.bell, b"!") }
+}
+
+/// The compositor on what's being dragged.
+fn Host.dragged(mut h: Host, n: wire.Note) needs { ipc.Messages, std.os.Libc, Raw } {
+    match n.op {
+        1 => {
+            let Some(i) = h.window_of(n.u(1)) else { return }
+            let id = n.u(4)
+            h.display[0].drag.offer = id
+            h.display[0].drag.serial = n.u(0)
+            h.display[0].drag.window = h.wins[i].id
+            h.display[0].drag.x = n.fixed(2)
+            h.display[0].drag.y = n.fixed(3)
+            h.display[0].drag.said = 9
+            h.display[0].drag.dropped = false
+            h.display[0].drag.gone = false
+            h.display[0].drag.chosen = 0
+            h.display[0].drag.allowed = 0
+            // Only files: read now, so that there's a target to show while it's still held.
+            h.display[0].drag.list = if h.display[0].drag.source != 0 { h.display[0].drag.carried.in_one_of([LIST]) } else { h.receive(id, [LIST], 500) }
+            for o in h.display[0].offers { if o.id == id { h.display[0].drag.allowed = o.gives } }
+            h.tell_guest()
+        }
+        2 => {
+            // After it was let go there's still what follows from that.
+            if h.display[0].drag.dropped { return }
+            h.display[0].drag.gone = true
+            h.end_offer(false)
+            h.tell_guest()
+        }
+        3 => {
+            h.display[0].drag.x = n.fixed(1)
+            h.display[0].drag.y = n.fixed(2)
+            h.tell_guest()
+        }
+        4 => {
+            h.display[0].drag.dropped = true
+            h.tell_guest()
+        }
+        _ => {}
+    }
+}
+
+/// Lets go of what was offered. `done`: we took it.
+fn Host.end_offer(mut h: Host, done: bool) needs { ipc.Messages } {
+    let id = h.display[0].drag.offer
+    if id == 0 { return }
+    if done && h.display[0].manager >= 3 { h.display[0].wire.call(id, 3, []) }
+    h.display[0].wire.call(id, 2, [])
+    let all = std.mem.take(mut h.display[0].offers)
+    all.retain(|o: Offer| o.id != id)
+    h.display[0].offers = move all
+    h.display[0].drag.offer = 0
+    h.display[0].wire.flush()
+}
+
+/// What an offer has, in the first of `kinds` it comes in. Whoever offers it has `ms` to start.
+fn Host.receive(mut h: Host, from: u32, kinds: [str], ms: i32) -> Vec<u8> needs { ipc.Messages, std.os.Libc, Raw } {
+    let found: Option<Vec<u8>> = .None
+    for k in kinds { for o in h.display[0].offers { if o.id == from && found is .None { for x in o.kinds { if x.view_of() == std.bytes.of_str(k) { found = .Some(x.clone()) } } } } }
+    let Some(kind) = found else { return [] }
+    let ends: [i32; 2] = [-1, -1]
+    if Raw.pipe(mut ends) != 0 { return [] }
+    let (r, w) = (ends[0], ends[1])
+    h.display[0].wire.out_files.push(w)
+    h.display[0].wire.begin(from, 1)
+    h.display[0].wire.s(kind)
+    h.display[0].wire.end()
+    h.display[0].wire.flush()
+    let _ = Raw.close(w)
+    let out: Vec<u8> = []
+    let buf = std.Vec.zeroed_u8(65536)
+    loop {
+        let p = std.os.poll_batch(r, std.os.POLLIN)
+        let _ = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), ms)
+        if p.items[0].revents == 0 { break }
+        let n = (try std.sys.read_raw(r, mut buf)).ok() ?? 0
+        if n == 0 { break }
+        out.push_bytes(buf[0..n])
+    }
+    let _ = Raw.close(r)
+    move out
+}
+
+/// The program that takes what we carry, about it.
+fn Host.carries(mut h: Host, n: wire.Note) needs { ipc.Messages, std.os.Libc, Raw } {
+    match n.op {
+        1 => {
+            let f = h.display[0].wire.file()
+            if f < 0 { return }
+            let c: view Copied = h.display[0].drag.carried
+            for i in 0..c.kinds.len() { if c.kinds[i].view_of() == n.s(0) { let _ = try std.os.write_raw_all(f, c.bytes[i]) } }
+            let _ = Raw.close(f)
+        }
+        // Nobody wanted it, or whoever took it has it all.
+        2 | 4 => h.end_drag()
+        3 => if h.display[0].manager < 3 { h.end_drag() }
+        _ => {}
+    }
+}
+
+priv fn Host.end_drag(mut h: Host) needs { ipc.Messages, Raw } {
+    let (source, icon, view_) = (h.display[0].drag.source, h.display[0].drag.icon, h.display[0].drag.view)
+    if source == 0 { return }
+    h.display[0].wire.call(source, 1, [])
+    if view_ != 0 { h.display[0].wire.call(view_, 0, []) }
+    if icon != 0 { h.display[0].wire.call(icon, 0, []) }
+    for c in h.display[0].drag.canvas {
+        h.display[0].wire.call(c.buffer, 0, [])
+        c.mem.close()
+    }
+    h.display[0].drag.canvas.clear()
+    h.display[0].drag.source = 0
+    h.display[0].drag.icon = 0
+    h.display[0].drag.view = 0
+    h.display[0].drag.carried = Copied { kinds: [], bytes: [] }
+    h.display[0].wire.flush()
+}
+
+/// Hands what's carried in the window over to the compositor. `says`: written under the pointer.
+/// Whether it did; not without a button held down.
+fn Host.carry_out(mut h: Host, move what: Copied, says: str) -> bool needs { ipc.Messages, std.os.Libc, Raw, std.tasks.Tasks } {
+    if h.display.len() == 0 { return false }
+    let (m, dev, serial) = (h.display[0].devices, h.display[0].device, h.display[0].pressed)
+    let Some(i) = h.at(h.display[0].under) else { return false }
+    if m == 0 || dev == 0 || serial == 0 || h.display[0].drag.source != 0 { return false }
+    let id = h.display[0].make(.Carried)
+    h.display[0].wire.call(m, 0, [id])
+    for k in what.kinds {
+        h.display[0].wire.begin(id, 0)
+        h.display[0].wire.s(k)
+        h.display[0].wire.end()
+    }
+    if h.display[0].manager >= 3 { h.display[0].wire.call(id, 2, [3]) }
+    let icon = h.display[0].make(.Other)
+    h.display[0].wire.call(h.display[0].compositor, 0, [icon])
+    let from = h.wins[i].surface
+    h.display[0].wire.call(dev, 0, [id, from, icon, serial])
+    h.display[0].drag.source = id
+    h.display[0].drag.icon = icon
+    h.display[0].drag.carried = move what
+    h.paint_label(says, h.wins[i].scale)
+    h.display[0].pressed = 0
+    // The button comes up elsewhere; here it's as if it had.
+    h.wins[i].push(ui.engine.EV_UP, 0, -16000, -16000, 0)
+    h.display[0].under = 0
+    h.display[0].wire.flush()
+    true
+}
+
+priv fn half(a: f32, b: f32, c: f32, d: f32) -> simd<f16, 4> { std.simd.f16x4.from_array([a.to_f16(), b.to_f16(), c.to_f16(), d.to_f16()]) }
+
+/// The label under the pointer.
+priv fn Host.paint_label(mut h: Host, says: str, scale: f32) needs { ipc.Messages, std.os.Libc, Raw, std.tasks.Tasks } {
+    let bytes = std.bytes.of_str(says)
+    let long = std.num.min(h.text.shape(ui.FACE_MEDIUM, bytes, 64.0) * 13.0 / 64.0, 320.0)
+    let (w, t) = ((long + 28.0).ceil(), 32.0f32)
+    let Some(c) = Canvas.new((w * scale).ceil().to_u32(), (t * scale).ceil().to_u32(), true) else { return }
+    let c = move c
+    let none = std.simd.f32x4.splat(0.0)
+    let nothing = half(0.0, 0.0, 0.0, 0.0)
+    let quad = ui.engine.QuadInst { rect: std.simd.f32x4.from_array([0.5, 0.5, w - 1.0, t - 1.0]), clip: none, kind: 0, flags: 0, radii: half(9.0, 9.0, 9.0, 9.0), border: half(1.0, 0.0, 0.0, 0.0), fill: half(0.009, 0.0085, 0.009, 1.0), second_ink: half(0.035, 0.035, 0.035, 1.0), shadow: nothing }
+    let run = ui.engine.TextRun { rect: std.simd.f32x4.from_array([14.0, 8.0, long + 2.0, 16.0]), clip: none, byte_off: 0, byte_len: bytes.len().to_u32(), size_milli: 208, face: ui.FACE_MEDIUM, align: 0, rgba: [240, 240, 240, 255], shift: std.simd.f32x2.splat(0.0), loose: 0.0, fade_y: 0.0 }
+    let s = Scene.new()
+    s.build(mut h.text, [], c.w, c.h, scale, [quad], [], [], [run], bytes, [], [], [])
+    let _ = s.render(h.text, [], h.tables, mut c, 1)
+    let icon = h.display[0].drag.icon
+    let pool = h.display[0].make(.Other)
+    let buffer = h.display[0].make(.Buffer)
+    h.display[0].wire.out_files.push(c.mem.fd)
+    h.display[0].wire.call(h.display[0].shm, 0, [pool, c.w * c.h * 4])
+    h.display[0].wire.call(pool, 0, [buffer, 0, c.w, c.h, c.w * 4, 0])
+    h.display[0].wire.call(pool, 1, [])
+    c.buffer = buffer
+    if h.display[0].viewporter != 0 {
+        let v = h.display[0].make(.Other)
+        h.display[0].wire.call(h.display[0].viewporter, 1, [v, icon])
+        h.display[0].wire.call(v, 2, [w.to_u32(), t.to_u32()])
+        h.display[0].drag.view = v
+    }
+    // Beside the pointer, not under it.
+    h.display[0].wire.call(icon, 1, [buffer, 14, 12])
+    h.display[0].wire.call(icon, 9, [0, 0, c.w, c.h])
+    h.display[0].wire.call(icon, 6, [])
+    h.display[0].drag.canvas.push(move c)
+}
+
+/// Rings `bell` whenever a guest does something.
+pub fn ring_for_guests(state: std.sync.Shared<std.sync.Mutex<Host>>, bell: i32) { std.sync.Shared.with_mutex<Host, ()>(state, |mut h: Host| if h.display.len() > 0 { h.display[0].drag.bell = bell }) }
+
+/// What a guest did, if anything since the last time.
+pub fn guest(state: std.sync.Shared<std.sync.Mutex<Host>>) -> Option<Guest> {
+    std.sync.Shared.with_mutex<Host, Option<Guest>>(state, |mut h: Host| {
+        if h.display.len() == 0 || !h.display[0].drag.news { return .None }
+        h.display[0].drag.news = false
+        let zoom = if h.at(h.display[0].drag.window) is .Some(i) { h.wins[i].zoom } else { 1.0 }
+        let d: view Drag = h.display[0].drag
+        .Some(Guest { dropped: d.dropped, gone: d.gone, x: d.x / zoom, y: d.y / zoom, list: d.list.clone(), moves: d.chosen == 2 })
+    })
+}
+
+/// Whether what's held over the window may be let go here. `how`: 0 not at all, 1 to copy it,
+/// 2 to move it if its giver lets us.
+pub fn welcome(state: std.sync.Shared<std.sync.Mutex<Host>>, how: u32) needs { ipc.Messages } {
+    std.sync.Shared.with_mutex<Host, ()>(state, |mut h: Host| {
+        if h.display.len() == 0 || h.display[0].drag.offer == 0 || h.display[0].drag.said == how || h.display[0].drag.dropped { return }
+        h.display[0].drag.said = how
+        let (id, serial) = (h.display[0].drag.offer, h.display[0].drag.serial)
+        h.display[0].wire.begin(id, 0)
+        h.display[0].wire.u(serial)
+        if how == 0 { h.display[0].wire.u(0) } else { h.display[0].wire.s(std.bytes.of_str(LIST)) }
+        h.display[0].wire.end()
+        if h.display[0].manager >= 3 { h.display[0].wire.call(id, 4, [if how == 0 { 0 } else { 3 }, how]) }
+        h.display[0].wire.flush()
+    })
+}
+
+/// The guest was let go and is taken care of. `took`: we wanted it.
+pub fn seen_in(state: std.sync.Shared<std.sync.Mutex<Host>>, took: bool) needs { ipc.Messages } {
+    std.sync.Shared.with_mutex<Host, ()>(state, |mut h: Host| if h.display.len() > 0 {
+        h.end_offer(took)
+        h.display[0].drag.dropped = false
+    })
+}
+
+pub fn carry_out(state: std.sync.Shared<std.sync.Mutex<Host>>, what: Copied, says: str) -> bool needs { ipc.Messages, std.os.Libc, Raw, std.tasks.Tasks } { std.sync.Shared.with_mutex<Host, bool>(state, |mut h: Host| h.carry_out(Copied { kinds: what.kinds.clone(), bytes: what.bytes.clone() }, says)) }

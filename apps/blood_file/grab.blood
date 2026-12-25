@@ -2,7 +2,7 @@
 namespace blood_file
 
 @derive(Copy, Eq, Show)
-enum Holds { Nothing, Press, Box, Carry }
+enum Holds { Nothing, Press, Box, Carry, Guest }
 
 struct Grab {
     holds: Holds
@@ -96,6 +96,8 @@ priv fn Pane.choose_in(mut p: Pane, x0: f32, y0: f64, x1: f32, y1: f64, w: f32, 
 /// The folder at a point of the window: in a list, in the sidebar, or the one that's open.
 priv fn App.target(a: App, at: (f32, f32)) -> Option<Vec<u8>> {
     let t: view Tab = a.tabs[a.at]
+    // What comes from outside isn't anywhere here yet.
+    let guest = a.grab.holds == .Guest
     let to: Option<Vec<u8>> = .None
     if a.side && at.0 < GAP + a.side_w() { to = a.spot_at(at.1) } else {
         for s in 0..t.panes.len() {
@@ -106,11 +108,12 @@ priv fn App.target(a: App, at: (f32, f32)) -> Option<Vec<u8>> {
             to = if real(p.path) { .Some(p.path.clone()) } else if where_of(p.path) is .OnPhone { .. } { .Some(p.folder.path.clone()) } else { .None }
             if at.1 >= y && p.look != .Gallery { if p.under(at.0 - x, at.1 - y, w) is .Some(k) {
                 // Not into itself.
-                if p.folder.is_dir(p.entry(k)) && (real(p.folder.path) || where_of(p.path) is .OnPhone { .. }) && !(s == a.grab.side && p.is_picked(k)) { to = .Some(p.folder.path_of(p.entry(k))) }
+                if p.folder.is_dir(p.entry(k)) && (real(p.folder.path) || where_of(p.path) is .OnPhone { .. }) && (guest || !(s == a.grab.side && p.is_picked(k))) { to = .Some(p.folder.path_of(p.entry(k))) }
             } }
         }
     }
     // Where it is already is nowhere.
+    if guest { return to }
     if to is .Some(x) && x.view_of() == t.panes[a.grab.side].path.view_of() && !a.grab.copy { return .None }
     to
 }
@@ -218,6 +221,18 @@ fn lasso(a: App, p: Pane, side: u64, k: Looks, mut v: ui.View<Msg>) {
 
 /// What's carried, under the pointer, and what would happen to it.
 fn carried(a: App, k: Looks, mut v: ui.View<Msg>) {
+    if a.grab.holds == .Guest {
+        // Its own picture is beside the pointer; what we'd do with it goes below that.
+        let Some(to) = a.grab.into else { return }
+        v.col("carry", ui.Box { h: .Fill, pad: ui.Insets { left: a.grab.at.0 + 14.0, top: a.grab.at.1 + 48.0 } }) { mut v =>
+            v.row("c", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, gap: 8.0, style: k.pill }) { mut v =>
+                v.system_symbol("i", if a.grab.copy { "copy" } else { "forward" }, 15.0, 15.0, 1, .Color(ink(RED)))
+                v.text("t", if to.view_of() == b"trash:" { "Move to the Trash" } else if a.grab.copy { "Copy to ${a.title(to)}" } else { "Move to ${a.title(to)}" }, k.pill_text)
+                v.spacer("s", .Fixed(6.0), .Fixed(1.0))
+            }
+        }
+        return
+    }
     if a.grab.holds != .Carry { return }
     let p: view Pane = a.tabs[a.at].panes[a.grab.side]
     let what = if p.picks > 1 { things(p.picks) } else if p.cursor < p.len() { std.text.from_utf8_lossy(p.folder.name(p.entry(p.cursor))) } else { "" }
@@ -228,4 +243,43 @@ fn carried(a: App, k: Looks, mut v: ui.View<Msg>) {
             v.spacer("s", .Fixed(6.0), .Fixed(1.0))
         }
     }
+}
+
+/// Something from another program is over the window, was let go here, or left again.
+fn App.receive(mut a: App, state: std.sync.Shared<std.sync.Mutex<host.Host>>) needs { ipc.Messages, std.os.Libc } {
+    let Some(g) = host.guest(state) else { return }
+    a.grab = Grab.none()
+    if g.gone { return }
+    let (paths, _) = paths_in(g.list)
+    a.grab.holds = .Guest
+    a.grab.at = (g.x, g.y)
+    let into: Option<Vec<u8>> = if paths.len() == 0 || a.over != .Nothing || a.reading() { .None } else { a.target((g.x, g.y)) }
+    // Nor does it go where it is already.
+    if into is .Some(x) && disk.parent(paths[0]) == x.view_of() { into = .None }
+    if !g.dropped {
+        // Moved on the same drive, copied to another one, unless the giver says otherwise.
+        let same = if into is .Some(x) { match (disk.lstat(paths[0]), disk.stat(x)) { (.Some(p), .Some(q)) => p.dev == q.dev, _ => false } } else { false }
+        a.grab.copy = !same
+        host.welcome(state, if into is .None { 0 } else if same { 2 } else { 1 })
+        a.grab.into = move into
+        return
+    }
+    a.grab = Grab.none()
+    host.seen_in(state, into is .Some(_))
+    let Some(to) = move into else { return }
+    if to.view_of() == b"trash:" { return a.work("Moving to the Trash", .Trash { paths: move paths }) }
+    a.bring(move paths, move to, g.moves)
+}
+
+/// What's carried past the edge of the window goes on to other programs.
+fn App.carry_out(mut a: App, state: std.sync.Shared<std.sync.Mutex<host.Host>>) needs { host.Raw, ipc.Messages, std.os.Libc, std.tasks.Tasks } {
+    if a.grab.holds != .Carry { return }
+    let (x, y) = a.grab.at
+    if x >= 0.0 && y >= 0.0 && x < a.w && y < a.h { return }
+    let p: view Pane = a.tabs[a.at].panes[a.grab.side]
+    let paths = p.chosen()
+    if paths.len() == 0 || !real(paths[0]) { return }
+    let what = if paths.len() > 1 { things(paths.len()) } else { std.text.from_utf8_lossy(disk.name_of(paths[0])) }
+    let c = Clip { paths: move paths, cut: false, plain: false, text: [] }
+    if host.carry_out(state, c.forms(), what) { a.grab = Grab.none() }
 }

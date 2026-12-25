@@ -3,9 +3,10 @@ namespace host
 
 /// What an object of ours is.
 @derive(Copy, Eq)
-enum Is { Nothing, Registry, Ready, Frame, Wm, Seat, Pointer, Keyboard, Surface, Shell, Top, Scaler, Buffer, Device, Source, Other }
+enum Is { Nothing, Registry, Ready, Frame, Wm, Seat, Pointer, Keyboard, Surface, Shell, Top, Scaler, Buffer, Device, Source, Carried, Other }
 
-struct Offer { id: u32, kinds: Vec<Vec<u8>> }
+/// `gives`: 1 when it may be copied, 2 when it may be moved.
+struct Offer { id: u32, kinds: Vec<Vec<u8>>, gives: u32 }
 
 /// Something that was copied, in the forms it can be had.
 pub struct Copied { pub kinds: Vec<Vec<u8>>, pub bytes: Vec<Vec<u8>> }
@@ -53,13 +54,17 @@ pub struct Display {
     source: u32
     copied: Copied
     scale: f32
+    /// The version of what makes offers, and the number the button went down with, while it is.
+    manager: u32
+    pressed: u32
+    drag: Drag
 }
 
 fn Display.new(sock: i32) -> Display {
     Display {
         wire: wire.Wire.new(sock), is: [], registry: 0, compositor: 0, shm: 0, wm: 0, seat: 0, pointer: 0, keyboard: 0, decorations: 0, viewporter: 0, scales: 0, shapes: 0, shape: 0, devices: 0, device: 0
         ready: false, keymap: Keymap { keys: [] }, held: 0, group: 0, accent: 0, delay: 400_000_000, every: 30_000_000, again: 0, again_at: 0
-        x: 0.0, y: 0.0, under: 0, focus: 0, entered: 0, serial: 0, cursor: 1, wheel: (0.0, 0.0), fine: false, offers: [], selection: 0, source: 0, copied: Copied { kinds: [], bytes: [] }, scale: 1.0
+        x: 0.0, y: 0.0, under: 0, focus: 0, entered: 0, serial: 0, cursor: 1, wheel: (0.0, 0.0), fine: false, offers: [], selection: 0, source: 0, copied: Copied { kinds: [], bytes: [] }, scale: 1.0, manager: 0, pressed: 0, drag: Drag.none()
     }
 }
 
@@ -100,7 +105,10 @@ priv fn Display.offered(mut d: Display, name: u32, kind: [u8], most: u32) {
     else if kind == b"wp_viewporter" { d.viewporter = d.bind(name, kind, 1, .Other) }
     else if kind == b"wp_fractional_scale_manager_v1" { d.scales = d.bind(name, kind, 1, .Other) }
     else if kind == b"wp_cursor_shape_manager_v1" { d.shapes = d.bind(name, kind, 1, .Other) }
-    else if kind == b"wl_data_device_manager" { d.devices = d.bind(name, kind, std.num.min(most, 3), .Other) }
+    else if kind == b"wl_data_device_manager" {
+        d.manager = std.num.min(most, 3)
+        d.devices = d.bind(name, kind, d.manager, .Other)
+    }
 }
 
 /// The `ui` package's names for the modifiers that are held.
@@ -291,7 +299,11 @@ priv fn Host.heard(mut h: Host, n: wire.Note, now: u64) needs { ipc.Messages, st
     }
     if n.object >= 0xFF00_0000 {
         // An offer says which forms it comes in.
-        if n.op == 0 { for i in 0..h.display[0].offers.len() { if h.display[0].offers[i].id == n.object { h.display[0].offers[i].kinds.push(n.s(0).to_vec()) } } }
+        for i in 0..h.display[0].offers.len() { if h.display[0].offers[i].id == n.object {
+            if n.op == 0 { h.display[0].offers[i].kinds.push(n.s(0).to_vec()) }
+            if n.op == 1 { h.display[0].offers[i].gives = n.u(0) }
+        } }
+        if n.op == 2 && n.object == h.display[0].drag.offer { h.display[0].drag.chosen = n.u(0) }
         return
     }
     match h.display[0].what(n.object) {
@@ -325,13 +337,14 @@ priv fn Host.heard(mut h: Host, n: wire.Note, now: u64) needs { ipc.Messages, st
         .Pointer => h.pointed(n, now)
         .Keyboard => h.typed(n, now)
         .Device => {
-            if n.op == 0 { h.display[0].offers.push(Offer { id: n.u(0), kinds: [] }) }
+            if n.op == 0 { h.display[0].offers.push(Offer { id: n.u(0), kinds: [], gives: 0 }) }
             else if n.op == 5 {
                 h.display[0].selection = n.u(0)
                 h.forget_offers()
-            }
+            } else { h.dragged(n) }
         }
         .Source => h.wanted(n)
+        .Carried => h.carries(n)
         _ => {}
     }
 }
@@ -387,6 +400,7 @@ priv fn Host.pointed(mut h: Host, n: wire.Note, now: u64) {
         2 => h.wins[i].push(ui.engine.EV_MOVE, mods, x, y, now)
         3 => {
             h.display[0].serial = n.u(0)
+            h.display[0].pressed = if n.u(3) == 1 && n.u(2) == 0x110 { n.u(0) } else { 0 }
             let button: u32 = match n.u(2) { 0x110 => 0, 0x111 => 1, 0x112 => 2, _ => 3 }
             h.wins[i].push(if n.u(3) == 1 { ui.engine.EV_DOWN } else { ui.engine.EV_UP }, mods | button << ui.engine.BUTTON_SHIFT, x, y, now)
         }
@@ -487,7 +501,7 @@ priv fn Host.key(mut h: Host, code: u32, again: bool, now: u64) {
 priv fn Host.forget_offers(mut h: Host) {
     let keep: Vec<Offer> = []
     for o in move std.mem.take(mut h.display[0].offers) {
-        if o.id == h.display[0].selection { keep.push(move o) } else { h.display[0].wire.call(o.id, 2, []) }
+        if o.id == h.display[0].selection || o.id == h.display[0].drag.offer { keep.push(move o) } else { h.display[0].wire.call(o.id, 2, []) }
     }
     h.display[0].offers = move keep
 }
@@ -575,7 +589,7 @@ fn Host.point_as(mut h: Host, kind: u32) needs { ipc.Messages } {
     h.display[0].wire.flush()
 }
 
-priv fn Copied.in_one_of(c: Copied, kinds: [str]) -> Vec<u8> {
+fn Copied.in_one_of(c: Copied, kinds: [str]) -> Vec<u8> {
     for k in kinds { for i in 0..c.kinds.len() { if c.kinds[i].view_of() == std.bytes.of_str(k) { return c.bytes[i].clone() } } }
     []
 }
@@ -606,29 +620,6 @@ pub fn Host.paste(mut h: Host, kinds: [str]) -> Vec<u8> needs { ipc.Messages, st
     if h.display.len() == 0 { return h.kept.in_one_of(kinds) }
     if h.display[0].source != 0 { return h.display[0].copied.in_one_of(kinds) }
     let from = h.display[0].selection
-    let found: Option<Vec<u8>> = .None
-    for k in kinds { for o in h.display[0].offers { if o.id == from && found is .None { for x in o.kinds { if x.view_of() == std.bytes.of_str(k) { found = .Some(x.clone()) } } } } }
-    let Some(kind) = found else { return [] }
-    let ends: [i32; 2] = [-1, -1]
-    if Raw.pipe(mut ends) != 0 { return [] }
-    let (r, w) = (ends[0], ends[1])
-    h.display[0].wire.out_files.push(w)
-    h.display[0].wire.begin(from, 1)
-    h.display[0].wire.s(kind)
-    h.display[0].wire.end()
-    h.display[0].wire.flush()
-    let _ = Raw.close(w)
-    let out: Vec<u8> = []
-    let buf = std.Vec.zeroed_u8(65536)
-    loop {
-        // Whoever copied it has two seconds to start handing it over.
-        let p = std.os.poll_batch(r, std.os.POLLIN)
-        let _ = try std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), 2000)
-        if p.items[0].revents == 0 { break }
-        let n = (try std.sys.read_raw(r, mut buf)).ok() ?? 0
-        if n == 0 { break }
-        out.push_bytes(buf[0..n])
-    }
-    let _ = Raw.close(r)
-    move out
+    // Whoever copied it has two seconds to start handing it over.
+    h.receive(from, kinds, 2000)
 }
