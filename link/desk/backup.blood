@@ -1,0 +1,293 @@
+/// The camera's pictures, copied here by themselves: when the phone is charging and not on the
+/// mobile network. Oldest first, some at a time, so that it can stop anywhere and go on there.
+///
+/// What's done is kept in `state/blood_file/backup-KEY`: how far it got (ms), how many there are,
+/// when that was, and the pictures of the last two days, each with its time. A long video that's
+/// ready only after later pictures is found that way, and nothing comes twice.
+namespace desk
+
+pub const IDLE: u64 = 0
+pub const COPYING: u64 = 1
+pub const NO_POWER: u64 = 2
+pub const NO_WIFI: u64 = 3
+pub const NOT_THERE: u64 = 4
+
+/// How the backup of a phone is doing.
+pub struct Backup { pub on: bool = false, pub state: u64 = 0, pub saved: u64 = 0, pub left: u64 = 0, pub at: i64 = 0, pub trouble: str = "", pub dir: str = "" }
+
+fn Backup.body(x: Backup) -> Vec<u8> {
+    let p = vein.Pen.new()
+    p.flag(x.on)
+    p.n(x.state)
+    p.n(x.saved)
+    p.n(x.left)
+    p.i(x.at)
+    p.text(x.trouble)
+    p.text(x.dir)
+    p.b
+}
+
+pub fn Backup.of(b: [u8]) -> Backup {
+    let s = vein.Slip.of(b)
+    Backup { on: s.flag(), state: s.n(), saved: s.n(), left: s.n(), at: s.i(), trouble: s.text(), dir: s.text() }
+}
+
+const DAYS: i64 = 172_800_000
+const MANY: u64 = 60
+const HEAVY: u64 = 2_000_000_000
+/// Room that's left alone (bytes).
+const SPARE: u64 = 2_000_000_000
+
+struct Kept { upto: i64 = 0, saved: u64 = 0, at: i64 = 0, last: Vec<(i64, str)> = [] }
+
+/// The backup that's going on; one at a time. `ask`: the question that's open. `load`: the
+/// transfer. `due`: when to look again (ms).
+struct Saving { key: str = "", ask: u64 = 0, listing: bool = false, load: u64 = 0, since: u64 = 0, todo: Vec<talk.Photo> = [], batch: Vec<talk.Photo> = [], due: u64 = 0, asked_for: bool = false, trouble: str = "" }
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.div_floor(1_000_000) }
+
+/// `2026-12`, by this computer's clock.
+fn month_of(when: i64) -> str needs { std.sys.Clock } {
+    let zone = std.sys.Clock.zone_offset(std.time.Timestamp { ns: when.wrapping_mul(1_000_000) }) ?? 0
+    let (y, m, _) = search.civil_from_days((when.div_floor(1000) + zone).div_floor(86400))
+    "$y-${if m < 10 { "0" } else { "" }}$m"
+}
+
+priv fn Desk.kept_file(d: Desk, key: str) -> Vec<u8> { disk.join(d.places.state, std.bytes.of_str("blood_file/backup-$key")) }
+
+fn Desk.kept(d: Desk, key: str) -> Kept needs { std.os.Libc } {
+    let k = Kept {}
+    let text = std.text.from_utf8_lossy(disk.read(d.kept_file(key)) ?? [])
+    let first = true
+    for l in text.split("\n") {
+        let w: Vec<str> = []
+        for x in l.split("\t") { w.push(x.clone()) }
+        if first && w.len() >= 3 {
+            k.upto = (try std.num.parse_i64(w[0])).ok() ?? 0
+            k.saved = (try std.num.parse_u64(w[1])).ok() ?? 0
+            k.at = (try std.num.parse_i64(w[2])).ok() ?? 0
+        } else if !first && w.len() == 2 { k.last.push(((try std.num.parse_i64(w[0])).ok() ?? 0, w[1].clone())) }
+        first = false
+    }
+    move k
+}
+
+priv fn Desk.keep(d: Desk, key: str, k: Kept) needs { kernel.Calls, std.os.Libc } {
+    let out = "${k.upto}\t${k.saved}\t${k.at}\n"
+    // A name with a line's end in it would only be looked at once more.
+    for (when, path) in k.last { if when >= k.upto - DAYS && !path.contains("\n") && !path.contains("\t") { out = "$out$when\t$path\n" } }
+    let _ = try search.save_index(d.kept_file(key), std.bytes.of_str(out))
+}
+
+/// Which of our phones `saving` is about.
+priv fn Desk.saved_peer(d: Desk) -> Option<u64> {
+    for i in 0..d.s.me.peers.len() { if d.saving.key != "" && d.key_of(i) == d.saving.key { return .Some(i) } }
+    .None
+}
+
+/// Why nothing is copied now; `IDLE` if it may be.
+priv fn Desk.held(d: Desk, peer: u64) -> u64 {
+    if !d.s.is_up(peer) { return NOT_THERE }
+    let s = d.about[peer].status
+    if s.net != "Wi-Fi" && s.net != "Cable" { return NO_WIFI }
+    if !s.charging && !d.saving.asked_for { return NO_POWER }
+    IDLE
+}
+
+pub fn Desk.backup_of(d: Desk, peer: u64) -> Backup needs { std.os.Libc } {
+    let key = d.key_of(peer)
+    let k = d.kept(key)
+    let ours = d.saving.key == key
+    let busy = ours && (d.saving.ask != 0 || d.saving.load != 0)
+    let dir = std.text.from_utf8_lossy(d.backup_dir())
+    Backup { on: d.set.phone.backup, state: if busy { COPYING } else { d.held(peer) }, saved: k.saved, left: if ours { d.saving.todo.len() + d.saving.batch.len() } else { 0 }, at: k.at, trouble: if ours { d.saving.trouble.clone() } else { "" }, dir }
+}
+
+priv fn Desk.backup_dir(d: Desk) -> Vec<u8> { d.places.expand(b"~/Pictures/Phone/Backup") }
+
+/// Someone wants it now, charging or not.
+fn Desk.back_up_now(mut d: Desk, peer: u64) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if d.saving.ask != 0 || d.saving.load != 0 {
+        d.saving.asked_for = true
+        return
+    }
+    d.saving = Saving { key: d.key_of(peer), asked_for: true }
+    d.list_shots(peer)
+}
+
+/// Looks whether something is to be copied; called now and then.
+fn Desk.back_up(mut d: Desk) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if d.saving.load != 0 {
+        let there = false
+        for l in d.s.loads { if l.id == d.saving.load && !l.is_over() { there = true } }
+        if !there { d.saving = Saving { due: ms() + 60_000 } }
+        return
+    }
+    if d.saving.ask != 0 {
+        // A phone that doesn't answer is asked again later.
+        if ms() > d.saving.since + 120_000 { d.saving = Saving { due: ms() + 600_000 } }
+        return
+    }
+    if !d.set.phone.backup || ms() < d.saving.due { return }
+    // Each in its turn, when there are several.
+    let count = d.s.me.peers.len()
+    let from: u64 = if d.saved_peer() is .Some(p) { p + 1 } else { 0 }
+    for n in 0..count {
+        let i = (from + n) % count
+        if d.saving.key != d.key_of(i) { d.saving = Saving { key: d.key_of(i), trouble: d.saving.trouble.clone() } }
+        if d.held(i) == IDLE {
+            d.list_shots(i)
+            return
+        }
+    }
+}
+
+priv fn Desk.list_shots(mut d: Desk, peer: u64) needs { line.Net, std.os.Libc, std.sys.Clock } {
+    let upto = d.kept(d.saving.key).upto
+    let b = talk.Shots { since: std.num.max(upto - DAYS, 0), kinds: 1 }.body()
+    d.saving.listing = true
+    d.saving.since = ms()
+    d.saving.ask = d.s.ask(peer, line.PHOTOS, b)
+}
+
+/// Nothing more for now; `again`: when to look again (ms from now).
+priv fn Desk.rest_saving(mut d: Desk, again: u64, trouble: str) needs { std.sys.Clock } {
+    d.saving = Saving { key: d.saving.key.clone(), due: ms() + again, trouble: trouble.clone() }
+}
+
+/// An answer from a phone. Whether it was about this.
+fn Desk.backup_heard(mut d: Desk, peer: u64, m: line.Said) -> bool needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if d.saving.ask == 0 || m.id != d.saving.ask || d.saved_peer() != .Some(peer) { return false }
+    if !(m.kind is .Answer) {
+        d.rest_saving(3_600_000, talk.words_of(m.body))
+        return true
+    }
+    // The answer to a pull says nothing; its files follow.
+    if !d.saving.listing { return true }
+    d.saving.ask = 0
+    d.saving.listing = false
+    let k = d.kept(d.saving.key)
+    let had: Map<Vec<u8>, bool> = Map.new()
+    for x in k.last { let _ = had.insert(std.bytes.of_str(x.1), true) }
+    let all: Vec<talk.Photo> = []
+    for x in talk.get_photos(m.body) { if x.kind == 0 && !had.contains(std.bytes.of_str(x.path)) { all.push(x.clone()) } }
+    // The next one to take is the last here.
+    all.sort_by(|a: talk.Photo, b: talk.Photo| -> std.Ordering { if a.when > b.when { .Less } else if a.when < b.when { .Greater } else { .Equal } })
+    d.saving.todo = move all
+    d.next_batch(peer)
+    true
+}
+
+/// Asks for the next few: all from one month, since they go into one folder.
+priv fn Desk.next_batch(mut d: Desk, peer: u64) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let home = d.backup_dir()
+    while d.saving.todo.len() > 0 {
+        if d.held(peer) != IDLE {
+            d.rest_saving(30_000, "")
+            return
+        }
+        let month = month_of(d.saving.todo[d.saving.todo.len() - 1].when)
+        let dir = disk.join(home, std.bytes.of_str(month))
+        let (bytes, seen): (u64, u64) = (0, 0)
+        let paths: Vec<str> = []
+        d.saving.batch = []
+        while d.saving.todo.len() > 0 && paths.len() < MANY && seen < 1000 && bytes < HEAVY && month_of(d.saving.todo[d.saving.todo.len() - 1].when) == month {
+            let Some(x) = (try d.saving.todo.pop()).ok() else { break }
+            seen += 1
+            // Here already, from before.
+            if !is_here(dir, x) {
+                paths.push(x.path.clone())
+                bytes += x.size
+            }
+            d.saving.batch.push(move x)
+        }
+        if paths.len() == 0 {
+            d.batch_done()
+            continue
+        }
+        let _ = try std.os.mkdir_all(std.text.from_utf8_lossy(dir))
+        if kernel.room(dir) is .Some(r) && r.free < bytes + SPARE {
+            d.rest_saving(3_600_000, "there's too little room on this computer")
+            return
+        }
+        d.saving.since = ms()
+        d.saving.ask = d.s.ask(peer, line.PULL, talk.Pull { paths: move paths, title: "Camera backup, $month" }.body())
+        return
+    }
+    let trouble = d.saving.trouble.clone()
+    d.rest_saving(900_000, trouble)
+}
+
+/// Files a pull of ours asked for. Whether they were.
+fn Desk.backup_offered(mut d: Desk, load: u64, pull: u64) -> bool needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if pull == 0 || pull != d.saving.ask || d.saving.batch.len() == 0 { return false }
+    d.saving.ask = 0
+    d.saving.load = load
+    let dir = d.batch_dir()
+    d.s.accept(load, dir)
+    true
+}
+
+/// Writes down that a batch is here.
+priv fn Desk.batch_done(mut d: Desk) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let k = d.kept(d.saving.key)
+    let now = wall_ms()
+    // A picture from the future doesn't keep those of today away.
+    for x in d.saving.batch {
+        k.upto = std.num.max(k.upto, std.num.min(x.when, now))
+        k.last.push((x.when, x.path.clone()))
+    }
+    k.saved += d.saving.batch.len()
+    k.at = now
+    d.keep(d.saving.key, k)
+    d.saving.batch = []
+}
+
+/// A transfer is over. Whether it was ours.
+fn Desk.backup_ended(mut d: Desk, load: u64, ok: bool, state: line.State) -> bool needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock } {
+    if load == 0 || load != d.saving.load { return false }
+    d.saving.load = 0
+    let Some(peer) = d.saved_peer() else {
+        d.saving = Saving {}
+        return true
+    }
+    if ok {
+        d.batch_done()
+        d.next_batch(peer)
+        return true
+    }
+    if state is .Refused || state is .Stopped {
+        d.rest_saving(3_600_000, "it was stopped")
+        return true
+    }
+    if !d.s.is_up(peer) {
+        d.rest_saving(30_000, "")
+        return true
+    }
+    if !(state is .Done) {
+        d.rest_saving(600_000, "the transfer broke off")
+        return true
+    }
+    // All went but what couldn't be read there, or is gone by now.
+    let dir = d.batch_dir()
+    let (here, missing): (Vec<talk.Photo>, Vec<str>) = ([], [])
+    for x in d.saving.batch { if is_here(dir, x) { here.push(x.clone()) } else { missing.push(x.path.clone()) } }
+    if missing.len() > 0 { d.saving.trouble = "the phone couldn't give ${missing[0]}${if missing.len() > 1 { " and ${missing.len() - 1} more" } else { "" }}" }
+    d.saving.batch = move here
+    d.batch_done()
+    d.next_batch(peer)
+    true
+}
+
+/// Whether a picture has been copied before.
+priv fn is_here(dir: [u8], x: talk.Photo) -> bool needs { std.os.Libc } {
+    disk.stat(disk.join(dir, disk.name_of(std.bytes.of_str(x.path)))) is .Some(s) && s.size == x.size
+}
+
+/// Where the pictures of this batch go.
+priv fn Desk.batch_dir(d: Desk) -> Vec<u8> needs { std.sys.Clock } { disk.join(d.backup_dir(), std.bytes.of_str(month_of(d.saving.batch[0].when))) }
+
+/// The phone has gone. A transfer goes on by itself when it's back.
+fn Desk.backup_down(mut d: Desk) needs { std.sys.Clock } {
+    if d.saving.ask != 0 { d.saving = Saving { due: ms() + 30_000 } }
+}
