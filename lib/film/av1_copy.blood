@@ -1,0 +1,218 @@
+/// AV1 blocks that are copied from elsewhere in the same picture, as in pictures of screens.
+namespace film
+
+/// What a block of fours leaves for finding others' ways: 0 isn't there yet, 1 is guessed, 2 is
+/// copied from `down` and `right` of itself, in eighths of a point.
+@derive(Copy)
+struct Moved { is: u8 = 0, wl: u8 = 0, hl: u8 = 0, down: i32 = 0, right: i32 = 0 }
+
+/// Ways that others nearby have taken, and how much each counts.
+@derive(Copy)
+priv struct Ways { n: u64 = 0, mv: [[i32; 2]; 8] = [[0; 2]; 8], weight: [u32; 8] = [0; 8], met: bool = false }
+
+priv fn Ways.add(mut w: Ways, m: Moved, weight: u32) {
+    if m.is != 2 { return }
+    w.met = true
+    for i in 0..w.n { if w.mv[i][0] == m.down && w.mv[i][1] == m.right {
+        w.weight[i] += weight
+        return
+    } }
+    if w.n == 8 { return }
+    w.mv[w.n] = [m.down, m.right]
+    w.weight[w.n] = weight
+    w.n += 1
+}
+
+/// The heaviest first; those that weigh the same stay as they are.
+priv fn Ways.sort(mut w: Ways, from: u64, to: u64) {
+    let end = to
+    while end > from {
+        let last = from
+        for i in (from + 1)..end { if w.weight[i - 1] < w.weight[i] {
+            let (a, b) = (w.mv[i], w.weight[i])
+            w.mv[i] = w.mv[i - 1]
+            w.weight[i] = w.weight[i - 1]
+            w.mv[i - 1] = a
+            w.weight[i - 1] = b
+            last = i
+        } }
+        end = last
+    }
+}
+
+/// Those along a row above, or along a column to the left, `far` away.
+priv fn Av.nearby(s: Av, mut w: Ways, k: Block, far: u64, row: bool) {
+    let (long, at, most) = if row { (k.bw, k.c, s.cols) } else { (k.bh, k.r, s.rows) }
+    let end = std.num.min(std.num.min(long, most - at), 16)
+    let off: u64 = if far > 1 { 1 - (at & 1) } else { 0 }
+    let away = if far > 1 { far - ((if row { k.r } else { k.c }) & 1) } else { 1 }
+    let edge = if row { s.r0 } else { s.c0 }
+    let line = if row { k.r } else { k.c }
+    if line < edge + away { return }
+    let line = line - away
+    let i: u64 = 0
+    while i < end {
+        let x = at + off + i
+        if x >= (if row { s.c1 } else { s.r1 }) { break }
+        let m = if row { s.moved[line * s.mw + x] } else { s.moved[x * s.mw + line] }
+        let len = std.num.min(long, 1u64 << (if row { m.wl } else { m.hl }).to_u64() - 2)
+        if far > 1 { len = std.num.max(len, 2) }
+        if long >= 16 { len = std.num.max(len, 4) }
+        w.add(m, len.to_u32() * 2)
+        i += len
+    }
+}
+
+/// Which way a block's likely to be copied from.
+priv fn Av.likely(s: Av, k: Block) -> [i32; 2] {
+    let w = Ways {}
+    s.nearby(mut w, k, 1, true)
+    s.nearby(mut w, k, 1, false)
+    if std.num.max(k.bw, k.bh) <= 16 && k.up && k.c + k.bw < s.c1 { w.add(s.moved[(k.r - 1) * s.mw + k.c + k.bw], 4) }
+    let near = w.n
+    for i in 0..near { w.weight[i] += 640 }
+    if k.up && k.left { w.add(s.moved[(k.r - 1) * s.mw + k.c - 1], 4) }
+    s.nearby(mut w, k, 3, true)
+    s.nearby(mut w, k, 3, false)
+    if k.bh > 1 { s.nearby(mut w, k, 5, true) }
+    if k.bw > 1 { s.nearby(mut w, k, 5, false) }
+    w.sort(0, near)
+    w.sort(near, w.n)
+    for i in 0..std.num.min(w.n, 2) {
+        let mv = held_in(w.mv[i], k, s.rows, s.cols)
+        if mv[0] != 0 || mv[1] != 0 { return mv }
+    }
+    let large: u64 = if s.o.big { 32 } else { 16 }
+    if k.r < large + s.r0 { [0, 0 - ((large * 4 + 256) * 8).to_i32()] } else { [0 - (large * 32).to_i32(), 0] }
+}
+
+/// Not farther than a little beyond the picture.
+priv fn held_in(mv: [i32; 2], k: Block, rows: u64, cols: u64) -> [i32; 2] { [held_by(k.r, k.bh, rows, mv[0]), held_by(k.c, k.bw, cols, mv[1])] }
+
+priv fn held_by(at: u64, size: u64, all: u64, v: i32) -> i32 {
+    let more = 128 + size.to_i32() * 32
+    clamp(0 - at.to_i32() * 32 - more, (all.to_i32() - size.to_i32() - at.to_i32()) * 32 + more, v)
+}
+
+/// How far down (0) or to the right (1) it differs from what's likely.
+priv fn Av.off(mut s: Av, i: u64) -> i32 {
+    let below = s.one(C_MV_SIGN + i * 3, 2) == 1
+    let class = s.one(C_MV_CLASS + i * 12, 11)
+    let v: i32 = 0
+    if class == 0 { v = (s.one(C_MV_LOW + i * 3, 2).to_i32() + 1) * 8 } else {
+        let d: i32 = 0
+        for j in 0..class { d |= s.one(C_MV_BIT + (i * 10 + j) * 3, 2).to_i32() << j.to_i32() }
+        v = (8i32 << class.to_i32()) + (d + 1) * 8
+    }
+    if below { 0 - v } else { v }
+}
+
+/// Where a block is copied from. Anything that isn't in the part that's decoded on its own makes
+/// the whole picture broken.
+fn Av.way_of(mut s: Av, mut k: Block) {
+    let mv = s.likely(k)
+    let joint = s.one(C_MV_JOINT, 4)
+    if joint >= 2 { mv[0] += s.off(0) }
+    if joint & 1 == 1 { mv[1] += s.off(1) }
+    k.mv = mv
+    let (y, x) = ((k.r * 4).to_i32() + (mv[0] >> 3), (k.c * 4).to_i32() + (mv[1] >> 3))
+    let (sx, sy) = s.halves(if k.colour { 1 } else { 0 })
+    let (top, left) = (if k.bh == 1 && sy == 1 { y - 4 } else { y }, if k.bw == 1 && sx == 1 { x - 4 } else { x })
+    let good = mv[0] & 7 == 0 && mv[1] & 7 == 0 && top >= (s.r0 * 4).to_i32() && left >= (s.c0 * 4).to_i32() && y + (k.bh * 4).to_i32() <= (s.r1 * 4).to_i32() && x + (k.bw * 4).to_i32() <= (s.c1 * 4).to_i32()
+    if !good {
+        s.lost = true
+        k.mv = [0; 2]
+    }
+}
+
+/// How a copied block is divided into squares.
+fn Av.tree(mut s: Av, k: Block) {
+    let across: [u8; 32] = [6; 32]
+    let down: [u8; 32] = [6; 32]
+    for i in 0..k.bw { if k.up {
+        let b = s.up[k.c + i]
+        across[i] = if b.skip && b.copied { b.wl } else { b.twl }
+    } }
+    for i in 0..k.bh { if k.left {
+        let b = s.le[(k.r & 31) + i]
+        down[i] = if b.skip && b.copied { b.hl } else { b.thl }
+    } }
+    for y in 0..steps_to(0, k.bh, 1 << k.thl - 2) { for x in 0..steps_to(0, k.bw, 1 << k.twl - 2) { s.branch(k, mut across, mut down, y << k.thl - 2, x << k.twl - 2, k.twl, k.thl, 0) } }
+    for i in 0..k.bw { s.tree_across[i] = across[i] }
+    for i in 0..k.bh { s.tree_down[i] = down[i] }
+}
+
+priv fn Av.branch(mut s: Av, k: Block, mut across: [u8; 32], mut down: [u8; 32], y: u64, x: u64, wl: u64, hl: u64, deep: u64) {
+    if k.r + y >= s.rows || k.c + x >= s.cols { return }
+    let split = false
+    if wl + hl > 4 && deep < 2 {
+        let most = std.num.min(std.num.max(k.wl, k.hl), 6)
+        let j = (if std.num.max(wl, hl) != most { 3u64 } else { 0 }) + (6 - most) * 6 + (if across[x].to_u64() < wl { 1u64 } else { 0 }) + (if down[y].to_u64() < hl { 1u64 } else { 0 })
+        split = s.one(C_HALVED + j * 3, 2) == 1
+    }
+    let (nx, ny) = (1u64 << wl - 2, 1u64 << hl - 2)
+    if split {
+        let (a, b) = (if wl >= hl { wl - 1 } else { wl }, if hl >= wl { hl - 1 } else { hl })
+        for i in 0..(ny >> b - 2) { for j in 0..(nx >> a - 2) { s.branch(k, mut across, mut down, y + (i << b - 2), x + (j << a - 2), a, b, deep + 1) } }
+        return
+    }
+    let t = (wl << 4 | hl).to_u8()
+    for i in y..std.num.min(y + ny, 32) {
+        down[i] = hl.to_u8()
+        for j in x..std.num.min(x + nx, 32) { s.sizes[i * 32 + j] = t }
+    }
+    for j in x..std.num.min(x + nx, 32) { across[j] = wl.to_u8() }
+}
+
+/// The squares of brightness in a part of a copied block, however it's divided.
+fn Av.leaves(mut s: Av, mut k: Block, y: u64, x: u64, wl: u64, hl: u64) {
+    if k.r + y >= s.rows || k.c + x >= s.cols { return }
+    let t = s.sizes[y * 32 + x].to_u64()
+    if wl <= t >> 4 && hl <= t & 15 {
+        let (r, c) = (k.r, k.c)
+        return s.square(mut k, 0, c, r, x, y, wl, hl)
+    }
+    let (a, b) = (if wl >= hl { wl - 1 } else { wl }, if hl >= wl { hl - 1 } else { hl })
+    for i in 0..(1u64 << hl - b) { for j in 0..(1u64 << wl - a) { s.leaves(mut k, y + (i << b - 2), x + (j << a - 2), a, b) } }
+}
+
+/// Copies a block, brightness and colour.
+fn Av.copied(mut s: Av, k: Block) {
+    let mine = Moved { is: 2, wl: k.wl.to_u8(), hl: k.hl.to_u8(), down: k.mv[0], right: k.mv[1] }
+    s.copy_part(0, k.r * 4, k.c * 4, k.bh * 4, k.bw * 4, mine)
+    if !k.colour { return }
+    let (sx, sy) = s.halves(1)
+    let (nx, ny) = (std.num.max(k.bw >> sx, 1), std.num.max(k.bh >> sy, 1))
+    for p in 1..3u64 { s.copy_part(p, (k.r >> sy) * 4, (k.c >> sx) * 4, ny * 4, nx * 4, mine) }
+}
+
+priv fn Av.copy_part(mut s: Av, p: u64, y: u64, x: u64, h: u64, w: u64, m: Moved) {
+    let (sx, sy) = s.halves(p)
+    let wide = s.wide[p]
+    let base = s.base[p]
+    let (mx, my) = (s.cols * 4 >> sx, s.rows * 4 >> sy)
+    if x >= mx || y >= my { return }
+    let (w, h) = (std.num.min(w, mx - x), std.num.min(h, my - y))
+    let (dy, dx) = (m.down >> 3, m.right >> 3)
+    // Halfway between two points if colour is kept by halves.
+    let (hy, hx): (u64, u64) = (if sy == 1 { (dy & 1).to_u64() } else { 0 }, if sx == 1 { (dx & 1).to_u64() } else { 0 })
+    let (fy, fx) = (y.to_i32() + (dy >> sy.to_i32()), x.to_i32() + (dx >> sx.to_i32()))
+    if fy < 0 || fx < 0 || fy.to_u64() + h > my || fx.to_u64() + w > mx {
+        s.lost = true
+        return
+    }
+    let (fy, fx) = (fy.to_u64(), fx.to_u64())
+    for j in 0..h {
+        let (from, to) = (base + (fy + j) * wide + fx, base + (y + j) * wide + x)
+        if hx + hy == 0 {
+            for i in 0..w { s.px[to + i] = s.px[from + i] }
+            continue
+        }
+        let under = if hy == 1 && fy + j + 1 < my { wide } else { 0 }
+        for i in 0..w {
+            let next: u64 = if hx == 1 && fx + i + 1 < mx { 1 } else { 0 }
+            let a = from + i
+            s.px[to + i] = (s.px[a] + s.px[a + next] + s.px[a + under] + s.px[a + under + next] + 2) >> 2
+        }
+    }
+}

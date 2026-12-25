@@ -178,18 +178,24 @@ priv fn Av.block(mut s: Av, r: u64, c: u64, wl: u64, hl: u64) {
         }
     }
     if s.leveled || s.zoned { s.strengths(k) } else if r == 0 && c == 0 { s.strengths(k) }
-    s.squares(mut k)
+    // Copied ones are divided as they like.
+    let wild = k.copied && !k.lossless && !k.skip && s.tx_said && wl + hl > 4
+    if wild { s.tree(k) }
+    if k.copied { s.copied(k) }
+    s.squares(mut k, wild)
     // What the ones after it need to know.
     let v = Beside { wl: wl.to_u8(), hl: hl.to_u8(), twl: k.twl.to_u8(), thl: k.thl.to_u8(), way: k.way.to_u8(), way_uv: k.way_uv.to_u8(), skip: k.skip, copied: k.copied, paints: [k.paints[0].to_u8(), k.paints[1].to_u8()], mv: k.mv }
     for i in c..(c + bw) {
         let old = s.up[i].way_uv
         s.up[i] = v
         if !k.colour { s.up[i].way_uv = old }
+        if wild { s.up[i].twl = s.tree_across[i - c] }
     }
     for i in (r & 31)..((r & 31) + bh) {
         let old = s.le[i].way_uv
         s.le[i] = v
         if !k.colour { s.le[i].way_uv = old }
+        if wild { s.le[i].thl = s.tree_down[i - (r & 31)] }
     }
     for p in 0..2u64 { if k.paints[p] > 0 {
         for i in c..(c + bw) { for j in 0..k.paints[p] { s.up_paint[p][i * 8 + j] = k.colours[p][j] } }
@@ -199,6 +205,7 @@ priv fn Av.block(mut s: Av, r: u64, c: u64, wl: u64, hl: u64) {
     for y in r..std.num.min(r + bh, s.rows) {
         let row = y * s.mw
         if one == 1 { for x in c..(c + bw) { s.flat[row + x] = 1 } }
+        if s.copies { for x in c..std.num.min(c + bw, s.cols) { s.moved[row + x] = Moved { is: if k.copied { 2 } else { 1 }, wl: wl.to_u8(), hl: hl.to_u8(), down: k.mv[0], right: k.mv[1] } } }
         if s.zoned { for x in c..(c + bw) { s.zone_map[row + x] = k.zone.to_u8() } }
     }
 }
@@ -252,6 +259,7 @@ priv fn Av.said(mut s: Av, mut k: Block) {
     k.ac = [steps(AC_STEPS, table, q), steps(AC_STEPS, table, q + s.qd[2]), steps(AC_STEPS, table, q + s.qd[4])]
     if s.copies { if s.one(C_COPIED, 2) == 1 {
         k.copied = true
+        s.way_of(mut k)
         return
     } }
     let (wa, wb) = (if k.up { WAY_GROUPS[a.way.to_u64()].to_u64() } else { 0 }, if k.left { WAY_GROUPS[b.way.to_u64()].to_u64() } else { 0 })
@@ -470,10 +478,14 @@ priv fn Av.painted(mut s: Av, mut k: Block, p: u64) {
 }
 
 /// Guesses all squares of a block and adds what their numbers say.
-priv fn Av.squares(mut s: Av, mut k: Block) {
+priv fn Av.squares(mut s: Av, mut k: Block, wild: bool) {
     let (px, py) = (k.bw + 15 >> 4, k.bh + 15 >> 4)
     for cy in 0..py { for cx in 0..px {
         for p in 0..(if k.colour { 3u64 } else { 1 }) {
+            if wild && p == 0 {
+                s.leaves(mut k, cy * 16, cx * 16, std.num.min(k.wl, 6), std.num.min(k.hl, 6))
+                continue
+            }
             let (sx, sy) = s.halves(p)
             let (wl, hl) = if p == 0 { (k.twl, k.thl) } else { (k.cwl, k.chl) }
             let (nx, ny) = (1u64 << wl - 2, 1u64 << hl - 2)
@@ -490,7 +502,7 @@ priv fn Av.squares(mut s: Av, mut k: Block) {
 }
 
 /// One square of a plane; places are in fours.
-priv fn Av.square(mut s: Av, mut k: Block, p: u64, x0: u64, y0: u64, x: u64, y: u64, wl: u64, hl: u64) {
+fn Av.square(mut s: Av, mut k: Block, p: u64, x0: u64, y0: u64, x: u64, y: u64, wl: u64, hl: u64) {
     let (sx, sy) = s.halves(p)
     let (nx, ny) = (1u64 << wl - 2, 1u64 << hl - 2)
     let (xx, yy) = (x0 + x, y0 + y)
@@ -597,10 +609,21 @@ priv fn Av.numbers(mut s: Av, k: Block, p: u64, x: u64, y: u64, t: u64, wl: u64,
         7 + (if a != 0 { 1u64 } else { 0 }) + (if b != 0 { 1u64 } else { 0 }) + (if std.num.max(k.wl - sx, 2) + std.num.max(k.hl - sy, 2) > wl + hl { 3u64 } else { 0 })
     }
     let mark: u8 = 0
-    if s.one(C_NONE + (size * 13 + j) * 3, 2) == 0 {
+    let nothing = s.one(C_NONE + (size * 13 + j) * 3, 2) == 1
+    if k.copied && p == 0 && !k.lossless {
+        // Colour has the same waves as the brightness in its place.
+        let kind = if nothing { 0u8 } else { s.kind_of_copy(k, lo, hi) }
+        for i in 0..iy { for j in 0..ix { s.kinds[(y + i) * s.mw + x + j] = kind } }
+    }
+    if !nothing {
         // Which waves.
         let kind: u64 = 0
-        if p == 0 {
+        if k.copied {
+            if !k.lossless {
+                kind = s.kinds[std.num.max(k.r, y << sy) * s.mw + std.num.max(k.c, x << sx)].to_u64()
+                if hi == 4 || (s.few || hi == 3) && kind != 9 || lo == 2 && kind > 11 { kind = 0 }
+            }
+        } else if p == 0 {
             if hi <= 2 && s.fineness(k.zone, s.q) > 0 {
                 let way: u64 = if k.spread < 5 { [0u64, 1, 2, 6, 0][k.spread] } else { k.way }
                 kind = if s.few || lo == 2 { [9u64, 0, 3, 1, 2][s.one(C_KIND2 + (lo * 13 + way) * 6, 5)] } else { [9u64, 0, 10, 11, 3, 1, 2][s.one(C_KIND1 + (lo * 13 + way) * 8, 7)] }
@@ -717,3 +740,11 @@ priv fn Av.levels_of(mut s: Av, k: Block, p: u64, t: u64, wl: u64, hl: u64, size
 
 @inline
 priv fn few(v: u8) -> u8 { if v > 3 { 3 } else { v } }
+
+/// Which waves a copied square has.
+priv fn Av.kind_of_copy(mut s: Av, k: Block, lo: u64, hi: u64) -> u8 {
+    if hi == 4 || s.fineness(k.zone, s.q) == 0 { return 0 }
+    if s.few || hi == 3 { return if s.one(C_KIND_COPY3 + lo * 3, 2) == 0 { 9 } else { 0 } }
+    if lo == 2 { return [9u8, 10, 11, 0, 1, 2, 4, 5, 3, 6, 7, 8][s.one(C_KIND_COPY2, 12)] }
+    [9u8, 10, 11, 12, 13, 14, 15, 0, 1, 2, 4, 5, 3, 6, 7, 8][s.one(C_KIND_COPY1 + lo * 17, 16)]
+}
