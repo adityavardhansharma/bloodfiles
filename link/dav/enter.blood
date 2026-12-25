@@ -1,0 +1,121 @@
+/// Getting in, and the whole as any server.
+namespace dav
+
+priv fn near(host: str) -> bool { host == "localhost" || host == "::1" || host.starts_with("127.") }
+
+/// Connects and logs in. When the address leaves out the folder, the places where Nextcloud and
+/// ownCloud have theirs are tried too.
+pub fn connect(a: reach.Address, home: [u8], me: str) -> Web needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    let sealed = a.speech == .Davs
+    if !sealed && !near(a.host) { veil.bare(a.host, a.at(), home)? }
+    let user = if a.user != "" { a.user.clone() } else { me.clone() }
+    let w = Web {
+        host: a.host.clone(), port: a.at(), sealed, home: home.to_vec(), idle: std.sync.Mutex.new<Vec<Wire>>([]), print: std.sync.Mutex.new<Vec<u8>>([]), ticket: std.sync.Mutex.new<Option<veil.Ticket>>(.None)
+        login: std.sync.Mutex.new(Login { user: "", word: "", proof: .Nothing, count: 0 }), base: [], open: std.sync.Mutex.new<Vec<Open>>([]), count: std.sync.Atomic.new(0u64), alive: std.sync.Atomic.new(1u32), over: std.sync.Semaphore.new(0)
+    }
+    let went = try w.find(a, user)
+    match went {
+        .Ok(base) => {
+            w.base = base
+            w
+        }
+        .Err(e) => {
+            let why = e.why.clone()
+            w.leave()
+            w.end()
+            fail no(why)
+        }
+    }
+}
+
+/// The folder that answers.
+priv fn Web.find(w: Web, a: reach.Address, user: str) -> Vec<u8> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    let all: Vec<str> = ["/${a.path}"]
+    if a.path == "" { for p in ["/remote.php/dav/files/$user", "/remote.php/webdav", "/webdav", "/dav"] { all.push("$p") } }
+    let i: u64 = 0
+    let again = false
+    let asked: u64 = 0
+    let hops: u64 = 0
+    while i < all.len() {
+        let none: [u8; 0] = []
+        let raw = std.bytes.of_str(if all[i] == "/" { "" } else { all[i] })
+        let r = w.ask(Ask { method: "PROPFIND", path: "${reach.escape(raw, true)}/", heads: "Depth: 0\r\nContent-Type: application/xml; charset=utf-8\r\n", load: .Bytes { d: std.bytes.of_str(LOOK) } }, mut none)?
+        if r.code == 207 {
+            let Some(l) = lines(r.body) else { fail no("The server makes no sense") }
+            if l.len() == 1 && l[0].look.kind != .Dir { fail no("That's a file, not a folder") }
+            return raw
+        }
+        if r.code == 401 {
+            if asked == 5 { fail no("The password isn't right") }
+            let word = reach.Doorman.password("$user on ${a.host}", again)
+            let Some(word) = word else { fail no("No password, no files") }
+            asked += 1
+            again = true
+            w.login.with(|mut l: Login| -> () { l = Login { user: user.clone(), word: word.clone(), proof: .Nothing, count: 0 } })
+            continue
+        }
+        if r.code >= 301 && r.code <= 308 && r.code != 304 && hops < 5 {
+            let to = r.head("location")
+            hops += 1
+            // Only within the same server: nobody else gets the password.
+            let same: Option<str> = if to.starts_with("/") { .Some("$to") } else { .None }
+            if (try reach.Address.read(to, .Davs)) is .Ok(x) && to.contains("://") && x.host == a.host && x.speech == a.speech && x.at() == w.port { same = .Some("/${x.path}") }
+            if same is .Some(p) {
+                let p = if p.len() > 1 && p.ends_with("/") { "${p[0..(p.len() - 1)]}" } else { p }
+                if p != all[i] && !all.contains(p) {
+                    all[i] = reach.unescape(p)
+                    continue
+                }
+            } else if a.path != "" || i + 1 == all.len() { fail no("The server sends us to $to") }
+        } else if r.code != 404 && r.code != 405 && r.code != 501 && r.code != 200 && r.code != 400 && r.code != 403 && r.code / 100 != 3 { fail no("The server says ${r.code}") }
+        i += 1
+    }
+    fail no(if a.path == "" { "There's a web server on ${a.host}, but no WebDAV. The address may need a folder" } else { "There's no WebDAV at /${a.path}" })
+}
+
+/// Nobody listens to a web server: this waits for the end.
+pub fn Web.listen(w: Web) { w.over.acquire(1) }
+
+pub fn Web.leave(w: Web) needs { line.Net } {
+    w.alive.store(0, .Release)
+    w.over.release(1)
+    let all = w.idle.with(|mut x: Vec<Wire>| -> Vec<Wire> { std.mem.take(mut x) })
+    for x in mut all { x.shut() }
+}
+pub fn Web.alive(w: Web) -> bool { w.alive.load(.Acquire) != 0 }
+
+pub fn Web.end(move w: Web) {
+    let Web { idle, print, ticket, login, open, .. } = move w
+    let _ = std.sync.Mutex.into_inner(move idle)
+    let _ = std.sync.Mutex.into_inner(move print)
+    let _ = std.sync.Mutex.into_inner(move ticket)
+    let _ = std.sync.Mutex.into_inner(move login)
+    let _ = std.sync.Mutex.into_inner(move open)
+}
+
+priv fn let_go(move s: std.sync.Shared<Web>) { std.sync.Shared.release_with(move s) { move x => x.end() } }
+
+/// It as any server.
+pub layer Far.Dav(move s: std.sync.Shared<Web>): reach.Far needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } {
+    defer let_go(move s)
+    fn habit() -> reach.Habit { .Whole }
+    fn list(k: u64, path: [u8]) -> Vec<reach.Thing> fails { std.os.Errno } { reach.back(s.with(|x: Web| -> Result<Vec<reach.Thing>, std.os.Errno> { try x.list(path) }))? }
+    fn look(k: u64, path: [u8]) -> reach.Look fails { std.os.Errno } { reach.back(s.with(|x: Web| -> Result<reach.Look, std.os.Errno> { try x.look(path) }))? }
+    fn open(k: u64, path: [u8], how: reach.How) -> Vec<u8> fails { std.os.Errno } { reach.back(s.with(|x: Web| -> Result<Vec<u8>, std.os.Errno> { try x.open(path, how) }))? }
+    fn read(k: u64, file: [u8], at: u64, mut out: [u8]) -> u64 fails { std.os.Errno } { reach.back(s.with(|x: Web| -> Result<u64, std.os.Errno> { try x.read(file, at, mut out) }))? }
+    fn write(k: u64, file: [u8], at: u64, data: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Web| -> Result<(), std.os.Errno> { try x.write(file, at, data) }))? }
+    fn carry(k: u64, from: [u8], at: u64, to: [u8], to_at: u64, long: u64) -> u64 fails { std.os.Errno } { reach.back(s.with(|x: Web| -> Result<u64, std.os.Errno> { try x.carry(from, at, to, to_at, long) }))? }
+    fn settle(k: u64, file: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Web| -> Result<(), std.os.Errno> { try x.settle(file) }))? }
+    fn shut(k: u64, file: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Web| -> Result<(), std.os.Errno> { try x.shut(file) }))? }
+    fn make_dir(k: u64, path: [u8]) fails { std.os.Errno } { reach.back(s.with(|x: Web| -> Result<(), std.os.Errno> { try x.make_dir(path) }))? }
+    fn remove(k: u64, path: [u8], dir: bool) fails { std.os.Errno } { reach.back(s.with(|x: Web| -> Result<(), std.os.Errno> { try x.remove(path, dir) }))? }
+    fn rename(k: u64, from: [u8], to: [u8], over: bool) fails { std.os.Errno } { reach.back(s.with(|x: Web| -> Result<(), std.os.Errno> { try x.rename(from, to, over) }))? }
+    fn change(k: u64, path: [u8], to: reach.Change) fails { std.os.Errno } { reach.back(s.with(|x: Web| -> Result<(), std.os.Errno> { try x.change(path, to) }))? }
+    fn link(k: u64, path: [u8], to: [u8]) fails { std.os.Errno } { fail std.os.Errno { code: 95 } }
+    fn target(k: u64, path: [u8]) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: 22 } }
+    fn room(k: u64) -> Option<reach.Room> { s.with(|x: Web| -> Option<reach.Room> { x.room() }) }
+    fn listen() { s.with(|x: Web| -> () { x.listen() }) }
+    fn leave() { s.with(|x: Web| -> () { x.leave() }) }
+    fn alive() -> bool { s.with(|x: Web| -> bool { x.alive() }) }
+    fn home() -> Vec<u8> { [47] }
+}

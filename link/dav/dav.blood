@@ -1,0 +1,474 @@
+/// Files as WebDAV has them. It only takes whole ones, so what's written is gathered here first,
+/// in a file without a name, and goes over when its writer is done.
+namespace dav
+
+/// A file someone has open. `fd`: where it's gathered, if it is; `dirty`: it's newer than theirs.
+struct Open { id: u64, users: u64, path: Vec<u8>, fd: i32, size: u64, dirty: bool, new: bool, gone: bool, changed: i64 }
+
+priv fn wrong(code: i32) -> std.os.Errno { std.os.Errno { code } }
+
+priv fn meaning(code: u64) -> std.os.Errno {
+    wrong(match code { 401 | 403 | 407 => 13, 404 | 409 | 410 => 2, 405 => 13, 412 => 17, 413 | 507 => 28, 414 => 36, 423 => 16, 416 => 22, 501 => 95, _ => 5 })
+}
+
+/// Everything a question to the server needs.
+const LOOK: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"
+const ROOM: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:quota-available-bytes/><d:quota-used-bytes/></d:prop></d:propfind>"
+
+/// `%20` back into what it stands for, whatever bytes those are.
+priv fn plain(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == 37 && i + 2 < s.len() && std.enc.hex_nibble(s[i + 1]) is .Some(h) && std.enc.hex_nibble(s[i + 2]) is .Some(l) {
+            out.push(h * 16 + l)
+            i += 3
+        } else {
+            out.push(s[i])
+            i += 1
+        }
+    }
+    move out
+}
+
+/// The way in an address, without a `/` at its end.
+priv fn way(href: [u8]) -> Vec<u8> {
+    let s = href
+    let at = (try std.text.from_utf8_lossy(s).find("://")).ok()
+    if at is .Some(i) {
+        let slash = s.find_byte(i + 3, s.len(), 47)
+        s = s[slash..s.len()]
+    }
+    let end = s.find_byte(0, s.len(), 63)
+    let out = plain(s[0..end])
+    while out.len() > 0 && out[out.len() - 1] == 47 { out.truncate(out.len() - 1) }
+    move out
+}
+
+/// What a list says about one thing: the way there, and what it is.
+struct Line { way: Vec<u8>, look: reach.Look, free: Option<u64>, used: Option<u64> }
+
+priv const MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT` in seconds.
+fn when(s: str) -> i64 {
+    let w: Vec<str> = []
+    for x in s.replace("-", " ").split(" ") { if x != "" { w.push("$x") } }
+    if w.len() < 5 { return 0 }
+    let m = (try MONTHS.find(w[2])).ok()
+    let day = (try std.num.parse_u64(w[1])).ok() ?? 0
+    let year = (try std.num.parse_u64(w[3])).ok() ?? 0
+    let t: Vec<u64> = []
+    for x in w[4].split(":") { t.push((try std.num.parse_u64(x)).ok() ?? 0) }
+    let Some(m) = m else { return 0 }
+    if w[2].len() != 3 || t.len() != 3 || day == 0 || day > 31 || year > 9999 { return 0 }
+    let year = if year < 70 { year + 2000 } else if year < 100 { year + 1900 } else { year }
+    let got = try std.time.parse_rfc3339("$year-${two(m / 3 + 1)}-${two(day)}T${two(t[0])}:${two(t[1])}:${two(t[2])}Z")
+    match got { .Ok(x) => x.ns / 1_000_000_000, .Err(_) => 0 }
+}
+
+/// Reads a list. None: it isn't one.
+fn lines(b: [u8]) -> Option<Vec<Line>> {
+    let s = xml.Scanner.with_options(xml.Options { max_token_bytes: 256 << 20, reject_duplicate_attrs: false })
+    s.push(b)
+    s.finish()
+    let out: Vec<Line> = []
+    let any = false
+    let text: Vec<u8> = []
+    let now = Line { way: [], look: reach.Look { kind: .File }, free: .None, used: .None }
+    loop {
+        let step = try s.next()
+        let Ok(st) = step else { return .None }
+        let .Token { token: t } = st else { break }
+        let buf = s.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                text.clear()
+                let name = t.local(buf)
+                if name == b"multistatus" { any = true }
+                if name == b"response" { now = Line { way: [], look: reach.Look { kind: .File }, free: .None, used: .None } }
+                if name == b"collection" { now.look.kind = .Dir }
+            }
+            .Text => xml_text(t.content(buf), mut text)
+            .Cdata => text.push_bytes(t.content(buf))
+            .EndTag => {
+                let v = std.text.from_utf8_lossy(text)
+                let v = v.trim()
+                match std.text.from_utf8_lossy(t.local(buf)) {
+                    "href" => if now.way.len() == 0 { now.way = way(std.bytes.of_str(v)) }
+                    "getcontentlength" => now.look.size = (try std.num.parse_u64(v)).ok() ?? 0
+                    "getlastmodified" => now.look.changed = when("$v")
+                    "quota-available-bytes" => now.free = (try std.num.parse_u64(v)).ok()
+                    "quota-used-bytes" => now.used = (try std.num.parse_u64(v)).ok()
+                    "response" => out.push(Line { way: std.mem.take(mut now.way), look: now.look, free: now.free, used: now.used })
+                    _ => {}
+                }
+                text.clear()
+            }
+            _ => {}
+        }
+    }
+    if any { .Some(move out) } else { .None }
+}
+
+priv fn xml_text(b: [u8], mut out: Vec<u8>) {
+    let d = std.bytes.Bytes.new()
+    xml.decode_into(b, mut d)
+    out.push_bytes(d.view_of())
+}
+
+/// The way to something here as the server has it.
+priv fn Web.path(w: Web, p: [u8]) -> str {
+    let all = w.base.clone()
+    all.push_bytes(if p.len() == 1 { p[0..0] } else { p })
+    let s = reach.escape(all, true)
+    if s == "" { "/" } else { s }
+}
+
+pub fn Web.list(w: Web, path: [u8]) -> Vec<reach.Thing> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let p = w.path(path)
+    let r = w.try_(Ask { method: "PROPFIND", path: if p.ends_with("/") { p.clone() } else { "$p/" }, heads: "Depth: 1\r\nContent-Type: application/xml; charset=utf-8\r\n", load: .Bytes { d: std.bytes.of_str(LOOK) } })?
+    if r.code != 207 { fail if r.code == 405 { wrong(20) } else { meaning(r.code) } }
+    let Some(all) = lines(r.body) else { fail wrong(71) }
+    let here = way(std.bytes.of_str(p))
+    let out: Vec<reach.Thing> = []
+    let itself = false
+    for l in all { if l.way == here { itself = true } }
+    let short: u64 = 0xffff_ffff
+    // Behind another server it may go by another name; it's the one all the others are in.
+    if !itself { for l in all { short = std.num.min(short, l.way.len()) } }
+    for l in all {
+        if l.way == here || !itself && l.way.len() == short { continue }
+        let name = disk.name_of(l.way)
+        if name.len() == 0 || name == b"." || name == b".." || name.find_byte(0, name.len(), 0) < name.len() { continue }
+        out.push(reach.Thing { name: name.to_vec(), look: l.look })
+    }
+    // What's being written isn't there yet, or was shorter.
+    w.open.with(|mut o: Vec<Open>| -> () {
+        for x in o {
+            if x.fd < 0 || x.gone || disk.parent(x.path) != path { continue }
+            let name = disk.name_of(x.path)
+            let found = false
+            for t in mut out { if t.name == name {
+                t.look.size = x.size
+                found = true
+            } }
+            if !found && x.new { out.push(reach.Thing { name: name.to_vec(), look: reach.Look { kind: .File, size: x.size, changed: x.changed } }) }
+        }
+    })
+    move out
+}
+
+/// Asks where only whether it worked matters.
+priv fn Web.try_(w: Web, q: Ask) -> Reply needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    if w.alive.load(.Acquire) == 0 { fail wrong(107) }
+    let none: [u8; 0] = []
+    let got = try w.ask(q, mut none)
+    match move got { .Ok(r) => r, .Err(_) => fail wrong(107) }
+}
+
+priv fn Web.theirs(w: Web, path: [u8]) -> reach.Look needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let r = w.try_(Ask { method: "PROPFIND", path: w.path(path), heads: "Depth: 0\r\nContent-Type: application/xml; charset=utf-8\r\n", load: .Bytes { d: std.bytes.of_str(LOOK) } })?
+    if r.code != 207 { fail meaning(r.code) }
+    let Some(all) = lines(r.body) else { fail wrong(71) }
+    if all.len() == 0 { fail wrong(2) }
+    all[0].look
+}
+
+pub fn Web.look(w: Web, path: [u8]) -> reach.Look needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let mine = w.open.with(|mut o: Vec<Open>| -> Option<reach.Look> {
+        for x in o { if x.fd >= 0 && !x.gone && x.path.view_of() == path && (x.dirty || x.new) { return .Some(reach.Look { kind: .File, size: x.size, changed: x.changed }) } }
+        .None
+    })
+    if mine is .Some(l) { return l }
+    w.theirs(path)?
+}
+
+/// A file without a name, on the disk rather than in memory: it may be big.
+priv fn Web.scratch(w: Web) -> i32 needs { kernel.Calls } fails { std.os.Errno } {
+    let dir = std.text.from_utf8_lossy(disk.join(w.home, ".cache"))
+    for d in [dir, "/var/tmp", "/tmp"] { if (try kernel.Calls.openat(kernel.HERE, kernel.z(std.bytes.of_str(d)), 0o20200000 | 2 | 0x80000, 0o600)) is .Ok(fd) { return fd } }
+    fail wrong(28)
+}
+
+priv fn number(file: [u8]) -> u64 { if file.len() == 8 { std.bytes.load_u64_le(file, 0) } else { 0 } }
+
+priv fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// What to know of an open file: its way, where it's gathered, how much.
+priv fn Web.about(w: Web, id: u64) -> (Vec<u8>, i32, u64) fails { std.os.Errno } {
+    let got = w.open.with(|mut o: Vec<Open>| -> Option<(Vec<u8>, i32, u64)> {
+        for x in o { if x.id == id { return .Some((x.path.clone(), x.fd, x.size)) } }
+        .None
+    })
+    match move got { .Some(x) => x, .None => fail wrong(9) }
+}
+
+pub fn Web.open(w: Web, path: [u8], how: reach.How) -> Vec<u8> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let had: u64 = 0
+    // The same file twice is one: both see what the other writes.
+    w.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if had == 0 && !x.gone && x.path.view_of() == path && !(how.only_new && x.fd >= 0) {
+        x.users += 1
+        had = x.id
+    } } })
+    let id = if had != 0 { had } else { w.count.fetch_add(1, .Relaxed) + 1 }
+    if had == 0 { w.open.with(|mut o: Vec<Open>| -> () { o.push(Open { id, users: 1, path: path.to_vec(), fd: -1, size: 0, dirty: false, new: false, gone: false, changed: 0 }) }) }
+    let out = std.Vec.zeroed_u8(8)
+    std.bytes.store_u64_le_slice(mut out, 0, id)
+    let went = try w.opened(id, path, how, had != 0)
+    if went is .Err(e) {
+        let _ = try w.shut(out)
+        fail e
+    }
+    move out
+}
+
+priv fn Web.opened(w: Web, id: u64, path: [u8], how: reach.How, had: bool) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    if !how.write { return }
+    let empty = how.empty
+    if how.make && !had {
+        let there = try w.theirs(path)
+        match there {
+            .Ok(l) => {
+                if how.only_new { fail wrong(17) }
+                if l.kind == .Dir { fail wrong(21) }
+            }
+            .Err(e) => {
+                if e.code != 2 { fail e }
+                empty = true
+                let now = seconds()
+                w.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id {
+                    x.new = true
+                    x.changed = now
+                } } })
+            }
+        }
+    }
+    if !empty { return }
+    let (_, fd, _) = w.about(id)?
+    let fd = if fd >= 0 { fd } else { w.scratch()? }
+    let _ = try kernel.Calls.ftruncate(fd, 0)
+    w.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id {
+        x.fd = fd
+        x.size = 0
+        x.dirty = true
+    } } })
+}
+
+pub fn Web.read(w: Web, file: [u8], at: u64, mut out: [u8]) -> u64 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let id = number(file)
+    let (path, fd, _) = w.about(id)?
+    if fd < 0 {
+        if out.len() == 0 { return 0 }
+        if w.alive.load(.Acquire) == 0 { fail wrong(107) }
+        let got = try w.ask(Ask { method: "GET", path: w.path(path), heads: "Range: bytes=$at-${at + out.len() - 1}\r\n" }, mut out)
+        let r = match move got { .Ok(r) => r, .Err(_) => fail wrong(107) }
+        if r.code == 206 && r.head("content-range").starts_with("bytes $at-") { return r.got }
+        if r.code == 416 { return 0 }
+        if r.code != 200 { fail meaning(r.code) }
+        // It gave all of it from the start. That's fine once, for the beginning.
+        if at == 0 && r.got == out.len() { return r.got }
+        if at == 0 && r.head("content-length") == "${r.got}" { return r.got }
+    }
+    let fd = w.here(id)?
+    let n: u64 = 0
+    let end = out.len()
+    while n < end {
+        let got = kernel.Calls.pread(fd, mut out[n..end], (at + n).to_i64())?
+        if got <= 0 { break }
+        n += got.to_u64()
+    }
+    n
+}
+
+/// Fetches all of a file, unless it's here already.
+priv fn Web.here(w: Web, id: u64) -> i32 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let (path, fd, _) = w.about(id)?
+    if fd >= 0 { return fd }
+    let fd = w.scratch()?
+    let got = try w.try_(Ask { method: "GET", path: w.path(path), sink: fd })
+    let size = if got is .Ok(r) { r.got } else { 0 }
+    let bad: Option<std.os.Errno> = match move got { .Ok(r) => if r.code == 200 { .None } else { .Some(meaning(r.code)) }, .Err(e) => .Some(e) }
+    if bad is .Some(e) {
+        let _ = kernel.Calls.close(fd)
+        fail e
+    }
+    // Someone else may have been quicker.
+    let use_ = fd
+    w.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id { if x.fd >= 0 { use_ = x.fd } else {
+        x.fd = fd
+        x.size = size
+    } } } })
+    if use_ != fd { let _ = kernel.Calls.close(fd) }
+    use_
+}
+
+pub fn Web.write(w: Web, file: [u8], at: u64, data: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let id = number(file)
+    let fd = w.here(id)?
+    let n: u64 = 0
+    while n < data.len() { n += kernel.Calls.pwrite(fd, data[n..data.len()], (at + n).to_i64())?.to_u64() }
+    let now = seconds()
+    w.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id {
+        x.size = std.num.max(x.size, at + data.len())
+        x.dirty = true
+        x.changed = now
+    } } })
+}
+
+/// Sends a file over if it's newer here.
+pub fn Web.settle(w: Web, file: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } { w.hand_over(number(file))? }
+
+priv fn Web.hand_over(w: Web, id: u64) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let todo = false
+    let changed: i64 = 0
+    let was_new = false
+    w.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id {
+        todo = x.dirty && !x.gone && x.fd >= 0
+        changed = x.changed
+        was_new = x.new
+        x.dirty = false
+    } } })
+    if !todo { return }
+    let (path, fd, size) = w.about(id)?
+    // Nextcloud and ownCloud keep the time when they're told.
+    let time = if changed > 0 { "X-OC-Mtime: $changed\r\n" } else { "" }
+    let r = w.try_(Ask { method: "PUT", path: w.path(path), heads: "Content-Type: application/octet-stream\r\n$time", load: .File { fd, size } })?
+    if r.code != 200 && r.code != 201 && r.code != 204 { fail meaning(r.code) }
+    w.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id { x.new = false } } })
+}
+
+pub fn Web.shut(w: Web, file: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let id = number(file)
+    let went = try w.hand_over(id)
+    let fd: i32 = -1
+    w.open.with(|mut o: Vec<Open>| -> () {
+        let i: u64 = 0
+        while i < o.len() && o[i].id != id { i += 1 }
+        if i == o.len() { return }
+        o[i].users -= 1
+        if o[i].users == 0 {
+            fd = o[i].fd
+            let _ = try o.remove(i)
+        }
+    })
+    if fd >= 0 { let _ = kernel.Calls.close(fd) }
+    if went is .Err(e) { fail e }
+}
+
+pub fn Web.make_dir(w: Web, path: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let r = w.try_(Ask { method: "MKCOL", path: "${w.path(path)}/" })?
+    if r.code == 405 { fail wrong(17) }
+    if r.code / 100 != 2 { fail meaning(r.code) }
+}
+
+pub fn Web.remove(w: Web, path: [u8], dir: bool) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    // The server would take everything in a folder with it, and that's not what was asked.
+    if dir && w.list(path)?.len() > 0 { fail wrong(39) }
+    let only_here = false
+    w.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.path.view_of() == path {
+        x.gone = true
+        only_here = x.new
+    } } })
+    let r = w.try_(Ask { method: "DELETE", path: if dir { "${w.path(path)}/" } else { w.path(path) } })?
+    if r.code / 100 != 2 || r.code == 207 { if !(only_here && r.code == 404) { fail meaning(r.code) } }
+}
+
+/// Where something is to go, for the server.
+priv fn Web.target(w: Web, to: [u8], over: bool) -> str {
+    let host = if w.host.contains(":") { "[${w.host}]" } else { w.host.clone() }
+    let host = if w.port == if w.sealed { 443 } else { 80 } { host } else { "$host:${w.port}" }
+    "Destination: ${if w.sealed { "https" } else { "http" }}://$host${w.path(to)}\r\nOverwrite: ${if over { "T" } else { "F" }}\r\n"
+}
+
+pub fn Web.rename(w: Web, from: [u8], to: [u8], over: bool) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let mine: Vec<u64> = []
+    w.open.with(|mut o: Vec<Open>| -> () { for x in o { if x.path.view_of() == from && x.dirty { mine.push(x.id) } } })
+    for id in mine { w.hand_over(id)? }
+    if over {
+        // Giving way means going for good: a folder only does that when it's empty.
+        if (try w.theirs(to)) is .Ok(l) && l.kind == .Dir && w.list(to)?.len() > 0 { fail wrong(39) }
+    }
+    let r = w.try_(Ask { method: "MOVE", path: w.path(from), heads: w.target(to, over) })?
+    if r.code / 100 != 2 || r.code == 207 { fail meaning(r.code) }
+    w.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.path.view_of() == to { x.gone = true } else if x.path.view_of() == from { x.path = to.to_vec() } else if disk.is_under(x.path, from) {
+        let p = to.to_vec()
+        p.push_bytes(x.path.view_of()[from.len()..x.path.len()])
+        x.path = move p
+    } } })
+}
+
+pub fn Web.change(w: Web, path: [u8], to: reach.Change) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    if to.size is .Some(n) {
+        let f = w.open(path, reach.How { read: true, write: true, empty: n == 0 })?
+        let id = number(f)
+        let fd = try w.here(id)
+        match fd {
+            .Ok(fd) => {
+                let _ = kernel.Calls.ftruncate(fd, n.to_i64())?
+                let now = seconds()
+                w.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id {
+                    x.size = n
+                    x.dirty = true
+                    x.changed = now
+                } } })
+            }
+            .Err(e) => {
+                let _ = try w.shut(f)
+                fail e
+            }
+        }
+        // Whoever has it open still sends it over; nobody else does.
+        let others = false
+        w.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id { if x.users > 1 {
+            x.users -= 1
+            others = true
+        } } } })
+        if !others { w.shut(f)? }
+    }
+    if to.changed is .Some(t) {
+        let held = false
+        w.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.path.view_of() == path && x.fd >= 0 && !x.gone {
+            // It has to go over once more, for the time.
+            x.changed = t
+            x.dirty = true
+            held = true
+        } } })
+        if !held {
+            let r = w.try_(Ask { method: "PROPPATCH", path: w.path(path), heads: "Content-Type: application/xml; charset=utf-8\r\n", load: .Bytes { d: std.bytes.of_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propertyupdate xmlns:d=\"DAV:\"><d:set><d:prop><d:lastmodified>$t</d:lastmodified></d:prop></d:set></d:propertyupdate>") } })?
+            // Most don't let it be set. Copying goes on without.
+            let _ = r
+        }
+    }
+}
+
+/// The server copies a whole file by itself; a piece it can't.
+pub fn Web.carry(w: Web, from: [u8], at: u64, to: [u8], to_at: u64, long: u64) -> u64 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    let (one, fd, _) = w.about(number(from))?
+    let (two, _, had) = w.about(number(to))?
+    if fd >= 0 || at != 0 || to_at != 0 || had != 0 { fail wrong(95) }
+    let l = w.theirs(one)?
+    if l.size > long { fail wrong(95) }
+    let r = w.try_(Ask { method: "COPY", path: w.path(one), heads: "${w.target(two, true)}Depth: 0\r\n" })?
+    if r.code / 100 != 2 || r.code == 207 { fail wrong(95) }
+    let fd: i32 = -1
+    w.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == number(to) {
+        fd = x.fd
+        x.fd = -1
+        x.dirty = false
+        x.new = false
+    } } })
+    if fd >= 0 { let _ = kernel.Calls.close(fd) }
+    l.size
+}
+
+pub fn Web.room(w: Web) -> Option<reach.Room> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } {
+    let r = (try w.try_(Ask { method: "PROPFIND", path: "${w.path("/")}/".replace("//", "/"), heads: "Depth: 0\r\nContent-Type: application/xml; charset=utf-8\r\n", load: .Bytes { d: std.bytes.of_str(ROOM) } })).ok()?
+    if r.code != 207 { return .None }
+    let all = lines(r.body)?
+    if all.len() == 0 { return .None }
+    let free = all[0].free?
+    .Some(reach.Room { all: free + (all[0].used ?? 0), free })
+}

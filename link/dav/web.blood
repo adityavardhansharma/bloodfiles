@@ -1,0 +1,367 @@
+/// Asking a web server things. Each question has a connection to itself while it lasts; then the
+/// next one gets it.
+namespace dav
+
+fn no(why: str) -> reach.Unreached { reach.Unreached { why: why.clone() } }
+
+/// A connection, sealed when there's a `veil`, and what came but wasn't read yet.
+struct Wire { cord: reach.Cord, veil: Vec<veil.Veil>, buf: Vec<u8>, from: u64, to: u64, fresh: bool }
+
+fn Wire.send(mut w: Wire, d: [u8]) -> bool needs { line.Net } { if w.veil.len() > 0 { w.veil[0].send(d) } else { w.cord.send(d) } }
+
+priv fn Wire.take(mut w: Wire, mut b: [u8]) -> u64 needs { line.Net, std.sys.Clock } { if w.veil.len() > 0 { w.veil[0].some(mut b) } else { w.cord.some(mut b) } }
+
+/// At least one byte; 0 at the end.
+fn Wire.some(mut w: Wire, mut b: [u8]) -> u64 needs { line.Net, std.sys.Clock } {
+    if w.from < w.to {
+        let n = std.num.min(b.len(), w.to - w.from)
+        let _ = std.slice.copy_bytes(mut b[0..n], w.buf.view_of()[w.from..(w.from + n)])
+        w.from += n
+        return n
+    }
+    w.take(mut b)
+}
+
+/// A line without its end; none when there's no more, or it goes on for ever.
+priv fn Wire.words(mut w: Wire) -> Option<str> needs { line.Net, std.sys.Clock } {
+    let out: Vec<u8> = []
+    loop {
+        if w.from == w.to {
+            let b = std.mem.take(mut w.buf)
+            let n = w.take(mut b)
+            w.buf = move b
+            w.from = 0
+            w.to = n
+            if n == 0 { return .None }
+        }
+        let end = w.buf.view_of().find_byte(w.from, w.to, 10)
+        out.push_bytes(w.buf.view_of()[w.from..std.num.min(end, w.to)])
+        if end < w.to {
+            w.from = end + 1
+            if out.len() > 0 && out[out.len() - 1] == 13 { out.truncate(out.len() - 1) }
+            return .Some(std.text.from_utf8_lossy(out))
+        }
+        w.from = w.to
+        if out.len() > 65536 { return .None }
+    }
+}
+
+/// Whether something came within `ms`.
+priv fn Wire.ready(w: Wire, ms: i32) -> bool needs { line.Net } {
+    if w.from < w.to { return true }
+    let f: [u64; 1] = [w.cord.fd.to_u64() | 1 << 32]
+    line.Net.poll(mut f, 1, ms) > 0
+}
+
+fn Wire.shut(mut w: Wire) needs { line.Net } {
+    if w.veil.len() > 0 { w.veil[0].bye() }
+    w.cord.close()
+}
+
+/// How to prove who we are.
+enum Proof { Nothing, Open, Digest { realm: str, nonce: str, opaque: str, sha: bool, bound: bool } }
+
+struct Login { user: str, word: str, proof: Proof, count: u64 }
+
+/// What goes along with a question: bytes, or so many of a file.
+enum Load { Nothing, Bytes { d: Vec<u8> }, File { fd: i32, size: u64 } }
+
+/// `heads`: lines that each end with their end. The answer goes into `sink` if that's a file and
+/// all is well, otherwise into the answer itself.
+struct Ask { method: str, path: str, heads: str = "", load: Load = .Nothing, sink: i32 = -1 }
+
+struct Reply { code: u64, heads: Vec<(str, str)>, body: Vec<u8>, got: u64 }
+
+fn Reply.head(r: Reply, name: str) -> str {
+    for (k, v) in r.heads { if k == name { return v.clone() } }
+    ""
+}
+
+pub struct Web {
+    host: str
+    port: u64
+    sealed: bool
+    home: Vec<u8>
+    idle: std.sync.Mutex<Vec<Wire>>
+    print: std.sync.Mutex<Vec<u8>>
+    ticket: std.sync.Mutex<Option<veil.Ticket>>
+    login: std.sync.Mutex<Login>
+    /// The folder on the server that everything is in, without a `/` at its end.
+    base: Vec<u8>
+    open: std.sync.Mutex<Vec<Open>>
+    count: std.sync.Atomic<u64>
+    alive: std.sync.Atomic<u32>
+    over: std.sync.Semaphore
+}
+
+/// The most connections that are kept for later.
+const KEPT: u64 = 16
+
+/// A connection that's still good as far as we know, or a new one.
+priv fn Web.wire(w: Web, new: bool) -> Wire needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    if !new {
+        let had = w.idle.with(|mut all: Vec<Wire>| -> Option<Wire> { if all.len() > 0 { (try all.pop()).ok() } else { .None } })
+        if move had is .Some(x) { return x }
+    }
+    let cord = reach.Cord.to(w.host, w.port)?
+    cord.patience(120000)
+    let out = Wire { cord, veil: [], buf: std.Vec.zeroed_u8(16384), from: 0, to: 0, fresh: true }
+    if w.sealed {
+        let print = w.print.with(|mut p: Vec<u8>| -> Vec<u8> { p.clone() })
+        let ticket = w.ticket.with(|mut t: Option<veil.Ticket>| -> Option<veil.Ticket> { t.clone() })
+        let made = try veil.Veil.over(cord, veil.Wish { host: w.host.clone(), port: w.port, alpn: ["http/1.1"], print: move print, ticket: move ticket }, w.home)
+        match move made {
+            .Ok(v) => {
+                let p = v.print.clone()
+                w.print.with(|mut x: Vec<u8>| -> () { x = p.clone() })
+                out.veil.push(move v)
+            }
+            .Err(e) => {
+                cord.close()
+                fail e
+            }
+        }
+    }
+    out
+}
+
+/// Keeps a connection for whoever asks next.
+priv fn Web.keep(w: Web, move x: Wire) needs { line.Net } {
+    let t: Option<veil.Ticket> = if x.veil.len() > 0 { x.veil[0].ticket.clone() } else { .None }
+    if t is .Some(_) { w.ticket.with(|mut old: Option<veil.Ticket>| -> () { old = t.clone() }) }
+    x.fresh = false
+    let many = w.idle.with(|mut all: Vec<Wire>| -> bool { all.len() >= KEPT })
+    if many { return x.shut() }
+    let box: Vec<Wire> = [move x]
+    w.idle.with(|mut all: Vec<Wire>| -> () { if (try box.pop()) is .Ok(y) { all.push(move y) } })
+}
+
+priv fn hex(b: [u8]) -> str { std.enc.hex_str(b) }
+
+priv fn sum(sha: bool, s: str) -> str { if sha { hex(std.crypto.sha256(std.bytes.of_str(s))) } else { hex(std.crypto.md5(std.bytes.of_str(s))) } }
+
+/// The line that says who we are.
+priv fn Web.papers(w: Web, method: str, path: str) -> str needs { std.sys.Random } {
+    let salt = hex((try std.sys.Random.bytes(12)).ok() ?? [])
+    w.login.with(|mut l: Login| -> str {
+        match l.proof {
+            .Nothing => ""
+            .Open => "Authorization: Basic ${std.enc.base64_str(std.bytes.of_str("${l.user}:${l.word}"), .Standard)}\r\n"
+            .Digest { realm, nonce, opaque, sha, bound } => {
+                l.count += 1
+                let n = std.text.fmt_hex_u64(l.count, 8)
+                let one = sum(sha, "${l.user}:$realm:${l.word}")
+                let two = sum(sha, "$method:$path")
+                let proof = if bound { sum(sha, "$one:$nonce:$n:$salt:auth:$two") } else { sum(sha, "$one:$nonce:$two") }
+                let more = if bound { ", qop=auth, nc=$n, cnonce=\"$salt\"" } else { "" }
+                let seal = if opaque == "" { "" } else { ", opaque=\"$opaque\"" }
+                "Authorization: Digest username=\"${l.user}\", realm=\"$realm\", nonce=\"$nonce\", uri=\"$path\", algorithm=${if sha { "SHA-256" } else { "MD5" }}, response=\"$proof\"$more$seal\r\n"
+            }
+        }
+    })
+}
+
+/// `name=value` or `name="value"` in what a server wants to know.
+priv fn part(s: str, name: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    let from: u64 = 0
+    loop {
+        let at = (try low[from..low.len()].find("$name=")).ok()
+        let Some(i) = at else { return "" }
+        let i = from + i
+        from = i + name.len() + 1
+        // Not the end of another name.
+        if i > 0 && low.byte(i - 1) != 32 && low.byte(i - 1) != 44 { continue }
+        if from < s.len() && s.byte(from) == 34 {
+            let end = (try s[(from + 1)..s.len()].find("\"")).ok() ?? 0
+            return "${s[(from + 1)..(from + 1 + end)]}"
+        }
+        let end = (try s[from..s.len()].find(",")).ok() ?? (s.len() - from)
+        return "${s[from..(from + end)].trim()}"
+    }
+}
+
+/// Learns from a no how to ask again; whether that makes sense. `tried`: it was asked that way.
+priv fn Web.learn(w: Web, r: Reply, tried: bool) -> bool {
+    let best: Option<Proof> = .None
+    let rank: u64 = 0
+    let stale = false
+    for (k, v) in r.heads {
+        if k != "www-authenticate" { continue }
+        let low = std.text.ascii_lower_str(v)
+        if low.starts_with("digest ") {
+            let how = std.text.ascii_lower_str(part(v, "algorithm"))
+            let sha = how == "sha-256"
+            if how != "" && how != "md5" && !sha { continue }
+            if part(v, "stale") == "true" { stale = true }
+            let r: u64 = if sha { 3 } else { 2 }
+            if r > rank {
+                rank = r
+                best = .Some(.Digest { realm: part(v, "realm"), nonce: part(v, "nonce"), opaque: part(v, "opaque"), sha, bound: part(v, "qop") != "" })
+            }
+        } else if low.starts_with("basic") && rank == 0 {
+            rank = 1
+            best = .Some(.Open)
+        }
+    }
+    if move best is .Some(p) {
+        // The same words again would get the same answer.
+        if tried && !stale { return false }
+        w.login.with(|mut l: Login| -> bool {
+            if l.word == "" && l.user == "" { return false }
+            l.proof = p.clone()
+            l.count = 0
+            true
+        })
+    } else { false }
+}
+
+/// Asks once over this connection. None: it's no good any more.
+priv fn Web.once(w: Web, mut x: Wire, q: Ask, mut into: [u8], mut keep: bool) -> Option<Reply> needs { line.Net, std.sys.Clock, std.sys.Random, kernel.Calls, std.os.Libc } {
+    keep = false
+    let long: u64 = match q.load { .Nothing => 0, .Bytes { d } => d.len(), .File { size, .. } => size }
+    let host = if w.host.contains(":") { "[${w.host}]" } else { w.host.clone() }
+    let host = if w.port == if w.sealed { 443 } else { 80 } { host } else { "$host:${w.port}" }
+    let size = if long > 0 || q.method == "PUT" { "Content-Length: $long\r\n" } else { "" }
+    // A server that may still say no does so before all of it is on its way.
+    let wary = long > 1 << 20 && w.login.with(|mut l: Login| -> bool { l.proof is .Digest { .. } })
+    let head = std.bytes.of_str("${q.method} ${q.path} HTTP/1.1\r\nHost: $host\r\nUser-Agent: blood_file\r\nAccept: */*\r\n${w.papers(q.method, q.path)}$size${if wary { "Expect: 100-continue\r\n" } else { "" }}${q.heads}\r\n")
+    if q.load is .Bytes { d } { head.push_bytes(d) }
+    if !x.send(head) { return .None }
+    let first = ""
+    if q.load is .File { fd, size: long } {
+        if wary {
+            if x.ready(2000) && x.words() is .Some(s) {
+                if s.contains(" 100") { let _ = x.words() } else { first = s.clone() }
+            }
+        }
+        let b = std.Vec.zeroed_u8(std.num.min(1 << 20, long))
+        let at: u64 = 0
+        while at < long && first == "" {
+            let got = try kernel.Calls.pread(fd, mut b, at.to_i64())
+            let n = std.num.min(match got { .Ok(n) => std.num.max(n, 0).to_u64(), .Err(_) => 0 }, long - at)
+            // Whoever is here to stop it says why: that's what's read below.
+            if n == 0 || !x.send(b.view_of()[0..n]) { break }
+            at += n
+        }
+    }
+    let code: u64 = 0
+    let heads: Vec<(str, str)> = []
+    let old = false
+    loop {
+        let l = if first != "" { first.clone() } else { x.words()? }
+        first = ""
+        if !l.starts_with("HTTP/1.") || l.len() < 12 { return .None }
+        old = l.starts_with("HTTP/1.0")
+        code = (try std.num.parse_u64(l[9..12])).ok()?
+        heads.clear()
+        loop {
+            let h = x.words()?
+            if h == "" { break }
+            if heads.len() > 200 { return .None }
+            if (try h.find(":")) is .Ok(i) {
+                let name = std.text.ascii_lower_str("${h[0..i]}")
+                let is = h[(i + 1)..h.len()].trim()
+                heads.push(("$name", "$is"))
+            }
+        }
+        if code >= 200 { break }
+    }
+    let r = Reply { code, heads: move heads, body: [], got: 0 }
+    let link = std.text.ascii_lower_str(r.head("connection"))
+    let stays = if old { link.contains("keep-alive") } else { !link.contains("close") }
+    let chunked = std.text.ascii_lower_str(r.head("transfer-encoding")).contains("chunked")
+    let size = (try std.num.parse_u64(r.head("content-length"))).ok()
+    if q.method == "HEAD" || code == 204 || code == 304 {
+        keep = stays
+        return .Some(move r)
+    }
+    let good = code >= 200 && code < 300
+    let sink = if good { q.sink } else { -1 }
+    let b = std.Vec.zeroed_u8(if sink >= 0 { 1 << 20 } else { 65536 })
+    // So much of it is left, then a new piece starts; without either it goes on to the end.
+    let left: u64 = if chunked { 0 } else { size ?? 0xffff_ffff_ffff }
+    loop {
+        if left == 0 {
+            if !chunked { break }
+            let l = x.words()?
+            let n: u64 = 0
+            let any = false
+            for c in std.bytes.of_str(l) {
+                let Some(d) = std.enc.hex_nibble(c) else { break }
+                if n > 1 << 40 { return .None }
+                n = n << 4 | d.to_u64()
+                any = true
+            }
+            if !any { return .None }
+            if n == 0 {
+                loop { if x.words()? == "" { break } }
+                break
+            }
+            left = n
+        }
+        // Straight to where it's wanted.
+        if good && r.got < into.len() {
+            let end = std.num.min(into.len(), r.got + left)
+            let from = r.got
+            let n = x.some(mut into[from..end])
+            if n == 0 { break }
+            r.got += n
+            left -= n
+        } else {
+            let most = std.num.min(b.len(), left)
+            let n = x.some(mut b[0..most])
+            if n == 0 { break }
+            left -= n
+            if sink >= 0 {
+                let at: u64 = 0
+                while at < n {
+                    let put = try kernel.Calls.pwrite(sink, b.view_of()[at..n], (r.got + at).to_i64())
+                    match put { .Ok(k) => at += k.to_u64(), .Err(_) => return .None }
+                }
+                r.got += n
+            } else {
+                // More than a buffer was asked for: the rest isn't wanted.
+                if into.len() > 0 && good { return .Some(move r) }
+                if r.body.len() < 256 << 20 { r.body.push_bytes(b.view_of()[0..n]) }
+            }
+        }
+        if left == 0 && chunked { let _ = x.words()? }
+    }
+    // It broke off in the middle.
+    if chunked && left > 0 || size is .Some(_) && left > 0 { return .None }
+    keep = stays && (chunked || size is .Some(_))
+    .Some(move r)
+}
+
+/// Asks, and proves who we are when the server wants to know. Fails only when there's no answer.
+fn Web.ask(w: Web, q: Ask, mut into: [u8]) -> Reply needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+    let tried = w.login.with(|mut l: Login| -> bool { !(l.proof is .Nothing) })
+    let new = false
+    let failed: u64 = 0
+    loop {
+        let x = w.wire(new)?
+        let was = x.fresh
+        let keep = false
+        if q.sink >= 0 {
+            let _ = try kernel.Calls.ftruncate(q.sink, 0)
+        }
+        let r = w.once(mut x, q, mut into, mut keep)
+        if keep { w.keep(move x) } else { x.shut() }
+        match move r {
+            .None => {
+                // One that was kept may have been closed meanwhile. A new one gets one more chance.
+                if was { failed += 1 }
+                if failed > 1 { fail no("The server broke off") }
+                new = true
+            }
+            .Some(r) => {
+                if r.code == 401 && w.learn(r, tried) {
+                    tried = true
+                    continue
+                }
+                return r
+            }
+        }
+    }
+}
