@@ -4,18 +4,40 @@ namespace efblood
 
 /// Whether a search covers the phones too: one of everywhere, whose results are only shown.
 pub fn wants_phones(a: Args, everywhere: bool, at: Place) -> bool {
-    everywhere && a.flavor == .Ef && at.set.phone.phone_index && !a.live && !a.list_details && a.exec.len() == 0 && a.owner is .None && a.ignore_contain.len() == 0
+    everywhere && a.flavor == .Ef && (at.set.phone.phone_index || has_drives(at)) && !a.live && !a.list_details && a.exec.len() == 0 && a.owner is .None && a.ignore_contain.len() == 0
 }
 
-/// Adds what the phones have to the answer.
+/// Whether Google Drives are searched: both the index and the command line have to be let.
+pub fn has_drives(at: Place) -> bool { at.set.cloud.index && at.set.agents.gdrive && at.set.cloud.accounts.len() > 0 }
+
+/// Every list of a device or a Drive that's away.
+pub fn away_lists(cache: [u8], sizes: bool) -> Vec<desk.List> needs { std.os.Libc } {
+    let out = desk.lists(cache, sizes)
+    for l in desk.lists_in(gdrive.catalogs_dir(cache), sizes, true) { out.push(l.clone()) }
+    move out
+}
+
+/// Something Google found that no list has.
+pub struct Extra { pub place: Vec<u8>, pub path: Vec<u8>, pub meta: disk.Meta }
+
+/// Where the files of a Drive are: the folder it's connected to, or a name for it.
+pub fn drive_place(key: str, name: str, all: [mounts.Mount]) -> Vec<u8> {
+    for m in all { if m.address == "drive://$key/" { return m.at.clone() } }
+    std.bytes.of_str("drive:$name")
+}
+
+/// Adds what the phones and Drives have to the answer.
 pub fn add_phones(s: search.Search, mut x: Answer, at: Place) needs { std.os.Libc, std.tasks.Tasks } {
-    let own: Vec<desk.List> = if at.phones is .None { desk.lists(at.cache, s.filters.needs_stat()) } else { [] }
+    let own: Vec<desk.List> = if at.phones is .None { away_lists(at.cache, s.filters.needs_stat()) } else { [] }
     let all: [desk.List] = match at.phones { .Some(p) => p, .None => own }
-    if all.len() == 0 { return }
+    if all.len() == 0 && at.more.len() == 0 { return }
+    let drives = has_drives(at)
+    let there: Vec<mounts.Mount> = if drives { mounts.mounted() } else { [] }
     let found = std.sync.Atomic.new<u64>(if s.best > 0 { 0 } else { x.hits.len() })
     let got = search.Found {}
     for p in all {
-        let name = std.bytes.of_str("phone:${p.name}")
+        if p.drive && (!drives || !at.set.cloud.accounts.any(|a: settings.Account| a.id == p.key)) || !p.drive && !at.set.phone.phone_index { continue }
+        let name = if p.drive { drive_place(p.key, p.name, there) } else { std.bytes.of_str("phone:${p.name}") }
         provide { search.Taker.Keep } { search.search_away(s, p.kept, name, x.scope.roots.len().to_u16(), at.homes, found, mut got) }
         x.scope.roots.push(Root { view: RootView { walk: name.clone(), shown: name.clone() }, real: move name })
         x.indexed.push(true)
@@ -23,6 +45,18 @@ pub fn add_phones(s: search.Search, mut x: Answer, at: Place) needs { std.os.Lib
     let counted = std.sync.Atomic.into_inner(move found)
     if s.best > 0 { x.beaten += counted }
     x.hits.append(got.joined())
+    if at.more.len() == 0 { return }
+    let had: Map<Vec<u8>, bool> = Map.new()
+    for r in x.hits.rows { had.insert(x.hits.path(r).to_vec(), true) }
+    for e in at.more { if !had.contains(e.path) {
+        let no = x.scope.roots.len().to_u16()
+        for i in 0..x.scope.roots.len() { if x.scope.roots[i].view.walk == e.place { no = i.to_u16() } }
+        if no.to_u64() == x.scope.roots.len() {
+            x.scope.roots.push(Root { view: RootView { walk: e.place.clone(), shown: e.place.clone() }, real: e.place.clone() })
+            x.indexed.push(true)
+        }
+        x.hits.push(e.path, 1, no, search.Passed { kind: e.meta.kind, meta: .Some(e.meta) }, search.rank_key(200, e.path.len()))
+    } }
 }
 
 /// `phone:NAME/Download/x` as a phone's name and `Download/x`.

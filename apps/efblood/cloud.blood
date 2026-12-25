@@ -1,0 +1,467 @@
+/// `efblood drive`: Google Drive, from signing in to asking Google itself.
+namespace efblood
+
+const VERBS: [str; 15] = ["app", "add", "again", "remove", "connect", "disconnect", "places", "place", "index", "find", "save", "page", "trashed", "clear", "help"]
+
+/// `efblood drive` with anything else looks for that.
+pub fn is_cloud(first: str, rest: [Vec<u8>]) -> bool {
+    if first != "drive" { return false }
+    if rest.len() == 0 || rest.len() == 1 && rest[0] == b"--json" { return true }
+    VERBS.any(|v: str| shown(rest[0]) == v)
+}
+
+const HELP_DRIVE: [str; 25] = [
+    "efblood drive                      the accounts, and how much room there is; --json",
+    "",
+    "Google only lets apps in that it knows, and this one isn't registered by anyone. So you make one of",
+    "your own, once: at https://console.cloud.google.com make a project, turn on the Google Drive API, and",
+    "under Google Auth Platform, Clients, make one for a desktop app. Download its file, and:",
+    "",
+    "efblood drive app FILE.json        takes the app from that file (or its ID; the secret is asked for)",
+    "efblood drive add [NAME]           signs in, in your browser; --read to only ever read",
+    "efblood drive again NAME           signs in anew: when Google wants that, or with another app",
+    "efblood drive remove NAME          signs out, here and at Google",
+    "",
+    "efblood drive connect NAME         makes it a folder for every program; disconnect NAME",
+    "efblood drive places NAME          drives that teams share with this account",
+    "efblood drive place NAME shared    what others shared with you, as a place of its own; or a team drive",
+    "",
+    "efblood drive find WORDS           asks Google, --inside what documents say too; --in NAME, --json",
+    "efblood drive index [on|off|now]   keeps a list of all files, so that every search finds them too",
+    "efblood drive save PATH KIND [TO]  one of Google's documents as docx, pdf, odt, xlsx, csv, pptx, svg ...",
+    "efblood drive page PATH            the address of its page on Google Drive",
+    "efblood drive trashed NAME         what's in Google's trash",
+    "efblood drive clear                empties the shelf of files that were read",
+    "",
+    "A PATH is one in the connected folder, or drive:NAME/Work/plan.txt. Moving something into .trash at",
+    "the top of the folder throws it away, and moving it out brings it back; efblood trash and restore do",
+    "the same. Everything goes from here to Google directly, encrypted, and nowhere else."
+]
+
+priv fn account(at: Place, name: str) -> Option<settings.Account> {
+    let all = at.set.cloud.accounts
+    for a in all { if a.id == name || a.name == name { return .Some(a.clone()) } }
+    for a in all { if a.name.lower() == name.lower() { return .Some(a.clone()) } }
+    if name == "" && all.len() == 1 { return .Some(all[0].clone()) }
+    .None
+}
+
+priv fn key_of(a: settings.Account) -> str { "${a.under ?? a.id}" }
+
+/// The accounts that are signed in, as people see them.
+pub fn cloud_names(at: Place) -> str {
+    let out = ""
+    for a in at.set.cloud.accounts { out = if out == "" { a.name.clone() } else { "$out, ${a.name}" } }
+    out
+}
+
+priv fn missing(at: Place, name: str) -> u8 needs { std.sys.Stdio } {
+    let all = cloud_names(at)
+    failed(if all == "" { "no Google account is signed in: efblood drive add" } else if name == "" { "which one? $all" } else { "there's no Google account called $name, only $all" })
+}
+
+/// Opens a page in the user's browser.
+priv fn open_page(url: str) needs { std.sys.Process } {
+    let words: Vec<std.bytes.Bytes> = []
+    for w in ["setsid", "-f", "xdg-open", url.clone()] { words.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
+    let _ = try std.sys.run_raw_inherit(std.sys.RawCommand.new(move words), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })
+}
+
+priv fn keep_all(at: Place, to: Vec<settings.Account>) -> u8 needs { std.os.Libc, std.sys.Random, std.sys.Stdio } {
+    let went = try settings.keep_accounts(at.places, to)
+    if went is .Err(e) { failed(e.why) } else { 0 }
+}
+
+/// Signs in: opens the browser, waits, and says who it is.
+priv fn sign(at: Place, id: str, app: gdrive.App, read: bool, quiet: bool) -> Option<gdrive.Owner> needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } {
+    let got = try gdrive.begin(app, read, "")
+    let (w, s) = match move got {
+        .Ok(x) => x
+        .Err(e) => {
+            say(e.why)
+            return .None
+        }
+    }
+    say("sign in on Google's page in your browser; if it didn't open:")
+    say(s.url)
+    if !quiet { open_page(s.url) }
+    let word = try w.word(s, 600_000)
+    w.close()
+    let word = match move word {
+        .Ok(x) => x
+        .Err(e) => {
+            say(e.why)
+            return .None
+        }
+    }
+    let who = try gdrive.finish(at.places.state, id, at.places.home, app, s, word)
+    match move who {
+        .Ok(o) => .Some(o)
+        .Err(e) => {
+            say(e.why)
+            .None
+        }
+    }
+}
+
+priv fn size_of(o: gdrive.Owner) -> str { if o.all == 0 { "${kinds.size(o.used)} used" } else { "${kinds.size(o.all.saturating_sub(o.used))} free of ${kinds.size(o.all)}" } }
+
+/// A path on a Drive: which account, and the way there.
+priv fn on_drive(at: Place, p: [u8]) -> Option<(settings.Account, Vec<u8>)> needs { std.os.Libc } {
+    let s = shown(p)
+    if s.starts_with("drive:") {
+        let rest = "${s[6..s.len()]}"
+        let cut = (try rest.find("/")).ok() ?? rest.len()
+        return .Some((account(at, "${rest[0..cut]}")?, std.bytes.of_str(if cut < rest.len() { "${rest[cut..rest.len()]}" } else { "/" })))
+    }
+    let path = at.path(p)
+    for m in mounts.mounted() { if m.address.starts_with("drive://") && (path == m.at || disk.is_under(path, m.at)) {
+        let id = "${m.address[8..m.address.len()]}".replace("/", "")
+        let way = std.bytes.of_str("/")
+        if path != m.at { way.push_bytes(disk.below(path, m.at)) }
+        return .Some((account(at, id)?, move way))
+    } }
+    .None
+}
+
+/// Does something with a Drive that needn't be connected.
+priv fn with_drive<E>(at: Place, a: settings.Account, what: |gdrive.Drive| -> u8 from { what } fails E) -> u8 needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } fails E {
+    let made = try gdrive.connect(gdrive.Wish.of(at.set, a.id), at.places)
+    let d = match move made { .Ok(d) => d, .Err(e) => return failed(e.why) }
+    let d = move d
+    defer d.end()
+    what(d)?
+}
+
+priv fn drive_done(r: Result<u8, gdrive.Trouble>) -> u8 needs { std.sys.Stdio } { match r { .Ok(n) => n, .Err(e) => failed(e.why) } }
+
+priv fn field(mut out: Vec<u8>, key: str, v: str) {
+    if out.len() > 0 && out[out.len() - 1] != '{' { out.push(',') }
+    out.push_bytes(std.bytes.of_str("\"$key\":"))
+    push_json(mut out, std.bytes.of_str(v))
+}
+
+pub fn cloud_main(argv: [Vec<u8>], at: Place) -> u8 needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls, std.tasks.Tasks, ipc.Messages } {
+    let words: Vec<str> = []
+    for w in plain(argv, ["--app", "--in"]) { words.push(shown(w)) }
+    let verb = if words.len() > 0 { words[0].clone() } else { "" }
+    let name = if words.len() > 1 { words[1].clone() } else { "" }
+    let json = flag(argv, "--json")
+    match verb {
+        "" => cloud_list(at, json)
+        "help" => {
+            for l in HELP_DRIVE { print(l) }
+            0
+        }
+        "app" => {
+            if name == "" { return failed("which app? the file from Google's console, or its ID") }
+            let app = gdrive.App { id: name.clone(), secret: "" }
+            if app.good() { app.secret = secret("The app's secret: ").trim().clone() } else {
+                let got = if disk.read(at.path(std.bytes.of_str(name))) is .Some(d) { gdrive.App.read(d) } else { Option<gdrive.App>.None }
+                let Some(a) = got else { return failed("$name isn't the file of a desktop app from Google's console, nor an app's ID") }
+                app = a
+            }
+            if !app.keep(at.places.state) { return failed("the app can't be written down") }
+            say("that's the app for signing in from now on")
+            0
+        }
+        "add" => {
+            let app = if value(argv, "--app") is .Some(f) { gdrive.App.read(disk.read(at.path(f)) ?? []) } else { gdrive.App.kept(at.places.state) }
+            let Some(app) = app else { return failed("Google needs to know an app first, and you make one yourself: efblood drive help") }
+            let r = (try std.sys.Random.bytes(4)).ok() ?? []
+            let id = "g${std.enc.hex_str(r)}"
+            let Some(who) = sign(at, id, app, flag(argv, "--read"), flag(argv, "--no-browser")) else { return 1 }
+            let all = at.set.cloud.accounts.clone()
+            let title = if name != "" { name } else if who.mail != "" { who.mail.clone() } else { "Google Drive" }
+            title = title.replace("/", "-").replace(":", "-")
+            for i in 2..100u64 { if all.any(|a: settings.Account| a.name == title) { title = "${if name != "" { name } else { who.mail }} $i" } }
+            all.push(settings.Account { id, name: title.clone(), access: if flag(argv, "--read") { "read" } else { "full" } })
+            let code = keep_all(at, all)
+            if code == 0 { say("${who.name} is signed in as $title, ${size_of(who)}. efblood drive connect '$title' makes it a folder") }
+            code
+        }
+        "again" => {
+            let Some(a) = account(at, name) else { return missing(at, name) }
+            let Some(app) = gdrive.App.kept(at.places.state) else { return failed("Google needs to know an app first: efblood drive help") }
+            let Some(who) = sign(at, key_of(a), app, a.access == "read", flag(argv, "--no-browser")) else { return 1 }
+            say("${who.name} is signed in again")
+            0
+        }
+        "remove" => {
+            let Some(a) = account(at, name) else { return missing(at, name) }
+            let all: Vec<settings.Account> = []
+            for x in at.set.cloud.accounts {
+                if x.id != a.id && (x.under ?? "") != a.id {
+                    all.push(x.clone())
+                    continue
+                }
+                for m in mounts.mounted() { if m.address == "drive://${x.id}/" && !mounts.leave(m.at, flag(argv, "--force")) { return failed("something on ${x.name} is still in use; close it, or --force") } }
+                gdrive.drop_catalog(at.cache, x.id)
+            }
+            if a.under is .None {
+                let there = try gdrive.Google.of(at.places.state, a.id, at.places.home)
+                if move there is .Ok(g) {
+                    let g = move g
+                    if !g.revoke() { say("Google couldn't be told; take blood_file's access away at https://myaccount.google.com/connections") }
+                    g.end()
+                }
+                gdrive.forget(at.places.state, a.id)
+            }
+            let code = keep_all(at, all)
+            if code == 0 { say("${a.name} is gone from here") }
+            code
+        }
+        "connect" | "disconnect" => {
+            let Some(a) = account(at, name) else { return missing(at, name) }
+            let args: Vec<Vec<u8>> = [std.bytes.of_str("drive://${a.id}/")]
+            if flag(argv, "--force") { args.push(std.bytes.of_str("--force")) }
+            servers_main(verb, args)
+        }
+        "places" => {
+            let Some(a) = account(at, name) else { return missing(at, name) }
+            drive_done(try with_drive<gdrive.Trouble>(at, a, |d: gdrive.Drive| -> u8 {
+                print("shared  (what others shared with you)")
+                for (_, n) in d.g.teams()? { print(n) }
+                0
+            }))
+        }
+        "place" => {
+            if words.len() < 3 { return failed("which place? efblood drive places $name") }
+            let Some(a) = account(at, name) else { return missing(at, name) }
+            let what = words[2].clone()
+            let new = settings.Account { id: "${key_of(a)}s", name: "Shared with me", access: a.access.clone(), under: .Some(key_of(a)), place: .Some("shared") }
+            if what != "shared" {
+                let teams: Vec<(str, str)> = []
+                let code = drive_done(try with_drive<gdrive.Trouble>(at, a, |d: gdrive.Drive| -> u8 {
+                    for x in d.g.teams()? { teams.push(x.clone()) }
+                    0
+                }))
+                if code != 0 { return code }
+                let found = false
+                for (id, n) in teams { if n == what || id == what {
+                    found = true
+                    new.name = n.replace("/", "-").replace(":", "-")
+                    new.place = .Some("team")
+                    new.drive = .Some(id.clone())
+                    new.id = "${key_of(a)}t${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(id))[0..3])}"
+                } }
+                if !found { return failed("no team shares a drive called $what with this account") }
+            }
+            let all = at.set.cloud.accounts.clone()
+            if all.any(|x: settings.Account| x.id == new.id) { return failed("that place is there already") }
+            let title = new.name.clone()
+            for i in 2..100u64 { if all.any(|x: settings.Account| x.name == title) { title = "${new.name} $i" } }
+            new.name = title.clone()
+            all.push(move new)
+            let code = keep_all(at, all)
+            if code == 0 { say("efblood drive connect '$title' makes it a folder") }
+            code
+        }
+        "index" => cloud_index(at, name)
+        "find" => cloud_find(argv, words, at, json)
+        "save" | "page" => {
+            if name == "" { return failed("of which file? drive:NAME/path, or a path in the connected folder") }
+            let Some((a, way)) = on_drive(at, std.bytes.of_str(name)) else { return failed("$name isn't on Google Drive, as far as we know") }
+            if verb == "page" {
+                return drive_done(try with_drive<gdrive.Trouble>(at, a, |d: gdrive.Drive| -> u8 {
+                    let x = d.find(way)?
+                    print(if x.web == "" { "https://drive.google.com/open?id=${x.id}" } else { x.web })
+                    0
+                }))
+            }
+            if words.len() < 3 { return failed("as what? docx, pdf, odt, md, xlsx, csv, pptx, svg ...") }
+            let form = words[2].lower()
+            let to = if words.len() > 3 { at.path(std.bytes.of_str(words[3])) } else { at.cwd.clone() }
+            let code = drive_done(try with_drive<gdrive.Trouble>(at, a, |d: gdrive.Drive| -> u8 {
+                let out = d.save_as(way, form, to)?
+                print(shown(out))
+                0
+            }))
+            code
+        }
+        "trashed" => {
+            let Some(a) = account(at, name) else { return missing(at, name) }
+            drive_done(try with_drive<gdrive.Trouble>(at, a, |d: gdrive.Drive| -> u8 {
+                for x in d.list(std.bytes.of_str("/${gdrive.TRASH}"))? { print("${shown(x.name)}${if x.look.kind == .Dir { "/" } else { "" }}") }
+                0
+            }))
+        }
+        "clear" => {
+            let left = gdrive.tidy_shelf(at.cache, 0)
+            say(if left == 0 { "the shelf is empty" } else { "${kinds.size(left)} is left on the shelf" })
+            0
+        }
+        _ => failed("unknown: efblood drive help")
+    }
+}
+
+priv fn cloud_list(at: Place, json: bool) -> u8 needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } {
+    let all = at.set.cloud.accounts
+    if all.len() == 0 && !json {
+        say(if gdrive.App.kept(at.places.state) is .Some(_) { "nobody is signed in: efblood drive add" } else { "nobody is signed in: efblood drive help says how" })
+        return 0
+    }
+    let there = mounts.mounted()
+    let out: Vec<u8> = ['[']
+    for a in all {
+        let state = ""
+        let room = ""
+        let mail = ""
+        if !gdrive.signed_in(at.places.state, key_of(a)) { state = "not signed in: efblood drive again '${a.name}'" } else if a.under is .None {
+            let made = try gdrive.Google.of(at.places.state, a.id, at.places.home)
+            if move made is .Ok(g) {
+                let g = move g
+                let who = try g.owner()
+                g.end()
+                match move who {
+                    .Ok(o) => {
+                        room = size_of(o)
+                        mail = o.mail.clone()
+                    }
+                    .Err(e) => state = e.why.clone()
+                }
+            }
+        }
+        let folder = ""
+        for m in there { if m.address == "drive://${a.id}/" { folder = shown(m.at) } }
+        if json {
+            if out.len() > 1 { out.push(',') }
+            out.push('{')
+            field(mut out, "id", a.id)
+            field(mut out, "name", a.name)
+            field(mut out, "account", mail)
+            field(mut out, "access", a.access)
+            field(mut out, "folder", folder)
+            field(mut out, "room", room)
+            field(mut out, "trouble", state)
+            out.push('}')
+        } else {
+            let more: Vec<str> = []
+            for x in [if mail != a.name { mail } else { "" }, room, if a.access == "read" { "only for reading" } else { "" }, state, folder] { if x != "" { more.push(x.clone()) } }
+            print("${a.name}  ${std.text.join(more, ", ")}")
+        }
+    }
+    if json {
+        out.push(']')
+        print(std.text.from_utf8_lossy(out))
+    }
+    0
+}
+
+/// Brings every list up to date that's older than `age` seconds.
+pub fn cloud_refresh(at: Place, age: i64, loud: bool) -> u8 needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } {
+    let code: u8 = 0
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    for a in at.set.cloud.accounts {
+        let file = disk.join(gdrive.catalogs_dir(at.cache), std.bytes.of_str("${a.id}.list"))
+        if disk.stat(file) is .Some(m) && now - m.mtime < age { continue }
+        let made = try gdrive.connect(gdrive.Wish.of(at.set, a.id), at.places)
+        match move made {
+            .Ok(d) => {
+                let d = move d
+                let went = try d.refresh()
+                d.end()
+                match went {
+                    .Ok(n) => if loud { say("${a.name}: $n things") }
+                    .Err(e) => {
+                        say("${a.name}: ${e.why}")
+                        code = 1
+                    }
+                }
+            }
+            .Err(e) => {
+                say("${a.name}: ${e.why}")
+                code = 1
+            }
+        }
+    }
+    code
+}
+
+priv fn cloud_index(at: Place, what: str) -> u8 needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } {
+    match what {
+        "" => {
+            print(if !at.set.cloud.index { "off" } else if !at.set.agents.gdrive { "on, but not for the command line: efblood settings agents.gdrive true" } else { "on" })
+            for l in desk.lists_in(gdrive.catalogs_dir(at.cache), false, true) { print("${l.name}  as it was ${search.ago(search.Time { s: l.at }, search.Time.now())}") }
+            0
+        }
+        "on" | "off" => {
+            let on = what == "on"
+            for n in ["cloud.index", "agents.gdrive"] { if (try settings.keep(at.places, n, .Flag { on })) is .Err(e) { return failed(e.why) } }
+            if !on {
+                for a in at.set.cloud.accounts { gdrive.drop_catalog(at.cache, a.id) }
+                return 0
+            }
+            cloud_refresh(at, 0, true)
+        }
+        "now" => cloud_refresh(at, 0, true)
+        _ => failed("on, off or now?")
+    }
+}
+
+/// Asks Google itself. What it finds is shown where it is when that's known, or with its page.
+priv fn cloud_find(argv: [Vec<u8>], words: Vec<str>, at: Place, json: bool) -> u8 needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } {
+    let ask = gdrive.Asked { words: [], inside: flag(argv, "--inside") }
+    for i in 1..words.len() { for w in words[i].split(" ") { if w != "" { ask.words.push("$w") } } }
+    if ask.words.len() == 0 { return failed("which words?") }
+    let only = if value(argv, "--in") is .Some(v) { shown(v) } else { "" }
+    if at.set.cloud.accounts.len() == 0 { return missing(at, "") }
+    let there = mounts.mounted()
+    let n: u64 = 0
+    let code: u8 = 0
+    let out: Vec<u8> = ['[']
+    for a in at.set.cloud.accounts {
+        if only != "" && a.name != only && a.id != only || only == "" && a.under is .Some(_) { continue }
+        let place = drive_place(a.id, a.name, there)
+        let c = drive_done(try with_drive<gdrive.Trouble>(at, a, |d: gdrive.Drive| -> u8 {
+            for x in d.ask(ask)? {
+                n += 1
+                let path = if x.placed { "${shown(place)}${x.way}" } else { "" }
+                if json {
+                    if out.len() > 1 { out.push(',') }
+                    out.push('{')
+                    field(mut out, "account", a.name)
+                    field(mut out, "name", x.way)
+                    field(mut out, "path", path)
+                    field(mut out, "page", x.it.web)
+                    out.push('}')
+                } else { print(if path != "" { "$path${if x.it.is_dir() { "/" } else { "" }}" } else { "${x.way}  ${x.it.web}" }) }
+            }
+            0
+        }))
+        if c != 0 { code = c }
+    }
+    if json {
+        out.push(']')
+        print(std.text.from_utf8_lossy(out))
+    } else if n == 0 && code == 0 { say("Google finds nothing") }
+    if n == 0 && code == 0 { 1 } else { code }
+}
+
+/// `--drive-live`: the lists as they are now, and what Google finds inside of documents.
+priv fn ask_drives(argv: [Vec<u8>], mut at: Place) needs { line.Net, std.sys.Host, std.os.Libc, kernel.Calls } {
+    if !at.set.cloud.index || !at.set.agents.gdrive { return say("--drive-live needs the list of Google Drive: efblood drive index on") }
+    let _ = cloud_refresh(at, 5, false)
+    if !at.set.cloud.fulltext { return }
+    let ask = gdrive.Asked { words: [], inside: true }
+    for w in plain(argv, []) { let s = shown(w)
+        if s == "find" || s == "f" { continue }
+        for x in s.split(" ") { if x != "" && !search.looks_like_glob("$x") { ask.words.push("$x") } }
+    }
+    let there = mounts.mounted()
+    let more: Vec<Extra> = []
+    for a in at.set.cloud.accounts {
+        if a.under is .Some(_) { continue }
+        let place = drive_place(a.id, a.name, there)
+        let _ = drive_done(try with_drive<gdrive.Trouble>(at, a, |d: gdrive.Drive| -> u8 {
+            for x in d.ask(ask)? { if x.placed {
+                let path = place.clone()
+                path.push_bytes(std.bytes.of_str(x.way))
+                let kind: disk.Kind = if x.it.is_dir() { .Dir } else { .File }
+                more.push(Extra { place: place.clone(), path: move path, meta: disk.Meta { kind, size: x.it.size, mtime: x.it.when, mtime_ns: 0, mode: if kind == .Dir { 0o755 } else { 0o644 }, uid: 0, gid: 0, nlink: 1, dev: 0, ino: 0 } })
+            } }
+            0
+        }))
+    }
+    at.more = move more
+}
