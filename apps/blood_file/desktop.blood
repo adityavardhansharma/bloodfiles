@@ -1,0 +1,89 @@
+/// The desktop around the window: news when it isn't looked at, and folders other programs open.
+namespace blood_file
+
+const ONE: str = "org.blood_file.Window"
+const NOTES: str = "org.freedesktop.Notifications"
+
+/// Work shorter than this isn't worth a word, in nanoseconds.
+const LONG: u64 = 5_000_000_000
+
+/// What it's called when it took long, or nothing when nobody wants to hear of it.
+fn Work.name(w: Work) -> str {
+    match w {
+        .Put { put } => if put.moving { "Moving" } else { "Copying" }
+        .Unpack { .. } | .Pick { .. } => "Extracting"
+        .Pack { .. } => "Compressing"
+        .Empty => "Emptying the Trash"
+        .Index => "The index"
+        .FromPhone { .. } => "Copying from the phone"
+        .ToPhone { .. } => "Sending to the phone"
+        .Undo => "Undoing"
+        .Redo => "Doing it again"
+        _ => ""
+    }
+}
+
+/// Tells on the desktop that long work is done.
+fn Desk.announce(d: Desk, title: str, text: str, bad: bool) needs { std.os.Libc } {
+    let Some(b) = bus.Bus.join(d.session) else { return }
+    let b = move b
+    let plain = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let _ = b.ask(NOTES, "/org/freedesktop/Notifications", NOTES, "Notify", [bus.text("blood_file"), .U32(0), bus.text("blood_file"), bus.text(title), bus.text(plain), bus.texts([]), bus.dict([bus.entry("urgency", .Byte(if bad { 2 } else { 1 })), bus.entry("desktop-entry", bus.text("blood_file"))]), .I32(-1)], 1000)
+    b.shut()
+}
+
+/// Long work is over: say so to somebody who has turned to something else.
+fn App.over_long(mut a: App, name: str) {
+    if a.looked_at || !a.set.general.tell || a.note == "" { return }
+    a.views.push(.Announce { title: if a.bad { "$name went wrong" } else { "$name is done" }, text: a.note.clone(), bad: a.bad })
+}
+
+/// Hands folders to the window that's open already. Whether there is one, and it took them.
+fn hand_over(path: [u8], select: bool, token: str) -> bool needs { std.os.Libc, std.sys.Env } {
+    let Some(b) = bus.Bus.open(false) else { return false }
+    let b = move b
+    // Not started for this: only asked if it's there.
+    let there = b.ask("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", [bus.text(ONE)], 500)
+    let took = there is .Some(m) && m.arg(0).int() == 1 && b.ask(ONE, "/", ONE, "Open", [bus.text(std.text.from_utf8_lossy(path)), .Bool(select), bus.text(token)], 1500) is .Some(_)
+    b.shut()
+    took
+}
+
+/// Listens for that, when the settings say so.
+fn App.be_the_one(mut a: App) needs { std.os.Libc, std.sys.Env } {
+    if a.set.general.from_others != "tab" || a.choose.asks { return }
+    let Some(b) = bus.Bus.open(false) else { return }
+    let b = move b
+    if b.own(ONE) { a.callers = .Some(move b) } else { b.shut() }
+}
+
+/// Opens what was handed over, each in a tab. The pass to come to the front, if one came along.
+fn App.take_calls(mut a: App) needs { kernel.Calls, std.os.Libc } {
+    let had = std.mem.replace(mut a.callers, .None)
+    let Some(b) = move had else { return }
+    let b = move b
+    for m in b.news() {
+        if m.kind != 1 { continue }
+        if m.name != "Open" {
+            b.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod")
+            continue
+        }
+        let path = std.bytes.of_str(m.arg(0).str())
+        if path.len() > 0 && path[0] == '/' {
+            let select = m.arg(1).int() != 0
+            // The folder may be open in one of them.
+            let to = if select { disk.parent(path).to_vec() } else { path.clone() }
+            let on = if select { disk.name_of(path).to_vec() } else { [] }
+            let open: Option<u64> = .None
+            for t in 0..a.tabs.len() { if a.tabs[t].panes[a.tabs[t].at].path.view_of() == to.view_of() { open = .Some(t) } }
+            if open is .Some(t) { a.at = t } else {
+                a.tabs.push(Tab { panes: [Pane.new()], at: 0 })
+                a.at = a.tabs.len() - 1
+            }
+            if open is .None || select { a.open(to, open is .None, on) }
+        }
+        a.come = .Some(m.arg(2).str())
+        b.answer(m, [])
+    }
+    if b.fd >= 0 { a.callers = .Some(move b) }
+}
