@@ -55,6 +55,7 @@ enum Msg {
     Phone { do: PhoneIt }
     Set { do: SetIt }
     Net { do: NetIt }
+    Choose { do: ChooseIt }
     /// Yes to the question in `App.doubt`.
     Sure
     /// The password that was asked for is typed.
@@ -104,7 +105,7 @@ priv fn App.beside_w(a: App) -> f32 { a.w - 2.0 * GAP - (if a.side { a.side_w() 
 fn App.side_w(a: App) -> f32 { std.num.max(std.num.min(a.set.sidebar.width.to_f32(), SIDES.1), SIDES.0) }
 
 /// Whether the line of keys has room.
-fn App.foot_on(a: App) -> bool { a.set.appearance.footer && a.h > 420.0 }
+fn App.foot_on(a: App) -> bool { !a.choose.asks && a.set.appearance.footer && a.h > 420.0 }
 
 /// The preview shows when there's room for it. Columns have their own.
 fn App.info_on(a: App) -> bool { a.info && a.tabs[a.at].panes.len() == 1 && a.pane().look != .Columns && a.beside_w() > INFO + GAP + 400.0 }
@@ -116,6 +117,7 @@ fn App.high_of(a: App, p: Pane) -> f32 {
     if a.tabs[a.at].panes.len() > 1 { rest -= NAMED }
     if a.tabs.len() > 1 { rest -= TABS }
     if a.foot_on() { rest -= FOOT }
+    if a.choose.asks { rest -= CHOOSE }
     if p.look == .List { rest -= HEAD }
     std.num.max(rest, ROW)
 }
@@ -177,7 +179,7 @@ fn App.ticket(mut a: App) -> u64 {
 
 /// Opens a folder in the pane in front. `keep`: the one that was open can be gone back to.
 fn App.open(mut a: App, path: [u8], keep: bool, seek: [u8]) needs { kernel.Calls } {
-    if real(path) && a.set.general.open_to == "last" && a.mem.last.view_of() != path {
+    if !a.choose.asks && real(path) && a.set.general.open_to == "last" && a.mem.last.view_of() != path {
         a.mem.last = path.to_vec()
         a.mem.fresh = true
     }
@@ -186,6 +188,10 @@ fn App.open(mut a: App, path: [u8], keep: bool, seek: [u8]) needs { kernel.Calls
     let as = a.view_of(path)
     if a.pane().path.view_of() != path { a.unwatch(t, a.tabs[t].at) }
     if where_of(path) is .Found { .. } { a.newest = ticket } else if where_of(a.pane().path) is .Found { .. } { a.newest = 0 }
+    if a.choose.asks {
+        let s = a.tabs[t].at
+        a.tabs[t].panes[s].only = a.choose.shows.clone()
+    }
     let job = a.tabs[t].panes[a.tabs[t].at].leave(path, keep, seek, ticket, hidden, eye, as)
     a.jobs.push(move job)
 }
@@ -354,6 +360,7 @@ fn App.done(mut a: App, move d: Done, mut cmds: ui.Cmds<Msg>) needs { kernel.Cal
                     let kind = kinds.of(disk.name_of(paths[0]), false, false)
                     a.read(paths[0].clone(), kind, "")
                 }
+                .Choose => a.take_these(move paths, mut cmds)
                 .Clip => {
                     a.note = "${things(paths.len())} on the clipboard"
                     a.clip = Clip { paths: move paths, cut: false, plain: false, text: [] }
@@ -470,6 +477,7 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
         .Phone { do } => a.phone_do(do, mut cmds)
         .Set { do } => a.set_it(do, mut cmds)
         .Net { do } => a.net_do(do, mut cmds)
+        .Choose { do } => a.choose_it(do, mut cmds)
         .Sure => a.do_it(mut cmds)
         .Unlock => a.secret_done(mut cmds)
         .Bare => a.bare = !a.bare
@@ -551,6 +559,10 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
                 if what != a.reader.what { a.seek(what) }
             }
             if a.typing == .Command { a.over_at = 0 }
+            if a.typing == .Called && a.choose.asks {
+                a.choose.name = a.line.value.clone()
+                a.choose.replace = ""
+            }
         }
         .LineKey { key } => {
             if a.typing == .Command { return a.press(key, ui.Mods {}, mut cmds) }
@@ -563,6 +575,7 @@ fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { kernel.Call
                 return
             }
             if a.typing == .Filter { return a.filter_key(key, mut cmds) }
+            if a.typing == .Called { return if key == .Enter { a.answer(mut cmds) } else { a.stop_typing(mut cmds) } }
             if a.typing == .Entry { return if key == .Enter { a.set_typed(mut cmds) } else { a.stop_typing(mut cmds) } }
             if a.typing == .Answer || a.typing == .Letter || a.typing == .Who { return if key == .Enter { a.phone_typed(mut cmds) } else { a.stop_typing(mut cmds) } }
             match key {
@@ -681,6 +694,7 @@ fn App.start_typing(mut a: App, what: Typing, text: str, mut cmds: ui.Cmds<Msg>)
     a.line = ui.TextField { value: text.clone() }
     a.line.select(0, text.len())
     let mast = stage().child("mast")
+    if what == .Called { return cmds.focus(stage().child("choose").child("line")) }
     cmds.focus(match what {
         .Filter => mast.child("filter").child("line")
         .Command => ui.key("root").child("over").child("down").child("palette").child("ask").child("line")
@@ -704,6 +718,11 @@ priv fn App.press(mut a: App, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Ms
     if a.over != .Nothing { return a.press_over(key, mut cmds) }
     if a.reading() { return a.press_reader(key, mods, mut cmds) }
     a.note = ""
+    if a.choose.asks {
+        if key == .Enter && (mods.ctrl || mods.cmd) { return a.answer(mut cmds) }
+        // The first Escape lets go of a selection, the next one of the question.
+        if key == .Escape && a.pane().picks < 2 && a.search_words() == "" { return cmds.quit() }
+    }
     if where_of(a.pane().path) is .Setup { page } && !mods.ctrl && !mods.cmd && !mods.opt && (key == .Enter || key == .Escape || key == .Tab) { return a.press_setup(page, key, mut cmds) }
     if a.set.general.keys == "10xer" && (mods.ctrl || mods.cmd) && a.ctrl_letter(key) { return }
     if act_of(key, mods) is .Some(act) { return a.act(act, mut cmds) }
@@ -858,6 +877,7 @@ fn App.act(mut a: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, s
             let i = p.entry(p.cursor)
             let path = p.folder.path_of(i)
             if p.folder.is_dir(i) { a.open(path, true, "") }
+            else if a.choose.asks { a.answer(mut cmds) }
             else if !real(path) { a.fetch(.Launch) }
             else if where_of(p.path) is .Found { scope, .. } && scope == .Inside { a.look_into() }
             else if real(p.path) && packs.form_of(p.folder.name(i)) is .Some(_) { a.open(pack_path(path), true, "") }
@@ -1175,6 +1195,7 @@ priv fn App.press_over(mut a: App, key: ui.KeyIn, mut cmds: ui.Cmds<Msg>) needs 
         .Palette => answers(a.line.value).len()
         .Clash => CLASHES.len()
         .With => a.paper.programs.len()
+        .Kinds => a.choose.kinds.len()
         _ => 0
     }
     if a.over == .Tint { return if key == .Enter { a.close_over(mut cmds) } else { a.tint_key(key) } }
@@ -1197,6 +1218,7 @@ priv fn App.press_over(mut a: App, key: ui.KeyIn, mut cmds: ui.Cmds<Msg>) needs 
                 }
                 .Clash => a.settle(at, mut cmds)
                 .With => a.paper_do(.Go, mut cmds)
+                .Kinds => a.choose_it(.Kind { n: at }, mut cmds)
                 _ => {}
             }
             return
@@ -1216,7 +1238,7 @@ fn App.inner_names(a: App) -> Vec<Vec<u8>> {
 }
 
 /// Takes what's chosen out of the archive that's open, to do something with it.
-priv fn App.fetch(mut a: App, then: Then) needs { std.sys.Clock } {
+fn App.fetch(mut a: App, then: Then) needs { std.sys.Clock } {
     let on = a.phone_names()
     if on.len() > 0 {
         let Where.OnPhone { key, .. } = where_of(a.pane().chosen()[0]) else { return }

@@ -1,0 +1,229 @@
+/// The desktop's file dialogs. A program that wants a file asks the desktop, which asks whoever has
+/// this name on the bus; that opens the window as a question (see `choose.blood`) and passes on
+/// what it says.
+namespace blood_file
+
+const PORTAL: str = "org.freedesktop.impl.portal.desktop.blood_file"
+const CHOOSER: str = "org.freedesktop.impl.portal.FileChooser"
+
+/// A question that waits for its answer.
+struct Question { n: u64, call: bus.Message, handle: str, pid: u64, kinds: Vec<bus.Value>, names: Vec<Vec<u8>> }
+
+enum Heard {
+    Began { n: u64, pid: u64 }
+    /// `code`: how the window ended, with what it wrote.
+    Over { n: u64, code: u8, wrote: Vec<u8> }
+}
+
+/// The bytes of a path, which ends with a zero there.
+priv fn path_in(v: bus.Value) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v.items() {
+        if x.int() == 0 { break }
+        out.push(x.int().to_u8())
+    }
+    out
+}
+
+/// `_Open`: the line under a letter isn't ours to draw.
+priv fn bare_word(s: str) -> str { s.replace("_", "") }
+
+priv fn is_set(o: bus.Value, name: str) -> bool { (o.at(name) ?? .Byte(0)).int() != 0 }
+
+/// The words that make the window ask this.
+priv fn question(m: bus.Message) -> (Vec<str>, Vec<bus.Value>, Vec<Vec<u8>>) {
+    let words: Vec<str> = ["choose", "-0", "--tell"]
+    let o = m.arg(4)
+    let title = m.arg(3).str()
+    if title != "" { words.push("--title=$title") }
+    if m.arg(2).str().starts_with("wayland:") { words.push("--parent=${m.arg(2).str()[8..m.arg(2).str().len()]}") }
+    let yes = bare_word((o.at("accept_label") ?? .Byte(0)).str())
+    if yes != "" { words.push("--yes=$yes") }
+    let names: Vec<Vec<u8>> = []
+    match m.name {
+        "SaveFile" => {
+            words.push("--save")
+            words.push("--name=${(o.at("current_name") ?? .Byte(0)).str()}")
+        }
+        "SaveFiles" => {
+            words.push("--folders")
+            for x in (o.at("files") ?? .Byte(0)).items() { names.push(path_in(x)) }
+            if yes == "" { words.push("--yes=Save here") }
+        }
+        _ => {
+            if is_set(o, "multiple") { words.push("--many") }
+            if is_set(o, "directory") { words.push("--folders") }
+        }
+    }
+    let kinds = (o.at("filters") ?? .Byte(0)).items()
+    let first = (o.at("current_filter") ?? .Byte(0)).items()
+    // One that isn't among the others is the only one.
+    if kinds.len() == 0 && first.len() == 2 { kinds.push(.Group { pair: false, items: first.clone() }) }
+    for i in 0..kinds.len() {
+        let kv = kinds[i].items()
+        if kv.len() < 2 { continue }
+        let word = "--only=${kv[0].str().replace("|", " ")}|"
+        for x in kv[1].items() {
+            let want = x.items()
+            if want.len() == 2 { word.push("${want[1].str()}|") }
+        }
+        words.push(move word)
+        if first.len() == 2 && first[0].str() == kv[0].str() { words.push("--on=$i") }
+    }
+    let folder = path_in(o.at("current_folder") ?? .Byte(0))
+    let file = path_in(o.at("current_file") ?? .Byte(0))
+    if file.len() > 1 {
+        folder = disk.parent(file).to_vec()
+        words.push("--name=${std.text.from_utf8_lossy(disk.name_of(file))}")
+    }
+    if folder.len() > 0 && folder[0] == '/' { words.push(std.text.from_utf8_lossy(folder)) }
+    (move words, move kinds, move names)
+}
+
+/// Asks one question after the other.
+priv fn askers(me: [u8], words: std.sync.Channel<(u64, Vec<str>)>, to: std.sync.Channel<Heard>, bell: kernel.Bell) needs { std.os.Libc, std.sys.Process, std.tasks.Tasks } {
+    loop {
+        let got = try words.recv()
+        let Ok(x) = move got else { return }
+        hear_out(me, x.1, x.0, to, bell)
+    }
+}
+
+/// Runs the window and hears it out.
+priv fn hear_out(me: [u8], words: Vec<str>, n: u64, to: std.sync.Channel<Heard>, bell: kernel.Bell) needs { std.os.Libc, std.sys.Process } {
+    let argv: Vec<std.bytes.Bytes> = [owned(me)]
+    for w in words { argv.push(owned(std.bytes.of_str(w))) }
+    // What it writes comes here whatever these say; they have to say this.
+    let made = try std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })
+    let wrote: Vec<u8> = []
+    let code: u8 = 2
+    if move made is .Ok(c) {
+        let c = move c
+        let _ = to.try_send(.Began { n, pid: c.pid().to_u64() })
+        bell.ring()
+        loop {
+            let some = std.bytes.Bytes.new()
+            let got = try c.read_some(mut some)
+            if !(got is .Ok(k) && k > 0) { break }
+            wrote.push_bytes(some.view_of())
+        }
+        let ended = try c.close()
+        if ended is .Ok(.Code { code: x }) { code = x }
+    }
+    let _ = to.try_send(.Over { n, code, wrote: move wrote })
+    bell.ring()
+}
+
+/// What the program that asked gets to know.
+priv fn reply(q: Question, code: u8, wrote: [u8]) -> Vec<bus.Value> needs { std.os.Libc } {
+    let parts: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..wrote.len() { if wrote[i] == 0 {
+        parts.push(wrote[from..i].to_vec())
+        from = i + 1
+    } }
+    // 1: the user said no. 2: it went wrong some other way.
+    if code != 0 || parts.len() < 2 { return [.U32(if code == 1 { 1 } else { 2 }), bus.dict([])] }
+    let at = (try std.num.parse_u64(std.text.from_utf8_lossy(parts[0]))).ok() ?? 0
+    let uris: Vec<str> = []
+    if q.call.name == "SaveFiles" {
+        let taken: Vec<Vec<u8>> = []
+        for x in q.names {
+            // Only a name, whatever was sent.
+            let name = disk.name_of(x)
+            if name.len() == 0 || name == b"." || name == b".." { continue }
+            let to = free_name(disk.join(parts[1], name), taken)
+            uris.push("file://${std.text.from_utf8_lossy(ops.escape(to))}")
+            taken.push(move to)
+        }
+    } else { for x in parts[1..parts.len()] { uris.push("file://${std.text.from_utf8_lossy(ops.escape(x))}") } }
+    let out: Vec<bus.Value> = [bus.entry("uris", bus.texts(uris))]
+    if q.call.name == "OpenFile" { out.push(bus.entry("writable", .Bool(true))) }
+    if at < q.kinds.len() { out.push(bus.entry("current_filter", q.kinds[at].clone())) }
+    // Questions of the program's own aren't shown; they keep the answer it gave itself.
+    let own = (q.call.arg(4).at("choices") ?? .Byte(0)).items()
+    if own.len() > 0 {
+        let said: Vec<bus.Value> = []
+        for x in own {
+            let c = x.items()
+            if c.len() == 4 { said.push(.Group { pair: false, items: [bus.text(c[0].str()), bus.text(if c[3].str() == "" && c[2].items().len() == 0 { "false" } else { c[3].str() })] }) }
+        }
+        out.push(bus.entry("choices", .List { of: "(ss)", items: move said }))
+    }
+    [.U32(0), bus.dict(move out)]
+}
+
+/// `a.txt`, or `a 2.txt` when that's taken.
+priv fn free_name(path: [u8], taken: Vec<Vec<u8>>) -> Vec<u8> needs { std.os.Libc } {
+    let name = std.text.from_utf8_lossy(disk.name_of(path))
+    let e = kinds.ending(disk.name_of(path)).len()
+    let stem = if e > 0 && e + 1 < name.len() { name.len() - e - 1 } else { name.len() }
+    let n: u64 = 1
+    loop {
+        let to = if n == 1 { path.to_vec() } else { disk.join(disk.parent(path), std.bytes.of_str("${name[0..stem]} $n${name[stem..name.len()]}")) }
+        let used = disk.exists(to)
+        for t in taken { if t.view_of() == to.view_of() { used = true } }
+        if !used { return move to }
+        n += 1
+    }
+}
+
+const PORTAL_SAYS: str = "<node><interface name=\"org.freedesktop.impl.portal.FileChooser\"><method name=\"OpenFile\"><arg type=\"o\" name=\"handle\" direction=\"in\"/><arg type=\"s\" name=\"app_id\" direction=\"in\"/><arg type=\"s\" name=\"parent_window\" direction=\"in\"/><arg type=\"s\" name=\"title\" direction=\"in\"/><arg type=\"a{sv}\" name=\"options\" direction=\"in\"/><arg type=\"u\" name=\"response\" direction=\"out\"/><arg type=\"a{sv}\" name=\"results\" direction=\"out\"/></method><method name=\"SaveFile\"><arg type=\"o\" name=\"handle\" direction=\"in\"/><arg type=\"s\" name=\"app_id\" direction=\"in\"/><arg type=\"s\" name=\"parent_window\" direction=\"in\"/><arg type=\"s\" name=\"title\" direction=\"in\"/><arg type=\"a{sv}\" name=\"options\" direction=\"in\"/><arg type=\"u\" name=\"response\" direction=\"out\"/><arg type=\"a{sv}\" name=\"results\" direction=\"out\"/></method><method name=\"SaveFiles\"><arg type=\"o\" name=\"handle\" direction=\"in\"/><arg type=\"s\" name=\"app_id\" direction=\"in\"/><arg type=\"s\" name=\"parent_window\" direction=\"in\"/><arg type=\"s\" name=\"title\" direction=\"in\"/><arg type=\"a{sv}\" name=\"options\" direction=\"in\"/><arg type=\"u\" name=\"response\" direction=\"out\"/><arg type=\"a{sv}\" name=\"results\" direction=\"out\"/></method></interface></node>"
+
+/// Answers the desktop until nobody has asked for a while. The bus starts it again.
+fn portal(me: [u8]) -> u8 needs { ipc.Messages, kernel.Calls, std.os.Libc, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let Some(b) = bus.Bus.open(false) else { return 1 }
+    let b = move b
+    if !b.own(PORTAL) { return 1 }
+    let Some(bell) = kernel.Bell.new() else { return 1 }
+    let to = std.sync.Channel.unbounded<Heard>()
+    let asks = std.sync.Channel.unbounded<(u64, Vec<str>)>()
+    let open: Vec<Question> = []
+    let next: u64 = 1
+    scope {
+        let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        // So many can be open at once.
+        for _ in 0..8 { hands.push(fork { askers(me, asks, to, bell) }) }
+        while b.fd >= 0 {
+            let two = std.os.poll_batch(b.fd, std.os.POLLIN)
+            two.items[1] = std.os.PollFd { fd: bell.hears, events: std.os.POLLIN, revents: 0 }
+            let got = try std.os.Libc.poll(mut two, std.ffi.CNfds.from_u64(2), 60_000)
+            if got is .Ok(n) && n == 0 && open.len() == 0 { break }
+            bell.hush()
+            for m in b.news() {
+                if m.kind != 1 { continue }
+                if m.name == "Close" {
+                    for q in open { if q.handle == m.path && q.pid > 1 { let _ = try std.sys.Process.kill(q.pid, 15) } }
+                    b.answer(m, [])
+                } else if m.name == "OpenFile" || m.name == "SaveFile" || m.name == "SaveFiles" {
+                    let (words, kinds, names) = question(m)
+                    let n = next
+                    next += 1
+                    open.push(Question { n, call: m.clone(), handle: m.arg(0).str(), pid: 0, kinds: move kinds, names: move names })
+                    let _ = asks.try_send((n, move words))
+                } else if m.name == "Introspect" { b.answer(m, [bus.text(PORTAL_SAYS)]) }
+                else if m.name == "GetAll" { b.answer(m, [bus.dict([])]) }
+                else if m.name == "Ping" { b.answer(m, []) }
+                else { b.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod") }
+            }
+            loop {
+                let news = to.try_recv()
+                let Ok(x) = move news else { break }
+                match move x {
+                    .Began { n, pid } => for i in 0..open.len() { if open[i].n == n { open[i].pid = pid } }
+                    .Over { n, code, wrote } => {
+                        for q in open { if q.n == n { b.answer(q.call, reply(q, code, wrote)) } }
+                        open.retain(|q: Question| q.n != n)
+                    }
+                }
+            }
+        }
+        // The desktop is gone: so are its questions.
+        for q in open { if q.pid > 1 { let _ = try std.sys.Process.kill(q.pid, 15) } }
+        std.sync.Channel.close(asks)
+        for h in move hands { std.tasks.Task.join_ok(move h) }
+    }
+    std.sync.Channel.release(move to)
+    std.sync.Channel.release(move asks)
+    0
+}
