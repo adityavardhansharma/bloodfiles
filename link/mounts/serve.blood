@@ -101,7 +101,7 @@ priv fn Server.changed(s: Server, up: u64) { s.tree.with(|mut t: Tree| -> () { l
 /// The number for a file that was opened.
 priv fn Server.opened(s: Server, node: u64, move far: Vec<u8>, l: reach.Look, writes: bool) -> (u64, bool) {
     let id = s.next.fetch_add(1, .Relaxed)
-    s.files.with(|mut f: Map<u64, File>| -> () { f.insert(id, File { node, far: std.mem.take(mut far), size: l.size, writes, blocks: [], count: 0, wants: [], next: 0, run: 0, busy: 0, wrong: 0, ends: [], over: false }) })
+    s.files.with(|mut f: Map<u64, File>| -> () { f.insert(id, File { node, far: std.mem.take(mut far), size: l.size, writes, blocks: [], count: 0, wants: [], next: 0, run: 0, busy: 0, wrong: 0, out: [], ends: [], over: false }) })
     let same = s.tree.with(|mut t: Tree| -> bool {
         let same = false
         t.with(node, |mut n: Node| -> () {
@@ -282,11 +282,15 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             let long = std.num.min(fuse.n32(b, 16).to_u64(), b.len() - 40)
             s.credit.acquire(1)
             let wrong: i32 = 0
-            // Reads that are under way get what was there before.
-            for _ in 0..100000u64 {
-                let reads = false
-                s.files.with(|mut f: Map<u64, File>| -> () { each(mut f, a.node, |mut x: File| -> () { if x.wants.len() > 0 { reads = true } }) })
-                if !reads { break }
+            // Reads that are under way get what was there before. And pieces are written several at a
+            // time, so one that covers another has to wait for it: the later one counts.
+            for _ in 0..500000u64 {
+                let held = false
+                s.files.with(|mut f: Map<u64, File>| -> () { each(mut f, a.node, |mut x: File| -> () {
+                    if x.wants.len() > 0 { held = true }
+                    for (from, n) in x.out { if from < at + long && at < from + n { held = true } }
+                }) })
+                if !held { break }
                 std.sys.Clock.sleep(std.time.nanos(200000))
             }
             s.files.with(|mut f: Map<u64, File>| -> () { each(mut f, a.node, |mut x: File| -> () { x.stale() }) })
@@ -296,6 +300,7 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
                     x.wrong = 0
                 } else {
                     x.busy += 1
+                    x.out.push((at, long))
                     x.size = std.num.max(x.size, at + long)
                 }
             }) })
@@ -459,7 +464,7 @@ priv fn Server.toil(s: Server, k: u64) needs { reach.Far, std.os.Libc } {
                     wrong = if went is .Err(e) { e.code } else { 0 }
                 }
                 s.credit.release(1)
-                s.stored(file, wrong)
+                s.stored(file, at, data.len(), wrong)
             }
             .Safe { file, id } => {
                 let wrong: i32 = 0
@@ -481,12 +486,15 @@ priv fn Server.toil(s: Server, k: u64) needs { reach.Far, std.os.Libc } {
 }
 
 /// A piece is written, or not: whoever waited for the last one gets their answer.
-priv fn Server.stored(s: Server, file: u64, wrong: i32) needs { std.os.Libc } {
+priv fn Server.stored(s: Server, file: u64, at: u64, long: u64, wrong: i32) needs { std.os.Libc } {
     let ends: Vec<Done> = []
     let bad: i32 = 0
     let shut = false
     s.files.with(|mut f: Map<u64, File>| -> () { let _ = with(mut f, file, |mut x: File| -> () {
         x.busy -= 1
+        let i: u64 = 0
+        while i < x.out.len() && x.out[i] != (at, long) { i += 1 }
+        if i < x.out.len() { let _ = try x.out.remove(i) }
         if wrong != 0 && x.wrong == 0 { x.wrong = wrong }
         if x.busy == 0 {
             ends = std.mem.take(mut x.ends)
