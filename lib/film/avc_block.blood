@@ -1,0 +1,495 @@
+/// The blocks of an H.264 picture: sixteen by sixteen points each.
+namespace film
+
+/// Ones found by how many zeros a code begins with and the three bits behind its first one. An
+/// entry is the code's length times 256 and what it stands for.
+priv fn told() -> [u16; 512] {
+    let out: [u16; 512] = [0; 512]
+    for t in 0..4u64 { for i in 0..(if t == 3 { 20u64 } else { 68 }) {
+        let k = (if t == 3 { 204 } else { t * 68 }) + i
+        let (len, code) = (TOKENS[2 * k].to_u64(), TOKENS[2 * k + 1].to_u64())
+        if len == 0 { continue }
+        if code == 0 {
+            for z in len..16u64 { for f in 0..8u64 { out[t * 128 + z * 8 + f] = (len * 256 + i).to_u16() } }
+            continue
+        }
+        let top: u64 = 0
+        while code >> (top + 1) != 0 { top += 1 }
+        let free = 3 - top
+        for f in 0..(1u64 << free) { out[t * 128 + (len - 1 - top) * 8 + ((code ^ (1u64 << top)) << free) + f] = (len * 256 + i).to_u16() }
+    } }
+    out
+}
+
+priv fn gaps() -> [u16; 3200] {
+    let out: [u16; 3200] = [0; 3200]
+    for t in 0..25u64 {
+        for i in 0..16u64 {
+            let (len, code) = (GAPS[32 * t + 2 * i].to_u64(), GAPS[32 * t + 2 * i + 1].to_u64())
+            if len == 0 { continue }
+            let v = (len * 256 + i).to_u16()
+            if code == 0 {
+                for z in len..16u64 { for f in 0..8u64 { out[t * 128 + z * 8 + f] = v } }
+                continue
+            }
+            let top: u64 = 0
+            while code >> (top + 1) != 0 { top += 1 }
+            let free = 3 - top
+            for f in 0..(1u64 << free) { out[t * 128 + (len - 1 - top) * 8 + ((code ^ (1u64 << top)) << free) + f] = v }
+        }
+    }
+    out
+}
+
+priv const TOLD: [u16; 512] = told()
+priv const GAP: [u16; 3200] = gaps()
+
+/// A code: which of the tables' entries comes next. 255 when there's none like it.
+@inline
+priv fn Bits.code(mut b: Bits, table: [u16], t: u64) -> u64 {
+    let v = b.show()
+    let z = std.num.min(v.leading_zeros().to_u64(), 15)
+    let e = table[t * 128 + z * 8 + ((v << z.to_u32() << 1) >> 29).to_u64()].to_u64()
+    if e == 0 { return 255 }
+    b.at += e >> 8
+    e & 255
+}
+
+/// The kinds of squares numbers come in.
+priv const KIND_AT: [u64; 5] = [0, 15, 29, 44, 47]
+priv const SIZE_AT: [u64; 5] = [0, 10, 20, 30, 39]
+const DC16: u64 = 0
+const AC16: u64 = 1
+const FOUR: u64 = 2
+const DC2: u64 = 3
+const AC2: u64 = 4
+const EIGHT: u64 = 5
+
+/// Reads `n` numbers, the slowest first, into `level`. `near`: which likelihood says whether there
+/// are any, or with plain codes how many the ones beside have. How many there are.
+priv fn Avc.numbers(mut h: Avc, kind: u64, n: u64, near: u64) -> u64 fails { Trouble } {
+    if !h.arith { return h.plain_numbers(kind, n, near)? }
+    if kind != EIGHT && h.a.bin(85 + 4 * kind + near) == 0 { return 0 }
+    for i in 0..n { h.level[i] = 0 }
+    let places: [u8; 64] = [0; 64]
+    let count: u64 = 0
+    let i: u64 = 0
+    if kind == EIGHT {
+        while i < 63 {
+            if h.a.bin(402 + SIG8[i].to_u64()) == 1 {
+                places[count] = i.to_u8()
+                count += 1
+                if h.a.bin(417 + LAST8[i].to_u64()) == 1 { break }
+            }
+            i += 1
+        }
+    } else {
+        let base = KIND_AT[kind]
+        while i < n - 1 {
+            let k = if kind == DC2 { std.num.min(i, 2) } else { i }
+            if h.a.bin(105 + base + k) == 1 {
+                places[count] = i.to_u8()
+                count += 1
+                if h.a.bin(166 + base + k) == 1 { break }
+            }
+            i += 1
+        }
+    }
+    if i == n - 1 {
+        places[count] = i.to_u8()
+        count += 1
+    }
+    let base = if kind == EIGHT { 426 } else { 227 + SIZE_AT[kind] }
+    let (ones, more): (u64, u64) = (0, 0)
+    let most: u64 = if kind == DC2 { 3 } else { 4 }
+    let k = count
+    while k > 0 {
+        k -= 1
+        let v: u32 = 1
+        if h.a.bin(base + (if more > 0 { 0 } else { std.num.min(4, 1 + ones) })) == 1 {
+            let c = base + 5 + std.num.min(most, more)
+            v = 2
+            while v < 15 && h.a.bin(c) == 1 { v += 1 }
+            if v == 15 {
+                let e: u32 = 0
+                while e < 20 && h.a.even() == 1 {
+                    v += 1u32 << e
+                    e += 1
+                }
+                v += h.a.evens(e)
+            }
+            more += 1
+        } else { ones += 1 }
+        h.level[places[k].to_u64()] = if h.a.even() == 1 { 0 - v.to_i32() } else { v.to_i32() }
+    }
+    count
+}
+
+priv fn Avc.plain_numbers(mut h: Avc, kind: u64, n: u64, near: u64) -> u64 fails { Trouble } {
+    let e: u64 = 0
+    if kind == DC2 { e = h.b.code(TOLD, 3) } else if near >= 8 {
+        let v = h.b.n(6).to_u64()
+        e = if v == 3 { 0 } else { v + 4 }
+    } else { e = h.b.code(TOLD, if near < 2 { 0 } else if near < 4 { 1 } else { 2 }) }
+    let (count, ones) = (e >> 2, e & 3)
+    if count == 0 && ones == 0 { return 0 }
+    if count > n || ones > count { fail Trouble.Broken }
+    for i in 0..n { h.level[i] = 0 }
+    let v: [i32; 16] = [0; 16]
+    let long: u32 = if count > 10 && ones < 3 { 1 } else { 0 }
+    for i in 0..count {
+        if i < ones {
+            v[i] = if h.b.bit() == 1 { -1 } else { 1 }
+            continue
+        }
+        let z = h.b.show().leading_zeros()
+        if z > 20 { fail Trouble.Broken }
+        h.b.at += z.to_u64() + 1
+        let code = std.num.min(z, 15) << long
+        let more = if z == 14 && long == 0 { 4 } else if z >= 15 { z - 3 } else { long }
+        code += h.b.n(more.to_u64())
+        if z >= 15 && long == 0 { code += 15 }
+        if z >= 16 { code += (1u32 << (z - 3)) - 4096 }
+        if i == ones && ones < 3 { code += 2 }
+        v[i] = if code & 1 == 0 { (code / 2 + 1).to_i32() } else { 0 - (code / 2 + 1).to_i32() }
+        if long == 0 { long = 1 }
+        if v[i].abs() > 3i32 << (long - 1).to_i32() && long < 6 { long += 1 }
+    }
+    let left: u64 = 0
+    if count < n {
+        left = h.b.code(GAP, if kind == DC2 { 14 + count } else { count - 1 })
+        if left > n - count { fail Trouble.Broken }
+    }
+    let at = left + count
+    for i in 0..count {
+        at -= 1
+        h.level[at] = v[i]
+        if left > 0 && i + 1 < count {
+            let gap = h.b.code(GAP, 17 + std.num.min(left, 7))
+            if gap > left { fail Trouble.Broken }
+            left -= gap
+            at -= gap
+        }
+    }
+    count
+}
+
+/// Whether two blocks are of one slice; `b` may lie outside.
+@inline
+priv fn Avc.left(h: Avc, at: u64) -> bool { at % h.s.mw > 0 && h.of[at - 1] == h.now }
+@inline
+priv fn Avc.above(h: Avc, at: u64) -> bool { at >= h.s.mw && h.of[at - h.s.mw] == h.now }
+
+/// One block.
+fn Avc.block(mut h: Avc, at: u64) fails { Trouble } {
+    let (mx, my) = (at % h.s.mw, at / h.s.mw)
+    let (l, a) = (h.left(at), h.above(at))
+    let up = if a { at - h.s.mw } else { 0 }
+    let side = if l { at - 1 } else { 0 }
+    let kind: u32 = 0
+    if h.arith {
+        let c: u64 = 3 + (if l && h.kind[side] > EIGHTS { 1u64 } else { 0 }) + (if a && h.kind[up] > EIGHTS { 1u64 } else { 0 })
+        if h.a.bin(c) == 1 {
+            if h.a.last() { kind = 25 } else {
+                kind = 1 + 12 * h.a.bin(6)
+                if h.a.bin(7) == 1 { kind += 4 + 4 * h.a.bin(8) }
+                kind += 2 * h.a.bin(9)
+                kind += h.a.bin(10)
+            }
+        }
+    } else { kind = h.b.ue() }
+    if kind > 25 { fail Trouble.Broken }
+    if kind == 25 {
+        h.kind[at] = RAW
+        h.raw(at, mx, my)
+        return
+    }
+    let modes: [u8; 16] = [2; 16]
+    let parts: u32 = 0
+    let bw = h.s.mw * 4
+    let (bx, by) = (mx * 4, my * 4)
+    if kind > 0 {
+        h.kind[at] = ONE
+        parts = (if kind >= 13 { 15u32 } else { 0 }) | (kind - 1) / 4 % 3 << 4
+    } else {
+        if h.p.eight { h.t8[at] = if h.arith { h.a.bin(399 + (if l && h.t8[side] { 1u64 } else { 0 }) + (if a && h.t8[up] { 1u64 } else { 0 })) == 1 } else { h.b.flag() } }
+        let eight = h.t8[at]
+        h.kind[at] = if eight { EIGHTS } else { FOURS }
+        for i in 0..(if eight { 4u64 } else { 16 }) {
+            let (x, y) = if eight { (i % 2 * 2, i / 2 * 2) } else { place4(i) }
+            let known = if h.arith { h.a.bin(68) == 1 } else { h.b.flag() }
+            let mode: u8 = 2
+            if (x > 0 || l) && (y > 0 || a) {
+                let k = (by + y) * bw + bx + x
+                mode = std.num.min(h.mode[k - 1], h.mode[k - bw])
+            }
+            if !known {
+                let r: u8 = if h.arith { (h.a.bin(69) | h.a.bin(69) << 1 | h.a.bin(69) << 2).to_u8() } else { h.b.n(3).to_u8() }
+                mode = if r < mode { r } else { r + 1 }
+            }
+            for j in 0..(if eight { 2u64 } else { 1 }) { for k in 0..(if eight { 2u64 } else { 1 }) {
+                h.mode[(by + y + j) * bw + bx + x + k] = mode
+                modes[(y + j) * 4 + x + k] = mode
+            } }
+        }
+    }
+    let colour: u32 = 0
+    if !h.s.grey {
+        if h.arith {
+            if h.a.bin(64 + (if l && h.cmode[side] != 0 { 1u64 } else { 0 }) + (if a && h.cmode[up] != 0 { 1u64 } else { 0 })) == 1 { colour = 1 + (if h.a.bin(67) == 1 { 1 + h.a.bin(67) } else { 0 }) }
+        } else { colour = h.b.ue() }
+        if colour > 3 { fail Trouble.Broken }
+        h.cmode[at] = colour.to_u8()
+    }
+    if kind == 0 { parts = h.which(at, l, a, side, up)? }
+    h.parts[at] = parts.to_u8()
+    if kind > 0 || parts != 0 {
+        let d: i32 = 0
+        if h.arith {
+            let v: u32 = 0
+            let c: u64 = 60 + (if h.moved { 1u64 } else { 0 })
+            while v < 120 && h.a.bin(c) == 1 {
+                c = if v == 0 { 62 } else { 63 }
+                v += 1
+            }
+            d = if v & 1 == 1 { (v / 2 + 1).to_i32() } else { 0 - (v / 2).to_i32() }
+        } else { d = h.b.se() }
+        h.moved = d != 0
+        let off = 6 * (h.s.bd.to_i32() - 8)
+        if d > 26 + off / 2 || d < -26 - off / 2 { fail Trouble.Broken }
+        h.last_qp = (h.last_qp + d + 52 + 2 * off) % (52 + off) - off
+    } else { h.moved = false }
+    h.qp[at] = h.last_qp.to_i8()
+    let q = (h.last_qp + 6 * (h.s.bd.to_i32() - 8)).to_u64()
+    let top = (1i32 << h.s.bd.to_i32()) - 1
+    let base = my * 16 * h.w + mx * 16
+    if kind > 0 {
+        guess16(mut h.y, base, h.w, 16, (kind - 1) % 4, l, a, l && a && at > h.s.mw && h.of[at - h.s.mw - 1] == h.now, top)
+        let dc: [i32; 16] = [0; 16]
+        let any = h.numbers(DC16, 16, if h.arith { h.dc_near(at, 0, l, a, side, up) } else { h.near(h.count, bx, by, bw, l, a) })?
+        if any > 0 {
+            h.dc[at] |= 1
+            for i in 0..16u64 { dc[ZIG4[i].to_u64()] = h.level[i] }
+            let m = h.m4[q % 6][0].to_i64()
+            hadamard(mut dc)
+            for i in 0..16u64 { dc[i] = (if q >= 36 { dc[i].to_i64() * m << (q / 6 - 6).to_i64() } else { dc[i].to_i64() * m + (1i64 << (5 - q / 6).to_i64()) >> (6 - q / 6).to_i64() }).to_i32() }
+        }
+        for i in 0..16u64 {
+            let (x, y) = place4(i)
+            let n: u64 = 0
+            if parts & 15 != 0 {
+                n = h.numbers(AC16, 15, if h.arith { h.flag_near(h.count, bx + x, by + y, bw, x > 0 || l, y > 0 || a) } else { h.near(h.count, bx + x, by + y, bw, x > 0 || l, y > 0 || a) })?
+                h.count[(by + y) * bw + bx + x] = (if h.arith && n > 0 { 1 } else { n }).to_u8()
+            }
+            let first = dc[y * 4 + x]
+            if n == 0 && first == 0 { continue }
+            h.square(n > 0, 1, q, 0)
+            h.sq[0] = first
+            add4(mut h.y, base + y * 4 * h.w + x * 4, h.w, h.sq, top)
+        }
+    } else if h.t8[at] {
+        for i in 0..4u64 {
+            let (x, y) = (i % 2 * 2, i / 2 * 2)
+            let n: u64 = 0
+            if parts >> i.to_u32() & 1 == 1 {
+                if h.arith {
+                    n = h.numbers(EIGHT, 64, 0)?
+                    for i in 0..64u64 { h.sq[i] = 0 }
+                    h.eight(q, 0, 1, 64)
+                    for j in 0..2u64 { for k in 0..2u64 { h.count[(by + y + j) * bw + bx + x + k] = 1 } }
+                } else {
+                    for i in 0..64u64 { h.sq[i] = 0 }
+                    for j in 0..4u64 {
+                        let (cx, cy) = (x + j % 2, y + j / 2)
+                        let k = h.numbers(FOUR, 16, h.near(h.count, bx + cx, by + cy, bw, cx > 0 || l, cy > 0 || a))?
+                        h.count[(by + cy) * bw + bx + cx] = k.to_u8()
+                        if k > 0 { h.eight(q, j, 4, 16) }
+                        n += k
+                    }
+                }
+            }
+            let right = if y == 0 { if x == 0 { a } else { a && mx + 1 < h.s.mw && h.of[at - h.s.mw + 1] == h.now } } else { x == 0 }
+            let corner = if x > 0 && y > 0 { true } else if x > 0 { a } else if y > 0 { l } else { l && a && h.of[at - h.s.mw - 1] == h.now }
+            let spot = base + y * 4 * h.w + x * 4
+            guess_small(mut h.y, spot, h.w, 8, modes[y * 4 + x], x > 0 || l, y > 0 || a, corner, right, top)
+            if n > 0 { add8(mut h.y, spot, h.w, mut h.sq, top) }
+        }
+    } else {
+        for i in 0..16u64 {
+            let (x, y) = place4(i)
+            let n: u64 = 0
+            if parts >> (i / 4).to_u32() & 1 == 1 {
+                n = h.numbers(FOUR, 16, if h.arith { h.flag_near(h.count, bx + x, by + y, bw, x > 0 || l, y > 0 || a) } else { h.near(h.count, bx + x, by + y, bw, x > 0 || l, y > 0 || a) })?
+                h.count[(by + y) * bw + bx + x] = (if h.arith && n > 0 { 1 } else { n }).to_u8()
+            }
+            let right = if y == 0 { if x < 3 { a } else { a && mx + 1 < h.s.mw && h.of[at - h.s.mw + 1] == h.now } } else { x != 3 && (x != 1 || y == 2) }
+            let corner = if x > 0 && y > 0 { true } else if x > 0 { a } else if y > 0 { l } else { l && a && h.of[at - h.s.mw - 1] == h.now }
+            let spot = base + y * 4 * h.w + x * 4
+            guess_small(mut h.y, spot, h.w, 4, modes[y * 4 + x], x > 0 || l, y > 0 || a, corner, right, top)
+            if n > 0 {
+                h.square(true, 0, q, 0)
+                add4(mut h.y, spot, h.w, h.sq, top)
+            }
+        }
+    }
+    if !h.s.grey { h.colour(at, mx, my, parts >> 4, colour, l, a, side, up)? }
+}
+
+/// The place of the four by four square `i`, in squares.
+@inline
+priv fn place4(i: u64) -> (u64, u64) { ((i & 1) | (i >> 1 & 2), (i >> 1 & 1) | (i >> 2 & 2)) }
+
+/// Which parts have numbers at all.
+priv fn Avc.which(mut h: Avc, at: u64, l: bool, a: bool, side: u64, up: u64) -> u32 fails { Trouble } {
+    if !h.arith {
+        let v = h.b.ue().to_u64()
+        if h.s.grey { if v > 15 { fail Trouble.Broken } else { return PARTS_GREY[v].to_u32() } }
+        if v > 47 { fail Trouble.Broken }
+        return PARTS[v].to_u32()
+    }
+    let v: u32 = 0
+    let pl: u32 = if !l || h.kind[side] == RAW { 15 } else { h.parts[side].to_u32() & 15 }
+    let pa: u32 = if !a || h.kind[up] == RAW { 15 } else { h.parts[up].to_u32() & 15 }
+    for i in 0..4u32 {
+        let x = if i & 1 == 1 { v >> (i - 1) & 1 } else { pl >> (i + 1) & 1 }
+        let y = if i > 1 { v >> (i - 2) & 1 } else { pa >> (i + 2) & 1 }
+        v |= h.a.bin(73 + (1 - x).to_u64() + 2 * (1 - y).to_u64()) << i
+    }
+    if h.s.grey { return v }
+    let cl: u32 = if !l { 0 } else if h.kind[side] == RAW { 2 } else { h.parts[side].to_u32() >> 4 }
+    let ca: u32 = if !a { 0 } else if h.kind[up] == RAW { 2 } else { h.parts[up].to_u32() >> 4 }
+    if h.a.bin(77 + (if cl > 0 { 1u64 } else { 0 }) + (if ca > 0 { 2u64 } else { 0 })) == 1 {
+        v |= 1 + h.a.bin(81 + (if cl == 2 { 1u64 } else { 0 }) + (if ca == 2 { 2u64 } else { 0 })) << 4
+    }
+    v
+}
+
+/// How many numbers the squares beside have.
+@inline
+priv fn Avc.near(h: Avc, count: Vec<u8>, x: u64, y: u64, w: u64, l: bool, a: bool) -> u64 {
+    let k = y * w + x
+    if l && a { count[k - 1].to_u64() + count[k - w].to_u64() + 1 >> 1 } else if l { count[k - 1].to_u64() } else if a { count[k - w].to_u64() } else { 0 }
+}
+
+/// Whether they have any: one for the left, two for above. Where there's nothing, it's yes.
+@inline
+priv fn Avc.flag_near(h: Avc, count: Vec<u8>, x: u64, y: u64, w: u64, l: bool, a: bool) -> u64 {
+    let k = y * w + x
+    (if !l || count[k - 1] > 0 { 1u64 } else { 0 }) + (if !a || count[k - w] > 0 { 2u64 } else { 0 })
+}
+
+@inline
+priv fn Avc.dc_near(h: Avc, at: u64, bit: u8, l: bool, a: bool, side: u64, up: u64) -> u64 {
+    (if !l || h.dc[side] >> bit & 1 == 1 { 1u64 } else { 0 }) + (if !a || h.dc[up] >> bit & 1 == 1 { 2u64 } else { 0 })
+}
+
+/// Points as they are.
+priv fn Avc.raw(mut h: Avc, at: u64, mx: u64, my: u64) {
+    let b = if h.arith { Bits { d: std.mem.take(mut h.a.d), at: h.a.byte() * 8 } } else { Bits { d: std.mem.take(mut h.b.d), at: h.b.at + 7 & ~7u64 } }
+    for j in 0..16u64 { for i in 0..16u64 { h.y[(my * 16 + j) * h.w + mx * 16 + i] = b.n(h.s.bd.to_u64()).to_u16() } }
+    if !h.s.grey {
+        for j in 0..8u64 { for i in 0..8u64 { h.u[(my * 8 + j) * h.cw + mx * 8 + i] = b.n(h.s.bdc.to_u64()).to_u16() } }
+        for j in 0..8u64 { for i in 0..8u64 { h.v[(my * 8 + j) * h.cw + mx * 8 + i] = b.n(h.s.bdc.to_u64()).to_u16() } }
+    }
+    if h.arith {
+        let from = b.at + 7 >> 3
+        h.a.d = std.mem.take(mut b.d)
+        h.a.start(from)
+    } else {
+        h.b.at = b.at
+        h.b.d = std.mem.take(mut b.d)
+    }
+    h.qp[at] = (0 - 6 * (h.s.bd.to_i32() - 8)).to_i8()
+    h.parts[at] = 0x2F
+    h.dc[at] = 7
+    h.moved = false
+    for j in 0..4u64 { for i in 0..4u64 { h.count[(my * 4 + j) * h.s.mw * 4 + mx * 4 + i] = 16 } }
+    for j in 0..2u64 { for i in 0..2u64 {
+        h.count_u[(my * 2 + j) * h.s.mw * 2 + mx * 2 + i] = 16
+        h.count_v[(my * 2 + j) * h.s.mw * 2 + mx * 2 + i] = 16
+    } }
+}
+
+/// The numbers of a square of four, multiplied. `from`: which is the first that was read.
+priv fn Avc.square(mut h: Avc, any: bool, from: u64, q: u64, plane: u64) {
+    for i in 0..16u64 { h.sq[i] = 0 }
+    if !any { return }
+    let m: view Vec<i32> = h.m4[plane * 6 + q % 6]
+    for i in from..16u64 {
+        let v = h.level[i - from]
+        if v == 0 { continue }
+        let at = ZIG4[i].to_u64()
+        let x = v.to_i64() * m[at].to_i64()
+        h.sq[at] = (if q >= 24 { x << (q / 6 - 4).to_i64() } else { x + (1i64 << (3 - q / 6).to_i64()) >> (4 - q / 6).to_i64() }).to_i32()
+    }
+}
+
+/// Every `step`th number of a square of eight, from the one numbered `from`.
+priv fn Avc.eight(mut h: Avc, q: u64, from: u64, step: u64, n: u64) {
+    let m: view Vec<i32> = h.m8[q % 6]
+    for i in 0..n {
+        let v = h.level[i]
+        if v == 0 { continue }
+        let at = ZIG8[i * step + from].to_u64()
+        let x = v.to_i64() * m[at].to_i64()
+        h.sq[at] = (if q >= 36 { x << (q / 6 - 6).to_i64() } else { x + (1i64 << (5 - q / 6).to_i64()) >> (6 - q / 6).to_i64() }).to_i32()
+    }
+}
+
+const COLOUR_QP: [i32; 22] = [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39]
+/// How finely colour is stored where brightness is stored with `qp`.
+fn colour_qp(qp: i32, off: i32, least: i32) -> i32 {
+    let q = clamp(least, 51, qp + off)
+    if q < 30 { q } else { COLOUR_QP[(q - 30).to_u64()] }
+}
+
+priv fn Avc.colour(mut h: Avc, at: u64, mx: u64, my: u64, parts: u32, mode: u32, l: bool, a: bool, side: u64, up: u64) fails { Trouble } {
+    let base = my * 8 * h.cw + mx * 8
+    let top = (1i32 << h.s.bdc.to_i32()) - 1
+    let corner = l && a && h.of[at - h.s.mw - 1] == h.now
+    // Of colour the middle comes first, then up and down.
+    let how: u32 = match mode { 0 => 2, 1 => 1, 2 => 0, _ => 3 }
+    if mode == 0 {
+        guess_middle(mut h.u, base, h.cw, l, a, top)
+        guess_middle(mut h.v, base, h.cw, l, a, top)
+    } else {
+        guess16(mut h.u, base, h.cw, 8, how, l, a, corner, top)
+        guess16(mut h.v, base, h.cw, 8, how, l, a, corner, top)
+    }
+    if parts == 0 { return }
+    let more = 6 * (h.s.bdc.to_i32() - 8)
+    let q: [u64; 2] = [(colour_qp(h.last_qp, h.p.cb, 0 - more) + more).to_u64(), (colour_qp(h.last_qp, h.p.cr, 0 - more) + more).to_u64()]
+    let dc: [i32; 8] = [0; 8]
+    for c in 0..2u64 {
+        let n = h.numbers(DC2, 4, h.dc_near(at, (c + 1).to_u8(), l, a, side, up))?
+        if n == 0 { continue }
+        h.dc[at] |= 2u8 << c.to_u8()
+        let (p, r, s, t) = (h.level[0], h.level[1], h.level[2], h.level[3])
+        let m = h.m4[(c + 1) * 6 + q[c] % 6][0].to_i64()
+        let d: [i32; 4] = [p + r + s + t, p - r + s - t, p + r - s - t, p - r - s + t]
+        for i in 0..4u64 { dc[c * 4 + i] = (d[i].to_i64() * m << (q[c] / 6).to_i64() >> 5).to_i32() }
+    }
+    let bw = h.s.mw * 2
+    for c in 0..2u64 { for i in 0..4u64 {
+        let (x, y) = (i & 1, i >> 1)
+        let n: u64 = 0
+        if parts == 2 {
+            let (cx, cy) = (mx * 2 + x, my * 2 + y)
+            let (hl, ha) = (x > 0 || l, y > 0 || a)
+            let k = cy * bw + cx
+            if c == 0 {
+                n = h.numbers(AC2, 15, if h.arith { h.flag_near(h.count_u, cx, cy, bw, hl, ha) } else { h.near(h.count_u, cx, cy, bw, hl, ha) })?
+                h.count_u[k] = n.to_u8()
+            } else {
+                n = h.numbers(AC2, 15, if h.arith { h.flag_near(h.count_v, cx, cy, bw, hl, ha) } else { h.near(h.count_v, cx, cy, bw, hl, ha) })?
+                h.count_v[k] = n.to_u8()
+            }
+        }
+        let first = dc[c * 4 + i]
+        if n == 0 && first == 0 { continue }
+        h.square(n > 0, 1, q[c], c + 1)
+        h.sq[0] = first
+        let spot = base + y * 4 * h.cw + x * 4
+        if c == 0 { add4(mut h.u, spot, h.cw, h.sq, top) } else { add4(mut h.v, spot, h.cw, h.sq, top) }
+    } }
+}
