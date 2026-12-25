@@ -1,0 +1,235 @@
+/// HEIF photos: pictures packed like those of films, often as tiles.
+namespace film
+
+/// Everything a photo says about what's in it.
+priv struct Shelf { d: Vec<u8>, main: u64 = 0, items: Vec<(u64, [u8; 4])> = [], places: Vec<Place> = [], refs: Vec<([u8; 4], u64, Vec<u64>)> = [], traits: Vec<Piece> = [], has: Vec<(u64, u64)> = [], own: u64 = 0 }
+
+/// One stretch of an item's bytes.
+@derive(Copy)
+priv struct Place { id: u64, at: u64, size: u64 }
+
+priv fn Shelf.read(move d: Vec<u8>) -> Shelf fails { Trouble } {
+    let Some(m) = inside(d, 0, d.len(), b"meta") else { fail Trouble.Broken }
+    let m = Piece { kind: m.kind, from: m.from + 4, to: m.to }
+    let s = Shelf { d: [] }
+    if inside(d, m.from, m.to, b"pitm") is .Some(p) { s.main = be(d, p.from + 4, if d[p.from] == 0 { 2 } else { 4 }) }
+    if inside(d, m.from, m.to, b"idat") is .Some(p) { s.own = p.from }
+    if inside(d, m.from, m.to, b"iinf") is .Some(p) {
+        let at = p.from + (if be(d, p.from, 1) == 0 { 6u64 } else { 8 })
+        while piece(d, at, p.to) is .Some(e) {
+            at = e.to
+            let v = be(d, e.from, 1)
+            if e.kind[0..4] != b"infe" || v < 2 { continue }
+            let wide: u64 = if v == 2 { 2 } else { 4 }
+            let k = be(d, e.from + 6 + wide, 4)
+            s.items.push((be(d, e.from + 4, wide), [(k >> 24 & 255).to_u8(), (k >> 16 & 255).to_u8(), (k >> 8 & 255).to_u8(), (k & 255).to_u8()]))
+        }
+    }
+    if inside(d, m.from, m.to, b"iref") is .Some(p) {
+        let wide: u64 = if be(d, p.from, 1) == 0 { 2 } else { 4 }
+        let at = p.from + 4
+        while piece(d, at, p.to) is .Some(e) {
+            at = e.to
+            let to: Vec<u64> = []
+            for i in 0..std.num.min(be(d, e.from + wide, 2), (e.to - e.from) / wide) { to.push(be(d, e.from + wide + 2 + i * wide, wide)) }
+            s.refs.push((e.kind, be(d, e.from, wide), move to))
+        }
+    }
+    if inside(d, m.from, m.to, b"iprp") is .Some(p) {
+        if inside(d, p.from, p.to, b"ipco") is .Some(c) {
+            let at = c.from
+            while piece(d, at, c.to) is .Some(e) {
+                s.traits.push(e)
+                at = e.to
+            }
+        }
+        if inside(d, p.from, p.to, b"ipma") is .Some(a) {
+            let (wide, large): (u64, bool) = (if be(d, a.from, 1) == 0 { 2 } else { 4 }, be(d, a.from + 3, 1) & 1 == 1)
+            let at = a.from + 8
+            for _ in 0..be(d, a.from + 4, 4) {
+                if at >= a.to { break }
+                let id = be(d, at, wide)
+                let n = be(d, at + wide, 1)
+                at += wide + 1
+                for _ in 0..n {
+                    let k = if large { be(d, at, 2) & 0x7FFF } else { be(d, at, 1) & 0x7F }
+                    at += if large { 2 } else { 1 }
+                    if k > 0 && k <= s.traits.len() { s.has.push((id, k - 1)) }
+                }
+            }
+        }
+    }
+    if inside(d, m.from, m.to, b"iloc") is .Some(p) {
+        let v = be(d, p.from, 1)
+        let k = be(d, p.from + 4, 2)
+        let (ow, lw, bw, iw) = (k >> 12, k >> 8 & 15, k >> 4 & 15, if v == 0 { 0 } else { k & 15 })
+        let wide: u64 = if v < 2 { 2 } else { 4 }
+        let at = p.from + 6 + wide
+        if ow > 8 || lw > 8 || bw > 8 || iw > 8 { fail Trouble.Broken }
+        for _ in 0..be(d, p.from + 6, wide) {
+            if at >= p.to { break }
+            let id = be(d, at, wide)
+            at += wide
+            let how: u64 = 0
+            if v > 0 {
+                how = be(d, at, 2) & 15
+                at += 2
+            }
+            let base = be(d, at + 2, bw) + (if how == 1 { s.own } else { 0 })
+            at += 2 + bw
+            let n = be(d, at, 2)
+            at += 2
+            for _ in 0..n {
+                if at >= p.to { break }
+                at += iw
+                let o = be(d, at, ow)
+                let size = be(d, at + ow, lw)
+                at += ow + lw
+                if how < 2 && base < 1 << 60 && o < 1 << 60 { s.places.push(Place { id, at: base + o, size }) }
+            }
+        }
+    }
+    s.d = move d
+    move s
+}
+
+priv fn Shelf.kind(s: Shelf, id: u64) -> [u8; 4] {
+    for (i, k) in s.items { if i == id { return k } }
+    [0; 4]
+}
+
+priv fn Shelf.bytes(s: Shelf, id: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in s.places { if p.id == id && p.at < s.d.len() {
+        let to = if p.size == 0 { s.d.len() } else { std.num.min(p.at + p.size, s.d.len()) }
+        if to > p.at { out.push_bytes(s.d[p.at..to]) }
+    } }
+    move out
+}
+
+priv fn Shelf.belongs(s: Shelf, id: u64, kind: [u8]) -> Option<Piece> {
+    for (i, k) in s.has { if i == id && s.traits[k].kind[0..4] == kind { return .Some(s.traits[k]) } }
+    .None
+}
+
+/// How large an item says it is.
+priv fn Shelf.size(s: Shelf, id: u64) -> (u64, u64) {
+    let Some(p) = s.belongs(id, b"ispe") else { return (0, 0) }
+    (be(s.d, p.from + 4, 4), be(s.d, p.from + 8, 4))
+}
+
+/// Which items one refers to.
+priv fn Shelf.parts(s: Shelf, id: u64, kind: [u8]) -> Vec<u64> {
+    for (k, from, to) in s.refs { if from == id && k[0..4] == kind { return to.clone() } }
+    []
+}
+
+priv fn Shelf.frame(s: Shelf, id: u64) -> Frame fails { Trouble } {
+    if s.kind(id)[0..4] != b"hvc1" { fail Trouble.Unsupported }
+    let Some(p) = s.belongs(id, b"hvcC") else { fail Trouble.Broken }
+    let (u, wide) = setup_units(s.d[p.from..p.to], .H265)
+    let u = move u
+    let b = s.bytes(id)
+    sized_units(b, wide, mut u)
+    let f = hevc(u.view_of())?
+    let f = move f
+    if s.belongs(id, b"colr") is .Some(c) { if c.from + 11 <= c.to && s.d[c.from..(c.from + 4)] == b"nclx" {
+        f.matrix = be(s.d, c.from + 8, 2).to_u32()
+        f.full = be(s.d, c.from + 10, 1) >> 7 == 1
+    } }
+    move f
+}
+
+/// An item as it's seen before it's turned.
+priv fn Shelf.item(s: Shelf, id: u64, most: u64) -> Still fails { Trouble } {
+    if s.kind(id)[0..4] == b"iden" {
+        let p = s.parts(id, b"dimg")
+        if p.len() == 0 || p[0] == id || s.kind(p[0])[0..4] == b"iden" { fail Trouble.Broken }
+        return s.made(p[0], most)?
+    }
+    if s.kind(id)[0..4] != b"grid" { return seen(s.frame(id)?, most) }
+    let g = s.bytes(id)
+    if g.len() < 8 { fail Trouble.Broken }
+    let (rows, cols) = (g[2].to_u64() + 1, g[3].to_u64() + 1)
+    let wide: u64 = if g[1] & 1 == 1 { 4 } else { 2 }
+    let (w, h) = (be(g, 4, wide), be(g, 4 + wide, wide))
+    let tiles = s.parts(id, b"dimg")
+    if tiles.len() < rows * cols || w == 0 || h == 0 || w * h > 400_000_000 || w > 100_000 || h > 100_000 { fail Trouble.Broken }
+    let part: u64 = 1
+    while part < 16 && std.num.max(w, h) / (part * 2) >= most * 2 { part *= 2 }
+    let (ow, oh) = (std.num.max(w / part, 1), std.num.max(h / part, 1))
+    if ow * oh > 60_000_000 { fail Trouble.Unsupported }
+    let out = std.Vec.zeroed_u8(ow * oh * 4)
+    for i in 0..(rows * cols) {
+        let f = s.frame(tiles[i])?
+        let (tw, th, px) = f.colours(part)
+        let (x0, y0) = (i % cols * tw, i / cols * th)
+        if x0 >= ow || y0 >= oh { continue }
+        let n = std.num.min(tw, ow - x0) * 4
+        for y in 0..std.num.min(th, oh - y0) {
+            let to = ((y0 + y) * ow + x0) * 4
+            let row = out.slice_mut(to, to + n)
+            row.copy_from(px[(y * tw * 4)..(y * tw * 4 + n)])
+        }
+    }
+    Still { w: ow, h: oh, full_w: w, full_h: h, px: move out }
+}
+
+/// An item as it's meant to be seen.
+priv fn Shelf.made(s: Shelf, id: u64, most: u64) -> Still fails { Trouble } {
+    let p = s.item(id, most)?
+    for (i, k) in s.has {
+        if i != id { continue }
+        let t = s.traits[k]
+        let kind = t.kind[0..4]
+        if kind == b"irot" { p = turn(move p, (4 - (be(s.d, t.from, 1) & 3).to_u32()) & 3) }
+        if kind == b"imir" { p = mirror(move p, be(s.d, t.from, 1) & 1 == 1) }
+        if kind == b"clap" { p = cut(move p, s.d, t.from) }
+    }
+    move p
+}
+
+/// Only the part that's meant to be seen: how wide and high, and how far its middle is from the
+/// picture's, each as a fraction.
+priv fn cut(move p: Still, d: [u8], at: u64) -> Still {
+    let v: [f64; 4] = [0.0; 4]
+    for i in 0..4u64 {
+        let (n, by) = (be(d, at + i * 8, 4).to_u32().to_i32(), be(d, at + i * 8 + 4, 4).to_u32().to_i32())
+        if by == 0 { return move p }
+        v[i] = n.to_f64() / by.to_f64()
+    }
+    let (sx, sy) = (p.w.to_f64() / p.full_w.to_f64(), p.h.to_f64() / p.full_h.to_f64())
+    let (w, h) = ((v[0] * sx).round(), (v[1] * sy).round())
+    let (x, y) = (((p.full_w.to_f64() - v[0]) / 2.0 + v[2]) * sx, ((p.full_h.to_f64() - v[1]) / 2.0 + v[3]) * sy)
+    if !(w >= 1.0 && h >= 1.0 && x >= -0.5 && y >= -0.5 && x + w <= p.w.to_f64() + 0.5 && y + h <= p.h.to_f64() + 0.5) { return move p }
+    let (w, h) = (std.num.min(w.to_u64(), p.w), std.num.min(h.to_u64(), p.h))
+    let (x, y) = (std.num.min(std.num.max(x.round(), 0.0).to_u64(), p.w - w), std.num.min(std.num.max(y.round(), 0.0).to_u64(), p.h - h))
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for j in y..(y + h) { out.push_bytes(p.px[((j * p.w + x) * 4)..((j * p.w + x + w) * 4)]) }
+    Still { w, h, full_w: v[0].round().to_u64(), full_h: v[1].round().to_u64(), px: move out }
+}
+
+/// The photo in a file, turned as it's meant to be. A small one inside is taken if it's enough.
+fn photo(move d: Vec<u8>, most: u64) -> Still fails { Trouble } {
+    let s = Shelf.read(move d)?
+    if s.main == 0 && s.items.len() > 0 { fail Trouble.Broken }
+    let id = s.main
+    for (k, from, to) in s.refs { if k[0..4] == b"thmb" && to.len() > 0 && to[0] == id {
+        let (w, h) = s.size(from)
+        if std.num.max(w, h) >= most && w < 1 << 20 && h < 1 << 20 {
+            let got = try s.made(from, most)
+            if move got is .Ok(t) {
+                let t = move t
+                // As large as the whole one says it is.
+                let (fw, fh) = s.size(id)
+                if fw > 0 && fh > 0 && fw < 1 << 20 && fh < 1 << 20 {
+                    let across = (t.w > t.h) != (fw > fh)
+                    t.full_w = if across { fh } else { fw }
+                    t.full_h = if across { fw } else { fh }
+                }
+                return move t
+            }
+        }
+    } }
+    s.made(id, most)?
+}

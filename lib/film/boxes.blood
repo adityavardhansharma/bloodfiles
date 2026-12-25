@@ -1,0 +1,298 @@
+/// MP4, MOV and their relatives: boxes in boxes.
+namespace film
+
+/// Whatever is looked into: a file, or bytes at hand.
+pub shareable service Reel {
+    /// `n` bytes from `at`; fewer at the end.
+    fn read(at: u64, n: u64) -> Vec<u8>;
+}
+
+@derive(Copy, Eq)
+pub enum Codec { H264, H265, Vp8, Vp9, Av1, Other }
+
+/// A film: where one of its whole pictures is, and what's known about it.
+pub struct Clip {
+    pub codec: Codec = .Other, pub setup: Vec<u8> = []
+    /// The picture's bytes: from the start of the file.
+    pub at: u64 = 0, pub size: u64 = 0
+    /// Quarters to turn it to the right.
+    pub turn: u32 = 0, pub ms: u64 = 0, pub w: u32 = 0, pub h: u32 = 0, pub name: str = ""
+}
+
+/// A number of `n` bytes, the largest first; zeros beyond the end.
+fn be(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v << 8 | (if at + i < d.len() { d[at + i].to_u64() } else { 0 }) }
+    v
+}
+
+/// The box at `at`: what's in it lies from `from` to `to`.
+@derive(Copy)
+struct Piece { kind: [u8; 4], from: u64, to: u64 }
+
+fn piece(d: [u8], at: u64, end: u64) -> Option<Piece> {
+    if at + 8 > end || end > d.len() { return .None }
+    let (size, head) = (be(d, at, 4), 8u64)
+    if size == 1 {
+        size = be(d, at + 8, 8)
+        head = 16
+    }
+    if size == 0 { size = end - at }
+    if size < head || size > end - at { return .None }
+    .Some(Piece { kind: [d[at + 4], d[at + 5], d[at + 6], d[at + 7]], from: at + head, to: at + size })
+}
+
+/// The first box of a kind in what lies from `from` to `to`.
+fn inside(d: [u8], from: u64, to: u64, kind: [u8]) -> Option<Piece> {
+    let at = from
+    while piece(d, at, to) is .Some(p) {
+        if p.kind[0..4] == kind { return .Some(p) }
+        at = p.to
+    }
+    .None
+}
+
+/// The first box a way leads to: the kinds one after another.
+fn deeper(d: [u8], p: Piece, way: [u8]) -> Option<Piece> {
+    let p = p
+    for i in 0..(way.len() / 4) {
+        let Some(q) = inside(d, p.from, p.to, way[(i * 4)..(i * 4 + 4)]) else { return .None }
+        p = q
+    }
+    .Some(p)
+}
+
+/// A table with a row of `each` bytes: its rows' start and how many there really are.
+@derive(Copy)
+priv struct Table { at: u64, n: u64 }
+
+priv fn table(d: [u8], p: Piece, kind: [u8], head: u64, each: u64) -> Table {
+    let Some(t) = inside(d, p.from, p.to, kind) else { return Table { at: 0, n: 0 } }
+    let at = t.from + head
+    if at > t.to { return Table { at: 0, n: 0 } }
+    Table { at, n: std.num.min(be(d, at - 4, 4), if each == 0 { std.u64.MAX } else { (t.to - at) / each }) }
+}
+
+/// How a film is found in the tables of its `moov` box. `part`: how far into it, in thousandths.
+fn movie(d: [u8], part: u64) -> Option<Clip> {
+    let at: u64 = 0
+    let best: Option<Clip> = .None
+    let all = Piece { kind: [0; 4], from: 0, to: d.len() }
+    let ms: u64 = 0
+    if inside(d, 0, d.len(), b"mvhd") is .Some(m) {
+        let long = be(d, m.from, 1) == 1
+        ms = scaled(be(d, m.from + (if long { 24u64 } else { 16 }), if long { 8 } else { 4 }), be(d, m.from + (if long { 20u64 } else { 12 }), 4))
+    }
+    while piece(d, at, all.to) is .Some(p) {
+        at = p.to
+        if p.kind[0..4] != b"trak" { continue }
+        if track(d, p, part) is .Some(c) {
+            let c = move c
+            if ms > 0 { c.ms = ms }
+            if c.codec != .Other { return .Some(move c) }
+            if best is .None { best = .Some(move c) }
+        }
+    }
+    move best
+}
+
+priv fn scaled(n: u64, by: u64) -> u64 { if by == 0 || n > 1 << 50 { 0 } else { n * 1000 / by } }
+
+priv fn track(d: [u8], p: Piece, part: u64) -> Option<Clip> {
+    let Some(hd) = deeper(d, p, b"mdiahdlr") else { return .None }
+    if hd.from + 12 > hd.to || d[(hd.from + 8)..(hd.from + 12)] != b"vide" { return .None }
+    let Some(st) = deeper(d, p, b"mdiaminfstbl") else { return .None }
+    let c = Clip {}
+    if deeper(d, p, b"mdiamdhd") is .Some(m) {
+        let long = be(d, m.from, 1) == 1
+        c.ms = scaled(be(d, m.from + (if long { 24u64 } else { 16 }), if long { 8 } else { 4 }), be(d, m.from + (if long { 20u64 } else { 12 }), 4))
+    }
+    if inside(d, p.from, p.to, b"tkhd") is .Some(t) {
+        // How it's to be turned: the first row of the matrix says where right is.
+        let at = t.from + (if be(d, t.from, 1) == 1 { 52u64 } else { 40 })
+        let (a, b) = (be(d, at, 4).to_u32().to_i32(), be(d, at + 4, 4).to_u32().to_i32())
+        c.turn = if a > 0 && b == 0 { 0 } else if a == 0 && b > 0 { 1 } else if a < 0 && b == 0 { 2 } else if a == 0 && b < 0 { 3 } else { 0 }
+    }
+    let Some(sd) = inside(d, st.from, st.to, b"stsd") else { return .None }
+    let Some(e) = piece(d, sd.from + 8, sd.to) else { return .None }
+    c.w = be(d, e.from + 24, 2).to_u32()
+    c.h = be(d, e.from + 26, 2).to_u32()
+    let k = e.kind[0..4]
+    let want: [u8] = b""
+    if k == b"avc1" || k == b"avc3" || k == b"dvav" || k == b"dva1" {
+        c.codec = .H264
+        c.name = "H.264"
+        want = b"avcC"
+    } else if k == b"hvc1" || k == b"hev1" || k == b"dvh1" || k == b"dvhe" {
+        c.codec = .H265
+        c.name = "H.265"
+        want = b"hvcC"
+    } else if k == b"vp08" {
+        c.codec = .Vp8
+        c.name = "VP8"
+    } else if k == b"vp09" {
+        c.codec = .Vp9
+        c.name = "VP9"
+    } else if k == b"av01" {
+        c.codec = .Av1
+        c.name = "AV1"
+        want = b"av1C"
+    } else { c.name = "${std.text.from_utf8_lossy(k).trim()}" }
+    if want.len() > 0 && e.from + 78 <= e.to { if inside(d, e.from + 78, e.to, want) is .Some(x) { c.setup = d[x.from..x.to].to_vec() } }
+    // Which picture: the last whole one before that time, but not later than it's worth.
+    let times = table(d, st, b"stts", 8, 8)
+    let sizes = table(d, st, b"stsz", 12, 0)
+    let one = if inside(d, st.from, st.to, b"stsz") is .Some(z) { be(d, z.from + 4, 4) } else { 0 }
+    let whole = table(d, st, b"stss", 8, 4)
+    let all: u64 = 0
+    let long: u64 = 0
+    for i in 0..times.n {
+        all += be(d, times.at + i * 8, 4)
+        long += be(d, times.at + i * 8, 4) * be(d, times.at + i * 8 + 4, 4)
+    }
+    if all == 0 { return .Some(move c) }
+    let want = long / 1000 * part
+    let pick: u64 = 0
+    let t: u64 = 0
+    for i in 0..times.n {
+        let (n, step) = (be(d, times.at + i * 8, 4), be(d, times.at + i * 8 + 4, 4))
+        if step > 0 && t + n * step > want {
+            pick += (want - t) / step
+            break
+        }
+        t += n * step
+        pick += n
+    }
+    if pick >= all { pick = all - 1 }
+    let key = pick
+    if whole.n > 0 {
+        key = std.num.max(be(d, whole.at, 4), 1) - 1
+        for i in 0..whole.n {
+            let k = be(d, whole.at + i * 4, 4)
+            if k == 0 || k - 1 > pick { break }
+            key = k - 1
+        }
+    }
+    // In which piece of the file it lies.
+    let runs = table(d, st, b"stsc", 8, 12)
+    let (places, wide) = if inside(d, st.from, st.to, b"co64") is .Some(_) { (table(d, st, b"co64", 8, 8), 8u64) } else { (table(d, st, b"stco", 8, 4), 4u64) }
+    let left = key
+    for i in 0..runs.n {
+        let (first, per) = (be(d, runs.at + i * 12, 4), be(d, runs.at + i * 12 + 4, 4))
+        let next = if i + 1 < runs.n { be(d, runs.at + i * 12 + 12, 4) } else { places.n + 1 }
+        if first == 0 || next < first || per == 0 { break }
+        if left >= (next - first) * per {
+            left -= (next - first) * per
+            continue
+        }
+        let chunk = first - 1 + left / per
+        if chunk >= places.n { break }
+        let at = be(d, places.at + chunk * wide, wide)
+        let start = key - left % per
+        for s in start..=key {
+            let n = if one > 0 { one } else if s < sizes.n { be(d, sizes.at + s * 4, 4) } else { 0 }
+            if s == key {
+                c.at = at
+                c.size = n
+            } else { at += n }
+        }
+        break
+    }
+    .Some(move c)
+}
+
+/// The first picture in a film that's in pieces: `d` is the `moof` box at `at`.
+fn fragment(moov: [u8], d: [u8], at: u64, mut c: Clip) {
+    let Some(m) = piece(d, 0, d.len()) else { return }
+    let p = m.from
+    while piece(d, p, m.to) is .Some(t) {
+        p = t.to
+        if t.kind[0..4] != b"traf" { continue }
+        let Some(h) = inside(d, t.from, t.to, b"tfhd") else { continue }
+        let (flags, id) = (be(d, h.from, 4), be(d, h.from + 4, 4))
+        if !shows(moov, id) { continue }
+        let o = h.from + 8
+        let base = at
+        if flags & 1 != 0 {
+            base = be(d, o, 8)
+            o += 8
+        }
+        if flags & 2 != 0 { o += 4 }
+        if flags & 8 != 0 { o += 4 }
+        let size = if flags & 16 != 0 { be(d, o, 4) } else { 0 }
+        let Some(r) = inside(d, t.from, t.to, b"trun") else { continue }
+        let flags = be(d, r.from, 4)
+        if be(d, r.from + 4, 4) == 0 { continue }
+        let o = r.from + 8
+        let off: u64 = 0
+        if flags & 1 != 0 {
+            off = be(d, o, 4)
+            o += 4
+        }
+        if flags & 4 != 0 { o += 4 }
+        if flags & 0x100 != 0 { o += 4 }
+        if flags & 0x200 != 0 { size = be(d, o, 4) }
+        c.at = base + off
+        c.size = size
+        return
+    }
+}
+
+/// Whether the track with this number is one of pictures.
+priv fn shows(d: [u8], id: u64) -> bool {
+    let at: u64 = 0
+    while piece(d, at, d.len()) is .Some(p) {
+        at = p.to
+        if p.kind[0..4] != b"trak" { continue }
+        let Some(t) = inside(d, p.from, p.to, b"tkhd") else { continue }
+        if be(d, t.from + (if be(d, t.from, 1) == 1 { 20u64 } else { 12 }), 4) != id { continue }
+        let Some(hd) = deeper(d, p, b"mdiahdlr") else { return false }
+        return hd.from + 12 <= hd.to && d[(hd.from + 8)..(hd.from + 12)] == b"vide"
+    }
+    false
+}
+
+/// The units a setup has: `head` is where they begin for H.264 (5) or H.265 (22).
+fn setup_units(d: [u8], codec: Codec) -> (Vec<Vec<u8>>, u64) {
+    let out: Vec<Vec<u8>> = []
+    if codec == .H264 {
+        let at: u64 = 5
+        for round in 0..2u64 {
+            let n = be(d, at, 1) & (if round == 0 { 31u64 } else { 255 })
+            at += 1
+            for _ in 0..n {
+                let len = be(d, at, 2)
+                at += 2
+                if at + len > d.len() { return (move out, 4) }
+                out.push(d[at..(at + len)].to_vec())
+                at += len
+            }
+        }
+        return (move out, (be(d, 4, 1) & 3) + 1)
+    }
+    let at: u64 = 23
+    for _ in 0..be(d, 22, 1) {
+        let n = be(d, at + 1, 2)
+        at += 3
+        for _ in 0..n {
+            let len = be(d, at, 2)
+            at += 2
+            if at + len > d.len() { return (move out, 4) }
+            out.push(d[at..(at + len)].to_vec())
+            at += len
+        }
+    }
+    (move out, (be(d, 21, 1) & 3) + 1)
+}
+
+/// The units of a picture, each behind its length.
+fn sized_units(d: [u8], wide: u64, mut out: Vec<Vec<u8>>) {
+    let at: u64 = 0
+    while at + wide < d.len() {
+        let len = be(d, at, wide)
+        at += wide
+        if len > d.len() - at { len = d.len() - at }
+        out.push(d[at..(at + len)].to_vec())
+        at += len
+    }
+}

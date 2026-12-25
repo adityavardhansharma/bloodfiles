@@ -1,0 +1,152 @@
+/// One picture out of a film or a photo.
+namespace film
+
+/// `px`: red, green, blue, alpha. `full_w`, `full_h`: how large the original is, as it's seen.
+pub struct Still { pub w: u64, pub h: u64, pub full_w: u64, pub full_h: u64, pub px: Vec<u8>, pub ms: u64 = 0 }
+
+/// What a file says it is.
+@derive(Copy, Eq)
+pub enum Holds { Film, Photo, Nothing }
+
+/// So much is read of a file before anything else.
+priv const HEAD: u64 = 256 << 10
+/// Tables and pictures larger than this aren't read.
+priv const HEAVY: u64 = 96 << 20
+
+pub fn holds(d: [u8]) -> Holds {
+    if d.len() < 16 { return .Nothing }
+    if be(d, 0, 4) == 0x1A45DFA3 { return .Film }
+    let k = d[4..8]
+    if k == b"ftyp" {
+        let b = d[8..12]
+        return if b == b"heic" || b == b"heix" || b == b"mif1" || b == b"heim" || b == b"heis" || b == b"avif" || b == b"miaf" { .Photo } else { .Film }
+    }
+    if k == b"moov" || k == b"mdat" || k == b"wide" || k == b"free" || k == b"skip" { .Film } else { .Nothing }
+}
+
+/// What a film says about itself and where the picture is that stands for it.
+pub fn clip() -> Option<Clip> needs { Reel } {
+    let head = Reel.read(0, HEAD)
+    if holds(head) != .Film { return .None }
+    if be(head, 0, 4) == 0x1A45DFA3 {
+        // The tracks may lie behind something large, such as a font or a cover.
+        let got = matroska(head, 100)
+        return if got is .Some(_) { move got } else { matroska(Reel.read(0, 16 << 20), 100) }
+    }
+    let at: u64 = 0
+    let moov: Vec<u8> = []
+    let c: Option<Clip> = .None
+    for _ in 0..4096u64 {
+        let h = Reel.read(at, 16)
+        if h.len() < 8 { break }
+        let size = be(h, 0, 4)
+        if size == 1 { size = be(h, 8, 8) }
+        if h[4..8] == b"moov" {
+            if size > HEAVY || size < 8 { break }
+            moov = Reel.read(at + (if be(h, 0, 4) == 1 { 16u64 } else { 8 }), size - (if be(h, 0, 4) == 1 { 16u64 } else { 8 }))
+            c = movie(moov, 100)
+            match c {
+                .Some(x) => if x.size > 0 { return move c }
+                .None => return .None
+            }
+        }
+        if h[4..8] == b"moof" && size <= HEAVY { if std.mem.replace(mut c, .None) is .Some(x) {
+            let x = move x
+            fragment(moov, Reel.read(at, size), at, mut x)
+            let found = x.size > 0
+            c = .Some(move x)
+            if found { return move c }
+        } }
+        if size < 8 || at + size < at { break }
+        at += size
+    }
+    move c
+}
+
+/// The picture that stands for what's read: at least `most` points long if there's more than
+/// that, so that it can be made exactly as large as wanted.
+pub fn still(most: u64) -> Still needs { Reel } fails { Trouble } {
+    let head = Reel.read(0, 64)
+    match holds(head) {
+        .Photo => photo(Reel.read(0, HEAVY), most)?
+        .Film => {
+            let Some(c) = clip() else { fail Trouble.Unsupported }
+            if c.size == 0 || c.size > HEAVY { fail Trouble.Broken }
+            let data = Reel.read(c.at, c.size)
+            let s = match c.codec {
+                .Vp8 => old_webp(data)?
+                .H265 => {
+                    let (u, wide) = setup_units(c.setup, c.codec)
+                    let u = move u
+                    sized_units(data, wide, mut u)
+                    seen(hevc(u.view_of())?, most)
+                }
+                _ => fail Trouble.Unsupported
+            }
+            let s = turn(move s, c.turn)
+            s.ms = c.ms
+            move s
+        }
+        .Nothing => fail Trouble.Unsupported
+    }
+}
+
+/// A frame in colour, made smaller at once if it's far larger than needed.
+fn seen(f: Frame, most: u64) -> Still {
+    let (fw, fh) = f.size()
+    let part: u64 = 1
+    while std.num.max(fw, fh) / (part * 2) >= most * 2 { part *= 2 }
+    let (w, h, px) = f.colours(part)
+    Still { w, h, full_w: fw, full_h: fh, px: move px }
+}
+
+/// VP8 pictures are what WebP has too.
+priv fn old_webp(d: [u8]) -> Still fails { Trouble } {
+    let b: Vec<u8> = Vec.with_capacity(d.len() + 24)
+    b.push_bytes(b"RIFF")
+    let pad = d.len() & 1
+    for n in [d.len() + 12 + pad, d.len()] {
+        for i in 0..4u64 { b.push((n >> (8 * i) & 255).to_u8()) }
+        if n != d.len() || b.len() == 8 { b.push_bytes(b"WEBPVP8 ") }
+    }
+    b.push_bytes(d)
+    if pad == 1 { b.push(0) }
+    let got = try image.decode(b, image.Caps { max_pixels: 100_000_000 })
+    match move got {
+        .Ok(i) => {
+            let i = move i
+            Still { w: i.w.to_u64(), h: i.h.to_u64(), full_w: i.w.to_u64(), full_h: i.h.to_u64(), px: std.mem.take(mut i.pixels) }
+        }
+        .Err(_) => fail Trouble.Broken
+    }
+}
+
+/// Turned to the right by quarters.
+fn turn(move s: Still, by: u32) -> Still {
+    if by & 3 == 0 { return move s }
+    let (w, h) = (s.w, s.h)
+    let across = by & 1 == 1
+    let (ow, oh) = if across { (h, w) } else { (w, h) }
+    let out = std.Vec.zeroed_u8(ow * oh * 4)
+    for y in 0..oh { for x in 0..ow {
+        let (sx, sy) = match by & 3 { 1 => (y, h - 1 - x), 2 => (w - 1 - x, h - 1 - y), _ => (w - 1 - y, x) }
+        let (a, b) = ((sy * w + sx) * 4, (y * ow + x) * 4)
+        for k in 0..4u64 { out[b + k] = s.px[a + k] }
+    } }
+    Still { w: ow, h: oh, full_w: if across { s.full_h } else { s.full_w }, full_h: if across { s.full_w } else { s.full_h }, px: move out }
+}
+
+/// Mirrored: upside down, or left to right.
+fn mirror(move s: Still, across: bool) -> Still {
+    let s = move s
+    let (w, h) = (s.w, s.h)
+    for y in 0..(if across { h } else { h / 2 }) { for x in 0..(if across { w / 2 } else { w }) {
+        let (a, b) = ((y * w + x) * 4, if across { (y * w + w - 1 - x) * 4 } else { ((h - 1 - y) * w + x) * 4 })
+        for k in 0..4u64 {
+            let t = s.px[a + k]
+            s.px[a + k] = s.px[b + k]
+            s.px[b + k] = t
+        }
+    } }
+    move s
+}

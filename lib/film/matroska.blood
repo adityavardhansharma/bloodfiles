@@ -1,0 +1,156 @@
+/// Matroska and WebM.
+namespace film
+
+/// An element: its name, and where what's in it lies. A length that isn't known goes to the end.
+@derive(Copy)
+priv struct Element { id: u64, from: u64, to: u64 }
+
+priv fn element(d: [u8], at: u64, end: u64) -> Option<Element> {
+    if at >= end || end > d.len() { return .None }
+    let n: u64 = 1
+    while n <= 4 && d[at].to_u64() >> (8 - n) == 0 { n += 1 }
+    if n > 4 || at + n >= end { return .None }
+    let id = be(d, at, n)
+    let o = at + n
+    let m: u64 = 1
+    while m <= 8 && d[o].to_u64() >> (8 - m) == 0 { m += 1 }
+    if m > 8 || o + m > end { return .None }
+    let raw = be(d, o, m) & (1u64 << (7 * m)) - 1
+    let from = o + m
+    let to = if raw == (1u64 << (7 * m)) - 1 || raw > 1 << 60 { std.u64.MAX } else { from + raw }
+    .Some(Element { id, from, to })
+}
+
+/// The first of these in what's from `from` to `to`.
+priv fn find(d: [u8], from: u64, to: u64, id: u64) -> Option<Element> {
+    let at = from
+    let to = std.num.min(to, d.len())
+    while element(d, at, to) is .Some(e) {
+        if e.id == id { return .Some(e) }
+        if e.to > to { return .None }
+        at = e.to
+    }
+    .None
+}
+
+priv fn value(d: [u8], e: Element) -> u64 { if e.to - e.from > 8 { 0 } else { be(d, e.from, e.to - e.from) } }
+
+/// How much is read at once.
+priv const WINDOW: u64 = 1 << 20
+
+/// Finds the picture near `part` thousandths of a film. The first `head` bytes are at hand.
+fn matroska(head: [u8], part: u64) -> Option<Clip> needs { Reel } {
+    let Some(h) = element(head, 0, head.len()) else { return .None }
+    let Some(seg) = element(head, h.to, head.len()) else { return .None }
+    if seg.id != 0x18538067 { return .None }
+    let c = Clip {}
+    let (number, scale, length): (u64, u64, f64) = (0, 1_000_000, 0.0)
+    let (cues, first): (u64, u64) = (0, 0)
+    let at = seg.from
+    let tracks = false
+    while element(head, at, head.len()) is .Some(e) {
+        let to = std.num.min(e.to, head.len())
+        match e.id {
+            // Where the list of pictures is.
+            0x114D9B74 => {
+                let p = e.from
+                while element(head, p, to) is .Some(s) {
+                    if s.id == 0x4DBB && s.to <= to { if find(head, s.from, s.to, 0x53AB) is .Some(k) { if be(head, k.from, 4) == 0x1C53BB6B { if find(head, s.from, s.to, 0x53AC) is .Some(o) { if o.to <= to { cues = seg.from + value(head, o) } } } } }
+                    if s.to > to { break }
+                    p = s.to
+                }
+            }
+            0x1549A966 => {
+                if find(head, e.from, to, 0x2AD7B1) is .Some(s) { if s.to <= to { scale = std.num.max(value(head, s), 1) } }
+                if find(head, e.from, to, 0x4489) is .Some(s) { if s.to <= to { length = real(head, s) } }
+            }
+            0x1654AE6B => {
+                tracks = true
+                let p = e.from
+                while element(head, p, to) is .Some(t) {
+                    if t.to > to { break }
+                    p = t.to
+                    if t.id != 0xAE || number != 0 { continue }
+                    if find(head, t.from, t.to, 0x83) is .Some(k) { if value(head, k) != 1 { continue } } else { continue }
+                    if find(head, t.from, t.to, 0xD7) is .Some(k) { number = value(head, k) }
+                    if find(head, t.from, t.to, 0x63A2) is .Some(k) { c.setup = head[k.from..k.to].to_vec() }
+                    if find(head, t.from, t.to, 0xE0) is .Some(v) {
+                        if find(head, v.from, v.to, 0xB0) is .Some(k) { c.w = value(head, k).to_u32() }
+                        if find(head, v.from, v.to, 0xBA) is .Some(k) { c.h = value(head, k).to_u32() }
+                    }
+                    if find(head, t.from, t.to, 0x86) is .Some(k) {
+                        let id = head[k.from..k.to]
+                        let named: (Codec, str) = if id == b"V_MPEG4/ISO/AVC" { (.H264, "H.264") } else if id == b"V_MPEGH/ISO/HEVC" { (.H265, "H.265") } else if id == b"V_VP8" { (.Vp8, "VP8") } else if id == b"V_VP9" { (.Vp9, "VP9") } else if id == b"V_AV1" { (.Av1, "AV1") } else { (.Other, "${std.text.from_utf8_lossy(id)}") }
+                        c.codec = named.0
+                        c.name = named.1
+                    }
+                }
+            }
+            0x1F43B675 => {
+                first = at
+                break
+            }
+            _ => {}
+        }
+        if e.to >= head.len() { break }
+        at = e.to
+    }
+    if !tracks || number == 0 { return .None }
+    c.ms = if length > 0.0 && length < 1.0e15 { (length * scale.to_f64() / 1000000.0).to_u64() } else { 0 }
+    // The list says where whole pictures are.
+    if cues > 0 {
+        let d = Reel.read(cues, 12)
+        if element(d, 0, d.len()) is .Some(e) { if e.id == 0x1C53BB6B && e.to < 16 << 20 {
+            let d = Reel.read(cues, e.to)
+            let want = c.ms * part / 1000 * 1000000 / scale
+            let p = e.from
+            while element(d, p, d.len()) is .Some(q) {
+                if q.to > d.len() { break }
+                p = q.to
+                if q.id != 0xBB { continue }
+                let when = if find(d, q.from, q.to, 0xB3) is .Some(t) { value(d, t) } else { 0 }
+                if when > want && first != 0 { break }
+                if find(d, q.from, q.to, 0xB7) is .Some(t) { if find(d, t.from, t.to, 0xF1) is .Some(o) { first = seg.from + value(d, o) } }
+            }
+        } }
+    }
+    if first == 0 { return .Some(move c) }
+    // Then the first whole picture from there.
+    let base = first
+    let d = Reel.read(base, WINDOW)
+    let at: u64 = 0
+    while at < d.len() {
+        let Some(e) = element(d, at, d.len()) else { break }
+        // Into groups, over everything else.
+        if e.id == 0x1F43B675 || e.id == 0xA0 {
+            at = e.from
+            continue
+        }
+        if e.id == 0xA3 || e.id == 0xA1 {
+            let wide: u64 = if e.from < d.len() && d[e.from] >= 0x80 { 1 } else { 2 }
+            let whose = be(d, e.from, wide) & (if wide == 1 { 0x7Fu64 } else { 0x3FFF })
+            let flags = be(d, e.from + wide + 2, 1)
+            if whose == number && (e.id == 0xA1 || flags & 0x80 != 0) && flags & 6 == 0 && e.to != std.u64.MAX && e.to > e.from + wide + 3 {
+                c.at = base + e.from + wide + 3
+                c.size = e.to - e.from - wide - 3
+                break
+            }
+        }
+        if e.to >= d.len() {
+            // Longer than what's at hand: on behind it.
+            if e.to == std.u64.MAX || e.to - at < WINDOW / 2 && at == 0 { break }
+            base += e.to
+            if base - first > 64 << 20 { break }
+            d = Reel.read(base, WINDOW)
+            at = 0
+            continue
+        }
+        at = e.to
+    }
+    .Some(move c)
+}
+
+/// A number with a point.
+priv fn real(d: [u8], e: Element) -> f64 {
+    if e.to - e.from == 4 { std.f32.from_bits(be(d, e.from, 4).to_u32()).to_f64() } else if e.to - e.from == 8 { std.f64.from_bits(be(d, e.from, 8)) } else { 0.0 }
+}
