@@ -1,0 +1,339 @@
+/// Servers nearby: who's here says so when asked. Most tell by mDNS, as printers do; Windows
+/// tells by WS-Discovery instead.
+namespace reach
+
+/// Someone who has files. `name`: what they call themselves.
+pub struct Near { pub name: str, pub address: Address }
+
+priv const ASKED: [str; 6] = ["_smb._tcp.local", "_sftp-ssh._tcp.local", "_ssh._tcp.local", "_webdavs._tcp.local", "_webdav._tcp.local", "_ftp._tcp.local"]
+priv const MEANT: [Speech; 6] = [.Smb, .Sftp, .Sftp, .Davs, .Dav, .Ftp]
+
+const A: u64 = 1
+const PTR: u64 = 12
+const TXT: u64 = 16
+const AAAA: u64 = 28
+const SRV: u64 = 33
+
+/// One line of an answer. Names are in small letters but for the first part, which is for people.
+struct Fact { kind: u64, name: str, to: str, port: u64, data: Vec<u8> }
+
+priv fn n16(b: [u8], at: u64) -> u64 { if at + 1 < b.len() { b[at].to_u64() << 8 | b[at + 1].to_u64() } else { 0 } }
+
+/// A name in a message, and where it ends there. Parts of names are often somewhere else.
+priv fn named(b: [u8], at: u64) -> Option<(str, u64)> {
+    let out: Vec<u8> = []
+    let i = at
+    let end: u64 = 0
+    // It may point to itself.
+    for _ in 0..64u64 {
+        if i >= b.len() { return .None }
+        let n = b[i].to_u64()
+        if n == 0 { return .Some((std.text.from_utf8_lossy(out), if end != 0 { end } else { i + 1 })) }
+        if n >= 192 {
+            if end == 0 { end = i + 2 }
+            i = n16(b, i) & 0x3fff
+            continue
+        }
+        if n > 63 || i + 1 + n > b.len() { return .None }
+        if out.len() > 0 { out.push(46) }
+        // A dot inside a part isn't the end of it.
+        for c in b[(i + 1)..(i + 1 + n)] { out.push(if c == 46 { 1 } else { c }) }
+        i += 1 + n
+    }
+    .None
+}
+
+/// Reads an answer.
+fn facts_in(b: [u8]) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    if b.len() < 12 || b[2] & 128 == 0 { return [] }
+    let at: u64 = 12
+    for _ in 0..n16(b, 4) {
+        let Some((_, end)) = named(b, at) else { return [] }
+        at = end + 4
+    }
+    for _ in 0..(n16(b, 6) + n16(b, 8) + n16(b, 10)) {
+        let Some((name, end)) = named(b, at) else { break }
+        let kind = n16(b, end)
+        let long = n16(b, end + 8)
+        let from = end + 10
+        if from + long > b.len() { break }
+        let f = Fact { kind, name: std.text.ascii_lower_str(name).clone(), to: "", port: 0, data: b[from..(from + long)].to_vec() }
+        if kind == PTR { if named(b, from) is .Some((n, _)) { f.to = n } }
+        if kind == SRV {
+            f.port = n16(b, from + 4)
+            if named(b, from + 6) is .Some((n, _)) { f.to = std.text.ascii_lower_str(n).clone() }
+        }
+        out.push(move f)
+        at = from + long
+    }
+    move out
+}
+
+/// A question about all of these.
+fn question(all: [(str, u64)]) -> Vec<u8> {
+    let b: Vec<u8> = [0, 0, 0, 0, 0, all.len().to_u8(), 0, 0, 0, 0, 0, 0]
+    for (name, kind) in all {
+        for p in name.split(".") {
+            let w = std.bytes.of_str(p)
+            b.push(std.num.min(w.len(), 63).to_u8())
+            for c in w.view_of()[0..std.num.min(w.len(), 63)] { b.push(if c == 1 { 46 } else { c }) }
+        }
+        for x in [0u8, 0, kind.to_u8(), 0, 1] { b.push(x) }
+    }
+    move b
+}
+
+/// Where a message for everyone goes, as the kernel has it.
+priv fn all_at(ip: [u8; 4], port: u64) -> [u8; 16] { [2, 0, (port >> 8).to_u8(), (port & 255).to_u8(), ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0] }
+
+const DNS: [u8; 4] = [224, 0, 0, 251]
+const WINDOWS: [u8; 4] = [239, 255, 255, 250]
+
+/// An ear on each network card. `port`: 0 for any.
+priv fn ears(group: [u8; 4], port: u64) -> Vec<(i32, [u8; 4])> needs { line.Net, std.os.Libc } {
+    let out: Vec<(i32, [u8; 4])> = []
+    for p in line.own_places(0) {
+        let own = p.bytes()
+        if own.len() != 4 { continue }
+        let ip: [u8; 4] = [own[0], own[1], own[2], own[3]]
+        let made = try line.Net.socket(2, 2 | 0x80000 | 0x800, 0)
+        let Ok(fd) = made else { continue }
+        // The system has someone who listens there too.
+        let _ = try line.Net.setsockopt(fd, 1, 2, [1, 0, 0, 0])
+        let _ = try line.Net.setsockopt(fd, 1, 15, [1, 0, 0, 0])
+        let went = try line.Net.bind(fd, if port != 0 { all_at([0, 0, 0, 0], port) } else { all_at(ip, 0) })
+        if went is .Err(_) {
+            let _ = line.Net.close(fd)
+            continue
+        }
+        let _ = try line.Net.setsockopt(fd, 0, 35, [group[0], group[1], group[2], group[3], ip[0], ip[1], ip[2], ip[3]])
+        let _ = try line.Net.setsockopt(fd, 0, 32, ip)
+        out.push((fd, ip))
+    }
+    move out
+}
+
+priv fn shout(all: [(i32, [u8; 4])], b: [u8], to: [u8; 16]) needs { line.Net } { for (fd, _) in all { let _ = try line.Net.sendto(fd, b, 0x4000, to) } }
+
+/// The next message for one of the ears, before `till`.
+priv fn heard(all: [(i32, [u8; 4])], mut b: [u8], till: u64) -> Option<u64> needs { line.Net, std.sys.Clock } {
+    let w: Vec<u64> = []
+    for (fd, _) in all { w.push(fd.to_u64() | 1 << 32) }
+    let count = w.len()
+    if count == 0 { return .None }
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= till { return .None }
+        if line.Net.poll(mut w, count, ((till - now) / 1_000_000 + 1).to_i32()) <= 0 { return .None }
+        for x in w { if x >> 48 != 0 {
+            let got = try line.Net.recv((x & 0xffff_ffff).to_i32(), mut b, 0)
+            if got is .Ok(n) && n > 0 { return .Some(n.to_u64()) }
+        } }
+    }
+}
+
+priv fn hush(all: [(i32, [u8; 4])]) needs { line.Net } { for (fd, _) in all { let _ = line.Net.close(fd) } }
+
+/// The number of a computer that goes by a name in `.local`. The system may not know how to ask.
+fn local_ip(name: str) -> Option<str> needs { line.Net, std.os.Libc, std.sys.Clock } {
+    let want = std.text.ascii_lower_str("$name").clone()
+    let all = ears(DNS, 5353)
+    let q = question([(want.clone(), A)])
+    let b = std.Vec.zeroed_u8(9000)
+    let out: Option<str> = .None
+    for _ in 0..3u64 {
+        if out is .Some(_) { break }
+        shout(all, q, all_at(DNS, 5353))
+        let till = std.sys.Clock.now() + 500_000_000
+        while out is .None {
+            let Some(n) = heard(all, mut b, till) else { break }
+            for f in facts_in(b.view_of()[0..n]) { if f.kind == A && f.data.len() == 4 && f.name == want { out = .Some("${f.data[0]}.${f.data[1]}.${f.data[2]}.${f.data[3]}") } }
+        }
+    }
+    hush(all)
+    out
+}
+
+/// Everyone who answers within `ms`, by name. This computer isn't among them.
+pub fn near(ms: u64) -> Vec<Near> needs { line.Net, std.sys.Dns, std.os.Libc, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let out: Vec<Near> = []
+    scope {
+        let windows = fork { near_windows(ms) }
+        for x in near_dns(ms) { out.push(x.clone()) }
+        let more = std.tasks.Task.join_ok(move windows)
+        for x in more {
+            // Some tell both ways.
+            let known = false
+            for y in out { if y.address.speech == .Smb && std.text.ascii_lower_str("${y.name}") == std.text.ascii_lower_str("${x.name}") { known = true } }
+            if !known { out.push(x.clone()) }
+        }
+    }
+    out.sort_by_key(|n: Near| std.text.ascii_lower_str("${n.name}").clone())
+    move out
+}
+
+priv fn near_dns(ms: u64) -> Vec<Near> needs { line.Net, std.os.Libc, std.sys.Clock } {
+    let all = ears(DNS, 5353)
+    let first: Vec<(str, u64)> = []
+    for s in ASKED { first.push((s.clone(), PTR)) }
+    let q = question(first)
+    let b = std.Vec.zeroed_u8(9000)
+    let known: Vec<Fact> = []
+    let start = std.sys.Clock.now()
+    let end = start + ms * 1_000_000
+    let turn: u64 = 0
+    while std.sys.Clock.now() < end {
+        // Everyone once more a little later: these messages get lost.
+        if turn < 2 { shout(all, q, all_at(DNS, 5353)) }
+        // And what was left out of the answers.
+        let more: Vec<(str, u64)> = []
+        for p in known { if p.kind == PTR && serves(p.name) is .Some(_) {
+            let n = std.text.ascii_lower_str("${p.to}").clone()
+            match one(known, |f: Fact| f.kind == SRV && f.name == n) {
+                .None => {
+                    more.push((n.clone(), SRV))
+                    more.push((n, TXT))
+                }
+                .Some(s) => if !known.any(|f: Fact| f.kind == A && f.name == s.to) { more.push((s.to.clone(), A)) }
+            }
+        } }
+        if more.len() > 0 && more.len() < 100 { shout(all, question(more), all_at(DNS, 5353)) }
+        turn += 1
+        let till = std.num.min(end, std.sys.Clock.now() + 350_000_000)
+        while heard(all, mut b, till) is .Some(n) {
+            for f in facts_in(b.view_of()[0..n]) {
+                let had = false
+                for x in known { if x.kind == f.kind && x.name == f.name && x.data == f.data && x.to == f.to { had = true } }
+                if !had && known.len() < 4000 { known.push(Fact { kind: f.kind, name: f.name.clone(), to: f.to.clone(), port: f.port, data: f.data.clone() }) }
+            }
+        }
+    }
+    let mine: Vec<Vec<u8>> = []
+    for (_, ip) in all { mine.push(ip.to_vec()) }
+    hush(all)
+    told(known, mine)
+}
+
+priv fn one(all: [Fact], is: |Fact| -> bool) -> Option<Fact> {
+    for f in all { if is(f) { return .Some(Fact { kind: f.kind, name: f.name.clone(), to: f.to.clone(), port: f.port, data: f.data.clone() }) } }
+    .None
+}
+
+priv fn serves(name: str) -> Option<u64> {
+    for i in 0..ASKED.len() { if ASKED[i] == name { return .Some(i) } }
+    .None
+}
+
+/// What all of that says about servers. `mine`: where we are ourselves.
+fn told(known: [Fact], mine: [Vec<u8>]) -> Vec<Near> {
+    let out: Vec<Near> = []
+    for i in 0..ASKED.len() { for p in known {
+        if p.kind != PTR || p.name != ASKED[i] { continue }
+        let n = std.text.ascii_lower_str("${p.to}").clone()
+        let Some(s) = one(known, |f: Fact| f.kind == SRV && f.name == n) else { continue }
+        let us = false
+        for a in known { if a.kind == A && a.name == s.to { for m in mine { if m == a.data { us = true } } } }
+        if us || s.port == 0 || s.to == "" || s.to.starts_with("-") || p.to.len() <= ASKED[i].len() + 1 { continue }
+        let label = "${p.to[0..(p.to.len() - ASKED[i].len() - 1)]}".replace("\u{1}", ".")
+        let a = Address { speech: MEANT[i], host: s.to.clone(), port: if s.port == MEANT[i].port() { 0 } else { s.port } }
+        // Who, and where: in lines like `path=/dav`.
+        if one(known, |f: Fact| f.kind == TXT && f.name == n) is .Some(t) {
+            let at: u64 = 0
+            while at < t.data.len() {
+                let end = std.num.min(at + 1 + t.data[at].to_u64(), t.data.len())
+                let l = std.text.from_utf8_lossy(t.data.view_of()[(at + 1)..end])
+                if l.starts_with("path=/") && a.speech != .Smb && !l.contains("..") { a.path = trimmed(l[6..l.len()]) }
+                if l.starts_with("u=") { a.user = "${l[2..l.len()]}" }
+                at = end
+            }
+        }
+        let had = false
+        for x in out { if x.address.speech == a.speech && x.address.host == a.host && x.address.port == a.port { had = true } }
+        if !had { out.push(Near { name: clean(label), address: a }) }
+    } }
+    move out
+}
+
+priv fn trimmed(s: str) -> str {
+    let e = s.len()
+    while e > 0 && s.byte(e - 1) == 47 { e -= 1 }
+    "${s[0..e]}"
+}
+
+/// What strangers call themselves is shown on terminals too.
+priv fn clean(s: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) { if c >= 32 && c != 127 { out.push(c) } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// What's between two words; and where the second begins.
+fn between(s: str, a: str, z: str) -> Option<str> {
+    let i = (try s.find(a)).ok()? + a.len()
+    let rest = s[i..s.len()]
+    .Some("${rest[0..((try rest.find(z)).ok()?)]}")
+}
+
+priv fn envelope(what: str, to: str, id: str, body: str) -> str { "<?xml version=\"1.0\" encoding=\"utf-8\"?><soap:Envelope xmlns:soap=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" xmlns:wsd=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" xmlns:wsdp=\"http://schemas.xmlsoap.org/ws/2006/02/devprof\"><soap:Header><wsa:To>$to</wsa:To><wsa:Action>$what</wsa:Action><wsa:MessageID>urn:uuid:$id</wsa:MessageID><wsa:ReplyTo><wsa:Address>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:Address></wsa:ReplyTo></soap:Header><soap:Body>$body</soap:Body></soap:Envelope>" }
+
+priv fn uuid() -> str needs { std.sys.Random } {
+    let h = std.enc.hex_str((try std.sys.Random.bytes(16)).ok() ?? std.Vec.zeroed_u8(16))
+    "${h[0..8]}-${h[8..12]}-4${h[13..16]}-a${h[17..20]}-${h[20..32]}"
+}
+
+priv fn near_windows(ms: u64) -> Vec<Near> needs { line.Net, std.sys.Dns, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let all = ears(WINDOWS, 0)
+    let q = std.bytes.of_str(envelope("http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe", "urn:schemas-xmlsoap-org:ws:2005:04:discovery", uuid(), "<wsd:Probe><wsd:Types>wsdp:Device</wsd:Types></wsd:Probe>"))
+    let b = std.Vec.zeroed_u8(65536)
+    let out: Vec<Near> = []
+    let seen: Vec<str> = []
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    for turn in 0..2u64 {
+        shout(all, q, all_at(WINDOWS, 3702))
+        let till = if turn == 0 { std.num.min(end, std.sys.Clock.now() + 300_000_000) } else { end }
+        while heard(all, mut b, till) is .Some(n) {
+            let s = std.text.from_utf8_lossy(b.view_of()[0..n])
+            let Some(places) = between(s, "XAddrs>", "<") else { continue }
+            let id = between(s, "Address>urn:", "<") ?? ""
+            if seen.contains(id) { continue }
+            for w in places.split(" ") {
+                if !w.starts_with("http://") || w.contains("[") { continue }
+                if computer("$w", "urn:$id") is .Some(name) {
+                    let host = between("$w/", "http://", "/") ?? ""
+                    let host = "${host[0..((try host.find(":")).ok() ?? host.len())]}"
+                    seen.push(id.clone())
+                    out.push(Near { name: clean(name), address: Address { speech: .Smb, host } })
+                    break
+                }
+            }
+        }
+    }
+    hush(all)
+    move out
+}
+
+/// The name of a computer that shares things. Printers and the like answer too, without one.
+priv fn computer(url: str, id: str) -> Option<str> needs { line.Net, std.sys.Dns, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let rest = "${url[7..url.len()]}"
+    let cut = (try rest.find("/")).ok() ?? rest.len()
+    let who = "${rest[0..cut]}"
+    let colon = (try who.find(":")).ok()
+    let port = if colon is .Some(i) { (try std.num.parse_u64(who[(i + 1)..who.len()])).ok()? } else { 80 }
+    let c = (try Cord.to(who[0..(colon ?? who.len())], port)).ok()?
+    c.patience(1500)
+    let body = envelope("http://schemas.xmlsoap.org/ws/2004/09/transfer/Get", id, uuid(), "")
+    let went = c.send(std.bytes.of_str("POST ${if cut < rest.len() { rest[cut..rest.len()] } else { "/" }} HTTP/1.1\r\nHost: $who\r\nContent-Type: application/soap+xml\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"))
+    let got: Vec<u8> = []
+    let b = std.Vec.zeroed_u8(16384)
+    while went && got.len() < 1 << 18 {
+        let n = c.some(mut b)
+        if n == 0 { break }
+        got.push_bytes(b.view_of()[0..n])
+        if std.text.from_utf8_lossy(got).contains("Envelope>\n") || std.text.from_utf8_lossy(got).ends_with("Envelope>") { break }
+    }
+    c.close()
+    let name = between(std.text.from_utf8_lossy(got), "Computer>", "<")?
+    let end = (try name.find("/")).ok() ?? ((try name.find("\\")).ok() ?? name.len())
+    if end == 0 { .None } else { .Some("${name[0..end]}") }
+}
