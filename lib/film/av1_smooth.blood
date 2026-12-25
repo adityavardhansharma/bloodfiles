@@ -1,0 +1,456 @@
+/// What AV1 does to a frame once all of it is there: smoothing the edges of squares, taking out
+/// the ringing around sharp lines, widening, and mending.
+namespace film
+
+/// The finished picture.
+fn Av.finish(mut s: Av) -> Frame {
+    if s.level[0] > 0 || s.level[1] > 0 { for p in 0..s.planes { if p == 0 || s.level[1 + p] > 0 { s.edges(p) } } }
+    let mends = s.mend[0] > 0 || s.mend[1] > 0 || s.mend[2] > 0
+    let rings = false
+    for i in 0..(1u64 << s.ring_bits) { for v in s.ring[i] { if v > 0 { rings = true } } }
+    let calm: Vec<u16> = []
+    if rings {
+        calm = s.px.clone()
+        s.rings(mut calm)
+    }
+    if s.denom != 8 {
+        if rings { calm = s.widened(calm) }
+        let px = s.widened(s.px)
+        s.px = move px
+        let w = s.shown + 7 >> 3 << 3
+        let h = s.rows * 4
+        let (cw, ch) = (w >> s.o.sub[0], h >> s.o.sub[1])
+        s.wide = [w, cw, cw]
+        s.base = [0, w * h, w * h + cw * ch]
+    }
+    if mends {
+        let out = if rings { calm.clone() } else { s.px.clone() }
+        for p in 0..s.planes { if s.mend[p] > 0 { s.mendings(p, if rings { calm } else { s.px }, mut out) } }
+        s.px = move out
+    } else if rings { s.px = move calm }
+    let w = s.wide[0]
+    let (sx, sy) = s.halves(1)
+    let grey = s.planes == 1
+    let h = if grey { s.px.len() / w } else { s.base[1] / w }
+    let u: Vec<u16> = if grey { [] } else { std.slice.to_vec(s.px[s.base[1]..s.base[2]]) }
+    let v: Vec<u16> = if grey { [] } else { std.slice.to_vec(s.px[s.base[2]..s.px.len()]) }
+    s.px.truncate(w * h)
+    Frame { w, h, y: std.mem.take(mut s.px), u: move u, v: move v, grey, bits: s.o.bits, bits_c: s.o.bits, crop: [0, w - s.shown, 0, h - s.h], full: s.o.full, matrix: s.o.matrix, sub: [sx, sy] }
+}
+
+/// Smooths a plane's edges: first those that go down, then those that go across.
+priv fn Av.edges(mut s: Av, p: u64) {
+    let (sx, sy) = s.halves(p)
+    // As far as the picture goes, in fours.
+    let (nx, ny) = ((s.w + 3 >> 2) + sx >> sx, (s.h + 3 >> 2) + sy >> sy)
+    let mw = s.mw >> sx
+    let wide = s.wide[p]
+    for pass in 0..2u64 {
+        let which = (if p == 0 { pass } else { p + 1 }).to_u32() * 8
+        let (back, lback) = if pass == 0 { (1u64, 1u64 << sx) } else { (mw, s.mw << sy) }
+        let (step, next) = if pass == 0 { (1u64, wide) } else { (wide, 1u64) }
+        for y in (if pass == 1 { 1u64 } else { 0 })..ny { for x in (if pass == 0 { 1u64 } else { 0 })..nx {
+            let i = y * mw + x
+            let (t, u) = if p == 0 { (s.size_y[i], s.size_y[i - back]) } else { (s.size_c[i], s.size_c[i - back]) }
+            let (a, b) = if pass == 0 { (TX_W[t.to_u64()], TX_W[u.to_u64()]) } else { (TX_H[t.to_u64()], TX_H[u.to_u64()]) }
+            if (if pass == 0 { x } else { y }) & (1u64 << a.to_u64() - 2) - 1 != 0 { continue }
+            let j = ((y << sy) | sy) * s.mw + ((x << sx) | sx)
+            let l = s.levels[j] >> which & 63
+            if l == 0 { l = s.levels[j - lback] >> which & 63 }
+            if l == 0 { continue }
+            let n = std.num.min(std.num.min(a, b), if p == 0 { 4 } else { 3 })
+            even_out(mut s.px, s.base[p] + (y * wide + x) * 4, step, next, l.to_i32(), s.sharp, if n == 2 { 4 } else if p > 0 { 6 } else if n == 3 { 8 } else { 14 }, s.o.bits)
+        } }
+    }
+}
+
+@inline
+priv fn off(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
+
+/// Four points along an edge, `long` points across it at most.
+priv fn even_out(mut p: Vec<u16>, at: u64, step: u64, next: u64, l: i32, sharp: i32, long: u64, bits: u32) {
+    let k = (bits - 8).to_i32()
+    let limit = std.num.max(l >> (if sharp > 4 { 2 } else if sharp > 0 { 1 } else { 0 }), 1)
+    if sharp > 0 { limit = std.num.min(limit, 9 - sharp) }
+    let limit = std.num.max(limit, 1)
+    let (both, high, one) = (2 * (l + 2) + limit << k, l >> 4 << k, 1i32 << k)
+    let limit = limit << k
+    for i in 0..4u64 {
+        let q = at + i * next
+        let (p1, p0, q0, q1) = (p[q - 2 * step].to_i32(), p[q - step].to_i32(), p[q].to_i32(), p[q + step].to_i32())
+        let (dp, dq) = (off(p1, p0), off(q1, q0))
+        if dp > limit || dq > limit || off(p0, q0) * 2 + off(p1, q1) / 2 > both { continue }
+        if long > 4 {
+            let (p2, q2) = (p[q - 3 * step].to_i32(), p[q + 2 * step].to_i32())
+            if off(p2, p1) > limit || off(q2, q1) > limit { continue }
+            let flat = dp <= one && dq <= one && off(p2, p0) <= one && off(q2, q0) <= one
+            if long == 6 {
+                if flat {
+                    p[q - 2 * step] = (p2 * 3 + p1 * 2 + p0 * 2 + q0 + 4 >> 3).to_u16()
+                    p[q - step] = (p2 + p1 * 2 + p0 * 2 + q0 * 2 + q1 + 4 >> 3).to_u16()
+                    p[q] = (p1 + p0 * 2 + q0 * 2 + q1 * 2 + q2 + 4 >> 3).to_u16()
+                    p[q + step] = (p0 + q0 * 2 + q1 * 2 + q2 * 3 + 4 >> 3).to_u16()
+                    continue
+                }
+            } else {
+                let (p3, q3) = (p[q - 4 * step].to_i32(), p[q + 3 * step].to_i32())
+                if off(p3, p2) > limit || off(q3, q2) > limit { continue }
+                if flat && off(p3, p0) <= one && off(q3, q0) <= one {
+                    let n: u64 = 3
+                    if long == 14 {
+                        let calm = true
+                        for j in 4..7u64 { if off(p[q - (j + 1) * step].to_i32(), p0) > one || off(p[q + j * step].to_i32(), q0) > one { calm = false } }
+                        if calm { n = 6 }
+                    }
+                    // Each becomes the mean of those around it, the outermost going on for ever.
+                    let v: [i32; 14] = [0; 14]
+                    let all = 2 * n + 2
+                    let from = q - (n + 1) * step
+                    for j in 0..all { v[j] = p[from + j * step].to_i32() }
+                    let sum: i32 = v[0] * n.to_i32()
+                    for j in 1..(n + 2) { sum += v[j] }
+                    for j in 1..(all - 1) {
+                        let more = if n == 6 { v[j - 1] + v[j] + v[j + 1] + 8 } else { v[j] + 4 }
+                        p[from + j * step] = (sum + more >> (if n == 6 { 4 } else { 3 })).to_u16()
+                        sum += v[std.num.min(j + 1 + n, all - 1)] - v[if j > n { j - n } else { 0 }]
+                    }
+                    continue
+                }
+            }
+        }
+        let (lo, hi, mid) = (0 - (128i32 << k), (128i32 << k) - 1, 128i32 << k)
+        let sharp_here = dp > high || dq > high
+        let f = clamp(lo, hi, (if sharp_here { clamp(lo, hi, p1 - q1) } else { 0 }) + 3 * (q0 - p0))
+        let (f1, f2) = (clamp(lo, hi, f + 4) >> 3, clamp(lo, hi, f + 3) >> 3)
+        p[q] = (clamp(lo, hi, q0 - mid - f1) + mid).to_u16()
+        p[q - step] = (clamp(lo, hi, p0 - mid + f2) + mid).to_u16()
+        if !sharp_here {
+            let f = f1 + 1 >> 1
+            p[q + step] = (clamp(lo, hi, q1 - mid - f) + mid).to_u16()
+            p[q - 2 * step] = (clamp(lo, hi, p1 - mid + f) + mid).to_u16()
+        }
+    }
+}
+
+/// Where the points along a direction lie, near and far: rows and columns.
+priv const TOWARDS: [[(i32, i32); 2]; 8] = [[(-1, 1), (-2, 2)], [(0, 1), (-1, 2)], [(0, 1), (0, 2)], [(0, 1), (1, 2)], [(1, 1), (2, 2)], [(1, 0), (2, 1)], [(1, 0), (2, 0)], [(1, 0), (2, -1)]]
+/// Colours that are halved one way only lean differently.
+priv const LEANING: [[u8; 8]; 2] = [[1, 2, 2, 2, 3, 4, 6, 0], [7, 0, 2, 4, 5, 6, 6, 6]]
+/// Beyond the picture.
+priv const NOWHERE: i32 = 1 << 20
+
+priv fn Av.rings(s: Av, mut out: Vec<u16>) {
+    let k = (s.o.bits - 8).to_i32()
+    let (sx, sy) = s.halves(1)
+    let box: [i32; 192] = [0; 192]
+    for r2 in 0..(s.rows >> 1) { for c2 in 0..(s.cols >> 1) {
+        let (r, c) = (r2 * 2, c2 * 2)
+        let set = s.ring_map[(r >> 4) * (s.mw >> 4) + (c >> 4)]
+        let i = r * s.mw + c
+        if set == 255 || s.flat[i] + s.flat[i + 1] + s.flat[i + s.mw] + s.flat[i + s.mw + 1] == 4 { continue }
+        let by = s.ring[set.to_u64()]
+        if by[0] + by[1] + by[2] + by[3] == 0 { continue }
+        let (way, sure) = if by[0] > 0 || by[2] > 0 { s.towards(r * 4, c * 4) } else { (0u64, 0i32) }
+        for p in 0..s.planes {
+            let (first, second) = if p == 0 { (by[0] << k, by[1] << k) } else { (by[2] << k, by[3] << k) }
+            let damp = s.damping + k - (if p == 0 { 0 } else { 1 })
+            let dir = if first == 0 { 0 } else if p == 0 || sx == sy { way } else { LEANING[sx][way].to_u64() }
+            if p == 0 {
+                let v = sure >> 6
+                let more = if v > 0 { std.num.min(31 - v.to_u32().leading_zeros().to_i32(), 12) } else { 0 }
+                first = if sure > 0 { first * (4 + more) + 8 >> 4 } else { 0 }
+            }
+            if first == 0 && second == 0 { continue }
+            let (x, y) = if p == 0 { (0u64, 0u64) } else { (sx, sy) }
+            s.unring(p, mut out, mut box, r * 4 >> y, c * 4 >> x, 8u64 >> x, 8u64 >> y, first, second, damp, dir)
+        }
+    } }
+}
+
+/// The direction in a square of eight, and how clear it is.
+priv fn Av.towards(s: Av, y0: u64, x0: u64) -> (u64, i32) {
+    let k = (s.o.bits - 8).to_u16()
+    let sums: [[i32; 15]; 8] = [[0; 15]; 8]
+    for i in 0..8u64 {
+        let row = (y0 + i) * s.wide[0] + x0
+        for j in 0..8u64 {
+            let x = (s.px[row + j] >> k).to_i32() - 128
+            sums[0][i + j] += x
+            sums[1][i + j / 2] += x
+            sums[2][i] += x
+            sums[3][3 + i - j / 2] += x
+            sums[4][7 + i - j] += x
+            sums[5][3 - i / 2 + j] += x
+            sums[6][j] += x
+            sums[7][i / 2 + j] += x
+        }
+    }
+    let part: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105]
+    let cost: [i32; 8] = [0; 8]
+    for i in 0..8u64 {
+        cost[2] += sums[2][i] * sums[2][i]
+        cost[6] += sums[6][i] * sums[6][i]
+    }
+    cost[2] = cost[2] * 105
+    cost[6] = cost[6] * 105
+    for w in [0u64, 4] {
+        for i in 0..7u64 { cost[w] += (sums[w][i] * sums[w][i] + sums[w][14 - i] * sums[w][14 - i]) * part[i + 1] }
+        cost[w] += sums[w][7] * sums[w][7] * 105
+    }
+    for w in [1u64, 3, 5, 7] {
+        for j in 0..5u64 { cost[w] += sums[w][3 + j] * sums[w][3 + j] }
+        cost[w] = cost[w] * 105
+        for j in 0..3u64 { cost[w] += (sums[w][j] * sums[w][j] + sums[w][10 - j] * sums[w][10 - j]) * part[2 * j + 2] }
+    }
+    let (best, way): (i32, u64) = (0, 0)
+    for i in 0..8u64 { if cost[i] > best {
+        best = cost[i]
+        way = i
+    } }
+    (way, best - cost[way + 4 & 7] >> 10)
+}
+
+@inline
+priv fn eights(v: i32) -> simd<i32, 8> { std.simd.i32x8.splat(v) }
+
+/// How much a neighbour counts: the less, the further it's off.
+@inline
+priv fn held(d: simd<i32, 8>, most: simd<i32, 8>, by: simd<i32, 8>) -> simd<i32, 8> {
+    let far = std.simd.i32x8.max(d, eights(0) - d)
+    let v = std.simd.i32x8.min(far, std.simd.i32x8.max(most - (far >> by), eights(0)))
+    // With the sign it had.
+    let sign = d >> eights(31)
+    (v ^ sign) - sign
+}
+
+priv fn Av.unring(s: Av, p: u64, mut out: Vec<u16>, mut box: [i32; 192], y0: u64, x0: u64, w: u64, h: u64, first: i32, second: i32, damp: i32, dir: u64) {
+    let (sx, sy) = s.halves(p)
+    let (pw, ph) = (s.cols * 4 >> sx, s.rows * 4 >> sy)
+    let wide = s.wide[p]
+    let base = s.base[p]
+    // The square and two points around it.
+    for j in 0..(h + 4) {
+        let there = y0 + j >= 2 && y0 + j < ph + 2
+        if there && x0 >= 2 && x0 + w + 2 <= pw {
+            let row = base + (y0 + j - 2) * wide + x0 - 2
+            for i in 0..(w + 4) { box[j * 16 + i] = s.px[row + i].to_i32() }
+        } else { for i in 0..(w + 4) { box[j * 16 + i] = if there && x0 + i >= 2 && x0 + i < pw + 2 { s.px[base + (y0 + j - 2) * wide + x0 + i - 2].to_i32() } else { NOWHERE } } }
+    }
+    let odd = first >> (s.o.bits - 8).to_i32() & 1
+    let near: [i32; 2] = if odd == 1 { [3, 3] } else { [4, 2] }
+    let (d1, d2) = (eights(if first > 0 { std.num.max(damp - 31 + first.to_u32().leading_zeros().to_i32(), 0) } else { 0 }), eights(if second > 0 { std.num.max(damp - 31 + second.to_u32().leading_zeros().to_i32(), 0) } else { 0 }))
+    let (m1, m2) = (eights(first), eights(second))
+    for j in 0..h {
+        let at = (j + 2) * 16 + 2
+        let x = std.simd.i32x8.load_slice(box, at)
+        let (sum, lo, hi) = (eights(0), x, x)
+        for k in 0..2u64 {
+            for t in 0..3u64 {
+                if t == 0 && first == 0 || t > 0 && second == 0 { continue }
+                let (dy, dx) = TOWARDS[match t { 0 => dir, 1 => dir + 2 & 7, _ => dir + 6 & 7 }][k]
+                let by = (dy * 16 + dx).to_i64()
+                let (a, b) = (std.simd.i32x8.load_slice(box, (at.to_i64() + by).to_u64()), std.simd.i32x8.load_slice(box, (at.to_i64() - by).to_u64()))
+                sum = sum + (if t == 0 { (held(a - x, m1, d1) + held(b - x, m1, d1)) * eights(near[k]) } else { (held(a - x, m2, d2) + held(b - x, m2, d2)) * eights(2 - k.to_i32()) })
+                lo = std.simd.i32x8.min(lo, std.simd.i32x8.min(a, b))
+                // What's beyond the picture is larger than anything, and doesn't count.
+                hi = std.simd.i32x8.max(hi, std.simd.i32x8.max(a & (a >> eights(20)) - eights(1), b & (b >> eights(20)) - eights(1)))
+            }
+        }
+        let v = x + (eights(8) + sum + (sum >> eights(31)) >> eights(4))
+        let v = std.simd.i32x8.to_array(std.simd.i32x8.min(std.simd.i32x8.max(v, lo), hi))
+        let row = base + (y0 + j) * wide + x0
+        for i in 0..w { out[row + i] = v[i].to_u16() }
+    }
+}
+
+/// A picture that was kept narrower, as wide as it's meant to be.
+priv fn Av.widened(s: Av, px: Vec<u16>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for p in 0..s.planes {
+        let (sx, sy) = s.halves(p)
+        let (from, to) = ((s.w + sx >> sx).to_i64(), (s.shown + sx >> sx).to_i64())
+        let step = ((from << 14) + to / 2) / to
+        let err = to * step - (from << 14)
+        let start = (0 - ((to - from) << 13) + to / 2) / to + 128 - err / 2 & 16383
+        let last = ((s.cols >> sx) * 4).to_i64() - 1
+        let (nw, nh) = ((s.shown + 7 >> 3 << 3) >> sx, s.rows * 4 >> sy)
+        for y in 0..nh {
+            let row = s.base[p] + y * s.wide[p]
+            for x in 0..nw {
+                if x.to_i64() >= to {
+                    out.push(0)
+                    continue
+                }
+                let at = start - 16384 + x.to_i64() * step
+                let (i, part) = (at >> 14, ((at & 16383) >> 8).to_u64())
+                let sum: i32 = 64
+                for k in 0..8u64 {
+                    let j = i + k.to_i64() - 3
+                    let j = if j < 0 { 0 } else if j > last { last } else { j }
+                    sum += px[row + j.to_u64()].to_i32() * WIDENED[part * 8 + k].to_i32()
+                }
+                out.push(clamp(0, s.top, sum >> 7).to_u16())
+            }
+        }
+    }
+    move out
+}
+
+/// Room for a stripe of a part, with three points around it.
+priv const ROOM: u64 = 400
+
+/// Mends a plane, part by part and in stripes. `calm`: the picture without ringing.
+priv fn Av.mendings(s: Av, p: u64, calm: Vec<u16>, mut out: Vec<u16>) {
+    let (sx, sy) = s.halves(p)
+    let (pw, ph) = (s.shown + sx >> sx, s.h + sy >> sy)
+    let size = s.mend_size[p]
+    let (across, down) = (s.mend_many[p][0], s.mend_many[p][1])
+    let (wide, base) = (s.wide[p], s.base[p])
+    let src = std.Vec.filled(ROOM * 72, 0i32)
+    let tmp = std.Vec.filled(ROOM * 72, 0i32)
+    let sums: [Vec<i32>; 4] = [std.Vec.filled(ROOM * 72, 0i32), std.Vec.filled(ROOM * 72, 0i32), std.Vec.filled(ROOM * 72, 0i32), std.Vec.filled(ROOM * 72, 0i32)]
+    let sums = move sums
+    for n in 0..(s.h + 8 + 63 >> 6) {
+        let (first, end) = (if n == 0 { 0 } else { n * 64 - 8 >> sy }, std.num.min(n * 64 + 56 >> sy, ph))
+        if first >= end { continue }
+        let part_y = std.num.min(down - 1, (n * 64 >> sy) / size)
+        for part_x in 0..across {
+            let m = s.mended[p][part_y * across + part_x]
+            if m.how == 0 { continue }
+            let (x0, x1) = (part_x * size, if part_x + 1 == across { pw } else { (part_x + 1) * size })
+            let (w, h) = (x1 - x0, end - first)
+            for j in 0..(h + 6) {
+                // Beyond the stripe there's the picture as it was before, two lines of it.
+                let y = first + j
+                let inner = y >= first + 3 && y < end + 3
+                let low = if first >= 2 { first - 2 } else { 0 }
+                let y = if y >= 3 { y - 3 } else { 0 }
+                let y = std.num.min(std.num.min(std.num.max(y, low), end + 1), ph - 1)
+                let mine = inner || y >= first && y < end
+                let row = base + y * wide
+                for i in 0..(w + 6) {
+                    let x = if x0 + i >= 3 { std.num.min(x0 + i - 3, pw - 1) } else { 0 }
+                    src[j * ROOM + i] = (if mine { calm[row + x] } else { s.px[row + x] }).to_i32()
+                }
+            }
+            let to = base + first * wide + x0
+            if m.how == 1 { wiener(src, mut tmp, mut out, to, wide, w, h, m, s.o.bits) } else { guided(src, mut tmp, mut sums, mut out, to, wide, w, h, m, s.o.bits) }
+        }
+    }
+}
+
+priv fn wiener(src: Vec<i32>, mut tmp: Vec<i32>, mut out: Vec<u16>, to: u64, wide: u64, w: u64, h: u64, m: Mended, bits: u32) {
+    let (r0, r1): (i32, i32) = if bits == 12 { (5, 9) } else { (3, 11) }
+    let top = (1i32 << bits.to_i32()) - 1
+    let less = 1i32 << bits.to_i32() + 6 - r0
+    let most = (1i32 << bits.to_i32() + 8 - r0) - 1 - less
+    for pass in 0..2u64 {
+        let f = if pass == 0 { [m.by[3], m.by[4], m.by[5]] } else { [m.by[0], m.by[1], m.by[2]] }
+        let (a, b, c, d) = (eights(f[0]), eights(f[1]), eights(f[2]), eights(128 - 2 * (f[0] + f[1] + f[2])))
+        for y in 0..(if pass == 0 { h + 6 } else { h }) { for x8 in 0..(w + 7 >> 3) {
+            let at = y * ROOM + x8 * 8
+            if pass == 0 {
+                let v = (std.simd.i32x8.load_slice(src, at) + std.simd.i32x8.load_slice(src, at + 6)) * a + (std.simd.i32x8.load_slice(src, at + 1) + std.simd.i32x8.load_slice(src, at + 5)) * b + (std.simd.i32x8.load_slice(src, at + 2) + std.simd.i32x8.load_slice(src, at + 4)) * c + std.simd.i32x8.load_slice(src, at + 3) * d
+                std.simd.i32x8.store_slice(std.simd.i32x8.clamp(v + eights(1i32 << r0 - 1) >> eights(r0), -less, most), mut tmp, at)
+            } else {
+                let n = ROOM
+                let v = (std.simd.i32x8.load_slice(tmp, at) + std.simd.i32x8.load_slice(tmp, at + 6 * n)) * a + (std.simd.i32x8.load_slice(tmp, at + n) + std.simd.i32x8.load_slice(tmp, at + 5 * n)) * b + (std.simd.i32x8.load_slice(tmp, at + 2 * n) + std.simd.i32x8.load_slice(tmp, at + 4 * n)) * c + std.simd.i32x8.load_slice(tmp, at + 3 * n) * d
+                let v = std.simd.i32x8.to_array(std.simd.i32x8.clamp(v + eights(1i32 << r1 - 1) >> eights(r1), 0, top))
+                let row = to + y * wide + x8 * 8
+                for i in 0..std.num.min(8u64, w - x8 * 8) { out[row + i] = v[i].to_u16() }
+            }
+        } }
+    }
+}
+
+/// How much a place is smoothed, by how much it varies.
+priv const YIELDING: [i32; 256] = yielding()
+
+priv fn yielding() -> [i32; 256] {
+    let o: [i32; 256] = [256; 256]
+    for z in 0..255i32 { o[z.to_u64()] = if z == 0 { 1 } else { ((z << 8) + z / 2) / (z + 1) } }
+    o
+}
+
+/// Smooths by the means of boxes around each point: large ones, small ones, or both.
+priv fn guided(src: Vec<i32>, mut tmp: Vec<i32>, mut sums: [Vec<i32>; 4], mut out: Vec<u16>, to: u64, wide: u64, w: u64, h: u64, m: Mended, bits: u32) {
+    let set = m.set.to_u64() * 4
+    let (w0, w1) = (m.by[0], m.by[1])
+    let w2 = 128 - w0 - w1
+    let top = (1i32 << bits.to_i32()) - 1
+    let k = (bits - 8).to_i32()
+    let own = 3 * ROOM + 3
+    // What the point itself counts for.
+    let still = w1 + (if GUIDES[set] == 0 { w0 } else { 0 }) + (if GUIDES[set + 2] == 0 { w2 } else { 0 })
+    for y in 0..h { for x8 in 0..(w + 7 >> 3) {
+        let at = y * ROOM + x8 * 8
+        std.simd.i32x8.store_slice(std.simd.i32x8.load_slice(src, own + at) * eights(still * 16), mut tmp, at)
+    } }
+    for pass in 0..2u64 {
+        let r = GUIDES[set + pass * 2].to_u64()
+        if r == 0 { continue }
+        let n = ((2 * r + 1) * (2 * r + 1)).to_i32()
+        let n2e = n * n * GUIDES[set + pass * 2 + 1].to_i32()
+        let by = ((1i32 << 20) + n2e / 2) / n2e
+        let part = (4096 + n / 2) / n
+        // Sums down first, of the points and of their squares.
+        for y in 0..(h + 2) {
+            if pass == 0 && y & 1 == 1 { continue }
+            for x8 in 0..(w + 6 + 7 >> 3) {
+                let (a, b) = (eights(0), eights(0))
+                for j in 0..(2 * r + 1) {
+                    let v = std.simd.i32x8.load_slice(src, (y + 2 - r + j) * ROOM + x8 * 8)
+                    a = a + v * v
+                    b = b + v
+                }
+                std.simd.i32x8.store_slice(a, mut sums[2], y * ROOM + x8 * 8)
+                std.simd.i32x8.store_slice(b, mut sums[3], y * ROOM + x8 * 8)
+            }
+            for x8 in 0..(w + 2 + 7 >> 3) {
+                let (a, b) = (eights(0), eights(0))
+                let at = y * ROOM + x8 * 8
+                for i in 0..(2 * r + 1) {
+                    a = a + std.simd.i32x8.load_slice(sums[2], at + 2 - r + i)
+                    b = b + std.simd.i32x8.load_slice(sums[3], at + 2 - r + i)
+                }
+                let (a, b) = (std.simd.i32x8.to_array(a), std.simd.i32x8.to_array(b))
+                for i in 0..8u64 {
+                    let (sa, sb) = if k == 0 { (a[i], b[i]) } else { (a[i] + (1i32 << 2 * k - 1) >> 2 * k, b[i] + (1i32 << k - 1) >> k) }
+                    let v = std.num.max(sa * n - sb * sb, 0)
+                    let z = std.num.min(v.to_i64() * by.to_i64() + 524288 >> 20, 255).to_u64()
+                    let a2 = YIELDING[z]
+                    sums[0][at + i] = a2
+                    sums[1][at + i] = ((256 - a2).to_i64() * b[i].to_i64() * part.to_i64() + 2048 >> 12).to_i32()
+                }
+            }
+        }
+        let much = eights(if pass == 0 { w0 } else { w2 })
+        for y in 0..h {
+            let row = (y + 1) * ROOM
+            for x8 in 0..(w + 7 >> 3) {
+                let at = row + x8 * 8 + 1
+                let v = std.simd.i32x8.load_slice(src, own + y * ROOM + x8 * 8)
+                let shift: i32 = 9
+                let got = [eights(0), eights(0)]
+                for q in 0..2u64 {
+                    if pass == 1 {
+                        let (o, d) = (at - ROOM, at + ROOM)
+                        let plus = std.simd.i32x8.load_slice(sums[q], at) + std.simd.i32x8.load_slice(sums[q], at - 1) + std.simd.i32x8.load_slice(sums[q], at + 1) + std.simd.i32x8.load_slice(sums[q], o) + std.simd.i32x8.load_slice(sums[q], d)
+                        let corners = std.simd.i32x8.load_slice(sums[q], o - 1) + std.simd.i32x8.load_slice(sums[q], o + 1) + std.simd.i32x8.load_slice(sums[q], d - 1) + std.simd.i32x8.load_slice(sums[q], d + 1)
+                        got[q] = plus * eights(4) + corners * eights(3)
+                    } else if y & 1 == 0 {
+                        let (o, d) = (at - ROOM, at + ROOM)
+                        got[q] = (std.simd.i32x8.load_slice(sums[q], o) + std.simd.i32x8.load_slice(sums[q], d)) * eights(6) + (std.simd.i32x8.load_slice(sums[q], o - 1) + std.simd.i32x8.load_slice(sums[q], o + 1) + std.simd.i32x8.load_slice(sums[q], d - 1) + std.simd.i32x8.load_slice(sums[q], d + 1)) * eights(5)
+                    } else {
+                        shift = 8
+                        got[q] = std.simd.i32x8.load_slice(sums[q], at) * eights(6) + (std.simd.i32x8.load_slice(sums[q], at - 1) + std.simd.i32x8.load_slice(sums[q], at + 1)) * eights(5)
+                    }
+                }
+                let f = got[0] * v + got[1] + eights(1i32 << shift - 1) >> eights(shift)
+                let i = y * ROOM + x8 * 8
+                std.simd.i32x8.store_slice(std.simd.i32x8.load_slice(tmp, i) + f * much, mut tmp, i)
+            }
+        }
+    }
+    for y in 0..h { for x in 0..w { out[to + y * wide + x] = clamp(0, top, tmp[y * ROOM + x] + 1024 >> 11).to_u16() } }
+}
