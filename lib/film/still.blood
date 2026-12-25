@@ -15,6 +15,7 @@ priv const HEAVY: u64 = 96 << 20
 
 pub fn holds(d: [u8]) -> Holds {
     if d.len() < 16 { return .Nothing }
+    if looks(d) > 0 { return .Film }
     if be(d, 0, 4) == 0x1A45DFA3 { return .Film }
     let k = d[4..8]
     if k == b"ftyp" {
@@ -66,7 +67,9 @@ pub fn clip() -> Option<Clip> needs { Reel } {
 /// The picture that stands for what's read: at least `most` points long if there's more than
 /// that, so that it can be made exactly as large as wanted.
 pub fn still(most: u64) -> Still needs { Reel, std.tasks.Tasks } fails { Trouble } {
-    let head = Reel.read(0, 64)
+    let head = Reel.read(0, 512)
+    let other = looks(head)
+    if other > 0 { return loose_still(other, most)? }
     match holds(head) {
         .Photo => photo(Reel.read(0, HEAVY), most)?
         .Film => {
@@ -91,6 +94,32 @@ pub fn still(most: u64) -> Still needs { Reel, std.tasks.Tasks } fails { Trouble
         }
         .Nothing => fail Trouble.Unsupported
     }
+}
+
+/// The same out of an AVI, an FLV or a transport stream.
+priv fn loose_still(kind: u64, most: u64) -> Still needs { Reel, std.tasks.Tasks } fails { Trouble } {
+    let Some(l) = loose(kind) else { fail Trouble.Unsupported }
+    let l = move l
+    let s = if l.jpeg {
+        let Ok(i) = try image.decode(l.data, image.Caps { max_pixels: 100_000_000 }) else { fail Trouble.Broken }
+        painted(move i)
+    } else {
+        // Streams that need no box begin each part with a mark; those in one say how long it is.
+        let marked = l.setup.len() == 0 && l.data.len() > 4 && l.data[0] == 0 && l.data[1] == 0 && (l.data[2] == 1 || l.data[2] == 0 && l.data[3] == 1)
+        let (u, wide): (Vec<Vec<u8>>, u64) = if marked { (units(l.data), 4) } else { setup_units(l.setup, l.codec) }
+        let u = move u
+        if !marked { sized_units(l.data, wide, mut u) }
+        seen(if l.codec == .H265 { hevc(u.view_of(), most)? } else { avc(u.view_of(), most)? }, most)
+    }
+    let s = move s
+    s.ms = l.ms
+    move s
+}
+
+priv fn painted(move i: image.Image) -> Still {
+    let i = move i
+    let (w, h) = (i.w.to_u64(), i.h.to_u64())
+    Still { w, h, full_w: w, full_h: h, px: std.mem.take(mut i.pixels) }
 }
 
 /// A frame in colour, made smaller at once if it's far larger than needed.
