@@ -1,0 +1,265 @@
+/// The drop in the desktop's tray: as full as the phone's battery, with what one wants from the
+/// phone behind it. Speaks what trays speak: StatusNotifierItem and dbusmenu.
+namespace desk
+
+const WATCHER: str = "org.kde.StatusNotifierWatcher"
+const ITEM: str = "org.kde.StatusNotifierItem"
+const ITEM_AT: str = "/StatusNotifierItem"
+const MENU: str = "com.canonical.dbusmenu"
+const MENU_AT: str = "/Menu"
+
+/// What the tray shows: `up` with a phone there, and how full it is (255: nobody knows).
+@derive(Eq)
+struct Shows { phone: str, key: str, up: bool, battery: u64, charging: bool }
+
+struct Tray { on: bool, shows: Shows, revision: u32, picture: Vec<bus.Value> }
+
+fn Tray.none() -> Tray { Tray { on: false, shows: Shows { phone: "", key: "", up: false, battery: 255, charging: false }, revision: 1, picture: [] } }
+
+/// How far a drop reaches to each side of its middle, `y` from the top; the drop is 20 high.
+priv fn half(y: f64) -> f64 {
+    if y < 0.0 || y > 20.0 { return 0.0 }
+    if y >= 12.8 {
+        let d = y - 12.8
+        return std.num.max(7.2 * 7.2 - d * d, 0.0).sqrt()
+    }
+    let (lo, hi) = (0.0f64, 1.0f64)
+    for _ in 0..24 {
+        let t = (lo + hi) * 0.5
+        if 25.2 * (1.0 - t) * t * t + 12.8 * t * t * t < y { lo = t } else { hi = t }
+    }
+    let t = lo
+    7.2 * (3.0 * (1.0 - t) * t * t + t * t * t)
+}
+
+/// The drop as the tray wants it: `size` pixels a side, each as alpha, red, green, blue.
+fn drop(size: u64, up: bool, battery: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let unit = 21.5 / size.to_f64()
+    let level = if battery > 100 { 0.0 } else { 20.0 - 20.0 * battery.to_f64() / 100.0 }
+    for y in 0..size { for x in 0..size {
+        // Sixteen looks at each pixel, for soft edges.
+        let (full, dim): (u64, u64) = (0, 0)
+        for s in 0..4 {
+            let v = (y.to_f64() + (s.to_f64() + 0.5) / 4.0) * unit - 0.75
+            let h = half(v)
+            if h <= 0.0 { continue }
+            for u in 0..4 { if ((x.to_f64() + (u.to_f64() + 0.5) / 4.0) * unit - 10.75).abs() < h { if v >= level { full += 1 } else { dim += 1 } } }
+        }
+        let n = full + dim
+        if n == 0 {
+            for _ in 0..4 { out.push(0) }
+            continue
+        }
+        if up {
+            out.push((n * 255 / 16).to_u8())
+            out.push(blend(0xe8, 0x5e, full, dim))
+            out.push(blend(0x32, 0x1c, full, dim))
+            out.push(blend(0x4c, 0x29, full, dim))
+        } else {
+            // Nobody there: a drop without its colour.
+            out.push((n * 130 / 16).to_u8())
+            for _ in 0..3 { out.push(0xc8) }
+        }
+    } }
+    out
+}
+
+priv fn blend(a: u64, b: u64, full: u64, dim: u64) -> u8 { ((a * full + b * dim) / (full + dim)).to_u8() }
+
+priv fn Desk.shows(d: Desk) -> Shows {
+    let s = Shows { phone: "", key: "", up: false, battery: 255, charging: false }
+    for i in 0..d.s.me.peers.len() {
+        let up = d.s.is_up(i)
+        // The first that's here, or else the first.
+        if s.phone == "" || up && !s.up {
+            s = Shows { phone: d.s.me.peers[i].name.clone(), key: d.key_of(i), up, battery: if up { d.about[i].status.battery } else { 255 }, charging: up && d.about[i].status.charging }
+        }
+    }
+    s
+}
+
+/// Puts the drop in the tray, takes it out, or has it say something new.
+fn Desk.tend_tray(mut d: Desk) needs { std.os.Libc } {
+    let want = d.set.general.tray && d.s.me.peers.len() > 0
+    let now = d.shows()
+    if want == d.tray.on && (!want || now == d.tray.shows) { return }
+    let Some(b) = d.take_bus() else { return }
+    let b = move b
+    if want {
+        let look = !d.tray.on || now.up != d.tray.shows.up || now.battery != d.tray.shows.battery
+        if look {
+            d.tray.picture = []
+            for size in [24u64, 48u64] {
+                let bytes: Vec<bus.Value> = []
+                for x in drop(size, now.up, now.battery) { bytes.push(.Byte(x)) }
+                d.tray.picture.push(.Group { pair: false, items: [.I32(size.to_i32()), .I32(size.to_i32()), .List { of: "y", items: move bytes }] })
+            }
+        }
+        d.tray.shows = now.clone()
+        d.tray.revision += 1
+        if !d.tray.on { let _ = b.call(WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem", [bus.text(b.me)]) } else {
+            let _ = b.send(bus.Message { kind: 4, path: ITEM_AT, face: ITEM, name: "NewIcon" })
+            let _ = b.send(bus.Message { kind: 4, path: ITEM_AT, face: ITEM, name: "NewToolTip" })
+            let _ = b.send(bus.Message { kind: 4, path: MENU_AT, face: MENU, name: "LayoutUpdated", body: [.U32(d.tray.revision), .I32(0)] })
+        }
+        d.tray.on = true
+        d.bus = .Some(move b)
+    } else {
+        // A tray lets go of what has left the bus, and there's no other way out.
+        d.tray = Tray.none()
+        b.shut()
+        d.bus = .None
+        d.again = true
+    }
+}
+
+priv fn Desk.said_of(d: Desk) -> str {
+    let s: view Shows = d.tray.shows
+    if !s.up { return "${s.phone} isn't here" }
+    if s.battery > 100 { s.phone.clone() } else { "${s.phone}  ${s.battery} %${if s.charging { ", charging" } else { "" }}" }
+}
+
+/// The lines of the menu: their number, words, whether they can be pressed. No words: a line between.
+priv fn Desk.menu(d: Desk) -> Vec<(i32, str, bool)> {
+    let up = d.tray.shows.up
+    [(1, d.said_of(), false), (2, "", false), (3, "Photos", up), (4, "What's new there", up), (5, "Messages", up), (6, "Send the clipboard", up), (7, "Ring it", up), (8, "", false), (9, "Open blood_file", true), (10, "Settings", true)]
+}
+
+priv fn line_of(x: (i32, str, bool)) -> bus.Value {
+    let (id, says, on) = x
+    let about: Vec<bus.Value> = if says == "" { [bus.entry("type", bus.text("separator"))] } else { [bus.entry("label", bus.text(says.replace("_", "__"))), bus.entry("enabled", .Bool(on))] }
+    .Group { pair: false, items: [.I32(id), bus.dict(move about), .List { of: "v", items: [] }] }
+}
+
+priv fn Desk.of_item(d: Desk, name: str) -> Option<bus.Value> {
+    let s: view Shows = d.tray.shows
+    .Some(match name {
+        "Category" => bus.text("Hardware")
+        "Id" => bus.text("blood_file")
+        "Title" => bus.text("blood_file")
+        "Status" => bus.text("Active")
+        "WindowId" => .I32(0)
+        "IconName" | "OverlayIconName" | "AttentionIconName" | "AttentionMovieName" | "IconThemePath" => bus.text("")
+        "IconPixmap" => .List { of: "(iiay)", items: d.tray.picture.clone() }
+        "OverlayIconPixmap" | "AttentionIconPixmap" => .List { of: "(iiay)", items: [] }
+        "ToolTip" => .Group { pair: false, items: [bus.text(""), .List { of: "(iiay)", items: [] }, bus.text(s.phone), bus.text(d.said_of())] }
+        "ItemIsMenu" => .Bool(false)
+        "Menu" => .Path(MENU_AT)
+        _ => { return .None }
+    })
+}
+
+const ITEM_HAS: [str; 11] = ["Category", "Id", "Title", "Status", "WindowId", "IconName", "IconThemePath", "IconPixmap", "ToolTip", "ItemIsMenu", "Menu"]
+
+/// The window's program, which lies beside this one or is it.
+priv fn window_program() -> str needs { kernel.Calls, std.os.Libc } {
+    let buf: [u8; 4096] = [0; 4096]
+    let got = try kernel.Calls.readlink(kernel.z("/proc/self/exe"), mut buf)
+    let Ok(n) = got else { return "blood_file" }
+    let at = disk.join(disk.parent(buf[0..n.to_u64()]), "blood_file")
+    if disk.exists(at) { std.text.from_utf8_lossy(at) } else { "blood_file" }
+}
+
+/// A line was pressed.
+priv fn Desk.pick(mut d: Desk, id: i64) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Process } {
+    let key = d.tray.shows.key.clone()
+    let peer: u64 = 0
+    for i in 0..d.s.me.peers.len() { if d.key_of(i) == key { peer = i } }
+    match id {
+        3 => d.launch([window_program(), "photos:$key"])
+        4 => d.launch([window_program(), "phone:$key"])
+        5 => d.launch([window_program(), "texts:$key"])
+        6 => {
+            if d.mine.text == "" && d.mine.bytes.len() == 0 { return d.notify(peer, "tray", 0, "There's nothing on the clipboard", "", [], 0) }
+            let b = d.mine.body()
+            let _ = d.s.ask(peer, line.CLIP, b)
+        }
+        7 => { let _ = d.s.ask(peer, line.RING, talk.words("")) }
+        9 => d.launch([window_program()])
+        10 => d.launch([window_program(), "--settings"])
+        _ => {}
+    }
+}
+
+/// What the tray asks. Answered on `b`, since the desk's own is lent out just then.
+fn Desk.tray_asked(mut d: Desk, mut b: bus.Bus, m: bus.Message) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Process } {
+    let menu = m.path == MENU_AT
+    match m.name {
+        "Get" => match if menu { of_menu(m.arg(1).str()) } else { d.of_item(m.arg(1).str()) } { .Some(v) => b.answer(m, [bus.any(v.clone())]), .None => b.refuse(m, "org.freedesktop.DBus.Error.UnknownProperty") }
+        "GetAll" => {
+            let all: Vec<bus.Value> = []
+            if menu { for n in ["Version", "TextDirection", "Status", "IconThemePath"] { if of_menu(n) is .Some(v) { all.push(bus.entry(n, v.clone())) } } } else { for n in ITEM_HAS { if d.of_item(n) is .Some(v) { all.push(bus.entry(n, v.clone())) } } }
+            b.answer(m, [bus.dict(move all)])
+        }
+        "Introspect" => b.answer(m, [bus.text(if menu { MENU_SAYS } else { ITEM_SAYS })])
+        "Activate" | "SecondaryActivate" => {
+            b.answer(m, [])
+            d.later.push(9)
+        }
+        "ContextMenu" | "Scroll" | "ProvideXdgActivationToken" => b.answer(m, [])
+        "GetLayout" => {
+            let lines: Vec<bus.Value> = []
+            if m.arg(0).int() == 0 && m.arg(1).int() != 0 { for x in d.menu() { lines.push(bus.any(line_of(x))) } }
+            let about: Vec<bus.Value> = if m.arg(0).int() == 0 { [bus.entry("children-display", bus.text("submenu"))] } else { [] }
+            b.answer(m, [.U32(d.tray.revision), .Group { pair: false, items: [.I32(m.arg(0).int().to_i32()), bus.dict(move about), .List { of: "v", items: move lines }] }])
+        }
+        "GetGroupProperties" => {
+            let want = m.arg(0).items()
+            let out: Vec<bus.Value> = []
+            for x in d.menu() {
+                let asked = want.len() == 0
+                for w in want { if w.int() == x.0.to_i64() { asked = true } }
+                if !asked { continue }
+                let parts = line_of(x).items()
+                out.push(.Group { pair: false, items: [parts[0].clone(), parts[1].clone()] })
+            }
+            b.answer(m, [.List { of: "(ia{sv})", items: move out }])
+        }
+        "GetProperty" => {
+            for x in d.menu() { if x.0.to_i64() == m.arg(0).int() { if line_of(x).items()[1].at(m.arg(1).str()) is .Some(v) { return b.answer(m, [bus.any(v.clone())]) } } }
+            b.refuse(m, "org.freedesktop.DBus.Error.InvalidArgs")
+        }
+        "Event" => {
+            b.answer(m, [])
+            if m.arg(1).str() == "clicked" { d.later.push(m.arg(0).int()) }
+        }
+        "EventGroup" => {
+            for e in m.arg(0).items() {
+                let x = e.items()
+                if x.len() > 1 && x[1].str() == "clicked" { d.later.push(x[0].int()) }
+            }
+            b.answer(m, [.List { of: "i", items: [] }])
+        }
+        "AboutToShow" => b.answer(m, [.Bool(false)])
+        "AboutToShowGroup" => b.answer(m, [.List { of: "i", items: [] }, .List { of: "i", items: [] }])
+        "Ping" => b.answer(m, [])
+        _ => b.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod")
+    }
+}
+
+/// Does what was pressed, once the bus is back in its place.
+fn Desk.do_later(mut d: Desk) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Process } { for id in std.mem.take(mut d.later) { d.pick(id) } }
+
+priv fn of_menu(name: str) -> Option<bus.Value> {
+    match name {
+        "Version" => .Some(.U32(3))
+        "TextDirection" => .Some(bus.text("ltr"))
+        "Status" => .Some(bus.text("normal"))
+        "IconThemePath" => .Some(bus.texts([]))
+        _ => .None
+    }
+}
+
+const ITEM_SAYS: str = "<node><interface name=\"org.kde.StatusNotifierItem\"><property name=\"Category\" type=\"s\" access=\"read\"/><property name=\"Id\" type=\"s\" access=\"read\"/><property name=\"Title\" type=\"s\" access=\"read\"/><property name=\"Status\" type=\"s\" access=\"read\"/><property name=\"WindowId\" type=\"i\" access=\"read\"/><property name=\"IconName\" type=\"s\" access=\"read\"/><property name=\"IconThemePath\" type=\"s\" access=\"read\"/><property name=\"IconPixmap\" type=\"a(iiay)\" access=\"read\"/><property name=\"ToolTip\" type=\"(sa(iiay)ss)\" access=\"read\"/><property name=\"ItemIsMenu\" type=\"b\" access=\"read\"/><property name=\"Menu\" type=\"o\" access=\"read\"/><method name=\"Activate\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"SecondaryActivate\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"ContextMenu\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"Scroll\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/></method><signal name=\"NewIcon\"/><signal name=\"NewToolTip\"/><signal name=\"NewTitle\"/><signal name=\"NewStatus\"><arg type=\"s\"/></signal></interface></node>"
+
+const MENU_SAYS: str = "<node><interface name=\"com.canonical.dbusmenu\"><property name=\"Version\" type=\"u\" access=\"read\"/><property name=\"TextDirection\" type=\"s\" access=\"read\"/><property name=\"Status\" type=\"s\" access=\"read\"/><property name=\"IconThemePath\" type=\"as\" access=\"read\"/><method name=\"GetLayout\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/><arg type=\"(ia{sv}av)\" direction=\"out\"/></method><method name=\"GetGroupProperties\"><arg type=\"ai\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"a(ia{sv})\" direction=\"out\"/></method><method name=\"GetProperty\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method><method name=\"Event\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/></method><method name=\"EventGroup\"><arg type=\"a(isvu)\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/></method><method name=\"AboutToShow\"><arg type=\"i\" direction=\"in\"/><arg type=\"b\" direction=\"out\"/></method><method name=\"AboutToShowGroup\"><arg type=\"ai\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/><arg type=\"ai\" direction=\"out\"/></method><signal name=\"LayoutUpdated\"><arg type=\"u\"/><arg type=\"i\"/></signal><signal name=\"ItemsPropertiesUpdated\"><arg type=\"a(ia{sv})\"/><arg type=\"a(ias)\"/></signal></interface></node>"
+
+test "a drop is round at the bottom, pointed at the top, and as full as it says" {
+    let n: u64 = 48
+    let p = drop(n, true, 50)
+    assert p.len() == n * n * 4
+    assert p[(40 * n + 24) * 4] == 255 && p[(40 * n + 24) * 4 + 1] == 0xe8
+    assert p[(16 * n + 24) * 4] == 255 && p[(16 * n + 24) * 4 + 1] == 0x5e
+    assert p[(4 * n + 10) * 4] == 0 && p[(47 * n + 2) * 4] == 0
+}
