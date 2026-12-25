@@ -1,0 +1,70 @@
+/// What signing in left behind: a file per account that nobody else may read, and one for the
+/// Google app that all of them go through.
+namespace gdrive
+
+/// A Google app, which the user makes in Google's console. For apps on a computer the "secret"
+/// isn't one, but Google asks for it.
+@derive(Eq)
+pub struct App { pub id: str, pub secret: str }
+
+struct Key { app: App, fresh: str, pass: str, till: i64, scope: str }
+
+priv fn folder(state: [u8]) -> Vec<u8> { disk.join(state, "blood_file/drive") }
+
+fn key_file(state: [u8], id: str) -> Vec<u8> { disk.join(folder(state), std.bytes.of_str("$id.json")) }
+
+fn Key.read(file: [u8]) -> Option<Key> needs { std.os.Libc } {
+    let d = disk.read(file)?
+    let j = std.json.Cursor.new(d)
+    let k = Key { app: App { id: text(j, "client_id"), secret: text(j, "client_secret") }, fresh: text(j, "refresh_token"), pass: text(j, "access_token"), till: number(j, "till").to_i64(), scope: text(j, "scope") }
+    if k.fresh == "" { .None } else { .Some(k) }
+}
+
+/// Writes so that there's always a whole one, and never one that others can read.
+priv fn guard(file: [u8], s: str) -> bool needs { std.os.Libc, kernel.Calls } {
+    let dir = disk.parent(file)
+    let _ = try std.os.mkdir_all(std.text.from_utf8_lossy(dir))
+    let _ = try kernel.Calls.fchmodat(kernel.HERE, kernel.z(dir), 0o700, 0)
+    let new = file.to_vec()
+    new.push_bytes(std.bytes.of_str(".${std.perf.now_ns()}"))
+    let made = try kernel.Calls.openat(kernel.HERE, kernel.z(new), 0o2000301, 0o600)
+    let Ok(fd) = made else { return false }
+    let went = try std.os.write_raw_all(fd, std.bytes.of_str(s))
+    let _ = kernel.Calls.close(fd)
+    if went is .Ok(_) && (try std.os.rename_bytes(new, file)) is .Ok(_) { return true }
+    std.os.unlink_bytes_quiet(new)
+    false
+}
+
+fn Key.write(k: Key, file: [u8]) -> bool needs { std.os.Libc, kernel.Calls } {
+    guard(file, "{\"client_id\":${quoted(k.app.id)},\"client_secret\":${quoted(k.app.secret)},\"refresh_token\":${quoted(k.fresh)},\"access_token\":${quoted(k.pass)},\"till\":${k.till},\"scope\":${quoted(k.scope)}}\n")
+}
+
+pub fn signed_in(state: [u8], id: str) -> bool needs { std.os.Libc } { Key.read(key_file(state, id)) is .Some(_) }
+
+/// Forgets an account here. Google is told by [[Google.revoke]].
+pub fn forget(state: [u8], id: str) needs { std.os.Libc } { std.os.unlink_bytes_quiet(key_file(state, id)) }
+
+priv fn app_file(state: [u8]) -> Vec<u8> { disk.join(folder(state), "app") }
+
+/// The app that's used for signing in.
+pub fn App.kept(state: [u8]) -> Option<App> needs { std.os.Libc } { App.read(disk.read(app_file(state))?) }
+
+pub fn App.keep(a: App, state: [u8]) -> bool needs { std.os.Libc, kernel.Calls } { guard(app_file(state), "{\"installed\":{\"client_id\":${quoted(a.id)},\"client_secret\":${quoted(a.secret)}}}\n") }
+
+/// Reads the file Google's console gives for an app.
+pub fn App.read(d: [u8]) -> Option<App> {
+    let j = std.json.Cursor.new(d)
+    let inner = j
+    if (try j.get_field("installed")) is .Ok(.Some(x)) { inner = x }
+    let a = App { id: text(inner, "client_id"), secret: text(inner, "client_secret") }
+    if a.good() { .Some(a) } else { .None }
+}
+
+/// Whether Google would take the look of it.
+pub fn App.good(a: App) -> bool {
+    let tail = ".apps.googleusercontent.com"
+    if !a.id.ends_with(tail) || a.id.len() <= tail.len() { return false }
+    for c in std.bytes.of_str(a.id) { if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_') { return false } }
+    true
+}

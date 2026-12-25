@@ -1,0 +1,205 @@
+/// What's in a whole Drive, kept here: searches of it answer as fast as those of the disk, and
+/// without a network. Google tells what changed since last time.
+namespace gdrive
+
+/// One thing in it, as it's written down: a line per thing.
+struct Entry { id: str, up: str, name: str, mime: str, size: u64, when: i64, made: str }
+
+struct Catalog { mark: str, root: str, all: Map<str, Entry> }
+
+pub fn catalogs_dir(cache: [u8]) -> Vec<u8> { disk.join(cache, "blood_file/drive-list") }
+
+priv fn plain_line(s: str) -> str { s.replace("\t", " ").replace("\n", " ").replace("\r", " ") }
+
+priv fn raw_at(cache: [u8], id: str) -> Vec<u8> { disk.join(catalogs_dir(cache), std.bytes.of_str("$id.raw")) }
+priv fn list_at(cache: [u8], id: str) -> Vec<u8> { disk.join(catalogs_dir(cache), std.bytes.of_str("$id.list")) }
+
+priv fn Catalog.load(file: [u8]) -> Option<Catalog> needs { std.os.Libc } {
+    let s = std.text.from_utf8_lossy(disk.read(file)?)
+    let c = Catalog { mark: "", root: "", all: Map.new() }
+    let first = true
+    for l in s.split("\n") {
+        let w: Vec<str> = []
+        for x in l.split("\t") { w.push("$x") }
+        if first {
+            if w.len() != 3 || w[0] != "drive 1" { return .None }
+            c.mark = w[1].clone()
+            c.root = w[2].clone()
+            first = false
+            continue
+        }
+        if w.len() != 7 { continue }
+        c.all.insert(w[0].clone(), Entry { id: w[0].clone(), up: w[1].clone(), mime: w[2].clone(), size: (try std.num.parse_u64(w[3])).ok() ?? 0, when: ((try std.num.parse_u64(w[4])).ok() ?? 0).to_i64(), made: w[5].clone(), name: w[6].clone() })
+    }
+    if first { .None } else { .Some(move c) }
+}
+
+priv fn Catalog.save(c: Catalog, file: [u8]) needs { std.os.Libc } {
+    let out = std.bytes.of_str("drive 1\t${c.mark}\t${c.root}\n")
+    for e in c.all.values_view() { out.push_bytes(std.bytes.of_str("${e.id}\t${e.up}\t${e.mime}\t${e.size}\t${std.num.max(e.when, 0)}\t${e.made}\t${plain_line(e.name)}\n")) }
+    let _ = try search.save_index(file, out)
+}
+
+priv fn Catalog.note(mut c: Catalog, x: Item) {
+    // Among what others share, what they gave us lies at the top, wherever it is for them.
+    let up = if c.root == SHARED && x.shared { SHARED } else { x.up }
+    if x.gone { let _ = c.all.remove(x.id) } else { c.all.insert(x.id.clone(), Entry { id: x.id.clone(), up: up.clone(), name: x.name.clone(), mime: x.mime.clone(), size: x.size, when: x.when, made: x.made.clone() }) }
+}
+
+priv fn Entry.item(e: Entry) -> Item { Item { id: e.id.clone(), real: e.id.clone(), name: e.name.clone(), mime: e.mime.clone(), size: e.size, when: e.when, made: e.made.clone(), up: e.up.clone(), gone: false, web: "", sum: "", may: true, lead: false, shared: e.up == SHARED } }
+
+/// Everything with its place, for searching. What's in nobody's folder is left out.
+priv fn Catalog.tree(c: Catalog) -> Vec<search.Leaf> {
+    let kids: Map<str, Vec<Named>> = Map.new()
+    for e in c.all.values_view() { kids.push_entry(e.up.clone(), Named { name: [], it: e.item() }) }
+    let out: Vec<search.Leaf> = []
+    let todo: Vec<(str, u32)> = [(c.root.clone(), search.NONE)]
+    let i: u64 = 0
+    while i < todo.len() {
+        let (id, up) = todo[i]
+        i += 1
+        // Each folder once: Google's can't go in circles, but what's written here could.
+        let got = kids.remove(id)
+        let Some(all) = move got else { continue }
+        dress(mut all)
+        for x in all {
+            if x.it.is_dir() { todo.push((x.it.id.clone(), out.len().to_u32())) }
+            out.push(search.Leaf { up, name: x.name.clone(), dir: x.it.is_dir(), size: x.it.look(false).size, when: x.it.when })
+        }
+    }
+    move out
+}
+
+/// Google's mark for now: what changes after it can be asked for.
+priv fn Drive.mark(d: Drive) -> str needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let team = if d.wish.part is .Team { id } { "&driveId=${reach.escape(std.bytes.of_str(id), false)}" } else { "" }
+    let b = d.g.words("GET", "/drive/v3/changes/startPageToken?supportsAllDrives=true$team", "")?
+    let m = text(std.json.Cursor.new(b), "startPageToken")
+    if m == "" { fail no("Google's answer makes no sense", 71) }
+    m
+}
+
+/// Something that changed. `gone`: it isn't there any more, or not for us.
+priv struct News { id: str, gone: bool, it: Option<Item> }
+
+/// What changed since `mark`, and the next mark.
+priv fn Drive.news(d: Drive, mark: str) -> (Vec<News>, str) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let team = if d.wish.part is .Team { id } { "&driveId=${reach.escape(std.bytes.of_str(id), false)}" } else { "" }
+    let out: Vec<News> = []
+    let at = mark.clone()
+    loop {
+        let b = d.g.words("GET", "/drive/v3/changes?pageToken=${reach.escape(std.bytes.of_str(at), false)}&pageSize=1000&includeRemoved=true&supportsAllDrives=true&includeItemsFromAllDrives=true$team&fields=nextPageToken,newStartPageToken,changes(fileId,removed,file(${reach.escape(std.bytes.of_str(FIELDS), false)}))", "")?
+        let j = std.json.Cursor.new(b)
+        if (try j.get_field("changes")) is .Ok(.Some(l)) {
+            let l = l
+            while (try l.next_elem()) is .Ok(.Some(x)) {
+                let id = text(x, "fileId")
+                if id == "" { continue }
+                let it = if (try x.get_field("file")) is .Ok(.Some(f)) { Item.read(f) } else { Option<Item>.None }
+                let gone = is(x, "removed", false) || it is .None || it is .Some(i) && i.gone
+                out.push(News { id, gone, it: move it })
+            }
+        }
+        let next = text(j, "nextPageToken")
+        if next == "" {
+            let new = text(j, "newStartPageToken")
+            return (move out, if new == "" { at } else { new })
+        }
+        at = next
+    }
+}
+
+/// Brings the list of a Drive up to date, or makes one. How many things are in it.
+pub fn Drive.refresh(d: Drive) -> u64 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let raw = raw_at(d.cache, d.wish.id)
+    let had = Catalog.load(raw)
+    let c = Catalog { mark: "", root: d.root.clone(), all: Map.new() }
+    let changed = true
+    let whole = true
+    if move had is .Some(old) && old.root == d.root {
+        let got = try d.news(old.mark)
+        // A mark that's too old isn't known any more: then all of it is asked for again.
+        if move got is .Ok(x) {
+            let (all, mark) = move x
+            c = move old
+            changed = all.len() > 0
+            for n in all { if n.gone { let _ = c.all.remove(n.id) } else if n.it is .Some(i) { c.note(i) } }
+            whole = false
+            if mark == c.mark { changed = false }
+            c.mark = mark
+        }
+    }
+    if whole {
+        c.mark = d.mark()?
+        for x in d.query("trashed = false", 1 << 40, "")? { c.note(x) }
+    }
+    if changed || !disk.exists(list_at(d.cache, d.wish.id)) {
+        c.save(raw)
+        let packed = search.pack_list("/drive", c.tree())
+        let name = std.bytes.of_str(d.wish.name.replace("/", "-").replace("\n", " "))
+        let out: Vec<u8> = std.Vec.zeroed_u8(16)
+        out.put_u64_le(0, search.stamp_away(packed))
+        out.put_u64_le(8, name.len())
+        out.push_bytes(name)
+        out.push_bytes(packed)
+        let _ = try search.save_index(list_at(d.cache, d.wish.id), out)
+    } else {
+        let now: i64 = (1 << 30) - 1
+        let _ = try kernel.Calls.utimensat(kernel.HERE, kernel.z(list_at(d.cache, d.wish.id)), [0, now, 0, now], 0)
+    }
+    c.all.len()
+}
+
+pub fn drop_catalog(cache: [u8], id: str) needs { std.os.Libc } {
+    std.os.unlink_bytes_quiet(raw_at(cache, id))
+    std.os.unlink_bytes_quiet(list_at(cache, id))
+}
+
+/// Hears what changes at Google until it's over, and forgets the folders that aren't what they
+/// were. Every few minutes the shelf is tidied and the list brought up to date.
+pub fn Drive.listen(d: Drive) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } {
+    let mark = (try d.mark()).ok() ?? ""
+    let turn: u64 = 0
+    loop {
+        if turn % 20 == 0 {
+            let _ = tidy_shelf(d.cache, d.shelf.most)
+            if d.wish.indexed { let _ = try d.refresh() }
+        }
+        turn += 1
+        if d.over.acquire_timeout(1, std.time.seconds(15)) { return }
+        if mark == "" {
+            mark = (try d.mark()).ok() ?? ""
+            // We don't know what we missed.
+            if mark != "" { d.folders.with(|mut f: Map<str, Folder>| -> () { f.clear() }) }
+            continue
+        }
+        let got = try d.news(mark)
+        match move got {
+            .Ok(x) => {
+                let (all, next) = move x
+                mark = next
+                d.stir(all)
+            }
+            .Err(e) => if e.code != 113 && e.code != 11 && e.code != 5 { mark = "" }
+        }
+    }
+}
+
+priv fn Drive.stir(d: Drive, all: Vec<News>) {
+    if all.len() == 0 { return }
+    d.folders.with(|mut f: Map<str, Folder>| -> () {
+        let ill: Vec<str> = [TRASHED, SHARED]
+        for n in all {
+            if n.it is .Some(i) { ill.push(i.up.clone()) }
+            for i in 0..f.len() {
+                let key = f.keys_view()[i].clone()
+                let here: Option<Item> = .None
+                for y in f.values_view()[i].all { if y.it.id == n.id { here = .Some(y.it.clone()) } }
+                // What we did ourselves is known, and no news.
+                if here is .Some(h) && !(n.it is .Some(i) && !n.gone && i.up == key && i.name == h.name && i.when == h.when && i.size == h.size && i.sum == h.sum) { ill.push(key) } else if here is .Some(_) { ill.retain(|x: str| x != key) }
+            }
+            if n.gone { ill.push(n.id.clone()) }
+        }
+        for x in ill { let _ = f.remove(x) }
+    })
+}

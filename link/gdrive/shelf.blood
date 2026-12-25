@@ -1,0 +1,183 @@
+/// What was read stays on the disk for a while, piece by piece: a film goes on where it was, a
+/// document opens at once the second time. Files are told apart by the sum of what's in them, so
+/// what's here is never out of date.
+namespace gdrive
+
+const PIECE: u64 = 1 << 17
+
+struct Slab { key: str, fd: i32, size: u64, have: Vec<u8>, users: u64, new: bool }
+
+struct Shelf { dir: Vec<u8>, most: u64, slabs: std.sync.Mutex<Vec<Slab>> }
+
+pub fn shelf_dir(cache: [u8]) -> Vec<u8> { disk.join(cache, "blood_file/drive") }
+
+fn Shelf.of(cache: [u8], gb: u64) -> Shelf needs { std.os.Libc } {
+    let dir = shelf_dir(cache)
+    let _ = try std.os.mkdir_all(std.text.from_utf8_lossy(dir))
+    Shelf { dir: move dir, most: gb << 30, slabs: std.sync.Mutex.new<Vec<Slab>>([]) }
+}
+
+/// A sum is letters and digits. Anything else has no business in a path.
+priv fn key_of(x: Item) -> str {
+    if x.sum.len() != 32 || x.size == 0 { return "" }
+    for c in std.bytes.of_str(x.sum) { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return "" } }
+    "${x.sum}-${x.size}"
+}
+
+priv fn Shelf.at(s: Shelf, name: str) -> Vec<u8> { disk.join(s.dir, std.bytes.of_str(name)) }
+
+/// Takes a file off the shelf, or makes room for it: its key, or nothing.
+fn Shelf.take(s: Shelf, x: Item) -> str needs { std.os.Libc, kernel.Calls } {
+    let key = key_of(x)
+    if key == "" || s.most == 0 { return "" }
+    let had = s.slabs.with(|mut all: Vec<Slab>| -> bool {
+        for y in mut all { if y.key == key {
+            y.users += 1
+            return true
+        } }
+        false
+    })
+    if had { return key }
+    let n = (x.size + PIECE - 1) / PIECE
+    let map = disk.read(s.at("$key.map")) ?? []
+    let good = map.len() == n
+    let made = try kernel.Calls.openat(kernel.HERE, kernel.z(s.at(key)), 0o2000102 | if good { 0 } else { 0o1000 }, 0o600)
+    let Ok(fd) = made else { return "" }
+    if !good { map = std.Vec.zeroed_u8(n) } else if disk.stat(s.at(key)) is .Some(m) && m.size < x.size { map = std.Vec.zeroed_u8(n) }
+    let _ = try kernel.Calls.ftruncate(fd, x.size.to_i64())
+    let spare = false
+    s.slabs.with(|mut all: Vec<Slab>| -> () {
+        for y in mut all { if y.key == key {
+            y.users += 1
+            spare = true
+            return
+        } }
+        all.push(Slab { key: key.clone(), fd, size: x.size, have: std.mem.take(mut map), users: 1, new: false })
+    })
+    if spare { let _ = kernel.Calls.close(fd) }
+    key
+}
+
+/// Reads it if all of it is here.
+fn Shelf.read(s: Shelf, key: str, at: u64, mut out: [u8]) -> Option<u64> needs { kernel.Calls } {
+    if key == "" { return .None }
+    let long = out.len()
+    let got = s.slabs.with(|mut all: Vec<Slab>| -> Option<(i32, u64)> {
+        for y in all { if y.key == key {
+            let end = std.num.min(y.size, at + long)
+            if at >= end { return .Some((y.fd, 0)) }
+            for i in (at / PIECE)..((end - 1) / PIECE + 1) { if y.have[i] == 0 { return .None } }
+            return .Some((y.fd, end - at))
+        } }
+        .None
+    })
+    let (fd, n) = got?
+    let done: u64 = 0
+    while done < n {
+        let went = try kernel.Calls.pread(fd, mut out[done..n], (at + done).to_i64())
+        let Ok(k) = went else { return .None }
+        if k <= 0 { return .None }
+        done += k.to_u64()
+    }
+    .Some(n)
+}
+
+/// Keeps what was read.
+fn Shelf.put(s: Shelf, key: str, at: u64, d: [u8]) needs { kernel.Calls } {
+    if key == "" || d.len() == 0 { return }
+    let slab = s.slabs.with(|mut all: Vec<Slab>| -> Option<(i32, u64)> {
+        for y in all { if y.key == key { return .Some((y.fd, y.size)) } }
+        .None
+    })
+    let Some((fd, size)) = slab else { return }
+    let done: u64 = 0
+    while done < d.len() {
+        let went = try kernel.Calls.pwrite(fd, d[done..d.len()], (at + done).to_i64())
+        let Ok(k) = went else { return }
+        done += k.to_u64()
+    }
+    // Only pieces that are whole count.
+    let from = (at + PIECE - 1) / PIECE
+    let end = at + d.len()
+    let to = if end >= size { (size + PIECE - 1) / PIECE } else { end / PIECE }
+    s.slabs.with(|mut all: Vec<Slab>| -> () { for y in mut all { if y.key == key { for i in from..std.num.max(from, to) {
+        y.have[i] = 1
+        y.new = true
+    } } } })
+}
+
+fn Shelf.back(s: Shelf, key: str) needs { std.os.Libc, kernel.Calls } {
+    if key == "" { return }
+    let gone: Option<(i32, Vec<u8>, bool)> = s.slabs.with(|mut all: Vec<Slab>| -> Option<(i32, Vec<u8>, bool)> {
+        for i in 0..all.len() { if all[i].key == key {
+            all[i].users -= 1
+            if all[i].users > 0 { return .None }
+            let out = (all[i].fd, all[i].have.clone(), all[i].new)
+            let _ = try all.remove(i)
+            return .Some(out)
+        } }
+        .None
+    })
+    if move gone is .Some(x) {
+        let (fd, have, new) = move x
+        let _ = kernel.Calls.close(fd)
+        if new { let _ = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(s.at("$key.map")), have) } else {
+            // Used now, so it goes last.
+            let now: i64 = (1 << 30) - 1
+            let _ = try kernel.Calls.utimensat(kernel.HERE, kernel.z(s.at("$key.map")), [0, now, 0, now], 0)
+        }
+    }
+}
+
+/// Puts a file that was just sent on the shelf, all of it, without copying: `fd` has no name yet.
+fn Shelf.adopt(s: Shelf, x: Item, fd: i32) needs { std.os.Libc, kernel.Calls } {
+    let key = key_of(x)
+    if key == "" || s.most == 0 || x.size > s.most || disk.exists(s.at(key)) { return }
+    // 0x400: follow the link in /proc to the file.
+    if (try kernel.Calls.linkat(kernel.HERE, kernel.z(std.bytes.of_str("/proc/self/fd/$fd")), kernel.HERE, kernel.z(s.at(key)), 0x400)) is .Err(_) { return }
+    let have = std.Vec.zeroed_u8((x.size + PIECE - 1) / PIECE)
+    for i in 0..have.len() { have[i] = 1 }
+    let _ = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(s.at("$key.map")), have)
+}
+
+/// How much is on the shelf, on the disk.
+pub fn shelf_size(cache: [u8]) -> u64 needs { std.os.Libc } {
+    let sum: u64 = 0
+    for (_, size, _) in on_shelf(shelf_dir(cache)) { sum += size }
+    sum
+}
+
+/// Every file there, how much of the disk it takes and when it was last used.
+priv fn on_shelf(dir: [u8]) -> Vec<(str, u64, i64)> needs { std.os.Libc } {
+    let out: Vec<(str, u64, i64)> = []
+    let l = try disk.list_path(dir, false)
+    let Ok(all) = move l else { return move out }
+    for e in all.entries {
+        let name = std.text.from_utf8_lossy(all.name(e))
+        if name.ends_with(".map") { continue }
+        let at = disk.join(dir, all.name(e))
+        let map = disk.join(dir, std.bytes.of_str("$name.map"))
+        let used = match disk.stat(map) { .Some(m) => m.mtime, .None => 0 }
+        let size: u64 = 0
+        for b in disk.read(map) ?? [] { if b != 0 { size += PIECE } }
+        if disk.stat(at) is .Some(m) { out.push((name, std.num.min(size, m.size), used)) }
+    }
+    move out
+}
+
+/// Clears away what wasn't used for the longest time, down to `most` bytes. How much is left.
+pub fn tidy_shelf(cache: [u8], most: u64) -> u64 needs { std.os.Libc } {
+    let dir = shelf_dir(cache)
+    let all = on_shelf(dir)
+    all.sort_by(|a: (str, u64, i64), b: (str, u64, i64)| -> std.Ordering { a.2.cmp(b.2) })
+    let sum: u64 = 0
+    for x in all { sum += x.1 }
+    for (name, size, _) in all {
+        // Whoever has it open keeps it.
+        if sum <= most && size > 0 { break }
+        std.os.unlink_bytes_quiet(disk.join(dir, std.bytes.of_str(name)))
+        std.os.unlink_bytes_quiet(disk.join(dir, std.bytes.of_str("$name.map")))
+        sum -= std.num.min(size, sum)
+    }
+    sum
+}

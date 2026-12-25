@@ -1,0 +1,97 @@
+/// Asking Google itself: finds what isn't in the list yet, what others share, and words inside of
+/// documents.
+namespace gdrive
+
+pub struct Asked { pub words: Vec<str>, pub dirs: bool = false, pub files: bool = false, pub after: i64 = 0, pub inside: bool = false }
+
+/// The question for Google. Nothing, when there's no word of two letters: it would find everything.
+pub fn Asked.text(a: Asked) -> str {
+    let out = ""
+    for w in a.words {
+        let letters: u64 = 0
+        for _ in w.chars() { letters += 1 }
+        if letters < 2 { continue }
+        let q = within(w)
+        let one = if a.inside { "(name contains $q or fullText contains $q)" } else { "name contains $q" }
+        out = if out == "" { one } else { "$out and $one" }
+    }
+    if out == "" { return "" }
+    if a.dirs { out = "$out and mimeType = '$FOLDER'" } else if a.files { out = "$out and mimeType != '$FOLDER'" }
+    if a.after > 0 { out = "$out and modifiedTime > '${stamp(a.after)}'" }
+    "$out and trashed = false"
+}
+
+/// Something found: the way to it on the Drive, or how it's called when it's in nobody's folder.
+pub struct Found { pub way: str, pub placed: bool, pub it: Item }
+
+const MOST_FOUND: u64 = 200
+
+pub fn Drive.ask(d: Drive, a: Asked) -> Vec<Found> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let q = a.text()
+    if q == "" { fail no("Google needs a word of at least two letters", 22) }
+    let out: Vec<Found> = []
+    let ways: Map<str, str> = Map.new()
+    ways.insert(d.root.clone(), "")
+    for x in d.query(q, MOST_FOUND, "")? {
+        let up = d.way(x.up, mut ways, 0)
+        out.push(match up { .Some(w) => Found { way: "$w/${x.plain()}", placed: true, it: x.clone() }, .None => Found { way: x.plain(), placed: false, it: x.clone() } })
+    }
+    move out
+}
+
+/// The way to a folder, by asking for the ones above it.
+priv fn Drive.way(d: Drive, id: str, mut known: Map<str, str>, deep: u64) -> Option<str> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } {
+    if id == "" || deep > 60 { return .None }
+    if known.get_cloned(id) is .Some(w) { return if w == "?" { .None } else { .Some(w) } }
+    let it = (try d.by_id(id)).ok()
+    let w = if it is .Some(x) { if d.way(x.up, mut known, deep + 1) is .Some(u) { "$u/${x.plain()}" } else { "?" } } else { "?" }
+    known.insert(id.clone(), w.clone())
+    if w == "?" { .None } else { .Some(w) }
+}
+
+/// The drives that teams share with this account.
+pub fn Google.teams(g: Google) -> Vec<(str, str)> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let b = g.words("GET", "/drive/v3/drives?pageSize=100&fields=drives(id,name)", "")?
+    let out: Vec<(str, str)> = []
+    if (try std.json.Cursor.new(b).get_field("drives")) is .Ok(.Some(l)) {
+        let l = l
+        while (try l.next_elem()) is .Ok(.Some(x)) { if text(x, "id") != "" { out.push((text(x, "id"), text(x, "name"))) } }
+    }
+    move out
+}
+
+/// Saves one of Google's documents as a file: `form` as in [[Item.forms]].
+pub fn Drive.export(d: Drive, x: Item, form: str, fd: i32) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let mime = ""
+    let all = ""
+    for (end, kind) in x.forms() {
+        if end == form { mime = "$kind" }
+        all = "$all${if all == "" { "" } else { ", " }}$end"
+    }
+    if mime == "" { fail no(if all == "" { "A ${x.says()} can't be saved as a file" } else { "A ${x.says()} can be saved as $all" }, 22) }
+    let none: [u8; 0] = []
+    let _ = d.g.ask(dav.Ask { method: "GET", path: "/drive/v3/files/${reach.escape(std.bytes.of_str(x.real), false)}/export?mimeType=${reach.escape(std.bytes.of_str(mime), false)}", sink: fd }, mut none)?
+}
+
+/// Saves one of Google's documents into a folder, or as the file `to`: where it is then. Never over
+/// something that's there.
+pub fn Drive.save_as(d: Drive, way: [u8], form: str, to: [u8]) -> Vec<u8> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let x = d.find(way)?
+    if !x.is_paper() { fail no("That isn't one of Google's own documents; it can be copied as it is", 22) }
+    let out = to.to_vec()
+    if disk.is_dir(to) {
+        let name = x.plain()
+        let stem = "${name[0..(name.len() - PAGE.len())]}"
+        out = disk.join(to, std.bytes.of_str("$stem.$form"))
+        for n in 2..1000u64 { if disk.exists(out) { out = disk.join(to, std.bytes.of_str("$stem ($n).$form")) } }
+    }
+    let made = try kernel.Calls.openat(kernel.HERE, kernel.z(out), 0o2000302, 0o644)
+    let fd = match made { .Ok(fd) => fd, .Err(e) => fail no(if e.code == 17 { "That's there already" } else { "The file can't be made there" }, e.code) }
+    let went = try d.export(x, form, fd)
+    let _ = kernel.Calls.close(fd)
+    if went is .Err(e) {
+        std.os.unlink_bytes_quiet(out)
+        fail e
+    }
+    move out
+}

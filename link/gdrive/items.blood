@@ -1,0 +1,166 @@
+/// What Drive says about a file, and how it's called here. Drive has files with the same name in
+/// one folder, and names with a `/` in them; folders on a computer have neither.
+namespace gdrive
+
+const FOLDER: str = "application/vnd.google-apps.folder"
+priv const PAPER: str = "application/vnd.google-apps."
+/// How Google's own documents end here: a page that opens them.
+pub const PAGE: str = ".link.html"
+
+/// `id`: what it is; `real`: what it leads to, for a shortcut the thing itself.
+pub struct Item { pub id: str, pub real: str, pub name: str, pub mime: str, pub size: u64, pub when: i64, made: str, pub up: str, pub gone: bool, pub web: str, pub sum: str, pub may: bool, lead: bool, shared: bool }
+
+const FIELDS: str = "id,name,mimeType,size,modifiedTime,createdTime,parents,trashed,sharedWithMeTime,webViewLink,md5Checksum,shortcutDetails(targetId,targetMimeType),capabilities(canEdit)"
+
+fn seconds_of(s: str) -> i64 {
+    let t = (try std.time.parse_rfc3339(s)).ok()
+    if t is .Some(t) { t.ns / 1_000_000_000 } else { 0 }
+}
+fn stamp(s: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: s * 1_000_000_000 }) }
+
+fn Item.read(j: std.json.Cursor) -> Option<Item> {
+    let id = text(j, "id")
+    if id == "" { return .None }
+    let up = if (try j.get_field("parents")) is .Ok(.Some(p)) && (try p.index(0)) is .Ok(x) { (try x.as_str()).ok() ?? "" } else { "" }
+    let may = if (try j.get_field("capabilities")) is .Ok(.Some(c)) { is(c, "canEdit", true) } else { true }
+    let out = Item { real: id.clone(), id, name: text(j, "name"), mime: text(j, "mimeType"), size: number(j, "size"), when: seconds_of(text(j, "modifiedTime")), made: text(j, "createdTime"), up, gone: is(j, "trashed", false), web: text(j, "webViewLink"), sum: text(j, "md5Checksum"), may, lead: false, shared: text(j, "sharedWithMeTime") != "" }
+    if (try j.get_field("shortcutDetails")) is .Ok(.Some(s)) {
+        out.real = text(s, "targetId")
+        out.mime = text(s, "targetMimeType")
+        out.lead = true
+    }
+    .Some(out)
+}
+
+pub fn Item.is_dir(x: Item) -> bool { x.mime == FOLDER }
+/// One of Google's own documents, which have no bytes.
+pub fn Item.is_paper(x: Item) -> bool { x.mime.starts_with(PAPER) && x.mime != FOLDER }
+
+/// What a document is, and what it can be saved as: how its name ends then, and its kind.
+pub fn Item.says(x: Item) -> str {
+    match x.mime {
+        "application/vnd.google-apps.document" => "Google Doc"
+        "application/vnd.google-apps.spreadsheet" => "Google Sheet"
+        "application/vnd.google-apps.presentation" => "Google Slides"
+        "application/vnd.google-apps.form" => "Google Form"
+        "application/vnd.google-apps.drawing" => "Google Drawing"
+        _ => "Google file"
+    }
+}
+
+pub fn Item.forms(x: Item) -> Vec<(str, str)> {
+    match x.mime {
+        "application/vnd.google-apps.document" => [("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"), ("pdf", "application/pdf"), ("odt", "application/vnd.oasis.opendocument.text"), ("md", "text/markdown"), ("txt", "text/plain"), ("epub", "application/epub+zip")]
+        "application/vnd.google-apps.spreadsheet" => [("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), ("csv", "text/csv"), ("pdf", "application/pdf"), ("ods", "application/x-vnd.oasis.opendocument.spreadsheet")]
+        "application/vnd.google-apps.presentation" => [("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"), ("pdf", "application/pdf"), ("odp", "application/vnd.oasis.opendocument.presentation")]
+        "application/vnd.google-apps.drawing" => [("svg", "image/svg+xml"), ("pdf", "application/pdf"), ("png", "image/png")]
+        _ => []
+    }
+}
+
+priv fn html(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+/// The page that opens a document.
+fn Item.page(x: Item) -> Vec<u8> {
+    let to = if x.web.starts_with("https://") { html(x.web) } else { "https://drive.google.com/open?id=${x.real}" }
+    std.bytes.of_str("<!doctype html><meta charset=\"utf-8\"><title>${html(x.name)}</title><meta http-equiv=\"refresh\" content=\"0; url=$to\"><a href=\"$to\">Open ${html(x.name)} on Google Drive</a>\n")
+}
+
+fn Item.look(x: Item, read: bool) -> reach.Look {
+    let ro = read || !x.may
+    if x.is_dir() { return reach.Look { kind: .Dir, mode: if ro { 0o555 } else { 0o755 }, changed: x.when } }
+    if x.is_paper() { return reach.Look { kind: .File, size: x.page().len(), mode: 0o444, changed: x.when } }
+    reach.Look { kind: .File, size: x.size, mode: if ro { 0o444 } else { 0o644 }, changed: x.when }
+}
+
+/// A thing in a folder, by the name it has here.
+struct Named { name: Vec<u8>, it: Item }
+
+const SLASH: str = "／"
+
+/// How it would be called if nothing else were.
+fn Item.plain(x: Item) -> str {
+    let s = x.name.replace("/", SLASH)
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) { if c >= 32 && c != 127 { out.push(c) } }
+    let tail = if x.is_paper() { PAGE } else { "" }
+    // The kernel takes 255 bytes; the end of a name says more than its middle.
+    let most = 255 - tail.len() - 8
+    if out.len() > most {
+        let (stem, end) = ending(out)
+        if end.len() > 20 { end = [] }
+        stem.truncate(most - end.len())
+        // Not in the middle of a letter.
+        while stem.len() > 0 && stem[stem.len() - 1] >= 128 && (try std.text.from_utf8(stem)) is .Err(_) { stem.truncate(stem.len() - 1) }
+        stem.push_bytes(end)
+        out = move stem
+    }
+    let name = std.text.from_utf8_lossy(out)
+    let name = if name == "" { "Untitled" } else if name == "." || name == ".." { "_$name" } else { name }
+    "$name$tail"
+}
+
+priv fn ending(name: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    let i = name.len()
+    while i > 0 && name[i - 1] != '.' { i -= 1 }
+    if i < 2 { return (name.clone(), []) }
+    (name.view_of()[0..(i - 1)].to_vec(), name.view_of()[(i - 1)..name.len()].to_vec())
+}
+
+/// Gives everything in a folder a name of its own. The oldest keeps its name; the names stay the
+/// same as long as the same things are there.
+fn dress(mut all: Vec<Named>) {
+    all.sort_by(|a: Named, b: Named| -> std.Ordering {
+        let o = std.bytes.cmp(std.bytes.of_str(a.it.made), std.bytes.of_str(b.it.made))
+        if o == .Equal { std.bytes.cmp(std.bytes.of_str(a.it.id), std.bytes.of_str(b.it.id)) } else { o }
+    })
+    let used: Map<str, u64> = Map.new()
+    let twice = false
+    for x in mut all {
+        let plain = x.it.plain()
+        if used.contains(plain) { twice = true }
+        used.insert(plain.clone(), 1)
+        x.name = std.bytes.of_str(plain)
+    }
+    if !twice { return }
+    let had: Map<str, u64> = Map.new()
+    for x in mut all {
+        let plain = std.text.from_utf8_lossy(x.name)
+        if !had.contains(plain) {
+            had.insert(plain, 1)
+            continue
+        }
+        let tail = if x.it.is_paper() { PAGE } else { "" }
+        let (stem, end) = ending(std.bytes.of_str(plain[0..(plain.len() - tail.len())]))
+        if x.it.is_dir() {
+            stem.push_bytes(end)
+            end = []
+        }
+        let n: u64 = 2
+        loop {
+            let name = "${std.text.from_utf8_lossy(stem)} ($n)${std.text.from_utf8_lossy(end)}$tail"
+            if !used.contains(name) {
+                used.insert(name.clone(), 1)
+                had.insert(name.clone(), 1)
+                x.name = std.bytes.of_str(name)
+                break
+            }
+            n += 1
+        }
+    }
+}
+
+/// What kind of file it is, for Google; empty when we don't know better.
+fn mime_of(name: str) -> str {
+    let (_, end) = ending(std.bytes.of_str(name.lower()))
+    match std.text.from_utf8_lossy(end) {
+        ".jpg" | ".jpeg" => "image/jpeg", ".png" => "image/png", ".gif" => "image/gif", ".webp" => "image/webp", ".svg" => "image/svg+xml", ".heic" => "image/heic", ".avif" => "image/avif", ".tif" | ".tiff" => "image/tiff"
+        ".mp4" | ".m4v" => "video/mp4", ".mov" => "video/quicktime", ".mkv" => "video/x-matroska", ".webm" => "video/webm", ".avi" => "video/x-msvideo"
+        ".mp3" => "audio/mpeg", ".flac" => "audio/flac", ".wav" => "audio/wav", ".ogg" | ".opus" => "audio/ogg", ".m4a" => "audio/mp4"
+        ".pdf" => "application/pdf", ".txt" | ".log" => "text/plain", ".md" => "text/markdown", ".csv" => "text/csv", ".html" | ".htm" => "text/html", ".css" => "text/css", ".js" => "text/javascript", ".json" => "application/json", ".xml" => "application/xml"
+        ".zip" => "application/zip", ".gz" => "application/gzip", ".7z" => "application/x-7z-compressed", ".tar" => "application/x-tar", ".epub" => "application/epub+zip"
+        ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        ".doc" => "application/msword", ".xls" => "application/vnd.ms-excel", ".ppt" => "application/vnd.ms-powerpoint", ".odt" => "application/vnd.oasis.opendocument.text", ".ods" => "application/vnd.oasis.opendocument.spreadsheet", ".odp" => "application/vnd.oasis.opendocument.presentation"
+        _ => ""
+    }
+}

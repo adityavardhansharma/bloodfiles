@@ -1,0 +1,142 @@
+/// Signing in, in the user's own browser: Google asks them there, and sends the browser back to a
+/// door on this computer that's open only as long as that takes. The word that comes back is worth
+/// nothing without a secret that never left this program.
+namespace gdrive
+
+/// Someone's waiting for the browser to come back.
+@derive(Copy)
+pub struct Wait { fd: i32, port: u64 }
+
+pub struct Signing { pub url: str, state: str, proof: str, back: str, read: bool }
+
+const FULL: str = "https://www.googleapis.com/auth/drive"
+
+/// Opens the door, and says which page to open.
+pub fn begin(app: App, read: bool, mail: str) -> (Wait, Signing) needs { line.Net, std.sys.Random, std.sys.Env } fails { Trouble } {
+    let made = try line.Net.socket(2, 1 | 0x80000, 0)
+    let Ok(fd) = made else { fail no("There's no socket for signing in", 5) }
+    // 127.0.0.1, and whichever port is free: nobody else on the network gets here.
+    let at: [u8; 16] = [2, 0, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    let ok = (try line.Net.bind(fd, at)) is .Ok(_) && (try line.Net.listen(fd, 4)) is .Ok(_)
+    let len: [u32; 1] = [16]
+    let _ = try line.Net.getsockname(fd, mut at, mut len)
+    let port = at[2].to_u64() << 8 | at[3].to_u64()
+    if !ok || port == 0 {
+        let _ = line.Net.close(fd)
+        fail no("There's no port for signing in", 5)
+    }
+    let r = (try std.sys.Random.bytes(64)).ok() ?? []
+    if r.len() != 64 {
+        let _ = line.Net.close(fd)
+        fail no("There's nothing random to be had", 5)
+    }
+    let state = std.enc.base64_str(r.view_of()[0..24], .UrlNoPad)
+    let proof = std.enc.base64_str(r.view_of()[24..64], .UrlNoPad)
+    let mark = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(proof)), .UrlNoPad)
+    let back = "http://127.0.0.1:$port"
+    let hint = if mail == "" { "" } else { "&login_hint=${reach.escape(std.bytes.of_str(mail), false)}" }
+    let url = "${spot().page}/o/oauth2/v2/auth?response_type=code&client_id=${reach.escape(std.bytes.of_str(app.id), false)}&redirect_uri=${reach.escape(std.bytes.of_str(back), false)}&scope=${reach.escape(std.bytes.of_str(if read { "$FULL.readonly" } else { FULL }), false)}&state=$state&code_challenge=$mark&code_challenge_method=S256&access_type=offline&prompt=consent$hint"
+    (Wait { fd, port }, Signing { url, state, proof, back, read })
+}
+
+/// Gives up waiting.
+pub fn Wait.stop(w: Wait) needs { line.Net } {
+    let _ = try line.Net.shutdown(w.fd, 2)
+}
+
+pub fn Wait.close(w: Wait) needs { line.Net } { let _ = line.Net.close(w.fd) }
+
+priv fn asked(q: str, name: str) -> str {
+    for p in q.split("&") { if p.starts_with("$name=") {
+        let v = "${p[(name.len() + 1)..p.len()]}".replace("+", " ")
+        return reach.unescape(v)
+    } }
+    ""
+}
+
+priv fn same_text(a: str, b: str) -> bool { std.crypto.sha256(std.bytes.of_str(a)) == std.crypto.sha256(std.bytes.of_str(b)) }
+
+/// Waits for the browser, for `ms` at most: the word it brings.
+pub fn Wait.word(w: Wait, s: Signing, ms: u64) -> str needs { line.Net, std.sys.Clock } fails { Trouble } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { fail no("Nobody signed in, so the door is shut again", 110) }
+        let who: [u64; 1] = [w.fd.to_u64() | 1 << 32]
+        if line.Net.poll(mut who, 1, std.num.min((end - now) / 1_000_000 + 1, 60000).to_i32()) <= 0 { continue }
+        let at: [u8; 28] = [0; 28]
+        let len: [u32; 1] = [28]
+        let came = try line.Net.accept4(w.fd, mut at, mut len, 0x80000)
+        let Ok(c) = came else { fail no("Signing in was given up", 125) }
+        let cord = reach.Cord { fd: c }
+        cord.patience(3000)
+        let b = std.Vec.zeroed_u8(8192)
+        let n: u64 = 0
+        // All of the head, or the browser waits for an answer that got lost.
+        while n < b.len() {
+            let k = cord.some_from(mut b, n)
+            if k == 0 { break }
+            n += k
+            if b.view_of().find(0, n, b"\r\n\r\n") < n { break }
+        }
+        let first = std.text.from_utf8_lossy(b.view_of()[0..b.view_of().find_byte(0, n, 13)])
+        let q = if (try first.find("?")) is .Ok(i) { "${first[(i + 1)..first.len()]}" } else { "" }
+        let q = if (try q.find(" ")) is .Ok(i) { "${q[0..i]}" } else { q }
+        // Anyone on this computer can knock. Only who knows the word we gave Google is let in.
+        if !first.starts_with("GET /") || !same_text(asked(q, "state"), s.state) {
+            answer(cord, "404 Not Found", "Nothing here", "")
+            continue
+        }
+        let wrong = asked(q, "error")
+        if wrong != "" {
+            answer(cord, "200 OK", "Not signed in", "Google didn't let blood_file in. You can close this page.")
+            fail no(if wrong == "access_denied" { "Google didn't let us in: it was refused on the page" } else { "Google says $wrong" }, 13)
+        }
+        let code = asked(q, "code")
+        answer(cord, "200 OK", "Signed in", "blood_file can see your Google Drive now. You can close this page.")
+        if code == "" { fail no("The browser brought no word from Google", 71) }
+        return code
+    }
+}
+
+priv fn answer(c: reach.Cord, code: str, title: str, words: str) needs { line.Net } {
+    let page = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>$title</title><style>html{background:#0b0a0a;color:#f3eeec;font:16px/1.5 system-ui,sans-serif}body{min-height:92vh;display:grid;place-content:center;text-align:center;margin:0}h1{font-size:44px;margin:0 0 8px}p{color:#a49b98;margin:0}</style><h1>$title</h1><p>$words</p></html>"
+    let _ = c.send(std.bytes.of_str("HTTP/1.1 $code\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n$page"))
+    c.cut()
+    c.close()
+}
+
+/// Trades the word for a key, writes it down, and says who it is. Nothing is kept if the user took
+/// out a tick on Google's page that we can't do without.
+pub fn finish(state: [u8], id: str, home: [u8], app: App, s: Signing, word: str) -> Owner needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, std.sys.Env } fails { Trouble } {
+    let there = spot()
+    let door = dav.web(there.door, there.port, there.sealed, home)
+    let got = try token(door, "client_id=${reach.escape(std.bytes.of_str(app.id), false)}&client_secret=${reach.escape(std.bytes.of_str(app.secret), false)}&code=${reach.escape(std.bytes.of_str(word), false)}&code_verifier=${s.proof}&grant_type=authorization_code&redirect_uri=${reach.escape(std.bytes.of_str(s.back), false)}")
+    door.leave()
+    door.end()
+    let p = match move got { .Ok(p) => p, .Err(e) => fail e }
+    if p.fresh == "" { fail no("Google gave no key to come back with", 13) }
+    let may = false
+    for x in p.scope.split(" ") { if x == FULL || s.read && x == "$FULL.readonly" { may = true } }
+    if !may { fail no("The tick for Google Drive was taken out on Google's page, so there's nothing to see", 13) }
+    let k = Key { app: app.clone(), fresh: p.fresh, pass: p.pass, till: p.till, scope: p.scope }
+    let file = key_file(state, id)
+    let g = Google.with(k, file, home)
+    let who = try g.owner()
+    g.end()
+    match move who {
+        .Ok(o) => {
+            if !k.write(file) { fail no("The key can't be written down", 5) }
+            o
+        }
+        .Err(e) => fail e
+    }
+}
+
+/// Tells Google that this computer is to be let in no more.
+pub fn Google.revoke(g: Google) -> bool needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } {
+    let key = g.key.with(|mut k: Key| -> str { k.fresh.clone() })
+    let none: [u8; 0] = []
+    let got = provide { Doorman.Strict } { try g.door.ask(dav.Ask { method: "POST", path: "/revoke", heads: "Content-Type: application/x-www-form-urlencoded\r\n", load: .Bytes { d: std.bytes.of_str("token=${reach.escape(std.bytes.of_str(key), false)}") } }, mut none) }
+    got is .Ok(r) && r.code == 200
+}

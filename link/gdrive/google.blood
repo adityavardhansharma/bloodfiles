@@ -1,0 +1,201 @@
+/// Asking Google. Each question carries a pass that's good for an hour; when it runs out, a new one
+/// is fetched with the key from signing in. What fails for a moment is asked again, later and later.
+namespace gdrive
+
+/// Why something didn't work: as a sentence, and as the kernel would say it.
+pub struct Trouble { pub why: str, pub code: i32 }
+
+fn no(why: str, code: i32) -> Trouble { Trouble { why: why.clone(), code } }
+
+/// Where Google is. For tests it can be this very computer, and nothing else.
+struct Spot { api: str, door: str, page: str, port: u64, sealed: bool }
+
+fn spot() -> Spot needs { std.sys.Env } {
+    let port = (try std.num.parse_u64(std.sys.Env.var("BLOOD_FILE_GOOGLE") ?? "")).ok() ?? 0
+    if port > 0 && port < 65536 { return Spot { api: "127.0.0.1", door: "127.0.0.1", page: "http://127.0.0.1:$port", port, sealed: false } }
+    Spot { api: "www.googleapis.com", door: "oauth2.googleapis.com", page: "https://accounts.google.com", port: 443, sealed: true }
+}
+
+/// Google's own certificate must be right. There's nothing to ask the user about it.
+pub layer Doorman.Strict: reach.Doorman {
+    fn password(what: str, again: bool) -> Option<str> { .None }
+    fn trust(host: str, print: str) -> bool { false }
+}
+
+pub struct Google {
+    api: dav.Web
+    door: dav.Web
+    key: std.sync.Mutex<Key>
+    file: Vec<u8>
+    /// Names Google gave out for files that aren't there yet: with one of them, making a file twice
+    /// makes one.
+    ids: std.sync.Mutex<Vec<str>>
+    over: std.sync.Atomic<u32>
+}
+
+pub fn Google.end(move g: Google) needs { line.Net } {
+    let Google { api, door, key, ids, .. } = move g
+    let api = move api
+    let door = move door
+    api.leave()
+    door.leave()
+    api.end()
+    door.end()
+    let _ = std.sync.Mutex.into_inner(move key)
+    let _ = std.sync.Mutex.into_inner(move ids)
+}
+
+/// Someone who's signed in: `id` is the account, `state` the user's folder for such things.
+pub fn Google.of(state: [u8], id: str, home: [u8]) -> Google needs { std.os.Libc, std.sys.Env } fails { Trouble } {
+    let file = key_file(state, id)
+    let Some(k) = Key.read(file) else { fail no("This Google account isn't signed in", 13) }
+    Google.with(k, file, home)
+}
+
+fn Google.with(k: Key, file: [u8], home: [u8]) -> Google needs { std.sys.Env } {
+    let s = spot()
+    Google { api: dav.web(s.api, s.port, s.sealed, home), door: dav.web(s.door, s.port, s.sealed, home), key: std.sync.Mutex.new(k.clone()), file: file.to_vec(), ids: std.sync.Mutex.new<Vec<str>>([]), over: std.sync.Atomic.new(0u32) }
+}
+
+fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// The pass. `old`: one that Google didn't take any more.
+priv fn Google.pass(g: Google, old: str) -> str needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let now = seconds()
+    let k = g.key.with(|mut k: Key| -> Key { k.clone() })
+    if k.pass != "" && k.pass != old && now < k.till - 60 { return k.pass }
+    // Another program of ours may have fetched one meanwhile.
+    if Key.read(g.file) is .Some(n) && n.pass != old && n.pass != "" && now < n.till - 60 {
+        g.key.with(|mut k: Key| -> () { k = n.clone() })
+        return n.pass
+    }
+    let form = "client_id=${reach.escape(std.bytes.of_str(k.app.id), false)}&client_secret=${reach.escape(std.bytes.of_str(k.app.secret), false)}&grant_type=refresh_token&refresh_token=${reach.escape(std.bytes.of_str(k.fresh), false)}"
+    let r = token(g.door, form)?
+    k.pass = r.pass
+    k.till = r.till
+    if r.fresh != "" { k.fresh = r.fresh }
+    k.write(g.file)
+    g.key.with(|mut x: Key| -> () { x = k.clone() })
+    k.pass
+}
+
+struct Pass { pass: str, till: i64, fresh: str, scope: str }
+
+/// Asks the door for a pass.
+fn token(door: dav.Web, form: str) -> Pass needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let none: [u8; 0] = []
+    let tries: u64 = 0
+    loop {
+        let got = provide { Doorman.Strict } { try door.ask(dav.Ask { method: "POST", path: "/token", heads: "Content-Type: application/x-www-form-urlencoded\r\n", load: .Bytes { d: std.bytes.of_str(form) } }, mut none) }
+        match move got {
+            .Ok(r) => {
+                if r.code == 200 {
+                    let j = std.json.Cursor.new(r.body)
+                    let pass = text(j, "access_token")
+                    if pass == "" { fail no("Google's answer makes no sense", 71) }
+                    return Pass { pass, till: seconds() + number(j, "expires_in").to_i64(), fresh: text(j, "refresh_token"), scope: text(j, "scope") }
+                }
+                if r.code < 500 && r.code != 429 {
+                    let j = std.json.Cursor.new(r.body)
+                    let what = text(j, "error")
+                    fail match what {
+                        "invalid_grant" => no("Google wants you to sign in again", 13)
+                        "invalid_client" | "unauthorized_client" => no("Google doesn't know the app: its ID or its secret isn't right", 13)
+                        _ => no("Google says: ${text(j, "error_description")} ($what)", 13)
+                    }
+                }
+                if tries == 4 { fail no("Google has trouble of its own (${r.code})", 5) }
+            }
+            .Err(e) => if tries == 1 { fail no(e.why, 113) }
+        }
+        nap(tries)
+        tries += 1
+    }
+}
+
+/// Waits: about a second, then two, then four, and never the same as others.
+fn nap(n: u64) needs { std.sys.Clock, std.sys.Random } {
+    let r = (try std.sys.Random.bytes(2)).ok() ?? [0, 0]
+    std.sys.Clock.sleep(std.time.millis(((500 << std.num.min(n, 6)) + (r[0].to_u64() << 8 | r[1].to_u64()) % (500 << std.num.min(n, 6))).to_i64()))
+}
+
+/// Asks, and only gives answers that are good ones. 308 is one too: more is to come.
+pub fn Google.ask(g: Google, q: dav.Ask, mut into: [u8]) -> dav.Reply needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let pass = g.pass("")?
+    let new = false
+    let tries: u64 = 0
+    loop {
+        if g.over.load(.Acquire) != 0 { fail no("Disconnected", 107) }
+        let one = q.clone()
+        one.heads = "Authorization: Bearer $pass\r\n${q.heads}"
+        let got = provide { Doorman.Strict } { try g.api.ask(one, mut into) }
+        match move got {
+            .Err(e) => if q.once || tries >= 2 { fail no(e.why, 113) }
+            .Ok(r) => {
+                if r.code / 100 == 2 || r.code == 308 || r.code == 416 { return r }
+                if r.code == 401 && !new {
+                    pass = g.pass(pass)?
+                    new = true
+                    continue
+                }
+                let (word, says) = complaint(r.body)
+                let busy = r.code == 429 || r.code >= 500 || r.code == 403 && (word == "rateLimitExceeded" || word == "userRateLimitExceeded" || word == "sharingRateLimitExceeded" || word == "backendError")
+                if !busy || tries >= 6 {
+                    fail match word {
+                        "storageQuotaExceeded" | "teamDriveFileLimitExceeded" => no("There's no room left on Google Drive", 122)
+                        "insufficientPermissions" | "insufficientFilePermissions" | "insufficientParentPermissions" => no("You may not do that on Google Drive", 13)
+                        "accessNotConfigured" => no("The Google app has no Drive in it: turn on the Google Drive API in Google's console", 13)
+                        _ => no(if busy { "Google asks for a pause; try later" } else if says != "" { "Google says: $says" } else { "Google says no (${r.code})" }, match r.code { 401 | 403 => 13, 404 | 410 => 2, 409 => 17, 400 => 22, 429 => 11, _ => 5 })
+                    }
+                }
+            }
+        }
+        nap(tries)
+        tries += 1
+    }
+}
+
+/// The first reason in an error, and what it says.
+priv fn complaint(body: [u8]) -> (str, str) {
+    let j = std.json.Cursor.new(body)
+    let Ok(e) = (try j.get_field("error")) else { return ("", "") }
+    let Some(e) = e else { return ("", "") }
+    let word = ""
+    if (try e.get_field("errors")) is .Ok(.Some(all)) && (try all.index(0)) is .Ok(x) { word = text(x, "reason") }
+    (word, text(e, "message"))
+}
+
+/// Asks with words and gets words.
+pub fn Google.words(g: Google, method: str, path: str, body: str) -> Vec<u8> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let none: [u8; 0] = []
+    let r = g.ask(dav.Ask { method: method.clone(), path: path.clone(), heads: if body == "" { "" } else { "Content-Type: application/json; charset=UTF-8\r\n" }, load: if body == "" { .Nothing } else { .Bytes { d: std.bytes.of_str(body) } } }, mut none)?
+    r.body.clone()
+}
+
+/// A name for a file that's about to be made.
+fn Google.fresh_id(g: Google) -> str needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let had = g.ids.with(|mut all: Vec<str>| -> Option<str> { (try all.pop()).ok() })
+    if had is .Some(x) { return x }
+    let b = g.words("GET", "/drive/v3/files/generateIds?count=200&space=drive&type=files", "")?
+    let more: Vec<str> = []
+    if (try std.json.Cursor.new(b).get_field("ids")) is .Ok(.Some(l)) {
+        let l = l
+        while (try l.next_elem()) is .Ok(.Some(x)) { if (try x.as_str()) is .Ok(s) { more.push(s) } }
+    }
+    let out = (try more.pop()).ok()
+    g.ids.with(|mut all: Vec<str>| -> () { for x in more { all.push(x.clone()) } })
+    match move out { .Some(x) => x, .None => fail no("Google's answer makes no sense", 71) }
+}
+
+/// What a thing in an answer says; empty when it doesn't.
+fn text(j: std.json.Cursor, key: str) -> str { ((try j.opt_str(key)).ok() ?? .None) ?? "" }
+fn is(j: std.json.Cursor, key: str, else_: bool) -> bool { ((try j.opt_bool(key)).ok() ?? .None) ?? else_ }
+
+/// A number; Google writes long ones as text.
+fn number(j: std.json.Cursor, key: str) -> u64 {
+    if (try j.opt_u64(key)) is .Ok(.Some(n)) { return n }
+    (try std.num.parse_u64(text(j, key))).ok() ?? 0
+}
+
+/// Text as JSON has it, with its quotes.
+fn quoted(s: str) -> str { std.json.encode(s) }

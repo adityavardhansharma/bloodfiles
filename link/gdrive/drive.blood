@@ -1,0 +1,749 @@
+/// Files on Google Drive as any server's files. Drive knows files by their ids; here they have
+/// paths. What a folder holds is remembered, and Google tells what changed.
+namespace gdrive
+
+struct Folder { at: u64, all: Vec<Named> }
+
+/// A file someone has open. `it`: what Google has of it, if anything; `fd`: where new contents are
+/// gathered.
+struct Open { id: u64, users: u64, path: Vec<u8>, up: str, it: Option<Item>, key: str, fd: i32, size: u64, dirty: bool, gone: bool, changed: i64 }
+
+/// Which part of someone's Drive this is.
+@derive(Eq)
+pub enum Part { Mine, Shared, Team { id: str } }
+
+/// Everything to know of an account before connecting.
+pub struct Wish { pub id: str, pub key: str, pub part: Part = .Mine, pub read: bool = false, pub gb: u64 = 10, pub indexed: bool = false, pub name: str = "" }
+
+pub struct Drive {
+    pub g: Google
+    wish: Wish
+    root: str
+    cache: Vec<u8>
+    shelf: Shelf
+    folders: std.sync.Mutex<Map<str, Folder>>
+    open: std.sync.Mutex<Vec<Open>>
+    count: std.sync.Atomic<u64>
+    over: std.sync.Semaphore
+}
+
+/// Google's trash, as a folder at the top that isn't listed. Moving something in there throws it
+/// away, moving it out brings it back, and deleting it there is for good.
+pub const TRASH: str = ".trash"
+priv const TRASHED: str = "*trash"
+const SHARED: str = "*shared"
+
+/// For how long (ns) a folder is believed to be as it was. Changes are heard of sooner.
+const KNOWN: u64 = 600_000_000_000
+
+fn wrong(code: i32) -> std.os.Errno { std.os.Errno { code } }
+fn as_errno<T>(move r: Result<T, Trouble>) -> T fails { std.os.Errno } { match move r { .Ok(x) => x, .Err(e) => fail wrong(e.code) } }
+
+pub fn Drive.new(move g: Google, w: Wish, cache: [u8]) -> Drive needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } {
+    let d = Drive { g: move g, wish: w.clone(), root: "", cache: cache.to_vec(), shelf: Shelf.of(cache, w.gb), folders: std.sync.Mutex.new<Map<str, Folder>>(Map.new()), open: std.sync.Mutex.new<Vec<Open>>([]), count: std.sync.Atomic.new(0u64), over: std.sync.Semaphore.new(0) }
+    d
+}
+
+/// Finds where its files begin; that's also how we learn whether signing in still counts.
+pub fn Drive.start(mut d: Drive) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let id = match d.wish.part { .Mine => "root", .Shared => "root", .Team { id } => id.clone() }
+    let b = d.g.words("GET", "/drive/v3/files/${reach.escape(std.bytes.of_str(id), false)}?fields=id&supportsAllDrives=true", "")?
+    let real = text(std.json.Cursor.new(b), "id")
+    if real == "" { fail no("Google's answer makes no sense", 71) }
+    d.root = if d.wish.part == .Shared { SHARED } else { real }
+}
+
+pub fn Drive.end(move d: Drive) needs { line.Net } {
+    let Drive { g, shelf, folders, open, .. } = move d
+    let g = move g
+    g.end()
+    let Shelf { slabs, .. } = move shelf
+    let _ = std.sync.Mutex.into_inner(move slabs)
+    let _ = std.sync.Mutex.into_inner(move folders)
+    let _ = std.sync.Mutex.into_inner(move open)
+}
+
+fn Drive.root_item(d: Drive) -> Item { Item { id: d.root.clone(), real: d.root.clone(), name: "", mime: FOLDER, size: 0, when: 0, made: "", up: "", gone: false, web: "https://drive.google.com/drive/my-drive", sum: "", may: d.root != SHARED, lead: false, shared: false } }
+priv fn trash_item() -> Item { Item { id: TRASHED, real: TRASHED, name: TRASH, mime: FOLDER, size: 0, when: 0, made: "", up: "", gone: false, web: "https://drive.google.com/drive/trash", sum: "", may: true, lead: false, shared: false } }
+
+/// What's asked along with every list.
+fn Drive.scope(d: Drive) -> str { match d.wish.part { .Team { id } => "&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=drive&driveId=${reach.escape(std.bytes.of_str(id), false)}", _ => "&supportsAllDrives=true&includeItemsFromAllDrives=true" } }
+
+/// Text inside of a question.
+fn within(s: str) -> str { "'${s.replace("\\", "\\\\").replace("'", "\\'")}'" }
+
+/// Everything that fits a question.
+fn Drive.query(d: Drive, q: str, most: u64, orders: str) -> Vec<Item> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let out: Vec<Item> = []
+    let page = ""
+    loop {
+        let ask = "/drive/v3/files?q=${reach.escape(std.bytes.of_str(q), false)}&pageSize=${std.num.min(most, 1000)}&fields=nextPageToken,files(${reach.escape(std.bytes.of_str(FIELDS), false)})${d.scope()}$orders"
+        if page != "" { ask = "$ask&pageToken=${reach.escape(std.bytes.of_str(page), false)}" }
+        let b = d.g.words("GET", ask, "")?
+        let j = std.json.Cursor.new(b)
+        let good = false
+        if (try j.get_field("files")) is .Ok(.Some(l)) {
+            good = true
+            let l = l
+            while (try l.next_elem()) is .Ok(.Some(x)) { if Item.read(x) is .Some(i) { out.push(i) } }
+        }
+        if !good { fail no("Google's answer makes no sense", 71) }
+        page = text(j, "nextPageToken")
+        if page == "" || out.len() >= most { break }
+    }
+    out
+}
+
+/// One thing by its id.
+fn Drive.by_id(d: Drive, id: str) -> Item needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let b = d.g.words("GET", "/drive/v3/files/${reach.escape(std.bytes.of_str(id), false)}?supportsAllDrives=true&fields=${reach.escape(std.bytes.of_str(FIELDS), false)}", "")?
+    match Item.read(std.json.Cursor.new(b)) { .Some(x) => x, .None => fail no("Google's answer makes no sense", 71) }
+}
+
+/// Asks for a folder, unless it's known.
+priv fn Drive.know(d: Drive, id: str) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let now = std.sys.Clock.now()
+    let has = d.folders.with(|mut f: Map<str, Folder>| -> bool { if f.get_view(id) is .Some(x) { now - x.at < (if id == TRASHED || id == SHARED { 30_000_000_000 } else { KNOWN }) } else { false } })
+    if has { return }
+    let q = if id == TRASHED { "trashed = true" } else if id == SHARED { "sharedWithMe = true and trashed = false" } else { "${within(id)} in parents and trashed = false" }
+    let all: Vec<Named> = []
+    for x in d.query(q, 1 << 40, "")? {
+        let y = x.clone()
+        // What a shortcut leads to says how big it is; one that leads nowhere opens on Google's page.
+        if y.lead && !y.is_dir() && all.len() < 5000 {
+            if (try d.by_id(y.real)) is .Ok(t) {
+                y.size = t.size
+                y.when = t.when
+                y.sum = t.sum.clone()
+                y.web = t.web.clone()
+                y.may = t.may
+            } else { y.mime = "application/vnd.google-apps.shortcut" }
+        }
+        all.push(Named { name: [], it: move y })
+    }
+    dress(mut all)
+    d.folders.with(|mut f: Map<str, Folder>| -> () { f.insert(id.clone(), Folder { at: now, all: std.mem.take(mut all) }) })
+}
+
+/// Something in a folder, by its name here.
+priv fn Drive.seek(d: Drive, folder: str, name: [u8]) -> Option<Item> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    d.know(folder)?
+    d.folders.with(|mut f: Map<str, Folder>| -> Option<Item> {
+        if f.get_view(folder) is .Some(x) { for y in x.all { if y.name.view_of() == name { return .Some(y.it.clone()) } } }
+        .None
+    })
+}
+
+/// What a path leads to.
+pub fn Drive.find(d: Drive, path: [u8]) -> Item needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let at = d.root_item()
+    let first = true
+    for one in std.text.from_utf8_lossy(path).split("/") {
+        if one == "" { continue }
+        let part = std.bytes.of_str(one)
+        if first && one == TRASH { at = trash_item() } else {
+            if !at.is_dir() { fail no("That's not a folder", 20) }
+            let Some(x) = d.seek(at.real, part)? else { fail no("There's no ${std.text.from_utf8_lossy(path)} on Google Drive", 2) }
+            at = move x
+        }
+        first = false
+    }
+    at
+}
+
+/// A folder isn't what it was: something came, changed or went.
+priv fn Drive.put(d: Drive, up: str, x: Item) { d.folders.with(|mut f: Map<str, Folder>| -> () {
+    let Some(i) = f.index_of_opt(up) else { return }
+    f.with_value_mut(i) { mut y =>
+        for z in mut y.all { if z.it.id == x.id {
+            let same = z.it.name == x.name
+            z.it = x.clone()
+            if !same { dress(mut y.all) }
+            return
+        } }
+        y.all.push(Named { name: [], it: x.clone() })
+        dress(mut y.all)
+    }
+}) }
+
+priv fn Drive.drop(d: Drive, up: str, id: str) { d.folders.with(|mut f: Map<str, Folder>| -> () {
+    let Some(i) = f.index_of_opt(up) else { return }
+    f.with_value_mut(i) { mut y =>
+        let k: u64 = 0
+        while k < y.all.len() && y.all[k].it.id != id { k += 1 }
+        if k < y.all.len() {
+            let _ = try y.all.remove(k)
+            dress(mut y.all)
+        }
+    }
+}) }
+
+pub fn Drive.forget_folder(d: Drive, id: str) { d.folders.with(|mut f: Map<str, Folder>| -> () { let _ = f.remove(id) }) }
+
+pub fn Drive.list(d: Drive, path: [u8]) -> Vec<reach.Thing> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let at = d.find(path)?
+    if !at.is_dir() { fail no("That's not a folder", 20) }
+    d.know(at.real)?
+    let ro = d.wish.read
+    let out = d.folders.with(|mut f: Map<str, Folder>| -> Vec<reach.Thing> {
+        let out: Vec<reach.Thing> = []
+        if f.get_view(at.real) is .Some(x) { for y in x.all { out.push(reach.Thing { name: y.name.clone(), look: y.it.look(ro) }) } }
+        move out
+    })
+    // What's being written isn't there yet, or was shorter.
+    d.open.with(|mut o: Vec<Open>| -> () {
+        for x in o {
+            if x.fd < 0 || x.gone || disk.parent(x.path) != path { continue }
+            let name = disk.name_of(x.path)
+            let found = false
+            for t in mut out { if t.name == name {
+                t.look.size = x.size
+                found = true
+            } }
+            if !found && x.it is .None { out.push(reach.Thing { name: name.to_vec(), look: reach.Look { kind: .File, size: x.size, changed: x.changed } }) }
+        }
+    })
+    move out
+}
+
+pub fn Drive.look(d: Drive, path: [u8]) -> reach.Look needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let mine = d.open.with(|mut o: Vec<Open>| -> Option<reach.Look> {
+        for x in o { if x.fd >= 0 && !x.gone && x.path.view_of() == path && (x.dirty || x.it is .None) { return .Some(reach.Look { kind: .File, size: x.size, changed: x.changed }) } }
+        .None
+    })
+    if mine is .Some(l) { return l }
+    d.find(path)?.look(d.wish.read)
+}
+
+priv fn number_of(file: [u8]) -> u64 { if file.len() == 8 { std.bytes.load_u64_le(file, 0) } else { 0 } }
+
+priv fn Drive.scratch(d: Drive) -> i32 needs { kernel.Calls } fails { Trouble } {
+    for p in [d.shelf.dir.clone(), std.bytes.of_str("/var/tmp")] { if (try kernel.Calls.openat(kernel.HERE, kernel.z(p), 0o20200000 | 2 | 0x80000, 0o600)) is .Ok(fd) { return fd } }
+    fail no("There's no room here to gather the file", 28)
+}
+
+/// Whether anything may be changed.
+priv fn Drive.may(d: Drive) fails { Trouble } { if d.wish.read { fail no("This account is connected for reading only", 30) } }
+
+pub fn Drive.open(d: Drive, path: [u8], how: reach.How) -> Vec<u8> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    if how.write { d.may()? }
+    let out = std.Vec.zeroed_u8(8)
+    let had: u64 = 0
+    let fd: i32 = -1
+    // The same file twice is one: both see what the other writes.
+    d.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if had == 0 && !x.gone && x.path.view_of() == path && !how.only_new {
+        x.users += 1
+        had = x.id
+        fd = x.fd
+    } } })
+    if had != 0 {
+        std.bytes.store_u64_le_slice(mut out, 0, had)
+        if how.empty && how.write {
+            let went = try d.emptied(had)
+            if went is .Err(e) {
+                let _ = try d.shut(out)
+                fail e
+            }
+        }
+        return move out
+    }
+    let got = try d.find(path)
+    let it: Option<Item> = match move got { .Ok(x) => .Some(x), .Err(e) => if e.code == 2 && how.make { .None } else { fail e } }
+    let up = ""
+    match it {
+        .Some(x) => {
+            if how.only_new { fail no("That's there already", 17) }
+            if x.is_dir() { fail no("That's a folder", 21) }
+            if how.write && (x.is_paper() || !x.may) { fail no("That can only be changed on Google's page", 13) }
+        }
+        .None => {
+            let dir = d.find(disk.parent(path))?
+            if !dir.is_dir() { fail no("That's not a folder", 20) }
+            if dir.real == SHARED || dir.real == TRASHED || !dir.may { fail no("Nothing can be put here", 13) }
+            up = dir.real
+        }
+    }
+    let new = it is .None
+    if new || how.empty && how.write { fd = d.scratch()? }
+    let key = match it { .Some(x) => if fd < 0 { d.shelf.take(x) } else { "" }, .None => "" }
+    let id = d.count.fetch_add(1, .Relaxed) + 1
+    let now = seconds()
+    d.open.with(|mut o: Vec<Open>| -> () { o.push(Open { id, users: 1, path: path.to_vec(), up: up.clone(), it: it.clone(), key: key.clone(), fd, size: 0, dirty: fd >= 0, gone: false, changed: now }) })
+    std.bytes.store_u64_le_slice(mut out, 0, id)
+    move out
+}
+
+struct About { path: Vec<u8>, it: Option<Item>, key: str, fd: i32, size: u64 }
+
+priv fn Drive.about(d: Drive, id: u64) -> About fails { Trouble } {
+    let got = d.open.with(|mut o: Vec<Open>| -> Option<About> {
+        for x in o { if x.id == id { return .Some(About { path: x.path.clone(), it: x.it.clone(), key: x.key.clone(), fd: x.fd, size: x.size }) } }
+        .None
+    })
+    match move got { .Some(x) => x, .None => fail no("That's not open", 9) }
+}
+
+/// It begins anew, with nothing in it.
+priv fn Drive.emptied(d: Drive, id: u64) needs { kernel.Calls, std.sys.Clock } fails { Trouble } {
+    let a = d.about(id)?
+    let fd = if a.fd >= 0 { a.fd } else { d.scratch()? }
+    let _ = try kernel.Calls.ftruncate(fd, 0)
+    let now = seconds()
+    d.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id {
+        x.fd = fd
+        x.size = 0
+        x.dirty = true
+        x.changed = now
+    } } })
+}
+
+pub fn Drive.read(d: Drive, file: [u8], at: u64, mut out: [u8]) -> u64 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let a = d.about(number_of(file))?
+    let end = out.len()
+    if end == 0 { return 0 }
+    if a.fd >= 0 {
+        let n: u64 = 0
+        while n < end {
+            let got = try kernel.Calls.pread(a.fd, mut out[n..end], (at + n).to_i64())
+            let Ok(k) = got else { fail no("The file here can't be read", 5) }
+            if k <= 0 { break }
+            n += k.to_u64()
+        }
+        return n
+    }
+    let Some(it) = a.it else { return 0 }
+    if it.is_paper() {
+        let p = it.page()
+        let n = std.num.min(end, p.len().saturating_sub(at))
+        for i in 0..n { out[i] = p[at + i] }
+        return n
+    }
+    if at >= it.size { return 0 }
+    if d.shelf.read(a.key, at, mut out) is .Some(n) { return n }
+    let n = d.fetch(it, at, mut out)?
+    d.shelf.put(a.key, at, out[0..n])
+    n
+}
+
+/// A piece of a file from Google.
+fn Drive.fetch(d: Drive, it: Item, at: u64, mut out: [u8]) -> u64 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let r = d.g.ask(dav.Ask { method: "GET", path: "/drive/v3/files/${reach.escape(std.bytes.of_str(it.real), false)}?alt=media&supportsAllDrives=true", heads: "Range: bytes=$at-${at + out.len() - 1}\r\n" }, mut out)?
+    if r.code == 416 { return 0 }
+    if r.code == 206 && r.head("content-range").starts_with("bytes $at-") { return r.got }
+    if r.code == 200 && at == 0 { return r.got }
+    fail no("Google gave another piece than the one asked for", 5)
+}
+
+/// Fetches all of a file into one here.
+pub fn Drive.fetch_all(d: Drive, it: Item, fd: i32) -> u64 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let none: [u8; 0] = []
+    if it.size == 0 { return 0 }
+    let r = d.g.ask(dav.Ask { method: "GET", path: "/drive/v3/files/${reach.escape(std.bytes.of_str(it.real), false)}?alt=media&supportsAllDrives=true", sink: fd }, mut none)?
+    if r.got != it.size { fail no("The file came shorter than it is", 5) }
+    r.got
+}
+
+/// Fetches all of a file to where it can be changed, unless it's here already.
+priv fn Drive.here(d: Drive, id: u64) -> i32 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let a = d.about(id)?
+    if a.fd >= 0 { return a.fd }
+    let fd = d.scratch()?
+    let size: u64 = 0
+    if a.it is .Some(it) {
+        let went = try d.fetch_all(it, fd)
+        match went {
+            .Ok(n) => size = n
+            .Err(e) => {
+                let _ = kernel.Calls.close(fd)
+                fail e
+            }
+        }
+    }
+    // Someone else may have been quicker.
+    let use_ = fd
+    d.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id { if x.fd >= 0 { use_ = x.fd } else {
+        x.fd = fd
+        x.size = size
+    } } } })
+    if use_ != fd { let _ = kernel.Calls.close(fd) }
+    use_
+}
+
+pub fn Drive.write(d: Drive, file: [u8], at: u64, data: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let id = number_of(file)
+    let fd = d.here(id)?
+    let n: u64 = 0
+    while n < data.len() {
+        let put = try kernel.Calls.pwrite(fd, data[n..data.len()], (at + n).to_i64())
+        match put { .Ok(k) => n += k.to_u64(), .Err(e) => fail no("There's no room here to gather the file", e.code) }
+    }
+    let now = seconds()
+    d.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id {
+        x.size = std.num.max(x.size, at + data.len())
+        x.dirty = true
+        x.changed = now
+    } } })
+}
+
+/// Sends a file over if it's newer here.
+pub fn Drive.settle(d: Drive, file: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } { d.hand_over(number_of(file))? }
+
+priv fn Drive.hand_over(d: Drive, id: u64) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let todo = false
+    let changed: i64 = 0
+    let up = ""
+    d.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id {
+        todo = x.dirty && !x.gone && x.fd >= 0
+        changed = x.changed
+        up = x.up.clone()
+        x.dirty = false
+    } } })
+    if !todo { return }
+    let a = d.about(id)?
+    let went = try d.send(a.it, up, std.text.from_utf8_lossy(disk.name_of(a.path)), a.fd, a.size, changed)
+    match move went {
+        .Ok(x) => {
+            d.open.with(|mut o: Vec<Open>| -> () { for y in mut o { if y.id == id { y.it = .Some(x.clone()) } } })
+            // A shortcut stays one in its folder.
+            if a.it is .Some(b) && b.lead { d.forget_folder(b.up) } else { d.put(if up != "" { up } else { x.up }, x) }
+            d.shelf.adopt(x, a.fd)
+        }
+        .Err(e) => {
+            // Whoever tries again gets it sent again.
+            d.open.with(|mut o: Vec<Open>| -> () { for y in mut o { if y.id == id { y.dirty = true } } })
+            fail e
+        }
+    }
+}
+
+/// Up to this size a file goes along with what's said about it, in one question.
+priv const SMALL: u64 = 5 << 20
+
+/// Sends a file: a new one into the folder `up`, or new contents for one that's there.
+pub fn Drive.send(d: Drive, old: Option<Item>, up: str, name: str, fd: i32, size: u64, changed: i64) -> Item needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let mime = mime_of(name)
+    let id = match old { .Some(x) => x.real.clone(), .None => d.g.fresh_id()? }
+    let time = if changed > 0 { ",\"modifiedTime\":\"${stamp(changed)}\"" } else { "" }
+    let about = if old is .Some(_) { "{${if time == "" { "" } else { "${time[1..time.len()]}" }}}" } else {
+        let kind = if mime == "" { "" } else { ",\"mimeType\":\"$mime\"" }
+        "{\"id\":${quoted(id)},\"name\":${quoted(name)},\"parents\":[${quoted(up)}]$kind$time}"
+    }
+    let new = old is .None
+    let path = "/upload/drive/v3/files${if new { "" } else { "/${reach.escape(std.bytes.of_str(id), false)}" }}?supportsAllDrives=true&fields=${reach.escape(std.bytes.of_str(FIELDS), false)}&uploadType="
+    let method = if new { "POST" } else { "PATCH" }
+    let kind = if mime == "" { "application/octet-stream" } else { mime }
+    let none: [u8; 0] = []
+    let got: Result<dav.Reply, Trouble> = if size <= SMALL {
+        let edge = "blood${std.enc.hex_str((try std.sys.Random.bytes(16)).ok() ?? [])}"
+        let b = std.bytes.of_str("--$edge\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n$about\r\n--$edge\r\nContent-Type: $kind\r\n\r\n")
+        let data = std.Vec.zeroed_u8(size)
+        let n: u64 = 0
+        while n < size {
+            let r = try kernel.Calls.pread(fd, mut data[n..size], n.to_i64())
+            let Ok(k) = r else { fail no("The file here can't be read", 5) }
+            if k <= 0 { fail no("The file here got shorter", 5) }
+            n += k.to_u64()
+        }
+        b.push_bytes(data)
+        b.push_bytes(std.bytes.of_str("\r\n--$edge--\r\n"))
+        try d.g.ask(dav.Ask { method, path: "${path}multipart", heads: "Content-Type: multipart/related; boundary=$edge\r\n", load: .Bytes { d: move b } }, mut none)
+    } else { try d.send_big(method, "${path}resumable", about, kind, fd, size) }
+    match move got {
+        .Ok(r) => match Item.read(std.json.Cursor.new(r.body)) { .Some(x) => x, .None => d.by_id(id)? }
+        // It was there already: the answer to the first try got lost.
+        .Err(e) => if new && e.code == 17 { d.by_id(id)? } else { fail e }
+    }
+}
+
+/// Sends a big file in a way that goes on where it was when the line breaks.
+priv fn Drive.send_big(d: Drive, method: str, path: str, about: str, kind: str, fd: i32, size: u64) -> dav.Reply needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let none: [u8; 0] = []
+    let r = d.g.ask(dav.Ask { method: method.clone(), path: path.clone(), heads: "Content-Type: application/json; charset=UTF-8\r\nX-Upload-Content-Type: $kind\r\nX-Upload-Content-Length: $size\r\n", load: .Bytes { d: std.bytes.of_str(about) } }, mut none)?
+    let to = r.head("location")
+    let cut = (try to.find("/upload/")).ok()
+    let Some(i) = cut else { fail no("Google doesn't say where to send the file", 71) }
+    let to = "${to[i..to.len()]}"
+    let at: u64 = 0
+    let stuck: u64 = 0
+    loop {
+        // Broken off: how much is there?
+        if stuck > 0 {
+            let s = try d.g.ask(dav.Ask { method: "PUT", path: to.clone(), heads: "Content-Range: bytes */$size\r\n" }, mut none)
+            match move s {
+                .Ok(s) => {
+                    if s.code != 308 { return s }
+                    let had = s.head("range")
+                    let last = if (try had.rfind("-")) is .Ok(k) { (try std.num.parse_u64(had[(k + 1)..had.len()])).ok() } else { Option<u64>.None }
+                    let now = if last is .Some(n) { n + 1 } else { 0 }
+                    if now > at { stuck = 1 }
+                    at = std.num.min(now, size)
+                }
+                .Err(e) => if stuck > 8 { fail e }
+            }
+        }
+        let sent = try d.g.ask(dav.Ask { method: "PUT", path: to.clone(), heads: "Content-Type: $kind\r\nContent-Range: bytes $at-${size - 1}/$size\r\n", load: .File { fd, size: size - at, from: at }, once: true }, mut none)
+        match move sent {
+            .Ok(s) => if s.code != 308 { return s }
+            .Err(e) => if stuck > 8 || e.code != 113 && e.code != 5 { fail e }
+        }
+        stuck += 1
+        nap(stuck)
+    }
+}
+
+pub fn Drive.shut(d: Drive, file: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let id = number_of(file)
+    let went = try d.hand_over(id)
+    let fd: i32 = -1
+    let key = ""
+    d.open.with(|mut o: Vec<Open>| -> () {
+        let i: u64 = 0
+        while i < o.len() && o[i].id != id { i += 1 }
+        if i == o.len() { return }
+        o[i].users -= 1
+        if o[i].users == 0 {
+            fd = o[i].fd
+            key = o[i].key.clone()
+            let _ = try o.remove(i)
+        }
+    })
+    if fd >= 0 { let _ = kernel.Calls.close(fd) }
+    d.shelf.back(key)
+    if went is .Err(e) { fail e }
+}
+
+/// Makes something without bytes: a folder.
+pub fn Drive.make_dir(d: Drive, path: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    d.may()?
+    let up = d.find(disk.parent(path))?
+    if up.real == SHARED || up.real == TRASHED { fail no("Nothing can be put here", 13) }
+    if d.seek(up.real, disk.name_of(path))? is .Some(_) { fail no("That's there already", 17) }
+    let id = d.g.fresh_id()?
+    let got = try d.g.words("POST", "/drive/v3/files?supportsAllDrives=true&fields=${reach.escape(std.bytes.of_str(FIELDS), false)}", "{\"id\":${quoted(id)},\"name\":${quoted(std.text.from_utf8_lossy(disk.name_of(path)))},\"mimeType\":\"$FOLDER\",\"parents\":[${quoted(up.real)}]}")
+    let x = match move got {
+        .Ok(b) => match Item.read(std.json.Cursor.new(b)) { .Some(x) => x, .None => d.by_id(id)? }
+        .Err(e) => if e.code == 17 { d.by_id(id)? } else { fail e }
+    }
+    d.put(up.real, x)
+    let now = std.sys.Clock.now()
+    d.folders.with(|mut f: Map<str, Folder>| -> () { f.insert(id, Folder { at: now, all: [] }) })
+}
+
+/// Changes what's said about a file.
+priv fn Drive.patch(d: Drive, id: str, more: str, body: str) -> Item needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let b = d.g.words("PATCH", "/drive/v3/files/${reach.escape(std.bytes.of_str(id), false)}?supportsAllDrives=true&fields=${reach.escape(std.bytes.of_str(FIELDS), false)}$more", body)?
+    match Item.read(std.json.Cursor.new(b)) { .Some(x) => x, .None => fail no("Google's answer makes no sense", 71) }
+}
+
+priv fn in_trash(path: [u8]) -> bool {
+    let t = std.bytes.of_str("/$TRASH/")
+    path.len() > t.len() && path.starts_with(t)
+}
+
+/// Into Google's trash; what's in there already goes for good.
+pub fn Drive.remove(d: Drive, path: [u8], dir: bool) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    d.may()?
+    let only_here = false
+    d.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.path.view_of() == path {
+        x.gone = true
+        only_here = x.it is .None
+    } } })
+    let got = try d.find(path)
+    let x = match move got { .Ok(x) => x, .Err(e) => if only_here { return } else { fail e } }
+    if x.id == d.root || x.id == TRASHED { fail no("That stays where it is", 16) }
+    if in_trash(path) {
+        let _ = d.g.words("DELETE", "/drive/v3/files/${reach.escape(std.bytes.of_str(x.id), false)}?supportsAllDrives=true", "")?
+        d.drop(TRASHED, x.id)
+        return
+    }
+    if dir && !x.lead && d.list(path)?.len() > 0 { fail no("There's something in that folder", 39) }
+    d.throw(x, d.find(disk.parent(path))?.real)?
+}
+
+/// Throws something away, a folder with all that's in it.
+priv fn Drive.throw(d: Drive, x: Item, up: str) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let _ = d.patch(x.id, "", "{\"trashed\":true}")?
+    d.drop(up, x.id)
+    d.forget_folder(TRASHED)
+}
+
+pub fn Drive.rename(d: Drive, from: [u8], to: [u8], over: bool) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    d.may()?
+    let mine: Vec<u64> = []
+    d.open.with(|mut o: Vec<Open>| -> () { for x in o { if x.path.view_of() == from && (x.dirty || x.it is .None) { mine.push(x.id) } } })
+    for id in mine { d.hand_over(id)? }
+    let x = d.find(from)?
+    if x.id == d.root || x.id == TRASHED { fail no("That stays where it is", 16) }
+    let old = d.find(disk.parent(from))?
+    let new = d.find(disk.parent(to))?
+    if new.real == SHARED { fail no("Nothing can be put here", 13) }
+    if new.real == TRASHED {
+        if old.real == TRASHED { return }
+        d.throw(x, old.real)?
+        d.open.with(|mut o: Vec<Open>| -> () { for y in mut o { if y.path.view_of() == from { y.gone = true } } })
+        return
+    }
+    let there = d.seek(new.real, disk.name_of(to))?
+    if there is .Some(t) {
+        if t.id == x.id && old.real == new.real { return }
+        if !over { fail no("That's there already", 17) }
+        if t.is_dir() && !t.lead && d.list(to)?.len() > 0 { fail no("There's something in that folder", 39) }
+    }
+    let name = std.text.from_utf8_lossy(disk.name_of(to))
+    // A name that only looks different here stays as Google has it.
+    let body = if disk.name_of(from) == disk.name_of(to) { "" } else { "\"name\":${quoted(if x.is_paper() && name.ends_with(PAGE) { "${name[0..(name.len() - PAGE.len())]}" } else { name })}" }
+    if old.real == TRASHED { body = if body == "" { "\"trashed\":false" } else { "$body,\"trashed\":false" } }
+    let from_up = if old.real == TRASHED || old.real == SHARED { x.up.clone() } else { old.real.clone() }
+    let more = if from_up == new.real { "" } else { "&addParents=${reach.escape(std.bytes.of_str(new.real), false)}${if from_up == "" { "" } else { "&removeParents=${reach.escape(std.bytes.of_str(from_up), false)}" }}" }
+    if x.gone && more != "" {
+        // Google moves nothing that's in the trash.
+        let _ = d.patch(x.id, "", "{\"trashed\":false}")?
+    }
+    let now = d.patch(x.id, more, "{$body}")?
+    // What was there gives way only once the other one is in its place.
+    if there is .Some(t) && t.id != x.id { d.throw(t, new.real)? }
+    d.drop(old.real, x.id)
+    if now.lead { d.forget_folder(new.real) } else { d.put(new.real, now) }
+    d.open.with(|mut o: Vec<Open>| -> () { for y in mut o { if y.path.view_of() == to { y.gone = true } else if y.path.view_of() == from { y.path = to.to_vec() } else if disk.is_under(y.path, from) {
+        let p = to.to_vec()
+        p.push_bytes(y.path.view_of()[from.len()..y.path.len()])
+        y.path = move p
+    } } })
+}
+
+pub fn Drive.change(d: Drive, path: [u8], to: reach.Change) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    // Who may do what is said elsewhere on Drive; programs that ask go on without.
+    if to.size is .None && to.changed is .None { return }
+    d.may()?
+    if to.size is .Some(n) {
+        let f = d.open(path, reach.How { read: true, write: true, empty: n == 0 })?
+        let id = number_of(f)
+        let went = try d.here(id)
+        match went {
+            .Ok(fd) => {
+                let _ = try kernel.Calls.ftruncate(fd, n.to_i64())
+                let now = seconds()
+                d.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id {
+                    x.size = n
+                    x.dirty = true
+                    x.changed = now
+                } } })
+            }
+            .Err(e) => {
+                let _ = try d.shut(f)
+                fail e
+            }
+        }
+        // Whoever has it open still sends it over; nobody else does.
+        let others = false
+        d.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.id == id { if x.users > 1 {
+            x.users -= 1
+            others = true
+        } } } })
+        if !others { d.shut(f)? }
+    }
+    if to.changed is .Some(t) {
+        let held = false
+        d.open.with(|mut o: Vec<Open>| -> () { for x in mut o { if x.path.view_of() == path && x.fd >= 0 && !x.gone && (x.dirty || x.it is .None) {
+            x.changed = t
+            held = true
+        } } })
+        if held { return }
+        let x = d.find(path)?
+        if x.id == d.root || x.id == TRASHED || x.is_paper() || x.when == t { return }
+        let now = d.patch(x.id, "", "{\"modifiedTime\":\"${stamp(t)}\"}")?
+        if !x.lead { d.put(d.find(disk.parent(path))?.real, now) }
+    }
+}
+
+/// Copies something at Google, without it coming here.
+pub fn Drive.copy_to(d: Drive, x: Item, up: str, name: str) -> Item needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let id = if x.is_paper() { "" } else { "\"id\":${quoted(d.g.fresh_id()?)}," }
+    let b = d.g.words("POST", "/drive/v3/files/${reach.escape(std.bytes.of_str(x.real), false)}/copy?supportsAllDrives=true&fields=${reach.escape(std.bytes.of_str(FIELDS), false)}", "{$id\"name\":${quoted(name)},\"parents\":[${quoted(up)}]}")?
+    match Item.read(std.json.Cursor.new(b)) { .Some(x) => x, .None => fail no("Google's answer makes no sense", 71) }
+}
+
+/// Google copies a whole file by itself; a piece it can't.
+pub fn Drive.carry(d: Drive, from: [u8], at: u64, to: [u8], to_at: u64, long: u64) -> u64 needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let a = d.about(number_of(from))?
+    let b = d.about(number_of(to))?
+    let Some(x) = a.it else { fail no("", 95) }
+    let size = x.look(false).size
+    if a.fd >= 0 || at != 0 || to_at != 0 || b.size != 0 || size > long { fail no("", 95) }
+    let name = std.text.from_utf8_lossy(disk.name_of(b.path))
+    // A page that opens a document is only one when it's called so.
+    if x.is_paper() && !name.ends_with(PAGE) { fail no("", 95) }
+    let up = d.find(disk.parent(b.path))?.real
+    let new = d.copy_to(x, up, if x.is_paper() { "${name[0..(name.len() - PAGE.len())]}" } else { name })?
+    if b.it is .Some(old) { d.throw(old, up)? }
+    let fd: i32 = -1
+    d.open.with(|mut o: Vec<Open>| -> () { for y in mut o { if y.id == number_of(to) {
+        fd = y.fd
+        y.fd = -1
+        y.dirty = false
+        y.it = .Some(new.clone())
+    } } })
+    if fd >= 0 { let _ = kernel.Calls.close(fd) }
+    d.put(up, new)
+    size
+}
+
+/// Who it is, and how much room there is.
+pub struct Owner { pub name: str, pub mail: str, pub used: u64, pub all: u64 }
+
+pub fn Google.owner(g: Google) -> Owner needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } fails { Trouble } {
+    let b = g.words("GET", "/drive/v3/about?fields=user(displayName,emailAddress),storageQuota(limit,usage)", "")?
+    let j = std.json.Cursor.new(b)
+    let out = Owner { name: "", mail: "", used: 0, all: 0 }
+    if (try j.get_field("user")) is .Ok(.Some(u)) {
+        out.name = text(u, "displayName")
+        out.mail = text(u, "emailAddress")
+    }
+    if (try j.get_field("storageQuota")) is .Ok(.Some(q)) {
+        out.used = number(q, "usage")
+        out.all = number(q, "limit")
+    }
+    out
+}
+
+pub fn Drive.room(d: Drive) -> Option<reach.Room> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls } {
+    let o = (try d.g.owner()).ok()?
+    // Without a limit there's as much as anyone could want.
+    if o.all == 0 { return .Some(reach.Room { all: o.used + (1 << 50), free: 1 << 50 }) }
+    .Some(reach.Room { all: o.all, free: o.all.saturating_sub(o.used) })
+}
+
+pub fn Drive.leave(d: Drive) {
+    d.g.over.store(1, .Release)
+    d.over.release(1)
+}
+pub fn Drive.alive(d: Drive) -> bool { d.g.over.load(.Acquire) == 0 }
+
+/// What the settings say about an account, or a place in one.
+pub fn Wish.of(s: settings.Settings, id: str) -> Wish {
+    let w = Wish { id: id.clone(), key: id.clone(), gb: s.cloud.cache_max_gb.to_u64(), name: "Google Drive" }
+    for a in s.cloud.accounts { if a.id == id {
+        w.name = a.name.clone()
+        w.read = a.access == "read"
+        w.indexed = s.cloud.index
+        if a.under is .Some(u) { w.key = u.clone() }
+        w.part = match a.place ?? "" { "shared" => .Shared, "team" => .Team { id: "${a.drive ?? ""}" }, _ => .Mine }
+    } }
+    // An id is used for names of files.
+    for c in std.bytes.of_str(w.key) { if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') { w.key = "" } }
+    w
+}
+
+/// Someone who's signed in, ready to be asked for files.
+pub fn connect(w: Wish, p: settings.Places) -> Drive needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, std.sys.Env } fails { Trouble } {
+    let d = Drive.new(Google.of(p.state, w.key, p.home)?, w, p.cache)
+    let went = try d.start()
+    match went {
+        .Ok(_) => d
+        .Err(e) => {
+            let e = e.clone()
+            d.end()
+            fail e
+        }
+    }
+}
