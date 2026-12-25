@@ -124,14 +124,18 @@ priv fn Shelf.parts(s: Shelf, id: u64, kind: [u8]) -> Vec<u64> {
     []
 }
 
-priv fn Shelf.frame(s: Shelf, id: u64) -> Frame fails { Trouble } {
-    if s.kind(id)[0..4] != b"hvc1" { fail Trouble.Unsupported }
-    let Some(p) = s.belongs(id, b"hvcC") else { fail Trouble.Broken }
-    let (u, wide) = setup_units(s.d[p.from..p.to], .H265)
-    let u = move u
+/// The frame of H.265 or AV1 that an item is.
+priv fn Shelf.frame(s: Shelf, id: u64, most: u64) -> Frame fails { Trouble } {
+    let kind = s.kind(id)
     let b = s.bytes(id)
-    sized_units(b, wide, mut u)
-    let f = hevc(u.view_of())?
+    let f = if kind[0..4] == b"av01" { av1([], b, most)? } else {
+        if kind[0..4] != b"hvc1" { fail Trouble.Unsupported }
+        let Some(p) = s.belongs(id, b"hvcC") else { fail Trouble.Broken }
+        let (u, wide) = setup_units(s.d[p.from..p.to], .H265)
+        let u = move u
+        sized_units(b, wide, mut u)
+        hevc(u.view_of(), most)?
+    }
     let f = move f
     if s.belongs(id, b"colr") is .Some(c) { if c.from + 11 <= c.to && s.d[c.from..(c.from + 4)] == b"nclx" {
         f.matrix = be(s.d, c.from + 8, 2).to_u32()
@@ -141,13 +145,13 @@ priv fn Shelf.frame(s: Shelf, id: u64) -> Frame fails { Trouble } {
 }
 
 /// An item as it's seen before it's turned.
-priv fn Shelf.item(s: Shelf, id: u64, most: u64) -> Still fails { Trouble } {
+priv fn Shelf.item(s: Shelf, id: u64, most: u64) -> Still needs { std.tasks.Tasks } fails { Trouble } {
     if s.kind(id)[0..4] == b"iden" {
         let p = s.parts(id, b"dimg")
         if p.len() == 0 || p[0] == id || s.kind(p[0])[0..4] == b"iden" { fail Trouble.Broken }
         return s.made(p[0], most)?
     }
-    if s.kind(id)[0..4] != b"grid" { return seen(s.frame(id)?, most) }
+    if s.kind(id)[0..4] != b"grid" { return seen(s.frame(id, most)?, most) }
     let g = s.bytes(id)
     if g.len() < 8 { fail Trouble.Broken }
     let (rows, cols) = (g[2].to_u64() + 1, g[3].to_u64() + 1)
@@ -160,9 +164,29 @@ priv fn Shelf.item(s: Shelf, id: u64, most: u64) -> Still fails { Trouble } {
     let (ow, oh) = (std.num.max(w / part, 1), std.num.max(h / part, 1))
     if ow * oh > 60_000_000 { fail Trouble.Unsupported }
     let out = std.Vec.zeroed_u8(ow * oh * 4)
+    // A few at once if there are many.
+    let lanes: u64 = if rows * cols >= 8 { 4 } else { 1 }
+    let made: Vec<(u64, u64, Vec<u8>)> = []
+    let more: Vec<Option<Vec<(u64, u64, Vec<u8>)>>> = []
+    scope {
+        let a = fork { s.lane(tiles, rows * cols, 0, lanes, part) }
+        if lanes > 1 {
+            let b = fork { s.lane(tiles, rows * cols, 1, lanes, part) }
+            let c = fork { s.lane(tiles, rows * cols, 2, lanes, part) }
+            let d = s.lane(tiles, rows * cols, 3, lanes, part)
+            more.push(std.tasks.Task.join_ok(move a))
+            more.push(std.tasks.Task.join_ok(move b))
+            more.push(std.tasks.Task.join_ok(move c))
+            more.push(move d)
+        } else { more.push(std.tasks.Task.join_ok(move a)) }
+    }
+    let kept: Vec<Vec<(u64, u64, Vec<u8>)>> = []
+    for l in move more {
+        let Some(x) = move l else { fail Trouble.Unsupported }
+        kept.push(move x)
+    }
     for i in 0..(rows * cols) {
-        let f = s.frame(tiles[i])?
-        let (tw, th, px) = f.colours(part)
+        let (tw, th, px) = kept[i % lanes][i / lanes]
         let (x0, y0) = (i % cols * tw, i / cols * th)
         if x0 >= ow || y0 >= oh { continue }
         let n = std.num.min(tw, ow - x0) * 4
@@ -175,9 +199,38 @@ priv fn Shelf.item(s: Shelf, id: u64, most: u64) -> Still fails { Trouble } {
     Still { w: ow, h: oh, full_w: w, full_h: h, px: move out }
 }
 
+/// Every `step`th tile from one on, in colour.
+priv fn Shelf.lane(s: Shelf, tiles: [u64], end: u64, from: u64, step: u64, part: u64) -> Option<Vec<(u64, u64, Vec<u8>)>> {
+    let out: Vec<(u64, u64, Vec<u8>)> = []
+    let i = from
+    while i < end {
+        let got = try s.frame(tiles[i], if part >= 4 { 0 } else { WHOLE })
+        let Ok(f) = move got else { return .None }
+        out.push(f.colours(part))
+        i += step
+    }
+    .Some(move out)
+}
+
+/// How clear an item is at each point, if another one says so.
+priv fn Shelf.clear(s: Shelf, id: u64, most: u64, mut p: Still) needs { std.tasks.Tasks } {
+    for (k, from, to) in s.refs {
+        if k[0..4] != b"auxl" || to.len() == 0 || to[0] != id || from == id { continue }
+        let Some(a) = s.belongs(from, b"auxC") else { continue }
+        let what = s.d[std.num.min(a.from + 4, a.to)..a.to]
+        if !(what.starts_with(b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha") || what.starts_with(b"urn:mpeg:hevc:2015:auxid:1")) { continue }
+        let got = try s.item(from, most)
+        let Ok(c) = move got else { continue }
+        if c.w != p.w || c.h != p.h { continue }
+        for i in 0..(p.w * p.h) { p.px[i * 4 + 3] = c.px[i * 4] }
+        return
+    }
+}
+
 /// An item as it's meant to be seen.
-priv fn Shelf.made(s: Shelf, id: u64, most: u64) -> Still fails { Trouble } {
+priv fn Shelf.made(s: Shelf, id: u64, most: u64) -> Still needs { std.tasks.Tasks } fails { Trouble } {
     let p = s.item(id, most)?
+    s.clear(id, most, mut p)
     for (i, k) in s.has {
         if i != id { continue }
         let t = s.traits[k]
@@ -210,7 +263,7 @@ priv fn cut(move p: Still, d: [u8], at: u64) -> Still {
 }
 
 /// The photo in a file, turned as it's meant to be. A small one inside is taken if it's enough.
-fn photo(move d: Vec<u8>, most: u64) -> Still fails { Trouble } {
+fn photo(move d: Vec<u8>, most: u64) -> Still needs { std.tasks.Tasks } fails { Trouble } {
     let s = Shelf.read(move d)?
     if s.main == 0 && s.items.len() > 0 { fail Trouble.Broken }
     let id = s.main
