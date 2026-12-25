@@ -1,0 +1,149 @@
+/// The clipboard: reading it, filling it, and noticing what's copied in other apps.
+///
+/// Android shows the clipboard only to the app in front. With two allowances (to appear over other
+/// apps, and to read the system's own notes) we hear of every copy, step in front unseen for a
+/// moment, read it, and are gone.
+namespace echoblood
+
+/// The clipboard has something new; or it was read, and lies in the file named here.
+const COPIES: u32 = 32
+const COPIED: u32 = 33
+
+const LEND: str = "content://app.echoblood.files"
+const MOST: i32 = 16777216
+
+/// Something to paste: words, or a picture from the laptop.
+fn set_clip(j: bridge.Java, app: jni.JObject, c: talk.Clip) needs { std.Unsafe, jni.JniCall, std.os.Libc, std.sys.Clock, kernel.Calls } {
+    let made = ("android/content/ClipData", "laptop")
+    let d = if c.kind == "" { j.from(made.0, "newPlainText", "($CHARS$CHARS)Landroid/content/ClipData;", [j.tx(made.1), j.tx(c.text)]) } else {
+        if !c.kind.starts_with("image/") || c.bytes.len() == 0 { return }
+        let dir = disk.join(std.bytes.of_str(j.said(j.get(app, "getFilesDir", "()Ljava/io/File;", []))), "clip")
+        // The one before: whoever wanted it has it.
+        let _ = try std.os.mkdir_all(std.text.from_utf8_lossy(dir))
+        if (try disk.list_path(dir, true)) is .Ok(all) { for e in all.entries { std.os.unlink_bytes_quiet(disk.join(dir, all.name(e))) } }
+        // Another name each time, since others remember a picture by its address.
+        let path = disk.join(dir, "${std.sys.Clock.now()}.${c.kind[6..c.kind.len()]}")
+        let wrote = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(path), c.bytes)
+        if wrote is .Err(_) { return }
+        let u = j.from("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", [j.tx(lent(path))])
+        j.from(made.0, "newUri", "(Landroid/content/ContentResolver;${CHARS}Landroid/net/Uri;)Landroid/content/ClipData;", [bridge.ob(j.get(app, "getContentResolver", RESOLVER, [])), j.tx(made.1), bridge.ob(u)])
+    }
+    if d.is_null() { return }
+    if c.secret {
+        // Android shows dots for it.
+        let b = j.new("android/os/PersistableBundle", "()V", [])
+        j.do(b, "putBoolean", "(Ljava/lang/String;Z)V", [j.tx("android.content.extra.IS_SENSITIVE"), bridge.yes(true)])
+        j.do(j.get(d, "getDescription", "()Landroid/content/ClipDescription;", []), "setExtras", "(Landroid/os/PersistableBundle;)V", [bridge.ob(b)])
+    }
+    j.do(service(j, app, "clipboard"), "setPrimaryClip", "(Landroid/content/ClipData;)V", [bridge.ob(d)])
+}
+
+/// What's copied. Nothing unless our screen is in front, or if we put it there ourselves.
+fn get_clip(j: bridge.Java, app: jni.JObject) -> Option<talk.Clip> needs { std.Unsafe, jni.JniCall } {
+    let d = j.get(service(j, app, "clipboard"), "getPrimaryClip", "()Landroid/content/ClipData;", [])
+    if d.is_null() || j.int(d, "getItemCount", "()I", []) == 0 { return .None }
+    let it = j.get(d, "getItemAt", "(I)Landroid/content/ClipData$$Item;", [bridge.nr(0)])
+    let about = j.get(d, "getDescription", "()Landroid/content/ClipDescription;", [])
+    let more = if about.is_null() { about } else { j.get(about, "getExtras", "()Landroid/os/PersistableBundle;", []) }
+    let secret = !more.is_null() && j.is(more, "getBoolean", "(Ljava/lang/String;Z)Z", [j.tx("android.content.extra.IS_SENSITIVE"), bridge.yes(false)])
+    let u = j.get(it, "getUri", "()Landroid/net/Uri;", [])
+    if !u.is_null() && !about.is_null() && j.is(about, "hasMimeType", "(Ljava/lang/String;)Z", [j.tx("image/*")]) {
+        if j.said(u).starts_with(LEND) { return .None }
+        let all = j.get(app, "getContentResolver", RESOLVER, [])
+        let kind = j.said(j.get(all, "getType", "(Landroid/net/Uri;)Ljava/lang/String;", [bridge.ob(u)]))
+        let from = j.get(all, "openInputStream", "(Landroid/net/Uri;)Ljava/io/InputStream;", [bridge.ob(u)])
+        if from.is_null() || !kind.starts_with("image/") { return .None }
+        let b = j.get_bytes(from, MOST + 1)
+        j.do(from, "close", "()V", [])
+        if b.len() == 0 || b.len() > MOST.to_u64() { return .None }
+        return .Some(talk.Clip { kind, bytes: move b, secret })
+    }
+    let text = j.said(j.get(it, "coerceToText", "(Landroid/content/Context;)$CHARS", [bridge.ob(app)]))
+    if text.trim() == "" { .None } else { .Some(talk.Clip { text, secret }) }
+}
+
+/// Tells clips apart without keeping them.
+fn mark_of(c: talk.Clip) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for part in [std.bytes.of_str(c.kind), std.bytes.of_str(c.text), c.bytes.clone()] { for b in part { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) } }
+    h
+}
+
+@export("Java_app_echoblood_Copies_onPrimaryClipChanged")
+pub fn copies(env: u64, me: u64) { provide { bridge.Os } { tell(COPIES, [], "") } }
+
+/// Whether the copies of other apps can be read, too.
+fn sees_copies(j: bridge.Java, app: jni.JObject) -> bool needs { std.Unsafe, jni.JniCall } { allowed(j, app, "READ_LOGS") && j.is_from("android/provider/Settings", "canDrawOverlays", "(Landroid/content/Context;)Z", [bridge.ob(app)]) }
+
+/// Reads the system's notes about the clipboard, on a thread of its own. When Android writes that it
+/// kept a new copy from us, we go and get it.
+fn overhear(j: bridge.Java) needs { std.Unsafe, jni.JniCall, bridge.Os } {
+    let app = j.from("android/app/ActivityThread", "currentApplication", "()Landroid/app/Application;", [])
+    let words = j.array("java.lang.String", [j.text("logcat"), j.text("-T"), j.text("1"), j.text("-v"), j.text("brief"), j.text("ClipboardService:I"), j.text("*:S")])
+    let run = j.get(j.from("java/lang/Runtime", "getRuntime", "()Ljava/lang/Runtime;", []), "exec", "([Ljava/lang/String;)Ljava/lang/Process;", [bridge.ob(words)])
+    if !run.is_null() {
+        let from = j.new("java/io/BufferedReader", "(Ljava/io/Reader;)V", [bridge.ob(j.new("java/io/InputStreamReader", "(Ljava/io/InputStream;)V", [bridge.ob(j.get(run, "getInputStream", "()Ljava/io/InputStream;", []))]))])
+        loop {
+            j.begin()
+            let l = j.get(from, "readLine", "()Ljava/lang/String;", [])
+            let over = l.is_null()
+            let s = if over { "" } else { j.said(l).lower() }
+            if s.contains("app.echoblood") && (s.contains("denying") || s.contains("denied")) && bridge.flag(bridge.GLANCES) {
+                let i = intent_for(j, app, "Glance")
+                let _ = j.get(i, "addFlags", "(I)Landroid/content/Intent;", [bridge.nr(0x1000_0000)])
+                j.do(app, "startActivity", "(Landroid/content/Intent;)V", [bridge.ob(i)])
+            }
+            j.end()
+            if over || !bridge.flag(bridge.GLANCES) { break }
+        }
+        j.do(run, "destroy", "()V", [])
+    }
+    bridge.lower(bridge.HEARING)
+}
+
+@export("Java_app_echoblood_Glance_n_1onWindowFocusChanged")
+pub fn glance(env: u64, me: u64, on: u8) {
+    provide { std.Unsafe, std.os.Libc } { provide { jni.JniCall, bridge.Os, kernel.Calls, std.sys.Clock.Live } {
+        if on == 0 { return }
+        let j = bridge.java(env)
+        let it = jni.JObject.from_raw(me)
+        // The clipboard hears a little later than the window that we're in front.
+        let none: [i32; 2] = [0, 0]
+        for _ in 0..5u64 {
+            let _ = bridge.Os.poll(mut none, 0, 60)
+            if get_clip(j, it) is .Some(c) {
+                let path = "${j.said(j.get(it, "getFilesDir", "()Ljava/io/File;", []))}/copied"
+                let wrote = try std.fs_ops.write_atomic(path, c.body())
+                if wrote is .Ok(_) { tell(COPIED, [], std.bytes.of_str(path)) }
+                break
+            }
+        }
+        j.do(it, "finish", "()V", [])
+    } }
+}
+
+/// Listens, or stops: as the gate is, and as Android lets us.
+fn Limbs.glances(l: Limbs, on: bool) needs { std.Unsafe, jni.JniCall, bridge.Os } {
+    if !on { return bridge.lower(bridge.GLANCES) }
+    bridge.lift(bridge.GLANCES)
+    if bridge.flag(bridge.HEARING) { return }
+    bridge.lift(bridge.HEARING)
+    let none = jni.JValue.null()
+    let t = l.j.new("app/echoblood/Heart", "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;J)V", [none, none, l.j.tx("copies"), bridge.far(16 << 20)])
+    l.j.do(t, "start", "()V", [])
+}
+
+/// Sends what was copied, unless it's known there.
+fn Limbs.pass_on(mut l: Limbs, mut a: face.App, w: pocket.Wire, c: talk.Clip) needs { std.sys.Clock, std.os.Libc } {
+    let mark = mark_of(c)
+    if mark == l.copied { return }
+    l.copied = mark
+    w.say(.Tell { op: line.CLIP, body: c.body() })
+    if !c.secret { l.clipped(mut a, if c.kind == "" { c.text.clone() } else { "A picture" }, true) }
+}
+
+/// Our screen is in front: what was copied elsewhere can be read now.
+fn Limbs.look_at_clip(mut l: Limbs, mut a: face.App, w: pocket.Wire) needs { std.Unsafe, jni.JniCall, std.sys.Clock, std.os.Libc } {
+    if l.open & 4 == 0 || !a.up() { return }
+    if get_clip(l.j, l.app) is .Some(c) { l.pass_on(mut a, w, c) }
+}

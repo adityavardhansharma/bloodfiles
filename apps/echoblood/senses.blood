@@ -23,7 +23,7 @@ struct Senses {
 }
 
 /// The whole life of the thread.
-fn sense(j: bridge.Java, fd: i32) needs { std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc, kernel.Calls } {
+fn sense(j: bridge.Java, fd: i32) needs { std.sys.Clock, std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc, kernel.Calls } {
     let app = j.keep(j.from("android/app/ActivityThread", "currentApplication", "()Landroid/app/Application;", []))
     let s = Senses { j, app, fd, may: 0, ear: jni.JObject.null(), held: [], icons: [], tone: jni.JObject.null(), was: [], media: [], call: 0, number: "", out: [] }
     let have: Vec<u8> = []
@@ -123,7 +123,7 @@ priv fn Senses.tell_status(mut s: Senses, anyway: bool) needs { std.Unsafe, jni.
 
 const NOT_ALLOWED: str = "the phone doesn't allow that yet: see Settings in echoblood"
 
-priv fn Senses.asked(mut s: Senses, m: line.Said) needs { std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc } {
+priv fn Senses.asked(mut s: Senses, m: line.Said) needs { kernel.Calls, std.sys.Clock, std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc } {
     let (j, app) = (s.j, s.app)
     let need = match m.op {
         line.NOTES | line.NOTE_DO => talk.CAN_NOTES, line.THREADS | line.TEXTS | line.TEXT_SEND => talk.CAN_TEXTS, line.PEOPLE => talk.CAN_PEOPLE, line.CALL_DO => talk.CAN_CALLS
@@ -153,8 +153,7 @@ priv fn Senses.asked(mut s: Senses, m: line.Said) needs { std.Unsafe, jni.JniCal
             set_clip(j, app, c)
             s.answer(m, "")
         } else {
-            let t = clip_text(j, app)
-            if t == "" { s.sorry(m, "Android only shows the clipboard to the app in front: open echoblood once") } else { s.answer(m, talk.Clip { text: t }.body()) }
+            if get_clip(j, app) is .Some(c) { s.answer(m, c.body()) } else { s.sorry(m, "Android only shows the clipboard to the app in front: open echoblood once") }
         }
         line.NOTIFY => {
             let a = talk.Alert.of(m.body)
@@ -421,29 +420,9 @@ priv fn open_link(j: bridge.Java, app: jni.JObject, to: str) needs { std.Unsafe,
 
 // The clipboard
 
-fn set_clip(j: bridge.Java, app: jni.JObject, c: talk.Clip) needs { std.Unsafe, jni.JniCall } {
-    if c.kind != "" { return }
-    let d = j.from("android/content/ClipData", "newPlainText", "($CHARS$CHARS)Landroid/content/ClipData;", [j.tx("laptop"), j.tx(c.text)])
-    if c.secret {
-        // Android shows dots for it.
-        let b = j.new("android/os/PersistableBundle", "()V", [])
-        j.do(b, "putBoolean", "(Ljava/lang/String;Z)V", [j.tx("android.content.extra.IS_SENSITIVE"), bridge.yes(true)])
-        j.do(j.get(d, "getDescription", "()Landroid/content/ClipDescription;", []), "setExtras", "(Landroid/os/PersistableBundle;)V", [bridge.ob(b)])
-    }
-    j.do(service(j, app, "clipboard"), "setPrimaryClip", "(Landroid/content/ClipData;)V", [bridge.ob(d)])
-}
-
-/// What's copied, as text. Nothing unless our screen is in front.
-fn clip_text(j: bridge.Java, app: jni.JObject) -> str needs { std.Unsafe, jni.JniCall } {
-    let d = j.get(service(j, app, "clipboard"), "getPrimaryClip", "()Landroid/content/ClipData;", [])
-    if d.is_null() || j.int(d, "getItemCount", "()I", []) == 0 { return "" }
-    let it = j.get(d, "getItemAt", "(I)Landroid/content/ClipData$$Item;", [bridge.nr(0)])
-    j.said(j.get(it, "coerceToText", "(Landroid/content/Context;)$CHARS", [bridge.ob(app)]))
-}
-
 // Ringing, so that it's found
 
-priv fn Senses.ring(mut s: Senses) needs { std.Unsafe, jni.JniCall } {
+priv fn Senses.ring(mut s: Senses) needs { std.Unsafe, jni.JniCall, bridge.Os } {
     let (j, app) = (s.j, s.app)
     s.hush()
     let a = service(j, app, "audio")
@@ -458,15 +437,40 @@ priv fn Senses.ring(mut s: Senses) needs { std.Unsafe, jni.JniCall } {
     j.do(r, "setLooping", "(Z)V", [bridge.yes(true)])
     j.do(r, "play", "()V", [])
     s.tone = j.keep(r)
-    post(j, app, 42, "Your laptop is looking for this phone", "Touch to stop ringing", "", "")
+    bridge.lift(bridge.RINGS)
+    ring_note(j, app)
 }
 
-priv fn Senses.hush(mut s: Senses) needs { std.Unsafe, jni.JniCall } {
+priv fn Senses.hush(mut s: Senses) needs { std.Unsafe, jni.JniCall, bridge.Os } {
     if s.tone.is_null() { return }
     s.j.do(s.tone, "stop", "()V", [])
     s.j.forget(s.tone)
     s.tone = jni.JObject.null()
-    s.j.do(service(s.j, s.app, "notification"), "cancel", "(I)V", [bridge.nr(42)])
+    s.j.do(service(s.j, s.app, "notification"), "cancel", "(I)V", [bridge.nr(44)])
+    bridge.lower(bridge.RINGS)
+    tell(HUSHED, [], "")
+}
+
+/// Says why it rings: over the lock if the screen is off, and above whatever is there if it isn't.
+priv fn ring_note(j: bridge.Java, app: jni.JObject) needs { std.Unsafe, jni.JniCall } {
+    let m = service(j, app, "notification")
+    let c = j.new("android/app/NotificationChannel", "(Ljava/lang/String;${CHARS}I)V", [j.tx("ring"), j.tx("Finding this phone"), bridge.nr(4)])
+    // It makes noise enough.
+    j.do(c, "setSound", "(Landroid/net/Uri;Landroid/media/AudioAttributes;)V", [bridge.none(), bridge.none()])
+    j.do(m, "createNotificationChannel", "(Landroid/app/NotificationChannel;)V", [bridge.ob(c)])
+    let b = j.new("android/app/Notification$$Builder", "(Landroid/content/Context;Ljava/lang/String;)V", [bridge.ob(app), j.tx("ring")])
+    let builder = "Landroid/app/Notification$$Builder;"
+    let _ = j.get(b, "setContentTitle", "($CHARS)$builder", [j.tx("Your laptop is looking for this phone")])
+    let _ = j.get(b, "setContentText", "($CHARS)$builder", [j.tx("A volume key stops it, too")])
+    let r = j.get(app, "getResources", "()Landroid/content/res/Resources;", [])
+    let _ = j.get(b, "setSmallIcon", "(I)$builder", [bridge.nr(j.int(r, "getIdentifier", "(${STR}${STR}${STR})I", [j.tx("tile"), j.tx("drawable"), j.tx("app.echoblood")]))])
+    let _ = j.get(b, "setCategory", "(Ljava/lang/String;)$builder", [j.tx("alarm")])
+    let _ = j.get(b, "setOngoing", "(Z)$builder", [bridge.yes(true)])
+    let open = to_main(j, app, 16, "rung")
+    let _ = j.get(b, "setContentIntent", "(Landroid/app/PendingIntent;)$builder", [bridge.ob(open)])
+    let _ = j.get(b, "setFullScreenIntent", "(Landroid/app/PendingIntent;Z)$builder", [bridge.ob(open), bridge.yes(true)])
+    button(j, b, "Stop ringing", to_link(j, app, 17, "hush"))
+    j.do(m, "notify", "(ILandroid/app/Notification;)V", [bridge.nr(44), bridge.ob(j.get(b, "build", "()Landroid/app/Notification;", []))])
 }
 
 // Tables of Android's: messages, people, photos

@@ -10,7 +10,7 @@ struct Limbs {
     /// The gates that are open, by their place in the list.
     open: u64
     /// What the clipboard held when it was last told, by us or by them.
-    copied: str
+    copied: u64
     /// Letters the keyboard still changes its mind about.
     composing: str
     zone: i64
@@ -43,7 +43,7 @@ fn Limbs.new(j: bridge.Java, app: jni.JObject, home: Vec<u8>) -> Limbs needs { s
     ops.delete([disk.join(home, "shots"), disk.join(home, "sending")], ops.Meter.new(), 1)
     let zone = j.from("java/util/TimeZone", "getDefault", "()Ljava/util/TimeZone;", [])
     let open = match disk.read(disk.join(home, "gates")) { .Some(b) => (try std.num.parse_u64(std.text.from_utf8_lossy(b).trim())).ok() ?? ALL, .None => ALL }
-    Limbs { j, app, home: home.clone(), places: [], paces: [], open, copied: "", composing: "", zone: j.int(zone, "getOffset", "(J)I", [bridge.far(wall())]).to_i64() / 1000, seen: false, waiting: [], ears: Ears { rec: 0, on: false, session: 0, seq: 0 }, wanted: 0, sight: Sight.none(home), pages: [], asked_peer: 0, asked_id: 0 }
+    Limbs { j, app, home: home.clone(), places: [], paces: [], open, copied: 0, composing: "", zone: j.int(zone, "getOffset", "(J)I", [bridge.far(wall())]).to_i64() / 1000, seen: false, waiting: [], ears: Ears { rec: 0, on: false, session: 0, seq: 0 }, wanted: 0, sight: Sight.none(home), pages: [], asked_peer: 0, asked_id: 0 }
 }
 
 const ALL: u64 = 0xffff
@@ -54,7 +54,7 @@ fn wall() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 priv fn Limbs.today(l: Limbs) -> str needs { std.sys.Clock } { kinds.when(wall() / 1000, wall() / 1000, l.zone) }
 
 /// Looks again at what Android allows, and tells everyone.
-fn Limbs.gates(l: Limbs, mut a: face.App, w: pocket.Wire) needs { std.Unsafe, jni.JniCall, std.os.Libc } {
+fn Limbs.gates(l: Limbs, mut a: face.App, w: pocket.Wire) needs { std.Unsafe, jni.JniCall, std.os.Libc, bridge.Os } {
     let (j, app) = (l.j, l.app)
     let able = abilities(j, app)
     if a.gates.len() == 0 { a.gates = face.all_gates() }
@@ -67,8 +67,10 @@ fn Limbs.gates(l: Limbs, mut a: face.App, w: pocket.Wire) needs { std.Unsafe, jn
             "take" => true
             "awake" => j.is(service(j, app, "power"), "isIgnoringBatteryOptimizations", "(Ljava/lang/String;)Z", [j.tx("app.echoblood")])
             "files" => able & talk.CAN_FILES != 0
+            "copies" => sees_copies(j, app)
             _ => able & bit(key) != 0
         }
+        if key == "copies" { l.glances(a.gates[i].on && a.gates[i].can && l.open & 4 != 0) }
         if key == "take" { take = a.gates[i].on }
         if key == "files" { files = a.gates[i].on && a.gates[i].can }
         if a.gates[i].on { may |= bit(key) }
@@ -97,6 +99,7 @@ priv fn Limbs.ask_for(l: Limbs, a: face.App, key: str) needs { std.Unsafe, jni.J
         "calls" => l.permit(a, "READ_PHONE_STATE READ_CALL_LOG ANSWER_PHONE_CALLS CALL_PHONE")
         "camera" => l.permit(a, "CAMERA")
         "mic" => l.permit(a, "RECORD_AUDIO")
+        "copies" => if !l.j.is_from("android/provider/Settings", "canDrawOverlays", "(Landroid/content/Context;)Z", [bridge.ob(l.app)]) { l.settings_page(a, "android.settings.action.MANAGE_OVERLAY_PERMISSION", true) }
         _ => {}
     }
 }
@@ -142,8 +145,13 @@ fn Limbs.serve(mut l: Limbs, mut a: face.App, w: pocket.Wire, mut cmds: ui.Cmds<
             if a.activity != 0 { j.do(bridge.object(a.activity), "startActivityForResult", "(Landroid/content/Intent;I)V", [bridge.ob(i), bridge.nr(7)]) }
         }
         .SendClip => {
-            let t = clip_text(j, l.app)
-            if t == "" { a.tell("Nothing is copied", mut cmds) } else { l.send_text(mut a, w, t, mut cmds) }
+            if get_clip(j, l.app) is .Some(c) {
+                if !a.up() { a.tell("The laptop isn't there", mut cmds) } else {
+                    l.copied = 0
+                    l.pass_on(mut a, w, c)
+                    a.tell("Ready to paste on the laptop", mut cmds)
+                }
+            } else { a.tell("Nothing is copied", mut cmds) }
         }
         .SendText { text } => l.send_text(mut a, w, text, mut cmds)
         .OpenLink { text } => {
@@ -151,8 +159,9 @@ fn Limbs.serve(mut l: Limbs, mut a: face.App, w: pocket.Wire, mut cmds: ui.Cmds<
             w.say(.Ask { peer, tag: TAG_SAY, op: line.OPEN, body: talk.words(to) })
         }
         .Copy { at } => if at < a.clips.len() {
-            l.copied = a.clips[at].text.clone()
-            set_clip(j, l.app, talk.Clip { text: a.clips[at].text.clone() })
+            let c = talk.Clip { text: a.clips[at].text.clone() }
+            l.copied = mark_of(c)
+            set_clip(j, l.app, c)
             a.tell("Copied", mut cmds)
         }
         .Ring { on } => {
@@ -182,7 +191,10 @@ fn Limbs.serve(mut l: Limbs, mut a: face.App, w: pocket.Wire, mut cmds: ui.Cmds<
         .Gate { which, on } => {
             l.open = if on { l.open | 1 << which } else { l.open & ~(1 << which) }
             let _ = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(disk.join(l.home, "gates")), std.bytes.of_str("${l.open}"))
-            if on && !a.gates[which].can { l.ask_for(a, a.gates[which].key) }
+            if on && !a.gates[which].can {
+                l.ask_for(a, a.gates[which].key)
+                if a.gates[which].key == "copies" && !allowed(j, l.app, "READ_LOGS") { a.tell("Once, by cable: efblood phone copies", mut cmds) }
+            }
             l.gates(mut a, w)
         }
         .List { path } => w.say(.Ask { peer, tag: TAG_LIST, op: if path == "" { line.ROOTS } else { line.LIST }, body: if path == "" { [] } else { talk.Look { path: path.clone() }.body() } })
@@ -216,13 +228,14 @@ fn Limbs.serve(mut l: Limbs, mut a: face.App, w: pocket.Wire, mut cmds: ui.Cmds<
             if on { a.heard = "" } else { l.listen_off(mut a, w, talk.CANCEL) }
             l.voice(a, w, talk.Voice { what: if on { talk.HELLO } else { talk.BYE } })
         }
+        .Hush => l.quiet(mut a, w)
         .Leave => if a.activity != 0 { let _ = j.is(bridge.object(a.activity), "moveTaskToBack", "(Z)Z", [bridge.yes(true)]) }
     } }
 }
 
 priv fn played(p: face.Playing, on: bool, at: u64, volume: u64) -> face.Playing { face.Playing { app: p.app.clone(), title: p.title.clone(), artist: p.artist.clone(), on, at, length: p.length, volume, art: p.art } }
 
-priv fn Limbs.clipped(mut l: Limbs, mut a: face.App, text: str, ours: bool) needs { std.sys.Clock } {
+fn Limbs.clipped(mut l: Limbs, mut a: face.App, text: str, ours: bool) needs { std.sys.Clock } {
     if a.clips.len() > 0 && a.clips[0].text == text { return }
     let _ = (try a.clips.insert(0, face.Clip { text: text.clone(), ours, when: l.today() })).ok()
     if a.clips.len() > 30 { a.clips.truncate(30) }
@@ -230,24 +243,15 @@ priv fn Limbs.clipped(mut l: Limbs, mut a: face.App, text: str, ours: bool) need
 
 fn Limbs.send_text(mut l: Limbs, mut a: face.App, w: pocket.Wire, text: str, mut cmds: ui.Cmds<face.Msg>) needs { std.sys.Clock, std.os.Libc } {
     if !a.up() { return a.tell("The laptop isn't there", mut cmds) }
-    l.copied = text.clone()
-    w.say(.Tell { op: line.CLIP, body: talk.Clip { text: text.clone() }.body() })
+    let c = talk.Clip { text: text.clone() }
+    l.copied = mark_of(c)
+    w.say(.Tell { op: line.CLIP, body: c.body() })
     l.clipped(mut a, text, true)
     a.tell("Ready to paste on the laptop", mut cmds)
 }
 
-/// Our screen is in front: what was copied elsewhere can be read now.
-fn Limbs.look_at_clip(mut l: Limbs, mut a: face.App, w: pocket.Wire) needs { std.Unsafe, jni.JniCall, std.sys.Clock, std.os.Libc } {
-    if l.open & 4 == 0 || !a.up() { return }
-    let t = clip_text(l.j, l.app)
-    if t == "" || t == l.copied { return }
-    l.copied = t.clone()
-    w.say(.Tell { op: line.CLIP, body: talk.Clip { text: t.clone() }.body() })
-    l.clipped(mut a, t, true)
-}
-
 /// What the link has to say.
-fn Limbs.news(mut l: Limbs, mut a: face.App, w: pocket.Wire, x: pocket.From, mut cmds: ui.Cmds<face.Msg>) needs { std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc, std.sys.Clock } {
+fn Limbs.news(mut l: Limbs, mut a: face.App, w: pocket.Wire, x: pocket.From, mut cmds: ui.Cmds<face.Msg>) needs { kernel.Calls, std.Unsafe, jni.JniCall, bridge.Os, std.os.Libc, std.sys.Clock } {
     let j = l.j
     match x {
         .Peers { all } => {
@@ -323,10 +327,10 @@ fn Limbs.news(mut l: Limbs, mut a: face.App, w: pocket.Wire, x: pocket.From, mut
             }
             line.CLIP => {
                 let c = talk.Clip.of(body)
-                if l.open & 4 == 0 || c.kind != "" { return }
-                l.copied = c.text.clone()
+                if l.open & 4 == 0 { return }
+                l.copied = mark_of(c)
                 set_clip(j, l.app, c)
-                if !c.secret { l.clipped(mut a, c.text, false) }
+                if !c.secret && c.kind == "" { l.clipped(mut a, c.text, false) }
             }
             line.DICTATE => l.voiced(mut a, w, talk.Voice.of(body))
             line.MEDIA => if peer == a.at { playing(mut a, talk.get_media(body)) }
@@ -346,6 +350,8 @@ fn Limbs.news(mut l: Limbs, mut a: face.App, w: pocket.Wire, x: pocket.From, mut
                 TAG_ORDERS => {
                     a.orders.clear()
                     for o in talk.get_orders(body) { a.orders.push(face.Order { id: o.id, name: o.name.clone(), icon: o.icon.clone(), ask: o.ask }) }
+                    // It can have its button now.
+                    if a.up() { l.stand("Connected to ${a.laptops[a.at].name}", a) }
                 }
                 TAG_MEDIA => playing(mut a, talk.get_media(body))
                 TAG_LIST => l.listed(mut a, talk.get_entries(body), op == line.ROOTS)
@@ -414,13 +420,13 @@ priv fn Limbs.loads(mut l: Limbs, mut a: face.App, all: Vec<pocket.Load>) needs 
 // Files from other apps, and ours for them
 
 /// The address under which another app may read a file of ours.
-priv fn lent(path: [u8]) -> str {
+fn lent(path: [u8]) -> str {
     let out = "content://app.echoblood.files"
     for c in path { out = if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '/' || c == '.' || c == '-' || c == '_' { "$out${std.text.from_utf8_lossy([c])}" } else { "$out%${std.text.fmt_hex_u64(c.to_u64(), 2)}" } }
     out
 }
 
-priv fn kind_of(j: bridge.Java, path: [u8]) -> str needs { std.Unsafe, jni.JniCall } {
+fn kind_of(j: bridge.Java, path: [u8]) -> str needs { std.Unsafe, jni.JniCall } {
     let name = std.text.from_utf8_lossy(disk.name_of(path))
     let at = (try name.rfind(".")).ok()
     let end = match at { .Some(i) => name[i + 1..name.len()].lower(), .None => "" }
@@ -536,7 +542,15 @@ fn Limbs.intent(mut l: Limbs, mut a: face.App, w: pocket.Wire, i: jni.JObject, m
             l.send_all(mut a, w, move paths, mut cmds)
         }
         "android.intent.action.VIEW" => l.code(mut a, w, j.said(j.get(i, "getData", "()Landroid/net/Uri;", [])), mut cmds)
+        "android.intent.action.PROCESS_TEXT" => {
+            let t = j.said(j.get(i, "getCharSequenceExtra", "(Ljava/lang/String;)$CHARS", [j.tx("android.intent.extra.PROCESS_TEXT")]))
+            if t != "" { a.want(.SendText { text: t }) }
+        }
         "clip" => cmds.after(std.time.millis(350), .Do { want: .SendClip })
+        "files" => a.want(.SendFiles)
+        "dictate" => if a.laptops.len() > 0 { cmds.after(std.time.millis(50), .Show { over: .Dictate }) }
+        "scan" => if a.laptops.len() > 0 { cmds.after(std.time.millis(50), .Show { over: .Shoot }) }
+        "rung" => a.over = .Rung
         _ => {}
     }
 }
@@ -564,11 +578,34 @@ fn Limbs.chosen(mut l: Limbs, mut a: face.App, w: pocket.Wire, i: jni.JObject, m
     l.send_all(mut a, w, move paths, mut cmds)
 }
 
+/// Found: the ringing stops, and the screen doesn't stay before the lock.
+fn Limbs.quiet(l: Limbs, mut a: face.App, w: pocket.Wire) needs { std.Unsafe, jni.JniCall, std.os.Libc } {
+    w.say(.Sense { op: line.RING, body: talk.words("stop") })
+    l.hushed(mut a)
+}
+
+fn Limbs.hushed(l: Limbs, mut a: face.App) needs { std.Unsafe, jni.JniCall } {
+    if a.over == .Rung { a.over = .Nothing }
+    if a.activity != 0 { l.j.do(bridge.object(a.activity), "setShowWhenLocked", "(Z)V", [bridge.yes(false)]) }
+}
+
+/// Pressed on a notification of ours.
+fn Limbs.pressed(l: Limbs, mut a: face.App, w: pocket.Wire, what: str) needs { std.Unsafe, jni.JniCall, std.os.Libc } {
+    if what == "hush" { l.quiet(mut a, w) }
+    if what == "lock" && l.locks(a) is .Some(id) { a.want(.Run { id }) }
+}
+
+/// The laptop's command that locks it.
+priv fn Limbs.locks(_l: Limbs, a: face.App) -> Option<u64> {
+    if a.up() { for o in a.orders { if o.icon == "lock" && !o.ask { return .Some(o.id) } } }
+    .None
+}
+
 /// The words of the notification that stays, and of the widget.
 priv fn Limbs.stand(l: Limbs, says: str, a: face.App) needs { std.Unsafe, jni.JniCall } {
     let j = l.j
     let m = service(j, l.app, "notification")
-    if j.is(m, "areNotificationsEnabled", "()Z", []) { j.do(m, "notify", "(ILandroid/app/Notification;)V", [bridge.nr(1), bridge.ob(standing_note(j, l.app, says))]) }
+    if j.is(m, "areNotificationsEnabled", "()Z", []) { j.do(m, "notify", "(ILandroid/app/Notification;)V", [bridge.nr(1), bridge.ob(standing_note(j, l.app, says, a.up(), l.locks(a) is .Some(_)))]) }
     let w = j.from("android/appwidget/AppWidgetManager", "getInstance", "(Landroid/content/Context;)Landroid/appwidget/AppWidgetManager;", [bridge.ob(l.app)])
     if w.is_null() { return }
     let r = j.get(l.app, "getResources", "()Landroid/content/res/Resources;", [])
@@ -579,6 +616,10 @@ priv fn Limbs.stand(l: Limbs, says: str, a: face.App) needs { std.Unsafe, jni.Jn
     for (name, text) in [("widget_name", if a.at < a.laptops.len() { a.laptops[a.at].name.clone() } else { "echoblood" }), ("widget_state", "${if a.up() { "Connected" } else { "Not in reach" }}$battery")] {
         let at = j.int(r, "getIdentifier", "(${STR}${STR}${STR})I", [j.tx(name), j.tx("id"), j.tx("app.echoblood")])
         if at != 0 { j.do(v, "setTextViewText", "(I$CHARS)V", [bridge.nr(at), j.tx(text)]) }
+    }
+    for (name, what, id) in [("widget_files", "files", 11i32), ("widget_clip", "clip", 12i32), ("all", "", 13i32)] {
+        let at = j.int(r, "getIdentifier", "(${STR}${STR}${STR})I", [j.tx(name), j.tx("id"), j.tx("app.echoblood")])
+        if at != 0 { j.do(v, "setOnClickPendingIntent", "(ILandroid/app/PendingIntent;)V", [bridge.nr(at), bridge.ob(to_main(j, l.app, id, what))]) }
     }
     let us = j.new("android/content/ComponentName", "(Ljava/lang/String;Ljava/lang/String;)V", [j.tx("app.echoblood"), j.tx("app.echoblood.Widget")])
     j.do(w, "updateAppWidget", "(Landroid/content/ComponentName;Landroid/widget/RemoteViews;)V", [bridge.ob(us), bridge.ob(v)])
