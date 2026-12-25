@@ -1,0 +1,279 @@
+/// Guessing squares as AV1 does (7.11.2): from the points above and to the left.
+namespace film
+
+/// Where a row of points beside a square starts in its array: there's room before the corner.
+const E0: u64 = 16
+
+/// What a guess is made from.
+struct Guess {
+    /// The square's sides, as powers of two.
+    wl: u64
+    hl: u64
+    /// 0 even, 1 to 8 along lines, 9 to 11 fading, 12 by the likeliest neighbour.
+    way: u64
+    /// For lines: at what angle.
+    angle: i32 = 0
+    left: bool
+    up: bool
+    /// How many points above and to the left are there, going on past the square.
+    ups: u64
+    lefts: u64
+    /// How much picture there is from here on.
+    room: (u64, u64)
+    /// Whether what's beside fades too.
+    fading: bool = false
+    /// Whether the points beside are smoothed for lines.
+    soft: bool = false
+    /// One of five ways of spreading, or 5 for none.
+    spread: u64 = 5
+    bits: u32
+}
+
+/// Fills a square. `e`, `l`: room for the points above and to the left.
+fn guess1(mut p: Vec<u16>, at: u64, wide: u64, g: Guess, mut e: [i32; 304], mut l: [i32; 304]) {
+    let (w, h) = (1u64 << g.wl, 1u64 << g.hl)
+    let mid = 1i32 << (g.bits - 1).to_i32()
+    let long = if g.way >= 1 && g.way <= 8 { w + h } else { 0 }
+    // How many are needed: past the square only for lines.
+    let (an, bn) = (std.num.max(w, long), std.num.max(h, long))
+    if g.up {
+        let n = std.num.min(an, g.ups)
+        let row = at - wide
+        for i in 0..n { e[E0 + i] = p[row + i].to_i32() }
+        let last = e[E0 + n - 1]
+        for i in n..an { e[E0 + i] = last }
+    } else {
+        let v = if g.left { p[at - 1].to_i32() } else { mid - 1 }
+        for i in 0..an { e[E0 + i] = v }
+    }
+    if g.left {
+        let n = std.num.min(bn, g.lefts)
+        for i in 0..n { l[E0 + i] = p[at + i * wide - 1].to_i32() }
+        let last = l[E0 + n - 1]
+        for i in n..bn { l[E0 + i] = last }
+    } else {
+        let v = if g.up { p[at - wide].to_i32() } else { mid + 1 }
+        for i in 0..bn { l[E0 + i] = v }
+    }
+    let corner = if g.up && g.left { p[at - wide - 1].to_i32() } else if g.up { p[at - wide].to_i32() } else if g.left { p[at - 1].to_i32() } else { mid }
+    e[E0 - 1] = corner
+    l[E0 - 1] = corner
+    if g.spread < 5 { return spread(mut p, at, wide, w, h, g.spread, g.bits, e, l) }
+    match g.way {
+        0 => {
+            let sum: i32 = 0
+            if g.left { for i in 0..h { sum += l[E0 + i] } }
+            if g.up { for i in 0..w { sum += e[E0 + i] } }
+            let (wi, hi) = (w.to_i32(), h.to_i32())
+            let v = if g.left && g.up { (sum + (wi + hi >> 1)) / (wi + hi) } else if g.left { sum + (hi >> 1) >> g.hl.to_i32() } else if g.up { sum + (wi >> 1) >> g.wl.to_i32() } else { mid }
+            let v = v.to_u16()
+            for y in 0..h { row_of(mut p, at + y * wide, w, v) }
+        }
+        9 => for y in 0..h {
+            let fy = FADES[h + y].to_i32()
+            let (a, b) = ((256 - fy) * l[E0 + h - 1] + 256, l[E0 + y])
+            for x in 0..w {
+                let fx = FADES[w + x].to_i32()
+                p[at + y * wide + x] = (fy * e[E0 + x] + a + fx * b + (256 - fx) * e[E0 + w - 1] >> 9).to_u16()
+            }
+        }
+        10 => for y in 0..h {
+            let fy = FADES[h + y].to_i32()
+            let a = (256 - fy) * l[E0 + h - 1] + 128
+            for x in 0..w { p[at + y * wide + x] = (fy * e[E0 + x] + a >> 8).to_u16() }
+        }
+        11 => for y in 0..h {
+            let b = l[E0 + y]
+            for x in 0..w {
+                let fx = FADES[w + x].to_i32()
+                p[at + y * wide + x] = (fx * b + (256 - fx) * e[E0 + w - 1] + 128 >> 8).to_u16()
+            }
+        }
+        12 => for y in 0..h {
+            let b = l[E0 + y]
+            for x in 0..w {
+                let a = e[E0 + x]
+                // How far the sum's flat guess is from each of the three.
+                let (dl, da, dc) = (dist(a, corner), dist(b, corner), dist(a + b, 2 * corner))
+                p[at + y * wide + x] = (if dl <= da && dl <= dc { b } else if da <= dc { a } else { corner }).to_u16()
+            }
+        }
+        _ => along(mut p, at, wide, w, h, g, mut e, mut l)
+    }
+}
+
+@inline
+priv fn dist(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
+
+@inline
+priv fn row_of(mut p: Vec<u16>, at: u64, n: u64, v: u16) { for i in at..(at + n) { p[i] = v } }
+
+/// Eight points at a time, each from seven beside them.
+priv fn spread(mut p: Vec<u16>, at: u64, wide: u64, w: u64, h: u64, way: u64, bits: u32, e: [i32; 304], l: [i32; 304]) {
+    let top = (1i32 << bits.to_i32()) - 1
+    for y2 in 0..(h >> 1) { for x4 in 0..(w >> 2) {
+        let (y, x) = (y2 * 2, x4 * 4)
+        let from = at + y * wide + x
+        let q: [i32; 7] = [0; 7]
+        for i in 0..5u64 {
+            q[i] = if y == 0 { e[E0 + x + i - 1] } else if x == 0 && i == 0 { l[E0 + y - 1] } else { p[from + i - wide - 1].to_i32() }
+        }
+        for i in 0..2u64 { q[5 + i] = if x == 0 { l[E0 + y + i] } else { p[from + i * wide - 1].to_i32() } }
+        for k in 0..8u64 {
+            let sum: i32 = 0
+            for i in 0..7u64 { sum += SPREAD_BY[(way * 8 + k) * 7 + i].to_i32() * q[i] }
+            let v = if sum < 0 { 0 } else { sum + 8 >> 4 }
+            p[from + (k >> 2) * wide + (k & 3)] = (if v > top { top } else { v }).to_u16()
+        }
+    } }
+}
+
+/// How strongly the points beside are smoothed: 0 to 3.
+priv fn softness(sum: u64, fading: bool, d: i32) -> u64 {
+    if !fading {
+        if sum <= 8 { if d >= 56 { 1 } else { 0 } } else if sum <= 16 { if d >= 40 { 1 } else { 0 } } else if sum <= 24 {
+            if d >= 32 { 3 } else if d >= 16 { 2 } else if d >= 8 { 1 } else { 0 }
+        } else if sum <= 32 { if d >= 32 { 3 } else if d >= 4 { 2 } else { 1 } } else { 3 }
+    } else if sum <= 8 { if d >= 64 { 2 } else if d >= 40 { 1 } else { 0 } } else if sum <= 16 { if d >= 48 { 2 } else if d >= 20 { 1 } else { 0 } } else if sum <= 24 { if d >= 4 { 3 } else { 0 } } else { 3 }
+}
+
+priv const SOFTLY: [[i32; 3]; 3] = [[8, 4, 0], [6, 5, 0], [4, 4, 2]]
+
+/// Smooths `n` points beside, the corner first and left as it is.
+priv fn blunt(mut e: [i32; 304], n: u64, by: u64) {
+    if by == 0 || n < 2 { return }
+    let k = SOFTLY[by - 1]
+    let from = E0 - 1
+    // The last two before they were smoothed.
+    let (b, a) = (e[from], e[from])
+    for i in 1..n {
+        let c = e[from + i]
+        let (d, f) = (e[from + std.num.min(i + 1, n - 1)], e[from + std.num.min(i + 2, n - 1)])
+        e[from + i] = c * k[0] + (a + d) * k[1] + (b + f) * k[2] + 8 >> 4
+        b = a
+        a = c
+    }
+}
+
+/// Twice as many points, the new ones in between.
+priv fn double(mut e: [i32; 304], n: u64, top: i32) {
+    let d: [i32; 40] = [0; 40]
+    d[0] = e[E0 - 1]
+    for i in 0..(n + 1) { d[i + 1] = e[E0 - 1 + i] }
+    d[n + 2] = e[E0 + n - 1]
+    e[E0 - 2] = d[0]
+    for i in 0..n {
+        e[E0 + 2 * i - 1] = clamp(0, top, 9 * (d[i + 1] + d[i + 2]) - d[i] - d[i + 3] + 8 >> 4)
+        e[E0 + 2 * i] = d[i + 2]
+    }
+}
+
+/// Along lines at any angle.
+priv fn along(mut p: Vec<u16>, at: u64, wide: u64, w: u64, h: u64, g: Guess, mut e: [i32; 304], mut l: [i32; 304]) {
+    let angle = g.angle
+    if angle == 90 {
+        for y in 0..h { for x in 0..w { p[at + y * wide + x] = e[E0 + x].to_u16() } }
+        return
+    }
+    if angle == 180 {
+        for y in 0..h { row_of(mut p, at + y * wide, w, l[E0 + y].to_u16()) }
+        return
+    }
+    let (ua, ul): (i32, i32) = (0, 0)
+    if g.soft {
+        let sum = w + h
+        if angle > 90 && angle < 180 && sum >= 24 {
+            let c = l[E0] * 5 + e[E0 - 1] * 6 + e[E0] * 5 + 8 >> 4
+            e[E0 - 1] = c
+            l[E0 - 1] = c
+        }
+        let (da, dl) = (dist(angle, 90), dist(angle, 180))
+        if g.up { blunt(mut e, std.num.min(w, g.room.0) + (if angle < 90 { h } else { 0 }) + 1, softness(sum, g.fading, da)) }
+        if g.left { blunt(mut l, std.num.min(h, g.room.1) + (if angle > 180 { w } else { 0 }) + 1, softness(sum, g.fading, dl)) }
+        let small = sum <= (if g.fading { 8u64 } else { 16 })
+        let top = (1i32 << g.bits.to_i32()) - 1
+        if small && da < 40 {
+            ua = 1
+            double(mut e, w + (if angle < 90 { h } else { 0 }), top)
+        }
+        if small && dl < 40 {
+            ul = 1
+            double(mut l, h + (if angle > 180 { w } else { 0 }), top)
+        }
+    }
+    let z = E0.to_i32()
+    if angle < 90 {
+        let dx = SLANTS[angle.to_u64()].to_i32()
+        let most = (w + h - 1).to_i32() << ua
+        for y in 0..h {
+            let k = (y + 1).to_i32() * dx
+            let base = k >> 6 - ua
+            let part = (k << ua >> 1) & 31
+            let row = at + y * wide
+            for x in 0..w {
+                let b = base + (x.to_i32() << ua)
+                p[row + x] = (if b < most { e[(z + b).to_u64()] * (32 - part) + e[(z + b + 1).to_u64()] * part + 16 >> 5 } else { e[(z + most).to_u64()] }).to_u16()
+            }
+        }
+    } else if angle > 180 {
+        let dy = SLANTS[(270 - angle).to_u64()].to_i32()
+        for x in 0..w {
+            let k = (x + 1).to_i32() * dy
+            let base = z + (k >> 6 - ul)
+            let part = (k << ul >> 1) & 31
+            for y in 0..h {
+                let b = (base + (y.to_i32() << ul)).to_u64()
+                p[at + y * wide + x] = (l[b] * (32 - part) + l[b + 1] * part + 16 >> 5).to_u16()
+            }
+        }
+    } else {
+        let (dx, dy) = (SLANTS[(180 - angle).to_u64()].to_i32(), SLANTS[(angle - 90).to_u64()].to_i32())
+        for y in 0..h {
+            let row = at + y * wide
+            let back = (y + 1).to_i32() * dx
+            for x in 0..w {
+                let k = (x.to_i32() << 6) - back
+                let base = k >> 6 - ua
+                p[row + x] = (if base >= 0 - (1i32 << ua) {
+                    let part = (k << ua >> 1) & 31
+                    e[(z + base).to_u64()] * (32 - part) + e[(z + base + 1).to_u64()] * part + 16 >> 5
+                } else {
+                    let k = (y.to_i32() << 6) - (x + 1).to_i32() * dy
+                    let base = z + (k >> 6 - ul)
+                    let part = (k << ul >> 1) & 31
+                    l[base.to_u64()] * (32 - part) + l[(base + 1).to_u64()] * part + 16 >> 5
+                }).to_u16()
+            }
+        }
+    }
+}
+
+/// Colour that follows brightness: how much brighter each place is than the rest, `by` times,
+/// goes onto an even guess. `most`: how far there's brightness, from `luma` on.
+fn follow(mut p: Vec<u16>, at: u64, wide: u64, wl: u64, hl: u64, luma: u64, wide_y: u64, most: (u64, u64), sub: [u64; 2], by: i32, bits: u32, mut m: Vec<i32>) {
+    let (w, h) = (1u64 << wl, 1u64 << hl)
+    let sum: i32 = 0
+    let (dx, dy) = (1u64 << sub[0], 1u64 << sub[1])
+    let more = 1i32 << (3 - sub[0] - sub[1]).to_i32()
+    for y in 0..h {
+        let row = luma + std.num.min(y * dy, most.1 - dy) * wide_y
+        for x in 0..w {
+            let i = row + std.num.min(x * dx, most.0 - dx)
+            let v = p[i].to_i32()
+            if dx == 2 { v += p[i + 1].to_i32() }
+            if dy == 2 { v += p[i + wide_y].to_i32() + p[i + wide_y + 1].to_i32() }
+            v = v * more
+            m[y * 32 + x] = v
+            sum += v
+        }
+    }
+    let k = (wl + hl).to_i32()
+    let even = sum + (1i32 << k - 1) >> k
+    let top = (1i32 << bits.to_i32()) - 1
+    for y in 0..h { for x in 0..w {
+        let v = by * (m[y * 32 + x] - even)
+        let v = if v < 0 { 0 - (32 - v >> 6) } else { v + 32 >> 6 }
+        let i = at + y * wide + x
+        p[i] = clamp(0, top, p[i].to_i32() + v).to_u16()
+    } }
+}
