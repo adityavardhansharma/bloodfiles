@@ -1,0 +1,322 @@
+/// H.265 pictures that need no other picture: photos (HEIC) and the key frames of videos.
+/// 4:2:0 and grey, 8 to 12 bits.
+namespace film
+
+/// What a stream says once for many pictures.
+struct Seq {
+    grey: bool = false, w: u64 = 0, h: u64 = 0, crop: [u64; 4] = [0, 0, 0, 0], bd: u32 = 8, bdc: u32 = 8
+    min_cb: u32 = 3, ctb: u32 = 4, min_tb: u32 = 2, max_tb: u32 = 5, deep: u32 = 0
+    lists: Option<Lists> = .None, sao: bool = false
+    pcm: bool = false, pcm_bits: u32 = 8, pcm_bits_c: u32 = 8, pcm_min: u32 = 3, pcm_max: u32 = 5, pcm_off: bool = false
+    poc_bits: u64 = 4, sets: Vec<u32> = [], long: bool = false, longs: u64 = 0, motion: bool = false, strong: bool = false
+    full: bool = false, matrix: u32 = 2
+}
+
+/// How strongly each frequency is stored: 4x4, 8x8, 16x16 for each of three planes, 32x32 for one.
+struct Lists { four: Vec<Vec<u8>>, rest: Vec<Vec<u8>>, dc: Vec<u8> }
+
+struct Pps {
+    seq: u32 = 0, dependent: bool = false, extra: u64 = 0, output: bool = false, hide: bool = false, qp: i32 = 26, skip: bool = false
+    delta: bool = false, delta_deep: u32 = 0, cb: i32 = 0, cr: i32 = 0, slice_c: bool = false, bypass: bool = false
+    tiles: bool = false, rows: bool = false, cols_at: Vec<u64> = [], rows_at: Vec<u64> = [], ncols: u64 = 1, nrows: u64 = 1, widths: Vec<u64> = [], heights: Vec<u64> = [], even: bool = true, over_tiles: bool = true
+    over_slices: bool = false, can_override: bool = false, off: bool = false, beta: i32 = 0, tc: i32 = 0, lists: Option<Lists> = .None, more: bool = false
+}
+
+const FLAT_INTRA: [u8; 64] = [16,16,16,16,16,16,16,16,16,16,17,16,17,16,17,18,17,18,18,17,18,21,19,20,21,20,19,21,24,22,22,24,24,22,22,24,25,25,27,30,27,25,25,29,31,35,35,31,29,36,41,44,41,36,47,54,54,47,65,70,65,88,88,115]
+const FLAT_INTER: [u8; 64] = [16,16,16,16,16,16,16,16,16,16,17,17,17,17,17,18,18,18,18,18,18,20,20,20,20,20,20,20,24,24,24,24,24,24,24,24,25,25,25,25,25,25,25,28,28,28,28,28,28,33,33,33,33,33,41,41,41,41,54,54,54,71,71,91]
+
+fn Lists.usual() -> Lists {
+    let l = Lists { four: [], rest: [], dc: [] }
+    for _ in 0..6 { l.four.push(std.Vec.filled(16, 16u8)) }
+    for i in 0..18u64 {
+        l.rest.push(if i % 6 < 3 { FLAT_INTRA.to_vec() } else { FLAT_INTER.to_vec() })
+        l.dc.push(16)
+    }
+    move l
+}
+
+/// Lists as a stream has them; `rest` holds 8x8, 16x16 and 32x32, six each.
+priv fn Lists.read(mut b: Bits) -> Lists {
+    let l = Lists.usual()
+    for size in 0..4u64 {
+        let m: u64 = 0
+        while m < 6 {
+            let step: u64 = if size == 3 { 3 } else { 1 }
+            let at = if size == 0 { m } else { (size - 1) * 6 + m }
+            if !b.flag() {
+                let back = b.ue().to_u64() * step
+                if back > 0 && back <= m {
+                    if size == 0 { l.four[at] = l.four[at - back].clone() } else {
+                        l.rest[at] = l.rest[at - back].clone()
+                        l.dc[at] = l.dc[at - back]
+                    }
+                } else if size == 0 { l.four[at] = std.Vec.filled(16, 16u8) } else {
+                    l.rest[at] = if m < 3 { FLAT_INTRA.to_vec() } else { FLAT_INTER.to_vec() }
+                    l.dc[at] = 16
+                }
+            } else {
+                let next: i32 = 8
+                if size > 1 {
+                    next = b.se() + 8
+                    l.dc[at] = (next & 255).to_u8()
+                }
+                for i in 0..(if size == 0 { 16u64 } else { 64u64 }) {
+                    next = next + b.se() & 255
+                    if size == 0 { l.four[at][i] = next.to_u8() } else { l.rest[at][i] = next.to_u8() }
+                }
+            }
+            m += step
+        }
+    }
+    move l
+}
+
+priv fn skip_levels(mut b: Bits, sub: u64) {
+    b.skip(88 + 8)
+    let has: Vec<(bool, bool)> = []
+    for _ in 0..sub { has.push((b.flag(), b.flag())) }
+    if sub > 0 { b.skip(2 * (8 - sub)) }
+    for h in has { b.skip((if h.0 { 88u64 } else { 0 }) + (if h.1 { 8u64 } else { 0 })) }
+}
+
+/// A set of earlier pictures: only how many there are matters, to find what comes after.
+priv fn skip_set(mut b: Bits, i: u64, sets: Vec<u32>, in_slice: bool) -> u32 fails { Trouble } {
+    if i > 0 && b.flag() {
+        let back = if in_slice { b.ue().to_u64() + 1 } else { 1 }
+        if back > i { fail Trouble.Broken }
+        b.skip(1)
+        let _ = b.ue()
+        let n: u32 = 0
+        for _ in 0..(sets[i - back] + 1) { if b.flag() || b.flag() { n += 1 } }
+        return n
+    }
+    let (a, c) = (b.ue(), b.ue())
+    if a + c > 32 { fail Trouble.Broken }
+    for _ in 0..(a + c) {
+        let _ = b.ue()
+        b.skip(1)
+    }
+    a + c
+}
+
+fn Seq.read(d: [u8]) -> (u32, Seq) fails { Trouble } {
+    let b = Bits { d: plain(d), at: 16 + 4 }
+    let s = Seq {}
+    let sub = b.n(3).to_u64()
+    b.skip(1)
+    skip_levels(mut b, sub)
+    let id = b.ue()
+    let chroma = b.ue()
+    if chroma > 1 { fail Trouble.Unsupported }
+    s.grey = chroma == 0
+    s.w = b.ue().to_u64()
+    s.h = b.ue().to_u64()
+    if b.flag() { for i in 0..4u64 { s.crop[i] = b.ue().to_u64() * (if s.grey { 1 } else { 2 }) } }
+    s.bd = b.ue() + 8
+    s.bdc = b.ue() + 8
+    if s.bd > 12 || s.bdc > 12 { fail Trouble.Unsupported }
+    s.poc_bits = b.ue().to_u64() + 4
+    let each = b.flag()
+    for _ in 0..(if each { sub + 1 } else { 1 }) { for _ in 0..3u64 { let _ = b.ue() } }
+    s.min_cb = b.ue() + 3
+    s.ctb = s.min_cb + b.ue()
+    s.min_tb = b.ue() + 2
+    s.max_tb = s.min_tb + b.ue()
+    let _ = b.ue()
+    s.deep = b.ue()
+    if s.ctb < 4 || s.ctb > 6 || s.max_tb > 5 || s.max_tb > s.ctb || s.min_tb >= s.min_cb || s.deep > 4 { fail Trouble.Broken }
+    let small = (1u64 << s.min_cb.to_u64()) - 1
+    if s.w == 0 || s.h == 0 || s.w > 16384 || s.h > 16384 || s.w & small != 0 || s.h & small != 0 || s.w * s.h > 100_000_000 { fail Trouble.Broken }
+    if s.crop[0] + s.crop[1] >= s.w || s.crop[2] + s.crop[3] >= s.h { fail Trouble.Broken }
+    if b.flag() { s.lists = .Some(if b.flag() { Lists.read(mut b) } else { Lists.usual() }) }
+    b.skip(1)
+    s.sao = b.flag()
+    s.pcm = b.flag()
+    if s.pcm {
+        s.pcm_bits = b.n(4) + 1
+        s.pcm_bits_c = b.n(4) + 1
+        s.pcm_min = b.ue() + 3
+        s.pcm_max = s.pcm_min + b.ue()
+        s.pcm_off = b.flag()
+        if s.pcm_bits > s.bd || s.pcm_bits_c > s.bdc || s.pcm_max > 5 { fail Trouble.Broken }
+    }
+    let n = b.ue().to_u64()
+    if n > 64 { fail Trouble.Broken }
+    for i in 0..n { s.sets.push(skip_set(mut b, i, s.sets.clone(), false)?) }
+    s.long = b.flag()
+    if s.long {
+        s.longs = b.ue().to_u64()
+        if s.longs > 32 { fail Trouble.Broken }
+        b.skip(s.longs * (s.poc_bits + 1))
+    }
+    s.motion = b.flag()
+    s.strong = b.flag()
+    if b.flag() {
+        // How it's meant to be shown.
+        if b.flag() && b.n(8) == 255 { b.skip(32) }
+        if b.flag() { b.skip(1) }
+        if b.flag() {
+            b.skip(3)
+            s.full = b.flag()
+            if b.flag() {
+                b.skip(16)
+                s.matrix = b.n(8)
+            }
+        }
+    }
+    (id, move s)
+}
+
+fn Pps.read(d: [u8]) -> (u32, Pps) fails { Trouble } {
+    let b = Bits { d: plain(d), at: 16 }
+    let p = Pps {}
+    let id = b.ue()
+    p.seq = b.ue()
+    p.dependent = b.flag()
+    p.output = b.flag()
+    p.extra = b.n(3).to_u64()
+    p.hide = b.flag()
+    b.skip(1)
+    let _ = (b.ue(), b.ue())
+    p.qp = 26 + b.se()
+    b.skip(1)
+    p.skip = b.flag()
+    p.delta = b.flag()
+    if p.delta { p.delta_deep = b.ue() }
+    p.cb = b.se()
+    p.cr = b.se()
+    p.slice_c = b.flag()
+    b.skip(2)
+    p.bypass = b.flag()
+    p.tiles = b.flag()
+    p.rows = b.flag()
+    if p.tiles {
+        p.ncols = b.ue().to_u64() + 1
+        p.nrows = b.ue().to_u64() + 1
+        if p.ncols > 40 || p.nrows > 44 { fail Trouble.Broken }
+        p.even = b.flag()
+        if !p.even {
+            for _ in 1..p.ncols { p.widths.push(b.ue().to_u64() + 1) }
+            for _ in 1..p.nrows { p.heights.push(b.ue().to_u64() + 1) }
+        }
+        p.over_tiles = b.flag()
+    }
+    p.over_slices = b.flag()
+    if b.flag() {
+        p.can_override = b.flag()
+        p.off = b.flag()
+        if !p.off {
+            p.beta = b.se() * 2
+            p.tc = b.se() * 2
+        }
+    }
+    if b.flag() { p.lists = .Some(Lists.read(mut b)) }
+    b.skip(1)
+    let _ = b.ue()
+    p.more = b.flag()
+    if b.over() || p.cb < -12 || p.cb > 12 || p.cr < -12 || p.cr > 12 || p.delta_deep > 3 { fail Trouble.Broken }
+    (id, move p)
+}
+
+/// Where tiles begin, in blocks: one more than there are.
+priv fn cuts(n: u64, size: u64, even: bool, given: Vec<u64>) -> Vec<u64> fails { Trouble } {
+    let out: Vec<u64> = [0]
+    for i in 1..n { out.push(if even { i * size / n } else { out[i - 1] + given[i - 1] }) }
+    out.push(size)
+    for i in 0..n { if out[i] >= out[i + 1] { fail Trouble.Broken } }
+    move out
+}
+
+/// What a slice says about itself.
+struct Slice { from: u64 = 0, sao: bool = false, sao_c: bool = false, qp: i32 = 26, cb: i32 = 0, cr: i32 = 0, off: bool = false, beta: i32 = 0, tc: i32 = 0, over: bool = false }
+
+/// A picture while it's made. Maps have one entry for four by four points.
+struct Hevc {
+    s: Seq, p: Pps, a: Arith, slices: Vec<Slice>, now: u64
+    y: Vec<u16>, u: Vec<u16>, v: Vec<u16>, w: u64, h: u64, cw: u64, ch: u64
+    mw: u64, mh: u64, done: Vec<bool>, mode: Vec<u8>, deep: Vec<u8>, qp: Vec<i8>, edge: Vec<u8>, keep: Vec<bool>
+    /// Blocks: how many across and down, which slice each is of (one more than its number), which tile, and their order.
+    bw: u64, bh: u64, of: Vec<u32>, tile: Vec<u32>, order: Vec<u64>, place: Vec<u64>, sao: Vec<Sao>, made: u64
+    last_qp: i32, now_qp: i32, delta: i32, coded: bool, fresh: bool, qx: u64, qy: u64, chroma_mode: u32, bypassed: bool
+    saved: Vec<u8>, ended: Vec<u8>, coef: Vec<i32>, res: Vec<i32>, refs: Vec<i32>, smooth: Vec<i32>, line: Vec<i32>, any_keep: bool
+    m4: Vec<Vec<u8>>, scans: Vec<Vec<u8>>
+}
+
+@derive(Copy)
+struct Sao { kind: [u8; 3], band: [u8; 3], way: [u8; 3], off: [i16; 12] }
+
+fn Sao.none() -> Sao { Sao { kind: [0; 3], band: [0; 3], way: [0; 3], off: [0; 12] } }
+
+priv fn Hevc.new(s: Seq, p: Pps) -> Hevc fails { Trouble } {
+    let size = 1u64 << s.ctb.to_u64()
+    let (bw, bh) = ((s.w + size - 1) / size, (s.h + size - 1) / size)
+    let (cols, rows) = (cuts(p.ncols, bw, p.even, p.widths)?, cuts(p.nrows, bh, p.even, p.heights)?)
+    let (order, tile, place): (Vec<u64>, Vec<u32>, Vec<u64>) = ([], std.Vec.filled(bw * bh, 0u32), std.Vec.filled(bw * bh, 0u64))
+    for r in 0..p.nrows { for c in 0..p.ncols { for y in rows[r]..rows[r + 1] { for x in cols[c]..cols[c + 1] {
+        place[y * bw + x] = order.len()
+        tile[y * bw + x] = (r * p.ncols + c).to_u32()
+        order.push(y * bw + x)
+    } } } }
+    let p = p.clone()
+    p.cols_at = move cols
+    p.rows_at = move rows
+    let (cw, ch): (u64, u64) = if s.grey { (0, 0) } else { (s.w / 2, s.h / 2) }
+    let (mw, mh) = (s.w / 4, s.h / 4)
+    let n = mw * mh
+    Hevc {
+        s: s.clone(), p: move p, a: Arith { d: [] }, slices: [], now: 0
+        y: std.Vec.filled(s.w * s.h, 0u16), u: std.Vec.filled(cw * ch, 0u16), v: std.Vec.filled(cw * ch, 0u16), w: s.w, h: s.h, cw, ch
+        mw, mh, done: std.Vec.filled(n, false), mode: std.Vec.filled(n, 1u8), deep: std.Vec.filled(n, 0u8), qp: std.Vec.filled(n, 0i8), edge: std.Vec.filled(n, 0u8), keep: std.Vec.filled(n, false)
+        bw, bh, of: std.Vec.filled(bw * bh, 0u32), tile: move tile, order: move order, place: move place, sao: std.Vec.filled(bw * bh, Sao.none()), made: 0
+        last_qp: 0, now_qp: 0, delta: 0, coded: false, fresh: true, qx: 0, qy: 0, chroma_mode: 0, bypassed: false
+        saved: [], ended: [], coef: std.Vec.filled(1024, 0i32), res: std.Vec.filled(1024, 0i32), refs: std.Vec.filled(200, 0i32), smooth: std.Vec.filled(200, 0i32), line: std.Vec.filled(200, 0i32), any_keep: false
+        m4: weights(s, p), scans: scans()
+    }
+}
+
+/// The first picture that's whole in itself, out of the units of a stream.
+pub fn hevc(units: [Vec<u8>]) -> Frame fails { Trouble } {
+    let seqs: Map<u32, Seq> = Map.new()
+    let pics: Map<u32, Pps> = Map.new()
+    let pic: Option<Hevc> = .None
+    for u in units {
+        if u.len() < 3 { continue }
+        let kind = u[0] >> 1 & 63
+        // Other layers are for depth and such.
+        if (u[0] & 1) != 0 || u[1] >> 3 != 0 { continue }
+        match kind {
+            33 => {
+                let got = try Seq.read(u)
+                if got is .Ok(x) { seqs.insert(x.0, x.1.clone()) } else if got is .Err(e) { fail e }
+            }
+            34 => {
+                let (id, p) = Pps.read(u)?
+                pics.insert(id, p)
+            }
+            16 | 17 | 18 | 19 | 20 | 21 => {
+                if u[2] >> 7 == 1 {
+                    if pic is .Some(_) { break }
+                    let b = Bits { d: plain(u), at: 18 }
+                    let Some(p) = pics.get_cloned(b.ue()) else { fail Trouble.Broken }
+                    let Some(s) = seqs.get_cloned(p.seq) else { fail Trouble.Broken }
+                    pic = .Some(Hevc.new(s, p)?)
+                }
+                if pic is .Some(_) {
+                    let Some(x) = std.mem.replace(mut pic, .None) else { break }
+                    let x = move x
+                    x.slice(u, kind.to_u32())?
+                    pic = .Some(move x)
+                }
+            }
+            0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => if pic is .Some(_) { break }
+            _ => {}
+        }
+    }
+    let Some(x) = move pic else { fail Trouble.Broken }
+    let x = move x
+    if x.made * 2 < x.bw * x.bh { fail Trouble.Broken }
+    x.unblock()
+    x.offsets()
+    let c = x.s.crop
+    Frame { w: x.w, h: x.h, y: std.mem.take(mut x.y), u: std.mem.take(mut x.u), v: std.mem.take(mut x.v), grey: x.s.grey, bits: x.s.bd, bits_c: x.s.bdc, crop: c, full: x.s.full, matrix: x.s.matrix }
+}
