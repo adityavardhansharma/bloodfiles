@@ -219,3 +219,54 @@ test "names that would leave the folder are turned away" {
     for n in ["", "/etc/x", "../x", "a/../b", "a//b", ".", "a/."] { assert !safe_name(n) }
     for n in ["a", "a/b", "..a", "a b/c.d"] { assert safe_name(n) }
 }
+
+test "without a network they talk over Bluetooth, and files wait" {
+    provide { Net, kernel.Calls, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = root("air")
+        let t = Two.new(dir)
+        assert t.pair()
+        // The network goes, and nobody knows an address any more.
+        t.b.know_air(0, "0A:1B:2C:3D:4E:5F")
+        assert t.b.air_of(0) == .Some("0A:1B:2C:3D:4E:5F")
+        let home = t.b.me.peers[0].at.clone()
+        t.b.me.peers[0].at = []
+        t.a.me.peers[0].at = []
+        for i in 0..t.b.conns.len() { t.b.conns[i].step = .Over }
+        for _ in 0..50u64 { t.go() }
+        assert !t.a.is_up(0) && !t.b.is_up(0)
+        // A stream from elsewhere will do.
+        let (x, y) = std.os.unix_pair()?
+        let (x, y) = (std.os.into_raw(move x), std.os.into_raw(move y))
+        for fd in [x, y] { let _ = try kernel.Calls.fcntl(fd, 4, 0o4000) }
+        t.a.wire(x, .None)
+        t.b.wire(y, .Some(0))
+        assert t.until_up()
+        assert t.a.is_thin(0) && t.b.is_thin(0)
+        assert (t.a.where(0) ?? here(1)).text() == "Bluetooth"
+        let id = t.b.ask(0, CLIP, "by air")
+        let heard = false
+        for _ in 0..100u64 {
+            t.go()
+            for e in std.mem.take(mut t.at) { if e is .Heard { said, .. } && said.id == id { heard = std.text.from_utf8_lossy(said.body) == "by air" } }
+        }
+        assert heard
+        // A file waits until there's a network again.
+        let from = under(dir, "file")
+        write(from, 3_000_000, 7)
+        let load = t.a.send(0, [from.clone()], 0)
+        for _ in 0..100u64 { t.go() }
+        assert t.a.is_thin(0) && t.a.loads.len() == 1 && !t.a.loads[0].is_over() && t.b.loads.len() == 0
+        t.b.me.peers[0].at = home.clone()
+        t.b.hurry()
+        let to = under(dir, "to")
+        let _ = try kernel.Calls.mkdirat(kernel.HERE, kernel.z(to), 0o700)
+        let end = now_ms() + 8000
+        while now_ms() < end && !(t.b.loads.len() == 1 && t.b.loads[0].is_over()) {
+            t.go()
+            for e in std.mem.take(mut t.bt) { if e is .Offered { load, .. } { t.b.accept(load, to) } }
+        }
+        assert !t.a.is_thin(0) && !t.b.is_thin(0)
+        assert alike(from, under(to, "file"))
+        assert load != 0
+    }
+}

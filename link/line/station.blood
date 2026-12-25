@@ -90,6 +90,44 @@ fn Station.line_of(s: Station, peer: u64) -> Option<u64> {
 
 pub fn Station.is_up(s: Station, peer: u64) -> bool { s.line_of(peer) is .Some(_) }
 
+/// Whether a peer is only there by Bluetooth: good for words, not for files.
+pub fn Station.is_thin(s: Station, peer: u64) -> bool { match s.line_of(peer) { .Some(i) => s.conns[i].place.is_air(), .None => false } }
+
+/// Up, and not to be had any better.
+priv fn Station.settled(s: Station, peer: u64) -> bool { s.is_up(peer) && !s.is_thin(peer) }
+
+/// A stream that someone else opened, such as one over Bluetooth. With a peer, we're the ones who
+/// speak first. The socket is ours from now on, and mustn't wait.
+pub fn Station.wire(mut s: Station, fd: i32, peer: Option<u64>) needs { Net, std.sys.Clock, std.sys.Random } {
+    let now = now_ms()
+    if peer is .Some(p) && (p >= s.me.peers.len() || s.settled(p)) {
+        let _ = Net.close(fd)
+        return
+    }
+    let id = s.id()
+    s.conns.push(Conn.new(id, fd, .Greeting, Place { ip: [0; 16], port: AIR, card: 0 }, peer is .Some(_), now))
+    let i = s.conns.len() - 1
+    if peer is .Some(p) {
+        s.conns[i].peer = p.to_i64()
+        s.greet(i, now)
+    }
+}
+
+/// Where a peer is to be found by Bluetooth, as it told.
+pub fn Station.know_air(mut s: Station, peer: u64, mac: str) needs { kernel.Calls, std.os.Libc } {
+    let Some(a) = Place.air(mac) else { return }
+    if s.me.peers[peer].pinned.contains(a) { return }
+    let all: Vec<Place> = [a]
+    for p in s.me.peers[peer].pinned { if !p.is_air() { all.push(p) } }
+    s.me.peers[peer].pinned = move all
+    s.save()
+}
+
+pub fn Station.air_of(s: Station, peer: u64) -> Option<str> {
+    for p in s.me.peers[peer].pinned { if p.is_air() { return .Some(p.mac()) } }
+    .None
+}
+
 /// Where a peer is right now.
 pub fn Station.where(s: Station, peer: u64) -> Option<Place> { .Some(s.conns[s.line_of(peer)?].place) }
 
@@ -329,7 +367,7 @@ pub fn Station.turn(mut s: Station, extra: [i32], ms: u64) -> Vec<Event> needs {
 /// How long nothing needs doing.
 fn Station.till_next(s: Station, now: u64) -> u64 {
     let at = now + 10 * SECOND
-    for i in 0..s.tries.len() { if !s.is_up(i) { at = std.num.min(at, s.tries[i].at) } }
+    for i in 0..s.tries.len() { if !s.settled(i) { at = std.num.min(at, s.tries[i].at) } }
     for c in s.conns { if c.step != .Line && c.step != .Lane { at = std.num.min(at, now + SECOND) } }
     if s.seeking > now { at = std.num.min(at, now + SECOND) }
     if at > now { at - now } else { 0 }
@@ -340,10 +378,10 @@ fn Station.tend(mut s: Station, now: u64) needs { Net, std.sys.Clock, std.sys.Ra
     if s.door is .Some(d) && now > d.till { s.door = .None }
     let loud = false
     for i in 0..s.me.peers.len() {
-        if s.is_up(i) || now < s.tries[i].at { continue }
+        if s.settled(i) || now < s.tries[i].at { continue }
         loud = true
         let to: Vec<Place> = s.me.peers[i].at.clone()
-        for p in s.me.peers[i].pinned { if !to.contains(p) { to.push(p) } }
+        for p in s.me.peers[i].pinned { if !to.contains(p) && !p.is_air() { to.push(p) } }
         for p in to { s.call(i, p, now) }
         let wait = s.tries[i].wait
         s.tries[i] = Try { at: now + wait, wait: std.num.min(wait * 2, s.patience) }
@@ -385,7 +423,7 @@ fn Station.listen_around(mut s: Station, now: u64) needs { Net, std.sys.Random }
             // Our own, come back?
             if n >= 22 && m[6..22] == s.once { continue }
             if vein.sought(m, all) is .Some(i) {
-                if !s.is_up(i) {
+                if !s.settled(i) {
                     send_to(s.ear, vein.found(m, all[i], s.port), from)
                     s.tries[i] = Try { at: now + 1500, wait: SECOND }
                 }
@@ -393,7 +431,7 @@ fn Station.listen_around(mut s: Station, now: u64) needs { Net, std.sys.Random }
             continue
         }
         match vein.who(m, s.once, all) {
-            .Some(.Known { i, port }) => if !s.is_up(i) {
+            .Some(.Known { i, port }) => if !s.settled(i) {
                 let p = from
                 p.port = port
                 s.call(i, p, now)
@@ -617,14 +655,19 @@ fn Station.up(mut s: Station, i: u64, name: str, now: u64) needs { kernel.Calls,
     let had = false
     for k in 0..s.conns.len() { if k != i && s.conns[k].peer == peer {
         if s.conns[k].step == .Line {
-            let first = now < s.conns[k].since + 3 * SECOND && s.conns[k].ours != s.conns[i].ours
+            // Bluetooth is only for when there's nothing better, or what there was has died.
+            if s.conns[i].place.is_air() && !s.conns[k].place.is_air() && now < s.conns[k].heard + 5 * SECOND {
+                s.conns[i].step = .Over
+                return
+            }
+            let first = !s.conns[k].place.is_air() && now < s.conns[k].since + 3 * SECOND && s.conns[k].ours != s.conns[i].ours
             // The device whose key is smaller is the one that calls.
             let me_first = smaller(std.crypto.x25519_public(s.me.key), s.me.peers[n].key)
             if first && s.conns[i].ours != me_first {
                 s.conns[i].step = .Over
                 return
             }
-            had = true
+            had = s.conns[k].place.is_air() == s.conns[i].place.is_air()
             s.conns[k].step = .Over
             s.conns[k].peer = -4
         } else if s.conns[k].step != .Lane { s.conns[k].step = .Over }
@@ -637,7 +680,7 @@ fn Station.up(mut s: Station, i: u64, name: str, now: u64) needs { kernel.Calls,
         s.me.peers[n].name = name.clone()
         changed = true
     }
-    if s.conns[i].ours && (s.me.peers[n].at.len() == 0 || s.me.peers[n].at[0] != s.conns[i].place) {
+    if s.conns[i].ours && !s.conns[i].place.is_air() && (s.me.peers[n].at.len() == 0 || s.me.peers[n].at[0] != s.conns[i].place) {
         let p = s.conns[i].place
         let at: Vec<Place> = [p]
         for x in s.me.peers[n].at { if x != p && at.len() < 4 { at.push(x) } }
