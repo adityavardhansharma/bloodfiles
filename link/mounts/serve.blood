@@ -19,6 +19,8 @@ struct Server {
 const HEARERS: u64 = 8
 const HANDS: u64 = 12
 const PIECES: u64 = 48
+/// How much a server copies before it says so.
+const COPIED: u64 = 64 << 20
 
 /// Serves the folder until it's taken away or the connection is lost.
 fn serve(fd: i32) needs { reach.Far, std.os.Libc, kernel.Calls, std.sys.Clock, std.tasks.Tasks } {
@@ -282,18 +284,7 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             let long = std.num.min(fuse.n32(b, 16).to_u64(), b.len() - 40)
             s.credit.acquire(1)
             let wrong: i32 = 0
-            // Reads that are under way get what was there before. And pieces are written several at a
-            // time, so one that covers another has to wait for it: the later one counts.
-            for _ in 0..500000u64 {
-                let held = false
-                s.files.with(|mut f: Map<u64, File>| -> () { each(mut f, a.node, |mut x: File| -> () {
-                    if x.wants.len() > 0 { held = true }
-                    for (from, n) in x.out { if from < at + long && at < from + n { held = true } }
-                }) })
-                if !held { break }
-                std.sys.Clock.sleep(std.time.nanos(200000))
-            }
-            s.files.with(|mut f: Map<u64, File>| -> () { each(mut f, a.node, |mut x: File| -> () { x.stale() }) })
+            s.clear(a.node, at, long)
             let there = s.files.with(|mut f: Map<u64, File>| -> bool { with(mut f, file, |mut x: File| -> () {
                 if x.wrong != 0 {
                     wrong = x.wrong
@@ -314,6 +305,24 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             let _ = std.sync.Channel.send(s.jobs, .Store { file, at, data: move data })
             let p = fuse.Pen.to(a.id)
             p.n32(long.to_u32())
+            p.n32(0)
+            p.go(s.fd)
+        }
+        fuse.COPY => {
+            let (from, at) = (fuse.n64(b, 0), fuse.n64(b, 8))
+            let (node, to, to_at) = (fuse.n64(b, 16), fuse.n64(b, 24), fuse.n64(b, 32))
+            s.quiet(a.node)
+            s.quiet(node)
+            let size = s.files.with(|mut f: Map<u64, File>| -> u64 { if f.get_view(from) is .Some(x) { x.size } else { 0 } })
+            // Not all at once, so that people see how it goes and can stop it.
+            let long = std.num.min(std.num.min(fuse.n64(b, 40), size.saturating_sub(at)), COPIED)
+            let (Some(one), Some(two)) = (s.far(from), s.far(to)) else { fail no(9) }
+            let n = if long == 0 { 0 } else { reach.Far.carry(k, one, at, two, to_at, long)? }
+            s.clear(node, to_at, n)
+            s.files.with(|mut f: Map<u64, File>| -> () { each(mut f, node, |mut x: File| -> () { x.size = std.num.max(x.size, to_at + n) }) })
+            s.tree.with(|mut t: Tree| -> () { t.with(node, |mut x: Node| -> () { x.wrote = std.num.max(x.wrote, to_at + n) }) })
+            let p = fuse.Pen.to(a.id)
+            p.n32(n.to_u32())
             p.n32(0)
             p.go(s.fd)
         }
@@ -417,6 +426,25 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
 
 /// The folder something is in.
 priv fn Server.up(s: Server, node: u64) -> u64 { s.tree.with(|mut t: Tree| -> u64 { if t.nodes.get_view(node) is .Some(n) { n.up } else { 0 } }) }
+
+/// What was read of a file is worth nothing any more: something is written at `at`. Reads that
+/// are under way get what was there before. And pieces are written several at a time, so one
+/// that covers another has to wait for it: the later one counts.
+priv fn Server.clear(s: Server, node: u64, at: u64, long: u64) needs { std.sys.Clock } {
+    for _ in 0..500000u64 {
+        let free = s.files.with(|mut f: Map<u64, File>| -> bool {
+            for x in f.values_view() {
+                if x.node != node { continue }
+                if x.wants.len() > 0 { return false }
+                for (from, n) in x.out { if from < at + long && at < from + n { return false } }
+            }
+            each(mut f, node, |mut x: File| -> () { x.stale() })
+            true
+        })
+        if free { return }
+        std.sys.Clock.sleep(std.time.nanos(200000))
+    }
+}
 
 /// Reading what's still being written has to wait for it.
 priv fn Server.quiet_if(s: Server, node: u64) needs { std.sys.Clock } {
