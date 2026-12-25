@@ -1,0 +1,719 @@
+/// AV1's blocks: how large squares are divided, what's in them, and their numbers.
+namespace film
+
+/// Sizes of blocks and of squares, by their sides as powers of two from 2 on.
+const BLOCKS: [[u8; 6]; 6] = [[0, 1, 16, 0, 0, 0], [2, 3, 4, 18, 0, 0], [17, 5, 6, 7, 20, 0], [0, 19, 8, 9, 10, 0], [0, 0, 21, 11, 12, 13], [0, 0, 0, 0, 14, 15]]
+const SQUARES: [[u8; 5]; 5] = [[0, 5, 13, 0, 0], [6, 1, 7, 15, 0], [14, 8, 2, 9, 17], [0, 16, 10, 3, 11], [0, 0, 18, 12, 4]]
+
+/// Angles of the ways along lines.
+const ANGLES: [i32; 9] = [0, 90, 180, 45, 135, 113, 157, 203, 67]
+/// The kind of waves colour has, by its way of guessing.
+const KIND_OF: [u8; 14] = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 1, 2, 3, 0]
+const WAY_GROUPS: [u8; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0]
+
+/// The block at hand.
+struct Block {
+    r: u64
+    c: u64
+    /// Its sides, as powers of two, and in fours.
+    wl: u64
+    hl: u64
+    bw: u64
+    bh: u64
+    up: bool
+    left: bool
+    /// Whether colour belongs to it, and what's beside that.
+    colour: bool = false
+    up_c: bool = false
+    left_c: bool = false
+    skip: bool = false
+    zone: u64 = 0
+    lossless: bool = false
+    way: u64 = 0
+    way_uv: u64 = 0
+    lean: i32 = 0
+    lean_uv: i32 = 0
+    spread: u64 = 5
+    follows: [i32; 2] = [0; 2]
+    paints: [u64; 2] = [0; 2]
+    colours: [[u16; 8]; 3] = [[0; 8]; 3]
+    copied: bool = false
+    mv: [i32; 2] = [0; 2]
+    /// Its squares, for brightness and for colour.
+    twl: u64 = 2
+    thl: u64 = 2
+    cwl: u64 = 2
+    chl: u64 = 2
+    dc: [i64; 3] = [0; 3]
+    ac: [i64; 3] = [0; 3]
+    /// How far brightness is known.
+    far: [u64; 2] = [0; 2]
+}
+
+/// A square of 1 << `l` points: whole or divided in one of nine ways.
+fn Av.divide(mut s: Av, r: u64, c: u64, l: u64) {
+    if r >= s.rows || c >= s.cols { return }
+    let n = 1u64 << l - 2
+    let (half, quarter) = (n >> 1, n >> 2)
+    let (down, across) = (r + half < s.rows, c + half < s.cols)
+    let how: u64 = 0
+    if l >= 3 {
+        let a: u64 = if r > s.r0 && s.up[c].wl.to_u64() < l { 1 } else { 0 }
+        let b: u64 = if c > s.c0 && s.le[r & 31].hl.to_u64() < l { 1 } else { 0 }
+        let k = b * 2 + a
+        let at = match l { 3 => C_SPLIT8 + k * 5, 7 => C_SPLIT128 + k * 9, _ => C_SPLIT16 + (l - 4) * 44 + k * 11 }
+        how = if down && across { s.one(at, match l { 3 => 4, 7 => 8, _ => 10 }) } else if down || across {
+            // Either divided once or in four: what's likely is summed up.
+            let sum: u32 = 0
+            for i in 0..9u64 {
+                let w = if across { [2u64, 3, 4, 6, 7, 9, 0, 0, 0][i] } else { [1u64, 3, 4, 5, 6, 8, 0, 0, 0][i] }
+                if w == 0 || l == 7 && w > 7 || l == 3 && w > 3 { continue }
+                sum += (s.cdf[at + w - 1] - s.cdf[at + w]).to_u32()
+            }
+            if s.b.sum(s.d, sum) { 3 } else if across { 1 } else { 2 }
+        } else { 3 }
+    }
+    let m = l - 1
+    match how {
+        0 => s.block(r, c, l, l)
+        1 => {
+            s.block(r, c, l, m)
+            if down { s.block(r + half, c, l, m) }
+        }
+        2 => {
+            s.block(r, c, m, l)
+            if across { s.block(r, c + half, m, l) }
+        }
+        3 => {
+            if l == 3 {
+                for i in 0..4u64 { s.block(r + (i >> 1), c + (i & 1), 2, 2) }
+            } else {
+                s.divide(r, c, m)
+                s.divide(r, c + half, m)
+                s.divide(r + half, c, m)
+                s.divide(r + half, c + half, m)
+            }
+        }
+        4 => {
+            s.block(r, c, m, m)
+            s.block(r, c + half, m, m)
+            s.block(r + half, c, l, m)
+        }
+        5 => {
+            s.block(r, c, l, m)
+            s.block(r + half, c, m, m)
+            s.block(r + half, c + half, m, m)
+        }
+        6 => {
+            s.block(r, c, m, m)
+            s.block(r + half, c, m, m)
+            s.block(r, c + half, m, l)
+        }
+        7 => {
+            s.block(r, c, m, l)
+            s.block(r, c + half, m, m)
+            s.block(r + half, c + half, m, m)
+        }
+        8 => for i in 0..4u64 { if r + quarter * i < s.rows { s.block(r + quarter * i, c, l, l - 2) } }
+        _ => for i in 0..4u64 { if c + quarter * i < s.cols { s.block(r, c + quarter * i, l - 2, l) } }
+    }
+}
+
+/// How a plane is halved, across and down.
+@inline
+fn Av.halves(s: Av, p: u64) -> (u64, u64) { if p == 0 { (0, 0) } else { (s.o.sub[0], s.o.sub[1]) } }
+
+/// Yes, as likely as `sum` of 32768 says, without learning from it.
+priv fn Symbols.sum(mut b: Symbols, d: Vec<u8>, sum: u32) -> bool {
+    let v = (b.value >> b.ahead.to_u64()).to_u32()
+    let cut = ((b.range >> 8) * (sum >> 6) >> 1) + 4
+    if v >= cut {
+        b.took(d, b.range, cut)
+        false
+    } else {
+        b.took(d, cut, 0)
+        true
+    }
+}
+
+priv fn Av.block(mut s: Av, r: u64, c: u64, wl: u64, hl: u64) {
+    let (bw, bh) = (1u64 << wl - 2, 1u64 << hl - 2)
+    let (sx, sy) = s.halves(1)
+    let k = Block { r, c, wl, hl, bw, bh, up: r > s.r0, left: c > s.c0 }
+    let k = move k
+    k.colour = s.planes > 1 && !(bh == 1 && sy == 1 && r & 1 == 0) && !(bw == 1 && sx == 1 && c & 1 == 0)
+    if k.colour {
+        k.up_c = if sy == 1 && bh == 1 { r >= s.r0 + 2 } else { k.up }
+        k.left_c = if sx == 1 && bw == 1 { c >= s.c0 + 2 } else { k.left }
+    }
+    s.said(mut k)
+    if k.paints[0] > 0 { s.painted(mut k, 0) }
+    if k.paints[1] > 0 { s.painted(mut k, 1) }
+    // The squares.
+    k.twl = std.num.min(wl, 6)
+    k.thl = std.num.min(hl, 6)
+    if k.lossless {
+        k.twl = 2
+        k.thl = 2
+    } else {
+        if s.tx_said && wl + hl > 4 && !k.copied {
+            let deep = std.num.min(std.num.max(wl, hl) - 2, 4)
+            let e: u64 = if k.up { if (if s.up[c].copied { s.up[c].wl } else { s.up[c].twl }).to_u64() >= k.twl { 1 } else { 0 } } else { 0 }
+            let f: u64 = if k.left { let b = s.le[r & 31]; if (if b.copied { b.hl } else { b.thl }).to_u64() >= k.thl { 1 } else { 0 } } else { 0 }
+            let times = if deep == 1 { s.one(C_DEPTH8 + (e + f) * 3, 2) } else { s.one(C_DEPTH16 + ((deep - 2) * 3 + e + f) * 4, 3) }
+            for _ in 0..times {
+                let (a, b) = (k.twl, k.thl)
+                if a >= b && a > 2 { k.twl = a - 1 }
+                if b >= a && b > 2 { k.thl = b - 1 }
+            }
+        }
+        k.cwl = std.num.min(std.num.max(wl - sx, 2), 5)
+        k.chl = std.num.min(std.num.max(hl - sy, 2), 5)
+    }
+    if k.skip {
+        for p in 0..(if k.colour { 3u64 } else { 1 }) {
+            let (x, y) = if p == 0 { (0u64, 0u64) } else { (sx, sy) }
+            for i in (c >> x)..(c + bw >> x) { s.up_some[p][i] = 0 }
+            for i in (r >> y & 31 >> y)..((r & 31) + bh >> y) { s.le_some[p][i] = 0 }
+        }
+    }
+    if s.leveled || s.zoned { s.strengths(k) } else if r == 0 && c == 0 { s.strengths(k) }
+    s.squares(mut k)
+    // What the ones after it need to know.
+    let v = Beside { wl: wl.to_u8(), hl: hl.to_u8(), twl: k.twl.to_u8(), thl: k.thl.to_u8(), way: k.way.to_u8(), way_uv: k.way_uv.to_u8(), skip: k.skip, copied: k.copied, paints: [k.paints[0].to_u8(), k.paints[1].to_u8()], mv: k.mv }
+    for i in c..(c + bw) {
+        let old = s.up[i].way_uv
+        s.up[i] = v
+        if !k.colour { s.up[i].way_uv = old }
+    }
+    for i in (r & 31)..((r & 31) + bh) {
+        let old = s.le[i].way_uv
+        s.le[i] = v
+        if !k.colour { s.le[i].way_uv = old }
+    }
+    for p in 0..2u64 { if k.paints[p] > 0 {
+        for i in c..(c + bw) { for j in 0..k.paints[p] { s.up_paint[p][i * 8 + j] = k.colours[p][j] } }
+        for i in (r & 31)..((r & 31) + bh) { for j in 0..k.paints[p] { s.le_paint[p][i * 8 + j] = k.colours[p][j] } }
+    } }
+    let one: u8 = if k.skip { 1 } else { 0 }
+    for y in r..std.num.min(r + bh, s.rows) {
+        let row = y * s.mw
+        if one == 1 { for x in c..(c + bw) { s.flat[row + x] = 1 } }
+        if s.zoned { for x in c..(c + bw) { s.zone_map[row + x] = k.zone.to_u8() } }
+    }
+}
+
+/// How strongly edges are smoothed in a block: four numbers in one.
+priv fn Av.strengths(mut s: Av, k: Block) {
+    let all: u32 = 0
+    for i in 0..4u64 {
+        let v = clamp(0, 63, s.level[i] + s.now_level[if s.leveled_each { i } else { 0 }])
+        if s.zoned && s.zones[k.zone].has[1 + i] { v = clamp(0, 63, v + s.zones[k.zone].by[1 + i]) }
+        v = clamp(0, 63, v + s.level_more * (1i32 << (v >> 5)))
+        all |= v.to_u32() << 8 * i.to_u32()
+    }
+    if !(s.leveled || s.zoned) {
+        s.levels = std.Vec.filled(s.levels.len(), all)
+        return
+    }
+    for y in k.r..std.num.min(k.r + k.bh, s.rows) { for x in k.c..(k.c + k.bw) { s.levels[y * s.mw + x] = all } }
+}
+
+/// What's said about a block.
+priv fn Av.said(mut s: Av, mut k: Block) {
+    let ly = k.r & 31
+    let (a, b) = (s.up[k.c], s.le[ly])
+    if s.zone_first { s.zone(mut k) }
+    if s.zone_first && s.zoned && s.zones[k.zone].has[6] { k.skip = true } else {
+        k.skip = s.one(C_EMPTY + ((if k.up && a.skip { 1u64 } else { 0 }) + (if k.left && b.skip { 1u64 } else { 0 })) * 3, 2) == 1
+    }
+    if !s.zone_first { s.zone(mut k) }
+    k.lossless = s.zones[k.zone].lossless
+    if !k.skip && !s.lossless && s.o.ringing && !s.copies {
+        let at = (k.r >> 4) * (s.mw >> 4) + (k.c >> 4)
+        if s.ring_map[at] == 255 {
+            let v = s.b.bits(s.d, s.ring_bits).to_u8()
+            for y in 0..(k.bh + 15 >> 4) { for x in 0..(k.bw + 15 >> 4) { s.ring_map[at + y * (s.mw >> 4) + x] = v } }
+        }
+    }
+    let large: u64 = if s.o.big { 7 } else { 6 }
+    if s.fresh && !(k.wl == large && k.hl == large && k.skip) {
+        let v = s.change(C_FINER)
+        if v != 0 { s.now_q = clamp(1, 255, s.now_q + v * (1i32 << s.finer_by)) }
+        if s.leveled { for i in 0..(if !s.leveled_each { 1u64 } else if s.planes > 1 { 4u64 } else { 2 }) {
+            let v = s.change(if s.leveled_each { C_LEVELS + 5 + i * 5 } else { C_LEVELS })
+            if v != 0 { s.now_level[i] = clamp(-63, 63, s.now_level[i] + v * (1i32 << s.leveled_by)) }
+        } }
+    }
+    s.fresh = false
+    let q = s.fineness(k.zone, s.now_q)
+    let table = (s.o.bits - 8 >> 1).to_u64() * 256
+    k.dc = [steps(DC_STEPS, table, q + s.qd[0]), steps(DC_STEPS, table, q + s.qd[1]), steps(DC_STEPS, table, q + s.qd[3])]
+    k.ac = [steps(AC_STEPS, table, q), steps(AC_STEPS, table, q + s.qd[2]), steps(AC_STEPS, table, q + s.qd[4])]
+    if s.copies { if s.one(C_COPIED, 2) == 1 {
+        k.copied = true
+        return
+    } }
+    let (wa, wb) = (if k.up { WAY_GROUPS[a.way.to_u64()].to_u64() } else { 0 }, if k.left { WAY_GROUPS[b.way.to_u64()].to_u64() } else { 0 })
+    k.way = s.one(C_WAYS + (wa * 5 + wb) * 14, 13)
+    let leans = k.wl + k.hl >= 6
+    if leans && k.way >= 1 && k.way <= 8 { k.lean = s.one(C_LEAN + (k.way - 1) * 8, 7).to_i32() - 3 }
+    let small = k.wl <= 5 && k.hl <= 5
+    if k.colour {
+        let (sx, sy) = s.halves(1)
+        let may = if k.lossless { std.num.max(k.wl - sx, 2) == 2 && std.num.max(k.hl - sy, 2) == 2 } else { small }
+        k.way_uv = if may { s.one(C_WAYS_UV + k.way * 15, 14) } else { s.one(C_WAYS_UV_FEW + k.way * 14, 13) }
+        if k.way_uv == 13 {
+            let signs = s.one(C_CFL_SIGNS, 8) + 1
+            let (u, v) = (signs / 3, signs % 3)
+            if u > 0 {
+                let x = s.one(C_CFL + ((u - 1) * 3 + v) * 17, 16).to_i32() + 1
+                k.follows[0] = if u == 1 { -x } else { x }
+            }
+            if v > 0 {
+                let x = s.one(C_CFL + ((v - 1) * 3 + u) * 17, 16).to_i32() + 1
+                k.follows[1] = if v == 1 { -x } else { x }
+            }
+        }
+        if leans && k.way_uv >= 1 && k.way_uv <= 8 { k.lean_uv = s.one(C_LEAN + (k.way_uv - 1) * 8, 7).to_i32() - 3 }
+    }
+    if s.screen && leans && k.wl <= 6 && k.hl <= 6 { s.paints(mut k) }
+    if s.o.spread && k.way == 0 && k.paints[0] == 0 && small {
+        if s.one(C_SPREAD_USED + BLOCKS[k.wl - 2][k.hl - 2].to_u64() * 3, 2) == 1 { k.spread = s.one(C_SPREAD, 5) }
+    }
+}
+
+/// By how much something changes from block to block.
+priv fn Av.change(mut s: Av, at: u64) -> i32 {
+    let v = s.one(at, 4).to_u32()
+    if v == 3 {
+        let n = s.b.bits(s.d, 3) + 1
+        v = s.b.bits(s.d, n.to_u64()) + (1u32 << n) + 1
+    }
+    if v == 0 { return 0 }
+    if s.b.bit(s.d) == 1 { 0 - v.to_i32() } else { v.to_i32() }
+}
+
+/// Which zone a block is in.
+priv fn Av.zone(mut s: Av, mut k: Block) {
+    if !s.zoned { return }
+    let at = k.r * s.mw + k.c
+    let (a, b) = (if k.up { s.zone_map[at - s.mw].to_i32() } else { -1 }, if k.left { s.zone_map[at - 1].to_i32() } else { -1 })
+    let ab = if k.up && k.left { s.zone_map[at - s.mw - 1].to_i32() } else { -1 }
+    let near = (if a == -1 { if b == -1 { 0 } else { b } } else if b == -1 || ab == a { a } else { b }).to_u64()
+    if k.skip {
+        k.zone = near
+        return
+    }
+    let j: u64 = if ab < 0 { 0 } else if ab == a && ab == b { 2 } else if ab == a || ab == b || a == b { 1 } else { 0 }
+    let v = s.one(C_ZONE + j * 9, 8)
+    let most = s.zone_last + 1
+    // Told by how far it is from the one that's likely.
+    let step = if v & 1 == 1 { near + (v + 1 >> 1) } else { near - std.num.min(v >> 1, near) }
+    let z = if near == 0 { v } else if near + 1 >= most { if most > v { most - v - 1 } else { 0 } } else if 2 * near < most { if v <= 2 * near { step } else { v } } else { if v <= 2 * (most - near - 1) { step } else if most > v { most - v - 1 } else { 0 } }
+    k.zone = std.num.min(z, s.zone_last)
+}
+
+/// A few colours that a block is painted with.
+priv fn Av.paints(mut s: Av, mut k: Block) {
+    let ly = k.r & 31
+    let size = k.wl + k.hl - 6
+    let bits = s.o.bits.to_u64()
+    if k.way == 0 {
+        let j: u64 = (if k.up && s.up[k.c].paints[0] > 0 { 1u64 } else { 0 }) + (if k.left && s.le[ly].paints[0] > 0 { 1u64 } else { 0 })
+        if s.one(C_PAINT_Y + (size * 3 + j) * 3, 2) == 1 {
+            k.paints[0] = s.one(C_PAINTS_Y + size * 8, 7) + 2
+            s.palette(mut k, 0)
+        }
+    }
+    if k.colour && k.way_uv == 0 {
+        if s.one(C_PAINT_UV + (if k.paints[0] > 0 { 3u64 } else { 0 }), 2) == 1 {
+            k.paints[1] = s.one(C_PAINTS_UV + size * 8, 7) + 2
+            s.palette(mut k, 1)
+            let n = k.paints[1]
+            if s.b.bit(s.d) == 1 {
+                let w = bits - 4 + s.b.bits(s.d, 2).to_u64()
+                let v = s.b.bits(s.d, bits).to_i32()
+                k.colours[2][0] = v.to_u16()
+                for i in 1..n {
+                    let by = s.b.bits(s.d, w).to_i32()
+                    if by != 0 { if s.b.bit(s.d) == 1 { by = -by } }
+                    v += by
+                    if v < 0 { v += s.top + 1 }
+                    if v > s.top { v -= s.top + 1 }
+                    v = clamp(0, s.top, v)
+                    k.colours[2][i] = v.to_u16()
+                }
+            } else { for i in 0..n { k.colours[2][i] = s.b.bits(s.d, bits).to_u16() } }
+        }
+    }
+}
+
+/// The colours themselves: some as beside, the others one after another.
+priv fn Av.palette(mut s: Av, mut k: Block, p: u64) {
+    let ly = k.r & 31
+    let bits = s.o.bits.to_u64()
+    let n = k.paints[p]
+    // Those above and to the left, in order and each once.
+    let near: [u16; 16] = [0; 16]
+    let (many, i, j) = (0u64, 0u64, 0u64)
+    let an = if k.up && k.r & 15 != 0 { s.up[k.c].paints[p].to_u64() } else { 0 }
+    let bn = if k.left { s.le[ly].paints[p].to_u64() } else { 0 }
+    while i < an || j < bn {
+        let a = if i < an { s.up_paint[p][k.c * 8 + i].to_u32() } else { 1 << 20 }
+        let b = if j < bn { s.le_paint[p][ly * 8 + j].to_u32() } else { 1 << 20 }
+        let v = std.num.min(a, b)
+        if a <= b { i += 1 }
+        if b <= a { j += 1 }
+        if many == 0 || near[many - 1].to_u32() != v {
+            near[many] = v.to_u16()
+            many += 1
+        }
+    }
+    let out: [u16; 8] = [0; 8]
+    let at: u64 = 0
+    for q in 0..many { if at < n { if s.b.bit(s.d) == 1 {
+        out[at] = near[q]
+        at += 1
+    } } }
+    let kept = at
+    if at < n {
+        out[at] = s.b.bits(s.d, bits).to_u16()
+        at += 1
+    }
+    if at < n {
+        let w = bits - 3 + s.b.bits(s.d, 2).to_u64()
+        let least: i32 = if p == 0 { 1 } else { 0 }
+        while at < n {
+            let v = clamp(0, s.top, out[at - 1].to_i32() + s.b.bits(s.d, w).to_i32() + least)
+            out[at] = v.to_u16()
+            let left = (s.top + 1 - v - least).to_u32()
+            w = std.num.min(w, if left <= 1 { 0 } else { (32 - (left - 1).leading_zeros()).to_u64() })
+            at += 1
+        }
+    }
+    // Both parts are in order already.
+    let (i, j) = (0u64, kept)
+    for q in 0..n {
+        let first = j >= n || i < kept && out[i] <= out[j]
+        k.colours[p][q] = if first { out[i] } else { out[j] }
+        if first { i += 1 } else { j += 1 }
+    }
+}
+
+/// Which colour each point has: told corner to corner, from what's beside.
+priv fn Av.painted(mut s: Av, mut k: Block, p: u64) {
+    let n = k.paints[p]
+    let (sx, sy) = s.halves(p)
+    let (w, h) = (k.bw * 4 >> sx, k.bh * 4 >> sy)
+    let (iw, ih) = (std.num.min(k.bw * 4, (s.cols - k.c) * 4) >> sx, std.num.min(k.bh * 4, (s.rows - k.r) * 4) >> sy)
+    // Narrow blocks have the colour of the one before with them.
+    let (mx, my): (u64, u64) = (if w < 4 { 2 } else { 0 }, if h < 4 { 2 } else { 0 })
+    let (w, h, iw, ih) = (w + mx, h + my, iw + mx, ih + my)
+    let rows = (if p == 0 { C_PAINTED_Y } else { C_PAINTED_UV }) + ([0u64, 0, 0, 3, 7, 12, 18, 25, 33][n]) * 5
+    let m = std.mem.take(mut s.map[p])
+    let m = move m
+    m[0] = s.b.below(s.d, n.to_u32()).to_u8()
+    for i in 1..(iw + ih - 1) {
+        let last = if i + 1 > ih { i + 1 - ih } else { 0 }
+        let j = std.num.min(i, iw - 1) + 1
+        while j > last {
+            j -= 1
+            let at = (i - j) * 64 + j
+            // The three beside, the likeliest first.
+            let order: [u8; 3] = [8; 3]
+            let j0: u64 = 0
+            if i - j == 0 { order[0] = m[at - 1] } else if j == 0 { order[0] = m[at - 64] } else {
+                let (a, b, c) = (m[at - 1], m[at - 64], m[at - 65])
+                if a == b && b == c {
+                    order[0] = a
+                    j0 = 4
+                } else if a == b {
+                    order[0] = a
+                    order[1] = c
+                    j0 = 3
+                } else if a == c {
+                    order[0] = a
+                    order[1] = b
+                    j0 = 2
+                } else if b == c {
+                    order[0] = b
+                    order[1] = a
+                    j0 = 2
+                } else {
+                    order[0] = std.num.min(a, b)
+                    order[1] = std.num.max(a, b)
+                    order[2] = c
+                    j0 = 1
+                }
+            }
+            let v = s.one(rows + j0 * (n + 1), n).to_u8()
+            // The rest come in order, without the ones named.
+            let many: u8 = if order[1] == 8 { 1 } else if order[2] == 8 { 2 } else { 3 }
+            let got = if v < many { order[v.to_u64()] } else {
+                let x = v - many
+                let sorted = order
+                for _ in 0..2u64 { for q in 0..2u64 { if sorted[q] > sorted[q + 1] {
+                    let t = sorted[q]
+                    sorted[q] = sorted[q + 1]
+                    sorted[q + 1] = t
+                } } }
+                for q in 0..3u64 { if sorted[q] < 8 && x >= sorted[q] { x += 1 } }
+                x
+            }
+            m[at] = got
+        }
+    }
+    for y in 0..ih { for x in iw..w { m[y * 64 + x] = m[y * 64 + iw - 1] } }
+    for y in ih..h { for x in 0..w { m[y * 64 + x] = m[(ih - 1) * 64 + x] } }
+    s.map[p] = move m
+}
+
+/// Guesses all squares of a block and adds what their numbers say.
+priv fn Av.squares(mut s: Av, mut k: Block) {
+    let (px, py) = (k.bw + 15 >> 4, k.bh + 15 >> 4)
+    for cy in 0..py { for cx in 0..px {
+        for p in 0..(if k.colour { 3u64 } else { 1 }) {
+            let (sx, sy) = s.halves(p)
+            let (wl, hl) = if p == 0 { (k.twl, k.thl) } else { (k.cwl, k.chl) }
+            let (nx, ny) = (1u64 << wl - 2, 1u64 << hl - 2)
+            let (w, h) = (std.num.max(std.num.min(k.bw, 16) >> sx, 1), std.num.max(std.num.min(k.bh, 16) >> sy, 1))
+            let (x0, y0) = (k.c >> sx, k.r >> sy)
+            let (mx, my) = (s.cols >> sx, s.rows >> sy)
+            for i in 0..steps_to(0, h, ny) { for j in 0..steps_to(0, w, nx) {
+                let (x, y) = (j * nx + (cx * 16 >> sx), i * ny + (cy * 16 >> sy))
+                if x0 + x >= mx || y0 + y >= my { continue }
+                s.square(mut k, p, x0, y0, x, y, wl, hl)
+            } }
+        }
+    } }
+}
+
+/// One square of a plane; places are in fours.
+priv fn Av.square(mut s: Av, mut k: Block, p: u64, x0: u64, y0: u64, x: u64, y: u64, wl: u64, hl: u64) {
+    let (sx, sy) = s.halves(p)
+    let (nx, ny) = (1u64 << wl - 2, 1u64 << hl - 2)
+    let (xx, yy) = (x0 + x, y0 + y)
+    let wide = s.wide[p]
+    let at = s.base[p] + yy * 4 * wide + xx * 4
+    let mask: u64 = if s.o.big { 31 } else { 15 }
+    let (dx, dy) = (xx & mask >> sx, yy & mask >> sy)
+    if !k.copied {
+        let q: u64 = if p == 0 { 0 } else { 1 }
+        if k.paints[q] > 0 {
+            let c = k.colours[p]
+            for j in 0..(ny * 4) { for i in 0..(nx * 4) { s.px[at + j * wide + i] = c[s.map[q][(y * 4 + j) * 64 + x * 4 + i].to_u64()] } }
+        } else {
+            let (left, up) = (x > 0 || (if p == 0 { k.left } else { k.left_c }), y > 0 || (if p == 0 { k.up } else { k.up_c }))
+            let (w, h) = (4 * nx, 4 * ny)
+            let room = (((s.cols >> sx) - xx) * 4, ((s.rows >> sy) - yy) * 4)
+            let right = s.done[p][dy * 36 + dx + nx + 1] == 1
+            let below = s.done[p][(dy + ny + 1) * 36 + dx] == 1
+            let way = if p == 0 { k.way } else if k.way_uv == 13 { 0 } else { k.way_uv }
+            let g = Guess { wl, hl, way, left, up, ups: std.num.min(room.0, if right { 2 * w } else { w }), lefts: std.num.min(room.1, if below { 2 * h } else { h }), room, bits: s.o.bits, soft: s.o.soft }
+            if way >= 1 && way <= 8 {
+                g.angle = ANGLES[way] + 3 * (if p == 0 { k.lean } else { k.lean_uv })
+                g.fading = if p == 0 {
+                    k.up && fades(s.up[k.c].way) || k.left && fades(s.le[k.r & 31].way)
+                } else {
+                    k.up_c && fades(s.up[k.c | sx].way_uv) || k.left_c && fades(s.le[k.r & 31 | sy].way_uv)
+                }
+            }
+            if p == 0 { g.spread = k.spread }
+            guess1(mut s.px, at, wide, g, mut s.edge_a, mut s.edge_b)
+            if p > 0 && k.way_uv == 13 {
+                let (lx, ly) = (xx * 4 << sx, yy * 4 << sy)
+                follow(mut s.px, at, wide, wl, hl, ly * s.wide[0] + lx, s.wide[0], (k.far[0] - lx, k.far[1] - ly), s.o.sub, if p == 1 { k.follows[0] } else { k.follows[1] }, s.o.bits, mut s.mid)
+            }
+        }
+        if p == 0 { k.far = [(xx + nx) * 4, (yy + ny) * 4] }
+    }
+    let t = SQUARES[wl - 2][hl - 2].to_u64()
+    if !k.skip { s.numbers(k, p, xx, yy, t, wl, hl, at) }
+    for j in 0..ny { for i in 0..nx { s.done[p][(dy + j + 1) * 36 + dx + i + 1] = 1 } }
+    if p == 0 {
+        for j in 0..ny { for i in 0..nx { s.size_y[(yy + j) * s.mw + xx + i] = t.to_u8() } }
+    } else if p == 1 {
+        let mw = s.mw >> sx
+        for j in 0..ny { for i in 0..nx { s.size_c[(yy + j) * mw + xx + i] = t.to_u8() } }
+    }
+}
+
+@inline
+priv fn fades(way: u8) -> bool { way >= 9 && way <= 11 }
+
+/// The order numbers come in: a column times 32 and a row, for each size; plainly, by rows and by
+/// columns.
+fn orders() -> Vec<u16> {
+    let out = std.Vec.filled(3 * 3344, 0u16)
+    for t in 0..17u64 {
+        if t == 4 || t == 11 || t == 12 { continue }
+        let (w, h) = (1u64 << TX_W[t].to_u64(), 1u64 << TX_H[t].to_u64())
+        let i = PLACES[t]
+        for d in 0..(w + h - 1) {
+            // Down to the left or up to the right, or both by turns.
+            let down = if w == h { d & 1 == 1 } else { h > w }
+            for k in 0..(d + 1) {
+                let x = if down { d - k } else { k }
+                let y = d - x
+                if x < w && y < h {
+                    out[i] = (x * 32 + y).to_u16()
+                    i += 1
+                }
+            }
+        }
+        for k in 0..(w * h) {
+            out[3344 + PLACES[t] + k] = (k % w * 32 + k / w).to_u16()
+            out[6688 + PLACES[t] + k] = (k / h * 32 + k % h).to_u16()
+        }
+    }
+    move out
+}
+
+/// The numbers of a square, and what they add to the picture.
+priv fn Av.numbers(mut s: Av, k: Block, p: u64, x: u64, y: u64, t: u64, wl: u64, hl: u64, at: u64) {
+    let (sx, sy) = s.halves(p)
+    let (nx, ny) = (1u64 << wl - 2, 1u64 << hl - 2)
+    let ly = y & 31 >> sy
+    let (ix, iy) = (std.num.min(nx, (s.cols >> sx) - x), std.num.min(ny, (s.rows >> sy) - y))
+    let (lo, hi) = (std.num.min(wl, hl) - 2, std.num.max(wl, hl) - 2)
+    let size = lo + hi + 1 >> 1
+    let c: u64 = if p == 0 { 0 } else { 1 }
+    // What's beside says how likely it is that there's nothing, and which sign the first has.
+    let (a, b, sign): (u8, u8, i32) = (0, 0, 0)
+    for i in 0..ix {
+        let v = s.up_some[p][x + i]
+        a = if p == 0 { std.num.max(a, v & 63) } else { a | v }
+        sign += (v >> 7).to_i32() - (v >> 6 & 1).to_i32()
+    }
+    for i in 0..iy {
+        let v = s.le_some[p][ly + i]
+        b = if p == 0 { std.num.max(b, v & 63) } else { b | v }
+        sign += (v >> 7).to_i32() - (v >> 6 & 1).to_i32()
+    }
+    let j: u64 = if p == 0 {
+        if k.wl == wl && k.hl == hl { 0 } else if a == 0 && b == 0 { 1 } else if a == 0 || b == 0 { if std.num.max(a, b) > 3 { 3 } else { 2 } } else if std.num.max(a, b) <= 3 { 4 } else if std.num.min(a, b) <= 3 { 5 } else { 6 }
+    } else {
+        7 + (if a != 0 { 1u64 } else { 0 }) + (if b != 0 { 1u64 } else { 0 }) + (if std.num.max(k.wl - sx, 2) + std.num.max(k.hl - sy, 2) > wl + hl { 3u64 } else { 0 })
+    }
+    let mark: u8 = 0
+    if s.one(C_NONE + (size * 13 + j) * 3, 2) == 0 {
+        // Which waves.
+        let kind: u64 = 0
+        if p == 0 {
+            if hi <= 2 && s.fineness(k.zone, s.q) > 0 {
+                let way: u64 = if k.spread < 5 { [0u64, 1, 2, 6, 0][k.spread] } else { k.way }
+                kind = if s.few || lo == 2 { [9u64, 0, 3, 1, 2][s.one(C_KIND2 + (lo * 13 + way) * 6, 5)] } else { [9u64, 0, 10, 11, 3, 1, 2][s.one(C_KIND1 + (lo * 13 + way) * 8, 7)] }
+            }
+        } else if hi <= 2 { kind = KIND_OF[k.way_uv].to_u64() }
+        if k.lossless { kind = 0 }
+        mark = s.levels_of(k, p, t, wl, hl, size, c, kind, sign, at)
+    }
+    for i in 0..nx { s.up_some[p][x + i] = mark }
+    for i in 0..ny { s.le_some[p][ly + i] = mark }
+}
+
+/// Reads how large each number is, from the last to the first, then the signs, and adds the waves
+/// they stand for. Gives what the next ones have to know: how much there is, and the first's sign.
+priv fn Av.levels_of(mut s: Av, k: Block, p: u64, t: u64, wl: u64, hl: u64, size: u64, c: u64, kind: u64, sign: i32, at: u64) -> u8 {
+    // By rows, by columns, or both.
+    let class: u64 = if kind == 10 || kind == 12 || kind == 14 { 1 } else if kind == 11 || kind == 13 || kind == 15 { 2 } else { 0 }
+    let (aw, ah) = (std.num.min(wl, 5), std.num.min(hl, 5))
+    let many = aw + ah - 4
+    let flat: u64 = if class > 0 { 1 } else { 0 }
+    let n = many + 5
+    let from = match many {
+        0 => C_ENDS16
+        1 => C_ENDS32
+        2 => C_ENDS64
+        3 => C_ENDS128
+        4 => C_ENDS256
+        5 => C_ENDS512
+        _ => C_ENDS1024
+    }
+    let e = s.one(from + (if many < 5 { c * 2 + flat } else { c }) * (n + 1), n) + 1
+    let end = e
+    if e > 1 {
+        end = (1u64 << e - 2) + 1
+        if e > 2 {
+            let w = e - 3
+            if s.one(C_END_MORE + ((size * 2 + c) * 9 + w) * 3, 2) == 1 { end += 1u64 << w }
+            end += s.b.bits(s.d, w).to_u64()
+        }
+    }
+    let all = 1u64 << aw + ah
+    let place = PLACES[t]
+    let order = class * 3344 + place
+    let levels = C_LEVEL + (size * 2 + c) * 210
+    let more = C_MORE + (std.num.min(size, 3) * 2 + c) * 105
+    let (far_r, far_c): (u64, u64) = (0, 0)
+    let i = end
+    while i > 0 {
+        i -= 1
+        let pos = s.order[order + i].to_u64()
+        let (row, col) = (pos & 31, pos >> 5)
+        let l = pos + col * 4
+        let v: u64 = 0
+        if i + 1 == end {
+            let j: u64 = if i == 0 { 0 } else if i <= all / 8 { 1 } else if i <= all / 4 { 2 } else { 3 }
+            v = s.one(C_LAST + ((size * 2 + c) * 4 + j) * 4, 3) + 1
+        } else {
+            let lv = s.lv[l..(l + 148)]
+            // The next ones down and across: rows are one apart, columns 36.
+            let sum = few(lv[1]) + few(lv[36]) + (match class {
+                0 => few(lv[37]) + few(lv[72]) + few(lv[2])
+                1 => few(lv[2]) + few(lv[3]) + few(lv[4])
+                _ => few(lv[72]) + few(lv[108]) + few(lv[144])
+            })
+            let m = std.num.min((sum + 1 >> 1).to_u64(), 4)
+            let j = if class == 0 { if pos == 0 { 0 } else { m + BESIDE_LEVEL[(t * 5 + std.num.min(row, 4)) * 5 + std.num.min(col, 4)].to_u64() } } else { 26 + m + std.num.min(if class == 1 { row } else { col }, 2) * 5 }
+            v = s.one(levels + j * 5, 4)
+        }
+        if v > 2 {
+            let lv = s.lv[l..(l + 148)]
+            let sum = (lv[1] + lv[36] + (match class { 0 => lv[37], 1 => lv[2], _ => lv[72] })).to_u64()
+            let m = std.num.min(sum + 1 >> 1, 6)
+            let j = if pos == 0 { m } else if (match class { 0 => row < 2 && col < 2, 1 => row == 0, _ => col == 0 }) { m + 7 } else { m + 14 }
+            for _ in 0..4u64 {
+                let x = s.one(more + j * 5, 4)
+                v += x
+                if x < 3 { break }
+            }
+        }
+        if v > 0 {
+            s.lv[l] = v.to_u8()
+            if row > far_r { far_r = row }
+            if col > far_c { far_c = col }
+        }
+    }
+    let shift: i64 = if t == 4 || t == 11 || t == 12 { 2 } else if wl + hl >= 9 { 1 } else { 0 }
+    let most = 1i64 << (7 + s.o.bits).to_i64()
+    let weighed = s.weigh && kind < 9 && s.weights[p] < 15 && !k.lossless
+    let total: u64 = 0
+    let mark: u8 = 0
+    for i in 0..end {
+        let pos = s.order[order + i].to_u64()
+        let l = pos + (pos >> 5) * 4
+        let v = s.lv[l].to_i64()
+        if v == 0 { continue }
+        s.lv[l] = 0
+        let minus = if i == 0 { s.one(C_DC_SIGN + (c * 3 + (if sign < 0 { 1u64 } else if sign > 0 { 2 } else { 0 })) * 3, 2) == 1 } else { s.b.bit(s.d) == 1 }
+        if v > 14 {
+            let z: u64 = 1
+            while z < 32 && s.b.bit(s.d) == 0 { z += 1 }
+            let x = (1i64 << (z - 1).to_i64()) | s.b.bits(s.d, z - 1).to_i64()
+            v = x + 14 & 0xFFFFF
+        }
+        if i == 0 { mark = if minus { 64 } else { 128 } }
+        total += v.to_u64()
+        let q = if i == 0 { k.dc[p] } else { k.ac[p] }
+        if weighed { q = q * s.matrix[p][place + (pos >> 5 << ah) + (pos & 31)].to_i64() + 16 >> 5 }
+        let dq = (v * q & 0xFFFFFF) >> shift
+        s.co[pos] = (if minus { 0 - std.num.min(dq, most) } else { std.num.min(dq, most - 1) }).to_i32()
+    }
+    add_waves(mut s.px, at, s.wide[p], mut s.co, mut s.mid, t, wl, hl, kind, far_r + 1, far_c + 1, k.lossless, s.o.bits)
+    mark | std.num.min(total, 63).to_u8()
+}
+
+@inline
+priv fn few(v: u8) -> u8 { if v > 3 { 3 } else { v } }

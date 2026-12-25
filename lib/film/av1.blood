@@ -1,0 +1,842 @@
+/// AV1: the frames that stand on their own (AV1 Bitstream & Decoding Process Specification).
+namespace film
+
+/// Reads one of several things, each as likely as a table says, and keeps the table up to date.
+/// `value` has `ahead` bits below the ones that count, all of them turned over.
+struct Symbols { at: u64 = 0, end: u64 = 0, value: u64 = 0, ahead: u32 = 0, range: u32 = 32768, fixed: bool = false }
+
+fn Symbols.start(mut b: Symbols, d: Vec<u8>, from: u64, to: u64) {
+    b.at = from
+    b.end = to
+    b.value = 0
+    b.range = 32768
+    b.ahead = 0
+    for _ in 0..7u64 { b.more(d) }
+    // Fifteen count at first.
+    b.ahead -= 15
+}
+
+@inline
+priv fn Symbols.more(mut b: Symbols, d: Vec<u8>) {
+    b.value = b.value << 8 | (if b.at < b.end { (d[b.at] ^ 255).to_u64() } else { 255 })
+    b.at += 1
+    b.ahead += 8
+}
+
+/// Takes what lies between `cut` and `before`.
+@inline
+fn Symbols.took(mut b: Symbols, d: Vec<u8>, before: u32, cut: u32) {
+    b.value -= cut.to_u64() << b.ahead.to_u64()
+    let r = before - cut
+    let by = r.leading_zeros() - 16
+    b.range = r << by
+    if b.ahead < 16 + by { while b.ahead <= 40 { b.more(d) } }
+    b.ahead -= by
+}
+
+/// One of `n`: the row of likelihoods is at `at` in `c`.
+@inline
+fn Symbols.one(mut b: Symbols, d: Vec<u8>, mut c: Vec<u16>, at: u64, n: u64) -> u64 {
+    let v = (b.value >> b.ahead.to_u64()).to_u32()
+    let r = b.range >> 8
+    let before = b.range
+    let row = c.slice_mut(at, at + n + 1)
+    let left = (n.to_u32() - 1) * 4
+    let k: u64 = 0
+    let cut = (r * (row[0] >> 6).to_u32() >> 1) + left
+    while v < cut {
+        before = cut
+        k += 1
+        left -= 4
+        cut = (r * (row[k] >> 6).to_u32() >> 1) + left
+    }
+    if !b.fixed {
+        let many = row[n]
+        let rate = 3u16 + (if many > 15 { 1u16 } else { 0 }) + (if many > 31 { 1u16 } else { 0 }) + (if n > 3 { 2u16 } else { 1 })
+        for i in 0..(n - 1) {
+            let x = row[i]
+            row[i] = if i < k { x + ((32768 - x) >> rate) } else { x - (x >> rate) }
+        }
+        if many < 32 { row[n] = many + 1 }
+    }
+    b.took(d, before, cut)
+    k
+}
+
+/// A bit, one as likely as the other.
+@inline
+fn Symbols.bit(mut b: Symbols, d: Vec<u8>) -> u32 {
+    let v = (b.value >> b.ahead.to_u64()).to_u32()
+    let cut = ((b.range >> 8) << 7) + 4
+    if v >= cut {
+        b.took(d, b.range, cut)
+        0
+    } else {
+        b.took(d, cut, 0)
+        1
+    }
+}
+
+fn Symbols.bits(mut b: Symbols, d: Vec<u8>, n: u64) -> u32 {
+    let v: u32 = 0
+    for _ in 0..n { v = v << 1 | b.bit(d) }
+    v
+}
+
+/// A number below `n`, all as likely.
+fn Symbols.below(mut b: Symbols, d: Vec<u8>, n: u32) -> u32 {
+    let w = 32 - n.leading_zeros()
+    let m = (1u32 << w) - n
+    let v = b.bits(d, (w - 1).to_u64())
+    if v < m { v } else { (v << 1) - m + b.bit(d) }
+}
+
+/// What a stream says about all its frames.
+@derive(Copy)
+struct Order {
+    still: bool = false
+    /// How many bits a frame's sides have, and how large they are at most.
+    wide: [u64; 2] = [1; 2]
+    most: [u64; 2] = [0; 2]
+    ids: u64 = 0
+    /// Bits of what's said about when a frame is due.
+    due: u64 = 0
+    even: bool = false
+    model: bool = false
+    removal: u64 = 0
+    points: u64 = 1
+    timed: u32 = 0
+    big: bool = false
+    spread: bool = false
+    soft: bool = false
+    screen: u32 = 2
+    whole: u32 = 2
+    counted: u64 = 0
+    narrow: bool = false
+    ringing: bool = false
+    mending: bool = false
+    bits: u32 = 8
+    grey: bool = false
+    sub: [u64; 2] = [1; 2]
+    full: bool = false
+    matrix: u32 = 2
+    apart: bool = false
+    grain: bool = false
+    layers: u64 = 0
+}
+
+/// What's said of a stretch of the picture: how it differs from the rest, by kind.
+@derive(Copy)
+struct Stretch { has: [bool; 8] = [false; 8], by: [i32; 8] = [0; 8], lossless: bool = false }
+
+/// How a frame's rough edges are smoothed over in one of its parts.
+@derive(Copy)
+struct Mended { how: u8 = 0, set: u8 = 0, by: [i32; 6] = [0; 6] }
+
+/// A frame being read. The picture is one row of numbers, brightness and then both colours, each
+/// `wide` points to a line, starting at `base`.
+struct Av {
+    d: Vec<u8> = []
+    b: Symbols = Symbols {}
+    o: Order = Order {}
+    cdf: Vec<u16> = []
+    first: Vec<u16> = []
+    /// As it's kept, and as wide as it's shown.
+    w: u64 = 0
+    shown: u64 = 0
+    h: u64 = 0
+    denom: u64 = 8
+    cols: u64 = 0
+    rows: u64 = 0
+    top: i32 = 0
+    planes: u64 = 3
+    px: Vec<u16> = []
+    base: [u64; 3] = [0; 3]
+    wide: [u64; 3] = [0; 3]
+    screen: bool = false
+    copies: bool = false
+    fixed: bool = false
+    /// Where tiles begin.
+    tile_c: Vec<u64> = []
+    tile_r: Vec<u64> = []
+    tile_size: u64 = 0
+    tile_bits: u64 = 0
+    /// Fineness: for the whole, by which each kind differs, and matrices.
+    q: i32 = 0
+    qd: [i32; 5] = [0; 5]
+    weigh: bool = false
+    weights: [u64; 3] = [15; 3]
+    matrix: [Vec<u8>; 3] = [[], [], []]
+    zoned: bool = false
+    zone_first: bool = false
+    zone_last: u64 = 0
+    zones: [Stretch; 8] = [Stretch {}; 8]
+    zone_map: Vec<u8> = []
+    finer: bool = false
+    finer_by: i32 = 0
+    leveled: bool = false
+    leveled_by: i32 = 0
+    leveled_each: bool = false
+    lossless: bool = false
+    /// Smoothing edges.
+    level: [i32; 4] = [0; 4]
+    sharp: i32 = 0
+    level_more: i32 = 0
+    /// Ringing: how far it goes, and strengths by choice.
+    damping: i32 = 3
+    ring_bits: u64 = 0
+    ring: [[i32; 4]; 8] = [[0; 4]; 8]
+    ring_map: Vec<u8> = []
+    /// Mending: 0 none, 1 Wiener, 2 self-guided, 3 either, and how large the parts are.
+    mend: [u8; 3] = [0; 3]
+    mend_size: [u64; 3] = [64; 3]
+    mend_many: [[u64; 2]; 3] = [[1; 2]; 3]
+    mended: [Vec<Mended>; 3] = [[], [], []]
+    mend_last: [[i32; 6]; 3] = [[0; 6]; 3]
+    guide_last: [[i32; 2]; 3] = [[0; 2]; 3]
+    tx_said: bool = false
+    few: bool = false
+    /// The tile, and where it is.
+    r0: u64 = 0
+    r1: u64 = 0
+    c0: u64 = 0
+    c1: u64 = 0
+    now_q: i32 = 0
+    now_level: [i32; 4] = [0; 4]
+    fresh: bool = false
+    /// By fours, what lies above and to the left.
+    up: Vec<Beside> = []
+    le: [Beside; 32] = [Beside {}; 32]
+    up_some: [Vec<u8>; 3] = [[], [], []]
+    le_some: [[u8; 32]; 3] = [[0; 32]; 3]
+    up_paint: [Vec<u16>; 2] = [[], []]
+    le_paint: [Vec<u16>; 2] = [[], []]
+    /// By fours, for later: whether there's nothing, how strongly edges are smoothed, and the
+    /// squares' sizes.
+    mw: u64 = 0
+    flat: Vec<u8> = []
+    levels: Vec<u32> = []
+    size_y: Vec<u8> = []
+    size_c: Vec<u8> = []
+    kinds: Vec<u8> = []
+    /// What's done already of the large square, for each plane.
+    done: [Vec<u8>; 3] = [[], [], []]
+    co: Vec<i32> = []
+    mid: Vec<i32> = []
+    lv: Vec<u8> = []
+    order: Vec<u16> = []
+    map: [Vec<u8>; 2] = [[], []]
+    edge_a: [i32; 304] = [0; 304]
+    edge_b: [i32; 304] = [0; 304]
+}
+
+/// What a block leaves behind for the ones next to it.
+@derive(Copy)
+struct Beside {
+    /// Its sides, and its squares' sides, as powers of two.
+    wl: u8 = 0
+    hl: u8 = 0
+    twl: u8 = 0
+    thl: u8 = 0
+    way: u8 = 0
+    way_uv: u8 = 0
+    skip: bool = false
+    copied: bool = false
+    paints: [u8; 2] = [0; 2]
+    mv: [i32; 2] = [0; 2]
+}
+
+priv fn leb(d: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 {
+        let b = if at < d.len() { d[at] } else { 0 }
+        at += 1
+        v |= (b & 127).to_u64() << 7 * i
+        if b < 128 { break }
+    }
+    v
+}
+
+/// The first frame in a stream that needs no others. `setup` comes before it, as containers
+/// keep it.
+pub fn av1(setup: [u8], data: [u8]) -> Frame fails { Trouble } {
+    let whole: Vec<u8> = Vec.with_capacity(setup.len() + data.len())
+    if setup.len() > 4 && setup[0] == 0x81 { whole.push_bytes(setup[4..setup.len()]) }
+    whole.push_bytes(data)
+    let known = false
+    let o = Order {}
+    let begun = false
+    let s = Av {}
+    let s = move s
+    let at: u64 = 0
+    let tiles: u64 = 0
+    let all: u64 = 1
+    while at < whole.len() && tiles < all {
+        let head = whole[at]
+        at += 1
+        if head & 128 != 0 { fail Trouble.Broken }
+        if head & 4 != 0 { at += 1 }
+        let size = if head & 2 != 0 { leb(whole, mut at) } else if at > whole.len() { 0 } else { whole.len() - at }
+        if at > whole.len() || size > whole.len() - at { fail Trouble.Broken }
+        let kind = head >> 3 & 15
+        let b = Bits { d: std.slice.to_vec(whole[at..(at + size)]) }
+        let b = move b
+        at += size
+        if kind == 1 && !known {
+            o = ordered(mut b)?
+            known = true
+        }
+        if (kind == 3 || kind == 6) && !begun {
+            if !known { fail Trouble.Broken }
+            s.o = o
+            s.header(mut b)?
+            if b.over() { fail Trouble.Broken }
+            s.ready()
+            begun = true
+            all = (s.tile_c.len() - 1) * (s.tile_r.len() - 1)
+            let from = b.at + 7 >> 3
+            s.d = std.mem.take(mut b.d)
+            if kind == 6 { tiles += s.group(from)? }
+        } else if kind == 4 && begun {
+            s.d = std.mem.take(mut b.d)
+            tiles += s.group(0)?
+        }
+    }
+    if tiles < all { fail Trouble.Broken }
+    s.finish()
+}
+
+/// The sequence header.
+priv fn ordered(mut b: Bits) -> Order fails { Trouble } {
+    let o = Order {}
+    let profile = b.n(3)
+    if profile > 2 { fail Trouble.Unsupported }
+    let _ = b.flag()
+    o.still = b.flag()
+    if o.still { b.skip(5) } else {
+        let model = false
+        let delay: u64 = 0
+        if b.flag() {
+            b.skip(64)
+            o.even = b.flag()
+            if o.even {
+                let z = b.show().leading_zeros().to_u64()
+                b.skip(if z >= 32 { 32 } else { 2 * z + 1 })
+            }
+            model = b.flag()
+            if model {
+                delay = b.n(5).to_u64() + 1
+                b.skip(32)
+                o.removal = b.n(5).to_u64() + 1
+                o.due = b.n(5).to_u64() + 1
+            }
+        }
+        o.model = model
+        let shown = b.flag()
+        o.points = b.n(5).to_u64() + 1
+        for i in 0..o.points {
+            let layers = b.n(12).to_u64()
+            if i == 0 { o.layers = layers }
+            if b.n(5) > 7 { b.skip(1) }
+            if model { if b.flag() {
+                o.timed |= 1u32 << i.to_u32()
+                b.skip(2 * delay + 1)
+            } }
+            if shown { if b.flag() { b.skip(4) } }
+        }
+    }
+    let (wn, hn) = (b.n(4).to_u64() + 1, b.n(4).to_u64() + 1)
+    o.wide = [wn, hn]
+    let mw = b.n(wn).to_u64() + 1
+    o.most = [mw, b.n(hn).to_u64() + 1]
+    if !o.still { if b.flag() {
+        let n = b.n(4).to_u64() + 2
+        o.ids = n + b.n(3).to_u64() + 1
+    } }
+    o.big = b.flag()
+    o.spread = b.flag()
+    o.soft = b.flag()
+    if !o.still {
+        b.skip(4)
+        let counted = b.flag()
+        if counted { b.skip(2) }
+        o.screen = if b.flag() { 2 } else { b.bit() }
+        if o.screen > 0 { o.whole = if b.flag() { 2 } else { b.bit() } }
+        if counted { o.counted = b.n(3).to_u64() + 1 }
+    }
+    o.narrow = b.flag()
+    o.ringing = b.flag()
+    o.mending = b.flag()
+    let high = b.flag()
+    o.bits = if profile == 2 && high { if b.flag() { 12 } else { 10 } } else if high { 10 } else { 8 }
+    o.grey = if profile == 1 { false } else { b.flag() }
+    let (first, curve) = (2u32, 2u32)
+    if b.flag() {
+        first = b.n(8)
+        curve = b.n(8)
+        o.matrix = b.n(8)
+    }
+    if o.grey { o.full = b.flag() } else {
+        if first == 1 && curve == 13 && o.matrix == 0 {
+            o.full = true
+            o.sub = [0, 0]
+        } else {
+            o.full = b.flag()
+            o.sub = if profile == 0 { [1, 1] } else if profile == 1 { [0, 0] } else if o.bits == 12 {
+                if b.flag() { [1, b.bit().to_u64()] } else { [0, 0] }
+            } else { [1, 0] }
+            if o.sub[0] == 1 && o.sub[1] == 1 { b.skip(2) }
+        }
+        o.apart = b.flag()
+    }
+    o.grain = b.flag()
+    if b.over() { fail Trouble.Broken }
+    o
+}
+
+/// Seven bits with a sign.
+priv fn little(mut b: Bits) -> i32 {
+    let v = b.n(7).to_i32()
+    if v >= 64 { v - 128 } else { v }
+}
+
+priv fn maybe(mut b: Bits) -> i32 { if b.flag() { little(mut b) } else { 0 } }
+
+/// A number below `n` in as few bits as it takes.
+priv fn under(mut b: Bits, n: u64) -> u64 {
+    let w: u64 = 0
+    while n >> w > 0 { w += 1 }
+    let m = (1u64 << w) - n
+    let v = b.n(w - 1).to_u64()
+    if v < m { v } else { (v << 1) - m + b.bit().to_u64() }
+}
+
+/// How often `size` is doubled to reach `want`.
+priv fn doublings(size: u64, want: u64) -> u64 {
+    let k: u64 = 0
+    while size << k < want { k += 1 }
+    k
+}
+
+/// The frame header, for frames that need no others.
+priv fn Av.header(mut s: Av, mut b: Bits) fails { Trouble } {
+    let o = s.o
+    let (key, shown, showable, steady) = (true, true, false, true)
+    if !o.still {
+        if b.flag() { fail Trouble.Unsupported }
+        let kind = b.n(2)
+        if kind & 1 == 1 { fail Trouble.Unsupported }
+        key = kind == 0
+        shown = b.flag()
+        if shown && o.model && !o.even { b.skip(o.due) }
+        showable = if shown { !key } else { b.flag() }
+        if !key || !shown { steady = b.flag() }
+    }
+    s.fixed = b.flag()
+    s.screen = if o.screen == 2 { b.flag() } else { o.screen == 1 }
+    if s.screen && o.whole == 2 { b.skip(1) }
+    b.skip(o.ids)
+    let sized = if o.still { false } else { b.flag() }
+    b.skip(o.counted)
+    if o.model { if b.flag() { for i in 0..o.points {
+        // Which layers a frame is in matters only with several.
+        if o.timed >> i.to_u32() & 1 == 1 { b.skip(o.removal) }
+    } } }
+    let all = key && shown
+    if !all { all = b.n(8) == 255 }
+    if !all && steady && o.counted > 0 { b.skip(8 * o.counted) }
+    let (w, h) = (o.most[0], o.most[1])
+    if sized {
+        w = b.n(o.wide[0]).to_u64() + 1
+        h = b.n(o.wide[1]).to_u64() + 1
+    }
+    s.shown = w
+    s.h = h
+    if o.narrow { if b.flag() { s.denom = b.n(3).to_u64() + 9 } }
+    s.w = (w * 8 + s.denom / 2) / s.denom
+    s.cols = 2 * (s.w + 7 >> 3)
+    s.rows = 2 * (h + 7 >> 3)
+    if w * h > 100_000_000 || w > 65536 || h > 65536 { fail Trouble.Unsupported }
+    if b.flag() { b.skip(32) }
+    if s.screen && s.denom == 8 {
+        s.copies = b.flag()
+        if s.copies { fail Trouble.Unsupported }
+    }
+    if !(o.still || s.fixed) { b.skip(1) }
+    s.tiles(mut b)?
+    s.planes = if o.grey { 1 } else { 3 }
+    s.top = (1i32 << o.bits.to_i32()) - 1
+    // How fine numbers are.
+    s.q = b.n(8).to_i32()
+    s.qd[0] = maybe(mut b)
+    if s.planes > 1 {
+        let two = o.apart && b.flag()
+        s.qd[1] = maybe(mut b)
+        s.qd[2] = maybe(mut b)
+        s.qd[3] = if two { maybe(mut b) } else { s.qd[1] }
+        s.qd[4] = if two { maybe(mut b) } else { s.qd[2] }
+    }
+    s.weigh = b.flag()
+    if s.weigh {
+        let y = b.n(4).to_u64()
+        let u = b.n(4).to_u64()
+        s.weights = [y, u, if o.apart { b.n(4).to_u64() } else { u }]
+    }
+    s.zoned = b.flag()
+    if s.zoned { for i in 0..8u64 { for j in 0..8u64 { if b.flag() {
+        let n: u64 = [8u64, 6, 6, 6, 6, 3, 0, 0][j]
+        let v = b.n(n).to_i32()
+        if j < 5 { if b.flag() { v = v - (1i32 << n.to_i32()) } }
+        s.zones[i].has[j] = true
+        s.zones[i].by[j] = v
+        s.zone_last = i
+        if j >= 5 { s.zone_first = true }
+    } } } }
+    if s.q > 0 { s.finer = b.flag() }
+    if s.finer {
+        s.finer_by = b.n(2).to_i32()
+        if !s.copies { s.leveled = b.flag() }
+        if s.leveled {
+            s.leveled_by = b.n(2).to_i32()
+            s.leveled_each = b.flag()
+        }
+    }
+    s.lossless = true
+    let same = s.qd[0] == 0 && s.qd[1] == 0 && s.qd[2] == 0 && s.qd[3] == 0 && s.qd[4] == 0
+    for i in 0..8u64 {
+        s.zones[i].lossless = same && s.fineness(i, s.q) == 0
+        if !s.zones[i].lossless { s.lossless = false }
+    }
+    if !s.lossless && !s.copies {
+        s.level[0] = b.n(6).to_i32()
+        s.level[1] = b.n(6).to_i32()
+        if s.planes > 1 && (s.level[0] > 0 || s.level[1] > 0) {
+            s.level[2] = b.n(6).to_i32()
+            s.level[3] = b.n(6).to_i32()
+        }
+        s.sharp = b.n(3).to_i32()
+        if b.flag() {
+            s.level_more = 1
+            if b.flag() { for i in 0..10u64 { if b.flag() {
+                let v = little(mut b)
+                if i == 0 { s.level_more = v }
+            } } }
+        }
+        if o.ringing {
+            s.damping = b.n(2).to_i32() + 3
+            s.ring_bits = b.n(2).to_u64()
+            for i in 0..(1u64 << s.ring_bits) { for k in 0..(if s.planes > 1 { 2u64 } else { 1 }) {
+                s.ring[i][k * 2] = b.n(4).to_i32()
+                let v = b.n(2).to_i32()
+                s.ring[i][k * 2 + 1] = if v == 3 { 4 } else { v }
+            } }
+        }
+    }
+    if !(s.lossless && s.denom == 8) && !s.copies && o.mending {
+        let (any, colour) = (false, false)
+        for i in 0..s.planes {
+            s.mend[i] = [0u8, 3, 1, 2][b.n(2).to_u64()]
+            if s.mend[i] > 0 {
+                any = true
+                if i > 0 { colour = true }
+            }
+        }
+        if any {
+            let k = b.bit().to_u64()
+            if o.big { k += 1 } else if k == 1 { k += b.bit().to_u64() }
+            let less: u64 = if o.sub[0] == 1 && o.sub[1] == 1 && colour { b.bit().to_u64() } else { 0 }
+            s.mend_size = [64u64 << k, 64u64 << k >> less, 64u64 << k >> less]
+        }
+    }
+    if !s.lossless { s.tx_said = b.flag() }
+    s.few = b.flag()
+    if o.grain && (shown || showable) { grain(mut b, o) }
+}
+
+/// Noise that's to be added when a frame is shown: read past, as it's left out here.
+priv fn grain(mut b: Bits, o: Order) {
+    if !b.flag() { return }
+    b.skip(16)
+    let ny = b.n(4).to_u64()
+    b.skip(16 * ny)
+    let from_y = if o.grey { false } else { b.flag() }
+    let (nu, nv): (u64, u64) = (0, 0)
+    if !(o.grey || from_y || o.sub[0] == 1 && o.sub[1] == 1 && ny == 0) {
+        nu = b.n(4).to_u64()
+        b.skip(16 * nu)
+        nv = b.n(4).to_u64()
+        b.skip(16 * nv)
+    }
+    b.skip(2)
+    let lag = b.n(2).to_u64()
+    let n = 2 * lag * (lag + 1)
+    let nc = if ny > 0 { n + 1 } else { n }
+    if ny > 0 { b.skip(8 * n) }
+    if from_y || nu > 0 { b.skip(8 * nc) }
+    if from_y || nv > 0 { b.skip(8 * nc) }
+    b.skip(4)
+    if nu > 0 { b.skip(25) }
+    if nv > 0 { b.skip(25) }
+    b.skip(2)
+}
+
+/// How a frame is divided into tiles.
+priv fn Av.tiles(mut s: Av, mut b: Bits) fails { Trouble } {
+    let by: u64 = if s.o.big { 5 } else { 4 }
+    let (sc, sr) = (s.cols + (1u64 << by) - 1 >> by, s.rows + (1u64 << by) - 1 >> by)
+    let (wide, area) = (4096u64 >> by + 2, (4096u64 * 2304) >> 2 * (by + 2))
+    let least = doublings(wide, sc)
+    let all = std.num.max(least, doublings(area, sr * sc))
+    if b.flag() {
+        let k = least
+        let most = doublings(1, std.num.min(sc, 64))
+        while k < most && b.flag() { k += 1 }
+        let step = sc + (1u64 << k) - 1 >> k
+        let at: u64 = 0
+        while at < sc {
+            s.tile_c.push(at << by)
+            at += step
+        }
+        let j = if all > k { all - k } else { 0 }
+        let most = doublings(1, std.num.min(sr, 64))
+        while j < most && b.flag() { j += 1 }
+        let step = sr + (1u64 << j) - 1 >> j
+        at = 0
+        while at < sr {
+            s.tile_r.push(at << by)
+            at += step
+        }
+        s.tile_bits = k + j
+    } else {
+        let (at, widest): (u64, u64) = (0, 1)
+        while at < sc {
+            s.tile_c.push(at << by)
+            let n = under(mut b, std.num.min(sc - at, wide)) + 1
+            widest = std.num.max(widest, n)
+            at += n
+        }
+        let area = if all > 0 { sr * sc >> all + 1 } else { sr * sc }
+        let high = std.num.max(area / widest, 1)
+        at = 0
+        while at < sr {
+            s.tile_r.push(at << by)
+            at += under(mut b, std.num.min(sr - at, high)) + 1
+        }
+        s.tile_bits = doublings(1, s.tile_c.len()) + doublings(1, s.tile_r.len())
+    }
+    if s.tile_c.len() > 64 || s.tile_r.len() > 64 { fail Trouble.Broken }
+    s.tile_c.push(s.cols)
+    s.tile_r.push(s.rows)
+    if s.tile_bits > 0 {
+        b.skip(s.tile_bits)
+        s.tile_size = b.n(2).to_u64() + 1
+    }
+}
+
+/// How fine numbers are in a zone.
+fn Av.fineness(s: Av, zone: u64, q: i32) -> i32 { if s.zoned && s.zones[zone].has[0] { clamp(0, 255, q + s.zones[zone].by[0]) } else { q } }
+
+/// Room for everything, once it's known how large the frame is.
+priv fn Av.ready(mut s: Av) {
+    let mw = s.cols + 31 >> 5 << 5
+    let mh = s.rows + 31 >> 5 << 5
+    s.mw = mw
+    let (w, h) = (mw * 4, mh * 4)
+    let (cw, ch) = (w >> s.o.sub[0], h >> s.o.sub[1])
+    s.base = [0, w * h, w * h + cw * ch]
+    s.wide = [w, cw, cw]
+    s.px = std.Vec.filled(if s.planes == 1 { w * h } else { w * h + 2 * cw * ch }, 0u16)
+    s.first = std.slice.to_vec(CDF_MODES)
+    let k: u64 = if s.q <= 20 { 0 } else if s.q <= 60 { 1 } else if s.q <= 120 { 2 } else { 3 }
+    for i in 0..CDF_EACH { s.first.push(CDF_NUMBERS[k * CDF_EACH + i]) }
+    s.up = std.Vec.filled(mw, Beside {})
+    for p in 0..3u64 {
+        s.up_some[p] = std.Vec.zeroed_u8(mw)
+        s.done[p] = std.Vec.zeroed_u8(36 * 36)
+    }
+    for p in 0..2u64 {
+        s.up_paint[p] = std.Vec.filled(if s.screen { mw * 8 } else { 0 }, 0u16)
+        s.le_paint[p] = std.Vec.filled(256, 0u16)
+        s.map[p] = std.Vec.zeroed_u8(if s.screen { 4096 } else { 0 })
+    }
+    s.flat = std.Vec.zeroed_u8(mw * mh)
+    s.levels = std.Vec.filled(mw * mh, 0u32)
+    s.size_y = std.Vec.zeroed_u8(mw * mh)
+    s.size_c = std.Vec.zeroed_u8(if s.planes > 1 { (mw >> s.o.sub[0]) * (mh >> s.o.sub[1]) } else { 0 })
+    if s.zoned { s.zone_map = std.Vec.zeroed_u8(mw * mh) }
+    if s.copies { s.kinds = std.Vec.zeroed_u8(mw * mh) }
+    s.ring_map = std.Vec.filled((mw / 16) * (mh / 16), 255u8)
+    s.co = std.Vec.filled(1032, 0i32)
+    s.mid = std.Vec.filled(64 * 64 + 8, 0i32)
+    s.order = orders()
+    s.lv = std.Vec.zeroed_u8(36 * 40)
+    for p in 0..s.planes {
+        if s.mend[p] > 0 {
+            let (sx, sy) = s.halves(p)
+            let n = s.mend_size[p]
+            let (a, c) = (std.num.max(((s.shown + sx >> sx) + n / 2) / n, 1), std.num.max(((s.h + sy >> sy) + n / 2) / n, 1))
+            s.mend_many[p] = [a, c]
+            s.mended[p] = std.Vec.filled(a * c, Mended {})
+        }
+        if s.weigh && s.weights[p] < 15 { s.matrix[p] = whole_matrix(s.weights[p], if p > 0 { 1 } else { 0 }) }
+    }
+}
+
+/// Where a size's numbers lie among all those of the same kind, for scans and matrices.
+const PLACES: [u64; 19] = [0, 16, 80, 336, 336, 1360, 1392, 1424, 1552, 1680, 2192, 336, 336, 2704, 2768, 2832, 3088, 1680, 2192]
+/// Sides of squares by size, as powers of two.
+const TX_W: [u8; 19] = [2, 3, 4, 5, 6, 2, 3, 3, 4, 4, 5, 5, 6, 2, 4, 3, 5, 4, 6]
+const TX_H: [u8; 19] = [2, 3, 4, 5, 6, 3, 2, 4, 3, 5, 4, 6, 5, 4, 2, 5, 3, 6, 4]
+
+/// All matrices of a strength, by columns, made from the three that are kept.
+priv fn whole_matrix(level: u64, colour: u64) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(3344)
+    let from = (level * 2 + colour) * 1040
+    for t in 0..17u64 {
+        if t == 4 || t == 11 || t == 12 { continue }
+        let (w, h) = (1u64 << TX_W[t].to_u64(), 1u64 << TX_H[t].to_u64())
+        let (fw, fh): (u64, u64) = if w == h { (32, 32) } else if w > h { (32, 16) } else { (16, 32) }
+        let (rw, rh) = (fw / w, fh / h)
+        for y in 0..h { for x in 0..w {
+            let (j, i) = (rh * y + (rh + 1) / 2 - 1, rw * x + (rw + 1) / 2 - 1)
+            let (a, b) = (std.num.max(i, j), std.num.min(i, j))
+            let v = if w == h { MATRICES[from + a * (a + 1) / 2 + b] } else if w > h { MATRICES[from + 528 + j * 32 + i] } else { MATRICES[from + 528 + i * 32 + j] }
+            out[PLACES[t] + x * h + y] = v
+        } }
+    }
+    move out
+}
+
+/// The tiles in a group, from a byte on: how many there were.
+priv fn Av.group(mut s: Av, from: u64) -> u64 fails { Trouble } {
+    let across = s.tile_c.len() - 1
+    let all = across * (s.tile_r.len() - 1)
+    let (first, last) = (0u64, all - 1)
+    let at = from
+    if all > 1 {
+        let b = Bits { d: std.mem.take(mut s.d), at: from * 8 }
+        let b = move b
+        if b.flag() {
+            first = b.n(s.tile_bits).to_u64()
+            last = b.n(s.tile_bits).to_u64()
+        }
+        at = b.at + 7 >> 3
+        s.d = std.mem.take(mut b.d)
+    }
+    if last >= all || first > last { fail Trouble.Broken }
+    for i in first..(last + 1) {
+        let size = if at < s.d.len() { s.d.len() - at } else { 0 }
+        if i < last {
+            if size < s.tile_size { fail Trouble.Broken }
+            size = 1
+            for k in 0..s.tile_size { size += s.d[at + k].to_u64() << 8 * k }
+            at += s.tile_size
+        }
+        if size == 0 || at + size > s.d.len() { fail Trouble.Broken }
+        s.r0 = s.tile_r[i / across]
+        s.r1 = s.tile_r[i / across + 1]
+        s.c0 = s.tile_c[i % across]
+        s.c1 = s.tile_c[i % across + 1]
+        s.b.start(s.d, at, at + size)
+        s.b.fixed = s.fixed
+        s.cdf = s.first.clone()
+        s.tile()?
+        at += size
+    }
+    last + 1 - first
+}
+
+/// A symbol, by where its likelihoods are.
+@inline
+fn Av.one(mut s: Av, at: u64, n: u64) -> u64 { s.b.one(s.d, mut s.cdf, at, n) }
+
+priv fn Av.tile(mut s: Av) fails { Trouble } {
+    s.now_q = s.q
+    s.now_level = [0; 4]
+    for p in 0..3u64 {
+        for i in 0..s.up_some[p].len() { s.up_some[p][i] = 0 }
+        s.mend_last[p] = [3, -7, 15, 3, -7, 15]
+        s.guide_last[p] = [-32, 31]
+    }
+    let l: u64 = if s.o.big { 7 } else { 6 }
+    let n = 1u64 << l - 2
+    for i in 0..steps_to(s.r0, s.r1, n) {
+        let r = s.r0 + i * n
+        s.le_some = [[0; 32]; 3]
+        for j in 0..steps_to(s.c0, s.c1, n) {
+            let c = s.c0 + j * n
+            s.fresh = s.finer
+            for p in 0..s.planes {
+                let (sx, sy) = s.halves(p)
+                let (w, h) = (s.c1 - c >> sx, s.r1 - r >> sy)
+                let (mx, my) = (n >> sx, n >> sy)
+                for y in 0..(my + 2) { for x in 0..(mx + 2) {
+                    s.done[p][y * 36 + x] = if y == 0 && x < w + 1 || x == 0 && y < h + 1 && y < my + 1 { 1 } else { 0 }
+                } }
+                if s.mend[p] > 0 { s.parts(p, r, c, n) }
+            }
+            s.divide(r, c, l)
+            if s.b.at > s.b.end + 16 { fail Trouble.Broken }
+        }
+    }
+}
+
+/// How the parts that begin in a large square are mended.
+priv fn Av.parts(mut s: Av, p: u64, r: u64, c: u64, n: u64) {
+    let (sx, sy) = s.halves(p)
+    let size = s.mend_size[p]
+    let (across, down) = (s.mend_many[p][0], s.mend_many[p][1])
+    let (a, b) = (r * 4 >> sy, std.num.min(down, ((r + n) * 4 >> sy) + size - 1 >> size.trailing_zeros()))
+    let (num, den) = if s.denom != 8 { ((4u64 >> sx) * s.denom, size * 8) } else { (4u64 >> sx, size) }
+    let (x0, x1) = ((c * num + den - 1) / den, std.num.min(across, ((c + n) * num + den - 1) / den))
+    for y in ((a + size - 1) / size)..b { for x in x0..x1 {
+        let how: u64 = match s.mend[p] {
+            1 => s.one(C_WIENER, 2)
+            2 => s.one(C_GUIDED, 2) * 2
+            _ => s.one(C_MENDED, 3)
+        }
+        let m = Mended { how: how.to_u8() }
+        if how == 1 {
+            for pass in 0..2u64 { for j in (if p > 0 { 1u64 } else { 0 })..3 {
+                let (lo, hi, k) = ([-5i32, -23, -17][j], [10i32, 8, 46][j], j + 1)
+                let v = s.near_last(lo, hi + 1, k, s.mend_last[p][pass * 3 + j])
+                m.by[pass * 3 + j] = v
+                s.mend_last[p][pass * 3 + j] = v
+            } }
+        } else if how == 2 {
+            m.set = s.b.bits(s.d, 4).to_u8()
+            for i in 0..2u64 {
+                let (lo, hi) = ([-96i32, -32][i], [31i32, 95][i])
+                let v = if GUIDES[m.set.to_u64() * 4 + i * 2] > 0 { s.near_last(lo, hi + 1, 4, s.guide_last[p][i]) } else if i == 1 { clamp(lo, hi, 128 - s.guide_last[p][0]) } else { 0 }
+                m.by[i] = v
+                s.guide_last[p][i] = v
+            }
+        }
+        s.mended[p][y * across + x] = m
+    } }
+}
+
+/// A number from `lo` to below `hi`, likely close to `last`.
+priv fn Av.near_last(mut s: Av, lo: i32, hi: i32, k: u64, last: i32) -> i32 {
+    let (most, r) = ((hi - lo).to_u32(), (last - lo).to_u32())
+    let (i, base) = (0u64, 0u32)
+    let v: u32 = 0
+    loop {
+        let w = if i > 0 { k + i - 1 } else { k }
+        let a = 1u32 << w.to_u32()
+        if most <= base + 3 * a {
+            v = s.b.below(s.d, most - base) + base
+            break
+        }
+        if s.b.bit(s.d) == 0 {
+            v = s.b.bits(s.d, w) + base
+            break
+        }
+        i += 1
+        base += a
+    }
+    let back = if r * 2 <= most { around1(r, v) } else { most - 1 - around1(most - 1 - r, v) }
+    back.to_i32() + lo
+}
+
+priv fn around1(r: u32, v: u32) -> u32 { if v > 2 * r { v } else if v & 1 == 1 { r - (v + 1 >> 1) } else { r + (v >> 1) } }
