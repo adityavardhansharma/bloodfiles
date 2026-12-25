@@ -1,0 +1,110 @@
+/// A photo as a camera's sensor saw it, in DNG files that aren't packed: every point has one
+/// colour, in cells of two by two.
+namespace tiff
+
+/// Light from none to all in 4096ths, as screens want it: sRGB's curve.
+priv fn curve() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4097)
+    for i in 0..4097u64 {
+        let v = i.to_f64() / 4096.0
+        let c = if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }
+        out.push((c * 255.0).round().to_u8())
+    }
+    out
+}
+
+/// A number with a fraction, as DNGs say most of theirs.
+priv fn Pages.share(p: Pages, l: [Said], tag: u64, i: u64, usual: f64) -> f64 {
+    let Some(s) = find(l, tag) else { return usual }
+    if i >= s.n { return usual }
+    match s.kind {
+        5 => {
+            let by = p.num(s.at + i * 8 + 4, 4)
+            if by == 0 { usual } else { p.num(s.at + i * 8, 4).to_f64() / by.to_f64() }
+        }
+        10 => {
+            let by = p.num(s.at + i * 8 + 4, 4).to_u32().to_i32()
+            if by == 0 { usual } else { p.num(s.at + i * 8, 4).to_u32().to_i32().to_f64() / by.to_f64() }
+        }
+        11 => fraction(p.d[std.num.min(s.at + i * 4, p.d.len() - 4)..p.d.len()], 0, 4, p.little)
+        _ => p.value(l, tag, i, 0).to_f64()
+    }
+}
+
+/// Half as large as the sensor, each cell one point; the camera's idea of white and of colours is
+/// used if it's told.
+fn Pages.develop(p: Pages, l: [Said]) -> Option<image.Image> {
+    let (w, h) = (p.value(l, 256, 0, 0), p.value(l, 257, 0, 0))
+    if p.value(l, 262, 0, 0) != 32803 || p.value(l, 259, 0, 1) != 1 || p.value(l, 258, 0, 0) != 16 || p.value(l, 277, 0, 1) != 1 { return .None }
+    if w < 4 || h < 4 || w * h > MANY * 2 || w > 1 << 20 || find(l, 322) is .Some(_) { return .None }
+    if p.value(l, 33421, 0, 2) != 2 || p.value(l, 33421, 1, 2) != 2 { return .None }
+    let cell: [u64; 4] = [0; 4]
+    for i in 0..4u64 {
+        cell[i] = p.value(l, 33422, i, 9)
+        if cell[i] > 2 { return .None }
+    }
+    let white = p.share(l, 50717, 0, 65535.0)
+    let black: [f64; 4] = [0.0; 4]
+    let gain: [f64; 4] = [0.0; 4]
+    let tones: [f64; 3] = [0.0; 3]
+    for c in 0..3u64 { tones[c] = std.num.max(p.share(l, 50728, c, 1.0), 0.01) }
+    for i in 0..4u64 {
+        black[i] = p.share(l, 50714, i, p.share(l, 50714, 0, 0.0))
+        // Green is there twice.
+        gain[i] = 1.0 / std.num.max(white - black[i], 1.0) / tones[cell[i]] / (if cell[i] == 1 { 2.0 } else { 1.0 })
+    }
+    let m = p.tint(l)
+    let shown = curve()
+    let (ow, oh) = (w / 2, h / 2)
+    let out: Vec<u8> = Vec.with_capacity(ow * oh * 4)
+    let rows = std.num.max(p.value(l, 278, 0, h), 1)
+    for y in 0..oh {
+        let (a, b) = (p.line(l, y * 2, rows, w), p.line(l, y * 2 + 1, rows, w))
+        for x in 0..ow {
+            let c: [f64; 3] = [0.0; 3]
+            for i in 0..4u64 {
+                let at = (if i < 2 { a } else { b }) + (x * 2 + i % 2) * 2
+                c[cell[i]] += (p.num(at, 2).to_f64() - black[i]) * gain[i]
+            }
+            for i in 0..3u64 { c[i] = std.num.min(c[i], 1.0) }
+            for i in 0..3u64 {
+                let v = m[i * 3] * c[0] + m[i * 3 + 1] * c[1] + m[i * 3 + 2] * c[2]
+                out.push(shown[if v >= 1.0 { 4096 } else if v > 0.0 { (v * 4096.0).to_u64() } else { 0 }])
+            }
+            out.push(255)
+        }
+    }
+    .Some(image.Image { w: ow.to_u32(), h: oh.to_u32(), pixels: move out })
+}
+
+/// Where a line of the sensor starts.
+priv fn Pages.line(p: Pages, l: [Said], y: u64, rows: u64, w: u64) -> u64 { p.value(l, 273, y / rows, 0) + y % rows * w * 2 }
+
+/// From the camera's red, green and blue, white being white, to a screen's.
+priv fn Pages.tint(p: Pages, l: [Said]) -> [f64; 9] {
+    let plain: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    // What a screen's colours are to the eye, for daylight.
+    let eye: [f64; 9] = [0.4124564, 0.3575761, 0.1804375, 0.2126729, 0.7151522, 0.0721750, 0.0193339, 0.1191920, 0.9503041]
+    let tag: u64 = if find(l, 50722) is .Some(_) { 50722 } else { 50721 }
+    if find(l, tag) is .None { return plain }
+    let a: [f64; 9] = [0.0; 9]
+    for i in 0..3u64 {
+        let sum = 0.0
+        for j in 0..3u64 {
+            for k in 0..3u64 { a[i * 3 + j] += p.share(l, tag, i * 3 + k, 0.0) * eye[k * 3 + j] }
+            sum += a[i * 3 + j]
+        }
+        if sum.abs() < 0.0001 { return plain }
+        for j in 0..3u64 { a[i * 3 + j] = a[i * 3 + j] / sum }
+    }
+    // The other way round.
+    let whole = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) + a[2] * (a[3] * a[7] - a[4] * a[6])
+    if whole.abs() < 0.0001 { return plain }
+    let o: [f64; 9] = [
+        a[4] * a[8] - a[5] * a[7], a[2] * a[7] - a[1] * a[8], a[1] * a[5] - a[2] * a[4]
+        a[5] * a[6] - a[3] * a[8], a[0] * a[8] - a[2] * a[6], a[2] * a[3] - a[0] * a[5]
+        a[3] * a[7] - a[4] * a[6], a[1] * a[6] - a[0] * a[7], a[0] * a[4] - a[1] * a[3]
+    ]
+    for i in 0..9u64 { o[i] = o[i] / whole }
+    o
+}

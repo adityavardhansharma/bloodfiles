@@ -1,0 +1,417 @@
+/// TIFF, 6.0 and BigTIFF: the first picture in a file, in red, green, blue and alpha.
+namespace tiff
+
+/// Why there's no picture.
+@derive(Copy, Eq, Show)
+pub enum Trouble { Broken, Unsupported }
+
+/// So many points are read at most.
+const MANY: u64 = 100_000_000
+
+/// Bytes, and which end of numbers comes first.
+struct Pages { d: [u8], little: bool, big: bool }
+
+/// One thing said about a picture: how many values of which kind, and where they are.
+@derive(Copy)
+struct Said { tag: u64, kind: u64, n: u64, at: u64 }
+
+pub fn is_tiff(d: [u8]) -> bool {
+    if d.len() < 16 { return false }
+    let h = d[0..4]
+    h == [73u8, 73, 42, 0] || h == [77u8, 77, 0, 42] || h == [73u8, 73, 43, 0] || h == [77u8, 77, 0, 43]
+}
+
+/// Raw photos of some makers that are built like TIFFs but say so differently.
+priv fn alike(d: [u8]) -> bool { is_tiff(d) || d.len() > 16 && (d[0..4] == [73u8, 73, 85, 0] || d[0..3] == [73u8, 73, 82]) }
+
+fn Pages.num(p: Pages, at: u64, n: u64) -> u64 {
+    if at > p.d.len() || n > p.d.len() - at { return 0 }
+    let v: u64 = 0
+    for i in 0..n { v = v << 8 | p.d[if p.little { at + n - 1 - i } else { at + i }].to_u64() }
+    v
+}
+
+priv fn Pages.of(d: [u8]) -> Pages { Pages { d, little: d[0] == 73, big: d[2] == 43 || d[3] == 43 } }
+
+/// Where the first list is.
+priv fn Pages.first(p: Pages) -> u64 { if p.big { p.num(8, 8) } else { p.num(4, 4) } }
+
+/// A list of what's said, and where the next one is.
+priv fn Pages.list(p: Pages, at: u64) -> (Vec<Said>, u64) {
+    let out: Vec<Said> = []
+    let (head, step, wide): (u64, u64, u64) = if p.big { (8, 20, 8) } else { (2, 12, 4) }
+    let n = p.num(at, head)
+    if at == 0 || at >= p.d.len() || n > 4096 { return (out, 0) }
+    for i in 0..n {
+        let e = at + head + i * step
+        let kind = p.num(e + 2, 2)
+        let many = p.num(e + 4, wide)
+        let size = size_of(kind)
+        if size == 0 || many > 1 << 32 { continue }
+        let here = e + 4 + wide
+        out.push(Said { tag: p.num(e, 2), kind, n: many, at: if many * size <= wide { here } else { p.num(here, wide) } })
+    }
+    (out, p.num(at + head + n * step, wide))
+}
+
+priv fn size_of(kind: u64) -> u64 { match kind { 1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 | 11 | 13 => 4, 5 | 10 | 12 | 16 | 17 | 18 => 8, _ => 0 } }
+
+fn find(l: [Said], tag: u64) -> Option<Said> {
+    for s in l { if s.tag == tag { return .Some(s) } }
+    .None
+}
+
+/// The `i`th value of something, or what's usual.
+fn Pages.value(p: Pages, l: [Said], tag: u64, i: u64, usual: u64) -> u64 {
+    let Some(s) = find(l, tag) else { return usual }
+    if i >= s.n { return usual }
+    let size = size_of(s.kind)
+    p.num(s.at + i * size, size)
+}
+
+/// How a picture is stored.
+@derive(Copy)
+priv struct Shape {
+    w: u64
+    h: u64
+    /// Bits of each number, and how many numbers a point has.
+    bits: u64
+    each: u64
+    packing: u64
+    /// What the numbers mean: 0 white is nothing, 1 black is, 2 red, green, blue, 3 one of a list,
+    /// 5 inks, 6 brightness and colour.
+    means: u64
+    apart: bool
+    guess: u64
+    /// 1 whole numbers, 2 with a sign, 3 fractions.
+    form: u64
+    /// Pieces: how large, and how many across.
+    pw: u64
+    ph: u64
+    across: u64
+    /// Which number of a point says how clear it is, and whether the colours are weakened by it.
+    clear: u64
+    weakened: bool
+}
+
+/// The first picture.
+pub fn decode(d: [u8]) -> image.Image needs { std.tasks.Tasks } fails { Trouble } {
+    if !is_tiff(d) { fail Trouble.Unsupported }
+    let p = Pages.of(d)
+    let (l, next) = p.list(p.first())
+    if p.develop(l) is .Some(i) { return move i }
+    let (w, h) = (p.value(l, 256, 0, 0), p.value(l, 257, 0, 0))
+    if w == 0 || h == 0 || w > 1 << 20 || h > 1 << 20 { fail Trouble.Broken }
+    if w * h > MANY { fail Trouble.Unsupported }
+    let tiled = find(l, 322) is .Some(_)
+    let means = p.value(l, 262, 0, 1)
+    let each = p.value(l, 277, 0, 1)
+    let base: u64 = match means { 0 | 1 | 3 => 1, 2 | 6 => 3, 5 => 4, _ => 0 }
+    let more = p.value(l, 338, 0, 0)
+    let s = Shape {
+        w, h, bits: p.value(l, 258, 0, 1), each, packing: p.value(l, 259, 0, 1), means
+        apart: p.value(l, 284, 0, 1) == 2, guess: p.value(l, 317, 0, 1), form: p.value(l, 339, 0, 1)
+        pw: if tiled { p.value(l, 322, 0, 0) } else { w }, ph: if tiled { p.value(l, 323, 0, 0) } else { std.num.min(p.value(l, 278, 0, h), h) }
+        across: 1, clear: if each > base && (more == 1 || more == 2) { base } else { 0 }, weakened: more == 1
+    }
+    if s.pw == 0 || s.ph == 0 || s.pw > 1 << 20 || s.ph > 1 << 20 || each == 0 || each > 64 { fail Trouble.Broken }
+    if base == 0 || each < base || s.pw * s.ph > MANY * 2 { fail Trouble.Unsupported }
+    if !(match s.bits { 1 | 2 | 4 | 8 | 16 | 32 | 64 => true, _ => false }) || s.bits == 64 && s.form != 3 { fail Trouble.Unsupported }
+    s.across = (w + s.pw - 1) / s.pw
+    let out = std.Vec.zeroed_u8(w * h * 4)
+    if s.clear == 0 || s.apart { for i in 0..(w * h) { out[i * 4 + 3] = 255 } }
+    let palette: Vec<u8> = []
+    if means == 3 {
+        let n = 1u64 << std.num.min(s.bits, 16)
+        for i in 0..(n * 3) { palette.push(((p.value(l, 320, i, 0) * 255 + 32767) / 65535 & 255).to_u8()) }
+    }
+    let down = (h + s.ph - 1) / s.ph
+    let planes = if s.apart { std.num.min(each, 5) } else { 1 }
+    let most = if s.form == 3 { p.brightest(l, s, down) } else { 1.0 }
+    let scratch: Vec<u8> = []
+    for plane in 0..planes { for i in 0..(down * s.across) {
+        let at = plane * down * s.across + i
+        let (x0, y0) = (i % s.across * s.pw, i / s.across * s.ph)
+        let ph = if tiled { s.ph } else { std.num.min(s.ph, h - y0) }
+        let (pw, ph2) = (std.num.min(s.pw, w - x0), std.num.min(ph, h - y0))
+        if s.packing == 7 || s.packing == 50001 {
+            // Pieces that are pictures themselves.
+            let whole = p.inner(l, s, at)
+            let got = try image.decode(whole, image.Caps { max_pixels: MANY })
+            let Ok(t) = move got else { if at == 0 { fail Trouble.Broken } else { continue } }
+            for y in 0..std.num.min(ph2, t.h.to_u64()) {
+                let n = std.num.min(pw, t.w.to_u64()) * 4
+                let from = y * t.w.to_u64() * 4
+                let to = ((y0 + y) * w + x0) * 4
+                if s.apart { for x in 0..(n / 4) { if plane < 3 { out[to + x * 4 + plane] = t.pixels[from + x * 4] } } } else {
+                    let row = out.slice_mut(to, to + n)
+                    row.copy_from(t.pixels[from..(from + n)])
+                }
+            }
+            continue
+        }
+        let raw = p.piece(l, s, at, ph)?
+        let per = if s.apart { 1 } else { each }
+        let row = (s.pw * per * s.bits + 7) / 8
+        for y in 0..ph2 {
+            if (y + 1) * row > raw.len() { break }
+            scratch.clear()
+            eights(raw[(y * row)..((y + 1) * row)], s, pw * per, p.little, means == 3, most, mut scratch)
+            let to = ((y0 + y) * w + x0) * 4
+            if s.apart { single(scratch, s, plane, palette, mut out, to) } else { points(scratch, s, palette, mut out, to) }
+        }
+    } }
+    if s.apart && means == 5 { for i in 0..(w * h) {
+        // The last of the inks was put where clearness goes.
+        let k = 255 - out[i * 4 + 3].to_u32()
+        for c in 0..3u64 { out[i * 4 + c] = ((255 - out[i * 4 + c].to_u32()) * k / 255).to_u8() }
+        out[i * 4 + 3] = 255
+    } }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+}
+
+/// How the first picture in it is held, 1 to 8 as in Exif.
+pub fn turn(d: [u8]) -> u32 {
+    if !alike(d) { return 1 }
+    let p = Pages.of(d)
+    let (l, next) = p.list(p.first())
+    let v = p.value(l, 274, 0, 1)
+    if v >= 1 && v <= 8 { v.to_u32() } else { 1 }
+}
+
+/// A packed piece as it stands in the file.
+priv fn Pages.part(p: Pages, l: [Said], i: u64) -> [u8] {
+    let tiled = find(l, 324) is .Some(_)
+    let (at, n) = (p.value(l, if tiled { 324 } else { 273 }, i, 0), p.value(l, if tiled { 325 } else { 279 }, i, std.u64.MAX))
+    if at == 0 || at >= p.d.len() { return p.d[0..0] }
+    p.d[at..(at + std.num.min(n, p.d.len() - at))]
+}
+
+/// A piece that's a JPEG but for its tables, or a WebP.
+priv fn Pages.inner(p: Pages, l: [Said], s: Shape, i: u64) -> Vec<u8> {
+    let raw = p.part(l, i)
+    let out: Vec<u8> = Vec.with_capacity(raw.len() + 1024)
+    if s.packing == 7 && raw.len() > 2 {
+        out.push_bytes([0xFFu8, 0xD8])
+        // Red, green and blue as they are, unless brightness and colour are meant.
+        if s.means == 2 { out.push_bytes([0xFFu8, 0xEE, 0, 14, 65, 100, 111, 98, 101, 0, 100, 0, 0, 0, 0, 0]) }
+        if find(l, 347) is .Some(t) { if t.n > 4 && t.at + t.n <= p.d.len() { out.push_bytes(p.d[(t.at + 2)..(t.at + t.n - 2)]) } }
+        out.push_bytes(raw[2..raw.len()])
+    } else { out.push_bytes(raw) }
+    out
+}
+
+/// A piece unpacked, and what was done to its numbers undone.
+priv fn Pages.piece(p: Pages, l: [Said], s: Shape, i: u64, rows: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Trouble } {
+    let raw = p.part(l, i)
+    let per = if s.apart { 1 } else { s.each }
+    let row = (s.pw * per * s.bits + 7) / 8
+    let how = p.value(l, 292, 0, 0)
+    // Some keep the first bit of a byte last.
+    let turned: Vec<u8> = []
+    if p.value(l, 266, 0, 1) == 2 { for b in raw { turned.push(b.reverse_bits()) } }
+    let raw: [u8] = if turned.len() > 0 { turned.view_of() } else { raw }
+    let out: Vec<u8> = match s.packing {
+        1 => std.slice.to_vec(raw)
+        2 => Fax { k: 0, w: s.pw, h: rows, black_one: true, aligned: true }.read(raw)
+        3 => Fax { k: if how & 1 == 1 { 1 } else { 0 }, w: s.pw, h: rows, black_one: true, aligned: false }.read(raw)
+        4 => Fax { k: -1, w: s.pw, h: rows, black_one: true, aligned: false }.read(raw)
+        5 => lzw(raw, true)
+        8 | 32946 => inflate(raw)
+        32773 => run_length(raw)
+        50000 => {
+            let r = zst.Reader.new()
+            let o: Vec<u8> = []
+            while o.len() < row * rows && !r.over && r.next(raw, 1, mut o) {}
+            move o
+        }
+        _ => fail Trouble.Unsupported
+    }
+    if s.guess < 2 { return move out }
+    let size = s.bits / 8
+    if s.guess == 2 && size > 0 {
+        for y in 0..(out.len() / row) {
+            let from = y * row
+            if size == 1 { for x in per..row { out[from + x] = out[from + x].wrapping_add(out[from + x - per]) } } else {
+                for x in per..(s.pw * per) {
+                    // Bytes from the smallest on, with what's carried.
+                    let more: u32 = 0
+                    for b in 0..size {
+                        let k = if p.little { b } else { size - 1 - b }
+                        let v = out[from + x * size + k].to_u32() + out[from + (x - per) * size + k].to_u32() + more
+                        out[from + x * size + k] = (v & 255).to_u8()
+                        more = v >> 8
+                    }
+                }
+            }
+        }
+        return move out
+    }
+    if s.guess == 3 && size > 1 {
+        // The bytes of fractions by their weight, each kind on its own.
+        let line = std.Vec.zeroed_u8(row)
+        for y in 0..(out.len() / row) {
+            let from = y * row
+            for x in per..row { out[from + x] = out[from + x].wrapping_add(out[from + x - per]) }
+            for x in 0..row { line[x] = out[from + x] }
+            let n = s.pw * per
+            for x in 0..n { for b in 0..size { out[from + x * size + (if p.little { size - 1 - b } else { b })] = line[b * n + x] } }
+        }
+    }
+    move out
+}
+
+/// The largest of all fractions, as they aren't always from 0 to 1.
+priv fn Pages.brightest(p: Pages, l: [Said], s: Shape, down: u64) -> f64 needs { std.tasks.Tasks } {
+    let top: f64 = 0.0
+    let size = s.bits / 8
+    if size < 4 { return 1.0 }
+    // One piece in a few says enough.
+    let all = down * s.across
+    for i in 0..std.num.min(all, 8) {
+        let got = try p.piece(l, s, i * all / std.num.min(all, 8), s.ph)
+        let Ok(b) = move got else { return 1.0 }
+        let at: u64 = 0
+        while at + size <= b.len() {
+            let v = fraction(b, at, size, p.little)
+            if v > top && v < 1.0e12 { top = v }
+            at += size * 3
+        }
+    }
+    if top <= 1.05 { 1.0 } else if top <= 255.5 { 255.0 } else if top <= 65535.5 { 65535.0 } else { top }
+}
+
+@inline
+fn fraction(b: [u8], at: u64, size: u64, little: bool) -> f64 {
+    let v: u64 = 0
+    for i in 0..size { v = v << 8 | b[if little { at + size - 1 - i } else { at + i }].to_u64() }
+    if size == 4 { f32.from_bits(v.to_u32()).to_f64() } else { f64.from_bits(v) }
+}
+
+/// Numbers of any size as bytes from 0 to 255; those that stand for a place in a list as they are.
+priv fn eights(row: [u8], s: Shape, n: u64, little: bool, place: bool, most: f64, mut out: Vec<u8>) {
+    match s.bits {
+        8 => { if s.form == 2 { for i in 0..n { out.push(row[i] ^ 128) } } else { out.push_bytes(row[0..n]) } }
+        1 | 2 | 4 => {
+            let top = (1u32 << s.bits.to_u32()) - 1
+            let by: u32 = if place { 1 } else { 255 / top }
+            for i in 0..n {
+                let at = i * s.bits
+                out.push(((row[at / 8].to_u32() >> (8 - s.bits - at % 8).to_u32() & top) * by).to_u8())
+            }
+        }
+        _ => {
+            let size = s.bits / 8
+            if s.form == 3 && size >= 4 {
+                for i in 0..n {
+                    let v = fraction(row, i * size, size, little) / most * 255.0
+                    out.push(if v >= 255.0 { 255 } else if v > 0.0 { v.round().to_u8() } else { 0 })
+                }
+            } else {
+                let k = if little { size - 1 } else { 0 }
+                let sign: u8 = if s.form == 2 { 128 } else { 0 }
+                for i in 0..n { out.push(row[i * size + k] ^ sign) }
+            }
+        }
+    }
+}
+
+/// A row of points with all their numbers together.
+priv fn points(v: [u8], s: Shape, palette: [u8], mut out: Vec<u8>, to: u64) {
+    let n = v.len() / s.each
+    let e = s.each
+    match s.means {
+        0 | 1 => for i in 0..n {
+            let x = if s.means == 0 { 255 - v[i * e] } else { v[i * e] }
+            for c in 0..3u64 { out[to + i * 4 + c] = x }
+        }
+        3 => for i in 0..n {
+            let (x, all) = (v[i * e].to_u64(), palette.len() / 3)
+            if x < all { for c in 0..3u64 { out[to + i * 4 + c] = palette[c * all + x] } }
+        }
+        5 => for i in 0..n {
+            let k = 255 - v[i * e + 3].to_u32()
+            for c in 0..3u64 { out[to + i * 4 + c] = ((255 - v[i * e + c].to_u32()) * k / 255).to_u8() }
+        }
+        6 => for i in 0..n {
+            let (y, b, r) = (v[i * e].to_f64(), v[i * e + 1].to_f64() - 128.0, v[i * e + 2].to_f64() - 128.0)
+            out[to + i * 4] = whole(y + 1.402 * r)
+            out[to + i * 4 + 1] = whole(y - 0.344136 * b - 0.714136 * r)
+            out[to + i * 4 + 2] = whole(y + 1.772 * b)
+        }
+        _ => for i in 0..n {
+            out[to + i * 4] = v[i * e]
+            out[to + i * 4 + 1] = v[i * e + 1]
+            out[to + i * 4 + 2] = v[i * e + 2]
+        }
+    }
+    if s.clear > 0 { for i in 0..n {
+        let a = v[i * e + s.clear].to_u32()
+        out[to + i * 4 + 3] = a.to_u8()
+        if s.weakened && a > 0 && a < 255 { for c in 0..3u64 { out[to + i * 4 + c] = std.num.min(out[to + i * 4 + c].to_u32() * 255 / a, 255).to_u8() } }
+    } }
+}
+
+priv fn whole(v: f64) -> u8 { if v <= 0.0 { 0 } else if v >= 255.0 { 255 } else { v.round().to_u8() } }
+
+/// A row of one number of each point.
+priv fn single(v: [u8], s: Shape, plane: u64, palette: [u8], mut out: Vec<u8>, to: u64) {
+    if s.means <= 1 || s.means == 3 {
+        if plane == 0 { points(v, Shape { each: 1, clear: 0, ..s }, palette, mut out, to) }
+        return
+    }
+    if plane > 3 || plane == 3 && s.means != 5 && s.clear != 3 { return }
+    for i in 0..v.len() { out[to + i * 4 + plane] = v[i] }
+}
+
+/// The JPEG inside of a camera's raw file that fits best: the smallest that's at least `most` long,
+/// or the largest there is. Gives where it is.
+pub fn inside(d: [u8], most: u64) -> Option<(u64, u64)> {
+    if d.len() > 100 && d[0..15] == b"FUJIFILMCCD-RAW" {
+        let p = Pages { d, little: false, big: false }
+        let (at, n) = (p.num(84, 4), p.num(88, 4))
+        return if at > 0 && at < d.len() && jpeg_long(d, at, n) > 0 { .Some((at, std.num.min(n, d.len() - at))) } else { .None }
+    }
+    if !alike(d) { return .None }
+    let p = Pages.of(d)
+    let best: Option<(u64, u64, u64)> = .None
+    let todo: Vec<u64> = [p.first()]
+    let seen: u64 = 0
+    while seen < todo.len() && seen < 64 {
+        let (l, next) = p.list(todo[seen])
+        seen += 1
+        if next != 0 && !todo.contains(next) { todo.push(next) }
+        for tag in [330u64, 34665] { if find(l, tag) is .Some(s) { for i in 0..std.num.min(s.n, 16) {
+            let at = p.value(l, tag, i, 0)
+            if at != 0 && !todo.contains(at) { todo.push(at) }
+        } } }
+        let spots: Vec<(u64, u64)> = [(p.value(l, 513, 0, 0), p.value(l, 514, 0, 0)), (p.value(l, 273, 0, 0), p.value(l, 279, 0, 0))]
+        // Panasonic keeps the whole of it in a value.
+        if find(l, 0x2E) is .Some(s) { spots.push((s.at, s.n)) }
+        for (at, n) in spots {
+            let long = jpeg_long(d, at, n)
+            if long == 0 { continue }
+            let better = match best { .Some(b) => if b.2 >= most { long >= most && long < b.2 } else { long > b.2 }, .None => true }
+            if better { best = .Some((at, std.num.min(n, d.len() - at), long)) }
+        }
+    }
+    if best is .None {
+        // Some makers hide it in notes of their own: the first that's found near the start.
+        let at: u64 = 8
+        while at + 3 < std.num.min(d.len(), 1 << 20) {
+            if d[at] == 0xFF && d[at + 1] == 0xD8 && d[at + 2] == 0xFF {
+                let long = jpeg_long(d, at, d.len() - at)
+                if long > (match best { .Some(b) => b.2, .None => 0 }) { best = .Some((at, d.len() - at, long)) }
+            }
+            at += 1
+        }
+    }
+    match best { .Some(b) => .Some((b.0, b.1)), .None => .None }
+}
+
+/// How long the longer side of a JPEG is that may be there; 0 if there's none that can be seen.
+priv fn jpeg_long(d: [u8], at: u64, n: u64) -> u64 {
+    if at == 0 || n < 128 || at + 128 > d.len() || d[at] != 0xFF || d[at + 1] != 0xD8 { return 0 }
+    let got = try image.inspect(d[at..std.num.min(at + n, d.len())], image.Caps { max_pixels: MANY * 4 })
+    match got { .Ok(h) => std.num.max(h.w, h.h).to_u64(), .Err(_) => 0 }
+}
