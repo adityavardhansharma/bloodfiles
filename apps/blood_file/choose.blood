@@ -1,0 +1,284 @@
+/// The window as a question: which file to open, where to save. Other programs ask it through the
+/// desktop (see `portal.blood`), and scripts with `blood_file choose`.
+namespace blood_file
+
+/// Some kinds of files under one name.
+struct Kinds { name: str, wants: Vec<str> }
+
+struct Choose {
+    /// There is a question at all.
+    asks: bool
+    title: str, yes: str
+    save: bool, many: bool, folders: bool
+    kinds: Vec<Kinds>
+    on: u64
+    shows: Only
+    /// What it'll be saved as, and the name that may be replaced: it was asked about.
+    name: str
+    replace: str
+    /// What the cursor was on when the name was taken from it.
+    seen: Vec<u8>
+    /// The window it belongs to, as the desktop calls it.
+    parent: str
+    /// What was chosen, once it was.
+    out: Vec<Vec<u8>>
+    /// How the answer is written: with a zero after each path, and with which kind it was first.
+    zero: bool
+    tell: bool
+}
+
+const CHOOSE: f32 = 58.0
+
+fn Choose.none() -> Choose { Choose { asks: false, title: "", yes: "", save: false, many: false, folders: false, kinds: [], on: 0, shows: Only.nothing(), name: "", replace: "", seen: [], parent: "", out: [], zero: false, tell: false } }
+
+/// Reads what comes after `choose`: the question and the folder to begin in. Or what's wrong.
+fn Choose.read(words: Vec<str>) -> (Choose, str, str) {
+    let c = Choose { asks: true, ..Choose.none() }
+    let place: str = ""
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        let cut = if w.starts_with("--") { (try w.find("=")).ok() ?? w.len() } else { w.len() }
+        let word = w[0..cut].clone()
+        let value: Option<str> = if cut < w.len() { .Some(w[cut + 1..w.len()].clone()) } else { .None }
+        i += 1
+        match word {
+            "--save" => c.save = true
+            "--many" => c.many = true
+            "--folders" => c.folders = true
+            "-0" => c.zero = true
+            "--tell" => c.tell = true
+            "--title" | "--yes" | "--name" | "--only" | "--on" | "--parent" => {
+                let x = match value { .Some(x) => x.clone(), .None => {
+                    if i >= words.len() { return (move c, "", "$word needs something after it") }
+                    i += 1
+                    words[i - 1].clone()
+                } }
+                match word {
+                    "--title" => c.title = move x
+                    "--yes" => c.yes = move x
+                    "--name" => c.name = move x
+                    "--parent" => c.parent = move x
+                    "--on" => c.on = (try std.num.parse_u64(x)).ok() ?? 0
+                    _ => {
+                        let parts = x.split("|")
+                        // A single pattern is its own name.
+                        let wants: Vec<str> = []
+                        let begin: u64 = if parts.len() > 1 { 1 } else { 0 }
+                        for n in begin..parts.len() { if parts[n].trim().len() > 0 { wants.push(parts[n].trim().clone()) } }
+                        c.kinds.push(Kinds { name: parts[0].trim().clone(), wants: move wants })
+                    }
+                }
+            }
+            _ => {
+                if w.starts_with("-") && w.len() > 1 { return (move c, "", "there's no $w") }
+                place = move w
+            }
+        }
+    }
+    if c.on >= c.kinds.len() { c.on = 0 }
+    if c.title == "" { c.title = if c.save { "Save" } else if c.folders { "Choose a folder" } else if c.many { "Open files" } else { "Open a file" } }
+    if c.yes == "" { c.yes = if c.save { "Save" } else if c.folders { "Choose" } else { "Open" } }
+    (move c, place, "")
+}
+
+const CHOOSE_HELP: str = "blood_file choose [FOLDER]: asks for a file in a window and writes its path.
+
+  --many            several files
+  --folders         folders
+  --save            where to save something; --name NAME suggests a name
+  --only KINDS      only these: '*.png', 'image/*', 'Pictures|*.png|*.jpg'. More than once: to pick from
+  --title, --yes    what the window and its button say
+  -0                a zero byte after each path instead of a new line
+
+Without a FOLDER it begins where the last question ended.
+Nothing chosen: nothing is written, and the exit code is 1.
+"
+
+/// What the folders shown are down to.
+fn Choose.sieve(c: Choose) -> Only needs { std.os.Libc } {
+    if c.kinds.len() == 0 { return Only.of([], c.folders) }
+    Only.of(c.kinds[c.on].wants, c.folders)
+}
+
+/// Another kind of files.
+fn App.show_kind(mut a: App, n: u64) needs { std.os.Libc } {
+    if n < a.choose.kinds.len() { a.choose.on = n }
+    a.choose.shows = a.choose.sieve()
+    let hidden = a.hidden
+    for t in 0..a.tabs.len() { for s in 0..a.tabs[t].panes.len() {
+        a.tabs[t].panes[s].only = a.choose.shows.clone()
+        a.tabs[t].panes[s].arrange(hidden)
+        a.tabs[t].panes[s].top = 0.0
+        a.tabs[t].panes[s].cut += 1
+    } }
+}
+
+/// After each turn: the name of a file that was picked is what to save as.
+fn App.name_from(mut a: App) {
+    if !a.choose.save || a.typing == .Called { return }
+    let p: view Pane = a.pane()
+    if p.picks != 1 || p.cursor >= p.len() || !p.is_picked(p.cursor) { return }
+    let i = p.entry(p.cursor)
+    if p.folder.is_dir(i) { return }
+    let path = p.folder.path_of(i)
+    let name = std.text.from_utf8_lossy(p.folder.name(i))
+    if a.choose.seen.view_of() != path.view_of() {
+        a.choose.seen = move path
+        a.choose.name = move name
+        a.choose.replace = ""
+    }
+}
+
+/// Starts typing the name, with all but its ending selected.
+fn App.call_it(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    let c: view Choose = a.choose
+    let name = c.name.clone()
+    a.start_typing(.Called, name, mut cmds)
+    let e = kinds.ending(std.bytes.of_str(name)).len()
+    a.line.select(0, if e > 0 && e + 1 < name.len() { name.len() - e - 1 } else { name.len() })
+}
+
+/// Yes to the question. What isn't an answer yet says why.
+fn App.answer(mut a: App, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    let c: view Choose = a.choose
+    let (save, many, folders) = (c.save, c.many, c.folders)
+    let here = a.pane().path.clone()
+    if save {
+        let name = (if a.typing == .Called { a.line.value.clone() } else { c.name.clone() }).trim().clone()
+        if name.len() == 0 { return a.call_it(mut cmds) }
+        if !real(here) { return a.said_so("It can't be saved in here", true, mut cmds) }
+        let b = std.bytes.of_str(name)
+        let to = if name == "~" { a.home.clone() } else if name.starts_with("~/") { disk.join(a.home, b.view_range(2, b.len())) } else { disk.absolute(b, here) }
+        if disk.is_dir(to) {
+            // A folder's name goes there.
+            a.stop_typing(mut cmds)
+            return a.open(to, true, "")
+        }
+        if !disk.is_dir(disk.parent(to)) { return a.said_so("There's no folder ${std.text.from_utf8_lossy(disk.parent(to))}", true, mut cmds) }
+        let said = std.text.from_utf8_lossy(to)
+        a.choose.name = move name
+        if disk.exists(to) && a.choose.replace != said {
+            a.choose.replace = move said
+            return
+        }
+        a.choose.out = [move to]
+        return cmds.quit()
+    }
+    let picked: Vec<Vec<u8>> = if a.pane().picks > 0 { a.pane().chosen() } else { [] }
+    if folders && picked.len() == 0 {
+        if !real(here) { return a.said_so("This isn't a folder on this computer", true, mut cmds) }
+        picked = [here.clone()]
+    }
+    if picked.len() == 0 { return a.said_so("Pick a file first", true, mut cmds) }
+    if !many && picked.len() > 1 { return a.said_so("Only one can be chosen here", true, mut cmds) }
+    // Going into a folder is the other thing a yes can mean.
+    if !folders { for x in picked { if a.is_folder(x) {
+        if picked.len() == 1 { return a.open(x, true, "") }
+        return a.said_so("Folders can't be chosen here", true, mut cmds)
+    } } }
+    // From a phone or an archive: a copy, which is what the asking program can read.
+    if !real(picked[0]) {
+        if folders { return a.said_so("This isn't a folder on this computer", true, mut cmds) }
+        return a.fetch(.Choose)
+    }
+    a.take_these(move picked, mut cmds)
+}
+
+fn App.take_these(mut a: App, move paths: Vec<Vec<u8>>, mut cmds: ui.Cmds<Msg>) {
+    a.choose.out = move paths
+    cmds.quit()
+}
+
+priv fn App.is_folder(a: App, path: [u8]) -> bool {
+    let p: view Pane = a.pane()
+    for k in 0..p.len() { if p.is_picked(k) && p.folder.path_of(p.entry(k)).view_of() == path { return p.folder.is_dir(p.entry(k)) } }
+    false
+}
+
+/// The bar at the bottom: what's asked, what's the answer so far, and yes or no.
+fn choose_bar(a: App, k: Looks, mut v: ui.View<Msg>) {
+    let c: view Choose = a.choose
+    let p: view Pane = a.pane()
+    v.rect("over", ui.Box { h: .Fixed(1.0), style: k.line })
+    v.row("choose", ui.Box { h: .Fixed(CHOOSE - 1.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 20.0, right: 14.0 } }) { mut v =>
+        let taken = c.save && c.replace != ""
+        let told = if taken { "There's one by that name already" } else if c.save { "" } else if p.picks == 1 && p.cursor < p.len() { std.text.from_utf8_lossy(p.folder.name(p.entry(p.cursor))) } else if p.picks > 1 { "${things(p.picks)}, ${kinds.size(p.weight())}" } else if c.folders { a.title(p.path) } else { "Nothing yet" }
+        if !c.save || a.main_w() > 620.0 {
+            v.col("says", ui.Box { w: if c.save { .Hug } else { .Fill }, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text_box("t", if c.save && told != "" { shorter(told, 34) } else { shorter(c.title, 60) }, if c.save { .Hug } else { .Fill }, .Fixed(16.0), if taken { k.badge_word } else { k.label })
+                if !c.save { v.text_box("n", told, .Fill, .Fixed(18.0), if p.picks > 0 || c.folders { k.pill_text } else { k.title }) }
+            }
+        }
+        if c.save {
+            v.spacer("g", .Fixed(4.0), .Fixed(1.0))
+            if a.typing == .Called { line(a, "Name", k, mut v) } else {
+                v.row("name", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, style: k.seek }) { mut v => v.text_box("t", if c.name == "" { "Name" } else { c.name }, .Fill, .Fixed(17.0), if c.name == "" { k.word } else { k.path_here }) }
+                v.on_click(.Choose { do: .Name })
+            }
+        }
+        if c.kinds.len() > 0 {
+            v.row("kinds", ui.Box { w: .Hug, h: .Fixed(30.0), max_w: 200.0, align: .Center, gap: 7.0, style: k.press }) { mut v =>
+                v.text("t", shorter(c.kinds[c.on].name, 26), k.foot_on)
+                if c.kinds.len() > 1 { v.system_symbol("i", "chevron.up", 9.0, 9.0, 2, .Color(ink(DIM))) }
+            }
+            if c.kinds.len() > 1 { v.on_click(.Choose { do: .Kinds }) }
+        }
+        if c.save || c.folders {
+            v.row("new", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: k.button }) { mut v => v.system_symbol("i", "folder.line", 18.0, 17.0, 1, .Color(ink(SOFT))) }
+            v.on_click(.Do { act: .NewFolder })
+        }
+        press(mut v, 0, "Cancel", false, .Choose { do: .No }, k)
+        press(mut v, 1, if taken { "Replace it" } else { c.yes }, true, .Choose { do: .Yes }, k)
+    }
+}
+
+/// The kinds to pick from, above their button.
+fn kinds_sheet(a: App, k: Looks, mut v: ui.View<Msg>) {
+    let c: view Choose = a.choose
+    v.col("low", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: GAP + 14.0, bottom: GAP + CHOOSE + 4.0 } }) { mut v =>
+        v.col("kinds", ui.Box { w: .Fixed(MENU_W), h: .Hug, pad: ui.Insets.all(5.0), style: k.panel }) { mut v =>
+            for i in 0..c.kinds.len() {
+                v.row_ix(i, ui.Box { h: .Fixed(ITEM), align: .Center, gap: 10.0, style: if i == a.over_at { k.item_on } else { k.item } }) { mut v =>
+                    v.text_box("n", c.kinds[i].name, .Fill, .Fixed(17.0), k.name)
+                    if i == c.on { v.system_symbol("i", "check", 13.0, 13.0, 2, .Color(ink(BLUSH))) }
+                }
+                v.on_click(.Choose { do: .Kind { n: i } })
+            }
+        }
+    }
+}
+
+enum ChooseIt { Yes, No, Name, Kinds, Kind { n: u64 } }
+
+fn App.choose_it(mut a: App, do: ChooseIt, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    match do {
+        .Yes => a.answer(mut cmds)
+        .No => cmds.quit()
+        .Name => a.call_it(mut cmds)
+        .Kinds => {
+            a.over = .Kinds
+            a.over_at = a.choose.on
+        }
+        .Kind { n } => {
+            a.close_over(mut cmds)
+            a.show_kind(n)
+        }
+    }
+}
+
+/// The answer, as whoever asked reads it. Whether there is one.
+fn App.written(a: App) -> Option<Vec<u8>> {
+    let c: view Choose = a.choose
+    if c.out.len() == 0 { return .None }
+    let b: Vec<u8> = []
+    if c.tell {
+        b.push_bytes(std.bytes.of_str("${c.on}"))
+        b.push(0)
+    }
+    for x in c.out {
+        b.push_bytes(x)
+        b.push(if c.zero { 0 } else { 10 })
+    }
+    .Some(move b)
+}
