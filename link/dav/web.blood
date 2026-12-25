@@ -4,60 +4,6 @@ namespace dav
 
 fn no(why: str) -> reach.Unreached { reach.Unreached { why: why.clone() } }
 
-/// A connection, sealed when there's a `veil`, and what came but wasn't read yet.
-struct Wire { cord: reach.Cord, veil: Vec<veil.Veil>, buf: Vec<u8>, from: u64, to: u64, fresh: bool }
-
-fn Wire.send(mut w: Wire, d: [u8]) -> bool needs { line.Net } { if w.veil.len() > 0 { w.veil[0].send(d) } else { w.cord.send(d) } }
-
-priv fn Wire.take(mut w: Wire, mut b: [u8]) -> u64 needs { line.Net, std.sys.Clock } { if w.veil.len() > 0 { w.veil[0].some(mut b) } else { w.cord.some(mut b) } }
-
-/// At least one byte; 0 at the end.
-fn Wire.some(mut w: Wire, mut b: [u8]) -> u64 needs { line.Net, std.sys.Clock } {
-    if w.from < w.to {
-        let n = std.num.min(b.len(), w.to - w.from)
-        let _ = std.slice.copy_bytes(mut b[0..n], w.buf.view_of()[w.from..(w.from + n)])
-        w.from += n
-        return n
-    }
-    w.take(mut b)
-}
-
-/// A line without its end; none when there's no more, or it goes on for ever.
-priv fn Wire.words(mut w: Wire) -> Option<str> needs { line.Net, std.sys.Clock } {
-    let out: Vec<u8> = []
-    loop {
-        if w.from == w.to {
-            let b = std.mem.take(mut w.buf)
-            let n = w.take(mut b)
-            w.buf = move b
-            w.from = 0
-            w.to = n
-            if n == 0 { return .None }
-        }
-        let end = w.buf.view_of().find_byte(w.from, w.to, 10)
-        out.push_bytes(w.buf.view_of()[w.from..std.num.min(end, w.to)])
-        if end < w.to {
-            w.from = end + 1
-            if out.len() > 0 && out[out.len() - 1] == 13 { out.truncate(out.len() - 1) }
-            return .Some(std.text.from_utf8_lossy(out))
-        }
-        w.from = w.to
-        if out.len() > 65536 { return .None }
-    }
-}
-
-/// Whether something came within `ms`.
-priv fn Wire.ready(w: Wire, ms: i32) -> bool needs { line.Net } {
-    if w.from < w.to { return true }
-    let f: [u64; 1] = [w.cord.fd.to_u64() | 1 << 32]
-    line.Net.poll(mut f, 1, ms) > 0
-}
-
-fn Wire.shut(mut w: Wire) needs { line.Net } {
-    if w.veil.len() > 0 { w.veil[0].bye() }
-    w.cord.close()
-}
-
 /// How to prove who we are.
 enum Proof { Nothing, Open, Digest { realm: str, nonce: str, opaque: str, sha: bool, bound: bool } }
 
@@ -82,7 +28,7 @@ pub struct Web {
     port: u64
     sealed: bool
     home: Vec<u8>
-    idle: std.sync.Mutex<Vec<Wire>>
+    idle: std.sync.Mutex<Vec<veil.Wire>>
     print: std.sync.Mutex<Vec<u8>>
     ticket: std.sync.Mutex<Option<veil.Ticket>>
     login: std.sync.Mutex<Login>
@@ -98,14 +44,14 @@ pub struct Web {
 const KEPT: u64 = 16
 
 /// A connection that's still good as far as we know, or a new one.
-priv fn Web.wire(w: Web, new: bool) -> Wire needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
+priv fn Web.wire(w: Web, new: bool) -> veil.Wire needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { reach.Unreached } {
     if !new {
-        let had = w.idle.with(|mut all: Vec<Wire>| -> Option<Wire> { if all.len() > 0 { (try all.pop()).ok() } else { .None } })
+        let had = w.idle.with(|mut all: Vec<veil.Wire>| -> Option<veil.Wire> { if all.len() > 0 { (try all.pop()).ok() } else { .None } })
         if move had is .Some(x) { return x }
     }
     let cord = reach.Cord.to(w.host, w.port)?
     cord.patience(120000)
-    let out = Wire { cord, veil: [], buf: std.Vec.zeroed_u8(16384), from: 0, to: 0, fresh: true }
+    let out = veil.Wire.new(cord)
     if w.sealed {
         let print = w.print.with(|mut p: Vec<u8>| -> Vec<u8> { p.clone() })
         let ticket = w.ticket.with(|mut t: Option<veil.Ticket>| -> Option<veil.Ticket> { t.clone() })
@@ -114,7 +60,7 @@ priv fn Web.wire(w: Web, new: bool) -> Wire needs { line.Net, std.sys.Dns, std.s
             .Ok(v) => {
                 let p = v.print.clone()
                 w.print.with(|mut x: Vec<u8>| -> () { x = p.clone() })
-                out.veil.push(move v)
+                out.seal(move v)
             }
             .Err(e) => {
                 cord.close()
@@ -126,14 +72,14 @@ priv fn Web.wire(w: Web, new: bool) -> Wire needs { line.Net, std.sys.Dns, std.s
 }
 
 /// Keeps a connection for whoever asks next.
-priv fn Web.keep(w: Web, move x: Wire) needs { line.Net } {
-    let t: Option<veil.Ticket> = if x.veil.len() > 0 { x.veil[0].ticket.clone() } else { .None }
+priv fn Web.keep(w: Web, move x: veil.Wire) needs { line.Net } {
+    let t = x.ticket()
     if t is .Some(_) { w.ticket.with(|mut old: Option<veil.Ticket>| -> () { old = t.clone() }) }
     x.fresh = false
-    let many = w.idle.with(|mut all: Vec<Wire>| -> bool { all.len() >= KEPT })
+    let many = w.idle.with(|mut all: Vec<veil.Wire>| -> bool { all.len() >= KEPT })
     if many { return x.shut() }
-    let box: Vec<Wire> = [move x]
-    w.idle.with(|mut all: Vec<Wire>| -> () { if (try box.pop()) is .Ok(y) { all.push(move y) } })
+    let box: Vec<veil.Wire> = [move x]
+    w.idle.with(|mut all: Vec<veil.Wire>| -> () { if (try box.pop()) is .Ok(y) { all.push(move y) } })
 }
 
 priv fn hex(b: [u8]) -> str { std.enc.hex_str(b) }
@@ -217,7 +163,7 @@ priv fn Web.learn(w: Web, r: Reply, tried: bool) -> bool {
 }
 
 /// Asks once over this connection. None: it's no good any more.
-priv fn Web.once(w: Web, mut x: Wire, q: Ask, mut into: [u8], mut keep: bool) -> Option<Reply> needs { line.Net, std.sys.Clock, std.sys.Random, kernel.Calls, std.os.Libc } {
+priv fn Web.once(w: Web, mut x: veil.Wire, q: Ask, mut into: [u8], mut keep: bool) -> Option<Reply> needs { line.Net, std.sys.Clock, std.sys.Random, kernel.Calls, std.os.Libc } {
     keep = false
     let long: u64 = match q.load { .Nothing => 0, .Bytes { d } => d.len(), .File { size, .. } => size }
     let host = if w.host.contains(":") { "[${w.host}]" } else { w.host.clone() }
