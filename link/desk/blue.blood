@@ -1,0 +1,75 @@
+/// The laptop's end over Bluetooth: BlueZ listens for us, tells phones where, and hands over each
+/// connection as an open file. Whoever is at the other end still has to prove who it is.
+namespace desk
+
+/// What phones look for.
+const AIR_ID: str = "98193059-320e-406c-a3b1-0637beed1541"
+const BLUEZ: str = "org.bluez"
+const AIR_PATH: str = "/app/blood_file/air"
+
+struct Air { bus: Option<bus.Bus>, mac: str }
+
+/// The numbers of the files that came along are kept here until someone takes them.
+fn Air.open() -> Air needs { std.os.Libc, std.sys.Env } {
+    let got = bus.Bus.join_for_files(bus.address(true))
+    let Some(b) = move got else { return Air { bus: .None, mac: "" } }
+    let b = move b
+    b.listen("sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$BLUEZ'")
+    let a = Air { bus: .Some(move b), mac: "" }
+    a.enlist()
+    move a
+}
+
+/// Tells BlueZ about us, and learns the address of this computer.
+priv fn Air.enlist(mut a: Air) needs { std.os.Libc } {
+    let got = std.mem.replace(mut a.bus, .None)
+    let Some(b) = move got else { return }
+    let b = move b
+    let _ = b.call(BLUEZ, "/org/bluez", "org.bluez.ProfileManager1", "RegisterProfile", [.Path(AIR_PATH), bus.text(AIR_ID), bus.dict([bus.entry("Name", bus.text("echoblood")), bus.entry("Role", bus.text("server")), bus.entry("RequireAuthentication", .Bool(true)), bus.entry("RequireAuthorization", .Bool(false))])])
+    a.mac = ""
+    let all = b.ask(BLUEZ, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", [], 2000)
+    if move all is .Some(m) { for x in m.arg(0).items() {
+        let kv = x.items()
+        if kv.len() == 2 && kv[1].at("org.bluez.Adapter1") is .Some(c) && c.at("Address") is .Some(v) && a.mac == "" { a.mac = v.str() }
+    } }
+    a.bus = .Some(move b)
+}
+
+/// The sockets of phones that have just connected.
+fn Air.news(mut a: Air) -> Vec<i32> needs { std.os.Libc, ipc.Messages, kernel.Calls } {
+    let out: Vec<i32> = []
+    let got = std.mem.replace(mut a.bus, .None)
+    let Some(b) = move got else { return move out }
+    let b = move b
+    let (all, files) = b.news_with_files()
+    let next: u64 = 0
+    let anew = false
+    for m in all {
+        if m.kind == 4 && m.name == "NameOwnerChanged" && m.arg(0).str() == BLUEZ {
+            a.mac = ""
+            if m.arg(2).str() != "" { anew = true }
+        }
+        if m.kind != 1 { continue }
+        if m.name == "NewConnection" && next < files.len() {
+            // It mustn't wait, for reads and writes both.
+            let _ = try kernel.Calls.fcntl(files[next], 4, 0o4000)
+            out.push(files[next])
+            next += 1
+        }
+        b.answer(m, [])
+    }
+    for i in next..files.len() { std.os.close_quiet(std.os.from_raw(files[i])) }
+    if b.fd < 0 { return move out }
+    a.bus = .Some(move b)
+    if anew { a.enlist() }
+    move out
+}
+
+/// Lets in who came by Bluetooth.
+fn Desk.hear_air(mut d: Desk) needs { line.Net, std.os.Libc, std.sys.Clock, std.sys.Random, ipc.Messages, kernel.Calls } { for fd in d.air.news() { d.s.wire(fd, .None) } }
+
+/// Tells a phone where we are by Bluetooth, for when it has no network.
+fn Desk.tell_air(mut d: Desk, peer: u64) needs { line.Net, std.os.Libc } {
+    if d.air.mac == "" { d.air.enlist() }
+    if d.air.mac != "" { let _ = d.s.say(peer, line.AIR_AT, talk.words(d.air.mac)) }
+}

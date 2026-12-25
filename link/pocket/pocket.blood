@@ -23,7 +23,10 @@ pub enum To {
     Reply { peer: u64, id: u64, path: Vec<u8> }
     Accept { load: u64 }, Stop { load: u64 }
     /// Whether files are let in without asking, and whether the laptop may look at ours.
-    Rules { take: bool, files: bool, dest: Vec<u8> }
+    /// Whether Bluetooth may be tried.
+    Rules { take: bool, files: bool, air: bool, dest: Vec<u8> }
+    /// A connection by Bluetooth to a laptop: its socket.
+    Aired { peer: u64, fd: i32 }
     /// It may be back: look now. The network changed, or someone looks at the screen.
     Hurry
     End
@@ -107,7 +110,9 @@ struct Pocket {
     pulls: Vec<u64>
     /// The one that shows a number right now.
     meeting: u64
-    take: bool, files: bool, dest: Vec<u8>
+    take: bool, files: bool, air: bool, dest: Vec<u8>
+    /// For each laptop: when to try Bluetooth again (ms), and how long to wait after that.
+    flights: Vec<(u64, u64)>
     moved: u64, told: u64, count: u64
     on: bool
 }
@@ -115,7 +120,7 @@ struct Pocket {
 /// The whole life of it, in a fork of its own. `file` is where it keeps its key and who it knows;
 /// `senses` a socket to the thread that asks Android.
 pub fn Wire.live(w: Wire, file: [u8], name: str, senses: i32) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
-    let p = Pocket { s: line.Station.new(file, name, 0), senses, have: [], owed: [], asked: [], pulls: [], meeting: 0, take: true, files: true, dest: [], moved: 0, told: 0, count: 0, on: true }
+    let p = Pocket { s: line.Station.new(file, name, 0), senses, have: [], owed: [], asked: [], pulls: [], meeting: 0, take: true, files: true, air: false, dest: [], flights: [], moved: 0, told: 0, count: 0, on: true }
     p.tell_peers(w)
     while p.on {
         let going = false
@@ -126,6 +131,7 @@ pub fn Wire.live(w: Wire, file: [u8], name: str, senses: i32) needs { line.Net, 
         w.wake.hush()
         while w.to.try_recv() is .Ok(x) { p.wanted(w, x) }
         p.hear_senses()
+        p.take_off()
         p.flush()
         p.progress(w)
     }
@@ -162,6 +168,24 @@ priv fn Pocket.progress(mut p: Pocket, w: Wire) needs { std.os.Libc, std.sys.Clo
         all.push(Load { id: l.id, peer: l.peer, coming: !l.ours, title: l.title.clone(), count: l.count, bytes: l.bytes, moved: l.moved, state, ended: l.is_over() })
     }
     w.tell(.Loads { all })
+}
+
+/// Without a network, Bluetooth is tried: soon after the line went, and then ever more rarely.
+priv fn Pocket.take_off(mut p: Pocket) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000
+    while p.flights.len() < p.s.me.peers.len() { p.flights.push((now + 5000, 15_000)) }
+    for i in 0..p.s.me.peers.len() {
+        if p.s.is_up(i) || !p.air { p.flights[i] = (now + 5000, 15_000) } else if now >= p.flights[i].0 {
+            let wait = p.flights[i].1
+            p.flights[i] = (now + wait, std.num.min(wait * 2, 300_000))
+            if p.s.air_of(i) is .Some(mac) {
+                let m = vein.Pen.new()
+                m.n(i)
+                m.text(mac)
+                p.sense(0, 0, AIR, m.b)
+            }
+        }
+    }
 }
 
 /// Says something to the senses.
@@ -243,6 +267,10 @@ priv fn Pocket.happened(mut p: Pocket, w: Wire, e: line.Event) needs { line.Net,
         } }
         .Heard { peer, said } => match said.kind {
             .News => {
+                if said.op == line.AIR_AT {
+                    p.s.know_air(peer, talk.words_of(said.body))
+                    return
+                }
                 // The senses may have to do something about it, such as quiet the phone.
                 w.tell(.News { peer, op: said.op, body: said.body.clone() })
             }
@@ -274,6 +302,8 @@ pub const UP: u64 = 1000
 pub const THING: u64 = 1001
 /// What may be used, as `CAN_` bits.
 pub const MAY: u64 = 1002
+/// A laptop to be tried by Bluetooth: which one, and its address.
+pub const AIR: u64 = 1003
 
 priv fn Pocket.wanted(mut p: Pocket, w: Wire, x: To) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Random } {
     match x {
@@ -308,7 +338,9 @@ priv fn Pocket.wanted(mut p: Pocket, w: Wire, x: To) needs { line.Net, kernel.Ca
             } }
             p.s.stop(load)
         }
-        .Rules { take, files, dest } => {
+        .Aired { peer, fd } => p.s.wire(fd, .Some(peer))
+        .Rules { take, files, air, dest } => {
+            p.air = air
             p.take = take
             p.files = files
             p.dest = dest.clone()

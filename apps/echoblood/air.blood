@@ -1,0 +1,82 @@
+/// Bluetooth, for when there's no network: words still get through. The laptop told where it is; we
+/// connect there, and pass what comes and goes on to a socket the link can use like any other.
+namespace echoblood
+
+/// A connection by Bluetooth: which laptop, and the socket.
+const AIRED: u32 = 42
+/// What the laptop listens as; the same as in link/desk.
+const AIR_ID: str = "98193059-320e-406c-a3b1-0637beed1541"
+
+/// Starts a thread that connects; it says `AIRED` when it did.
+fn take_off(j: bridge.Java, app: jni.JObject, peer: u64, mac: str) needs { std.Unsafe, jni.JniCall } { if allowed(j, app, "BLUETOOTH_CONNECT") { thread(j, "air $peer $mac") } }
+
+priv fn thread(j: bridge.Java, name: str) needs { std.Unsafe, jni.JniCall } {
+    let none = jni.JValue.null()
+    j.do(j.new("app/echoblood/Heart", "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;J)V", [none, none, j.tx(name), bridge.far(1 << 20)]), "start", "()V", [])
+}
+
+/// Connects, and then carries what the laptop says, until one side is gone.
+fn fly(j: bridge.Java, peer: i64, mac: str) needs { std.Unsafe, jni.JniCall, bridge.Os } {
+    let app = j.from("android/app/ActivityThread", "currentApplication", "()Landroid/app/Application;", [])
+    let radio = j.get(service(j, app, "bluetooth"), "getAdapter", "()Landroid/bluetooth/BluetoothAdapter;", [])
+    if radio.is_null() || !j.is(radio, "isEnabled", "()Z", []) { return }
+    let laptop = j.get(radio, "getRemoteDevice", "(Ljava/lang/String;)Landroid/bluetooth/BluetoothDevice;", [j.tx(mac)])
+    // 12: the two know each other already. We never ask for that ourselves.
+    if laptop.is_null() || j.int(laptop, "getBondState", "()I", []) != 12 { return }
+    let id = j.from("java/util/UUID", "fromString", "(Ljava/lang/String;)Ljava/util/UUID;", [j.tx(AIR_ID)])
+    let s = j.get(laptop, "createRfcommSocketToServiceRecord", "(Ljava/util/UUID;)Landroid/bluetooth/BluetoothSocket;", [bridge.ob(id)])
+    if s.is_null() { return }
+    j.do(s, "connect", "()V", [])
+    if j.is(s, "isConnected", "()Z", []) { carry(j, peer, s) }
+    j.do(s, "close", "()V", [])
+}
+
+/// Between a socket of Java's and one of ours.
+priv fn carry(j: bridge.Java, peer: i64, s: jni.JObject) needs { std.Unsafe, jni.JniCall, bridge.Os } {
+    let ends: [i32; 2] = [-1, -1]
+    if bridge.Os.socketpair(1, 1 | 0x80000, 0, mut ends) < 0 { return }
+    // The link's end mustn't wait; ours may, on two threads, each with its own number for it.
+    let _ = bridge.Os.fcntl(ends[0], 4, 0o4000)
+    let out = bridge.Os.fcntl(ends[1], 1030, 0)
+    thread(j, "airs ${bridge.number(j.keep(s))} $out")
+    tell(AIRED, [peer, ends[0].to_i64()], "")
+    let from = j.get(s, "getInputStream", "()Ljava/io/InputStream;", [])
+    let room = j.blank(16384)
+    loop {
+        j.begin()
+        let n = j.int(from, "read", "([B)I", [bridge.ob(room)])
+        let b = if n > 0 { j.some(room, n.to_u64()) } else { [] }
+        j.end()
+        // Nothing also means that it broke.
+        if b.len() == 0 || !all_out(ends[1], b) { break }
+    }
+    let _ = bridge.Os.shutdown(ends[1], 2)
+    let _ = bridge.Os.close(ends[1])
+}
+
+priv fn all_out(fd: i32, b: [u8]) -> bool needs { bridge.Os } {
+    let at: u64 = 0
+    while at < b.len() {
+        let n = bridge.Os.send(fd, b[at..b.len()], 0x4000)
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// The other way: what we say to the laptop.
+fn fly_back(j: bridge.Java, s: jni.JObject, fd: i32) needs { std.Unsafe, jni.JniCall, bridge.Os } {
+    let to = j.get(s, "getOutputStream", "()Ljava/io/OutputStream;", [])
+    let b = std.Vec.zeroed_u8(16384)
+    loop {
+        let n = bridge.Os.recv(fd, mut b, 0)
+        if n <= 0 || !j.is(s, "isConnected", "()Z", []) { break }
+        j.begin()
+        j.do(to, "write", "([B)V", [bridge.ob(j.pack(b.view_range(0, n.to_u64())))])
+        j.end()
+    }
+    let _ = bridge.Os.shutdown(fd, 2)
+    let _ = bridge.Os.close(fd)
+    j.do(s, "close", "()V", [])
+    j.forget(s)
+}
