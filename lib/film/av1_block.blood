@@ -698,9 +698,12 @@ priv fn Av.levels_of(mut s: Av, k: Block, p: u64, t: u64, wl: u64, hl: u64, size
         class, end, all, order, last: C_LAST + (size * 2 + c) * 16, levels: C_LEVEL + (size * 2 + c) * 210, more: C_MORE + (std.num.min(size, 3) * 2 + c) * 105
         sign: C_DC_SIGN + (c * 3 + (if sign < 0 { 1u64 } else if sign > 0 { 2 } else { 0 })) * 3, dc: k.dc[p].to_u32(), ac: k.ac[p].to_u32(), shift, most: 1u32 << (7 + s.o.bits)
     }
+    let from = s.load.many
+    s.load.room()
     let r = if s.weigh && kind < 9 && s.weights[p] < 15 && !k.lossless {
-        l.read(mut s.b, s.d, mut s.cdf, mut s.lv, s.order, mut s.some, s.matrix[p][place..(place + all)], ah.to_u32(), mut s.load.waves)
-    } else { l.read(mut s.b, s.d, mut s.cdf, mut s.lv, s.order, mut s.some, [], 0, mut s.load.waves) }
+        l.read(mut s.b, s.d, mut s.cdf, mut s.lv, s.order, mut s.some, s.matrix[p][place..(place + all)], ah.to_u32(), mut s.load.waves[from..(from + 1024)])
+    } else { l.read(mut s.b, s.d, mut s.cdf, mut s.lv, s.order, mut s.some, [], 0, mut s.load.waves[from..(from + 1024)]) }
+    s.load.many += r.many
     d.many = r.many.to_u16()
     d.rows = r.rows.to_u8()
     d.cols = r.cols.to_u8()
@@ -783,7 +786,7 @@ priv fn Levels.middle2(g: Levels, mut b: Symbols, d: [u8], mut cdf: [i16; 8216],
 
 /// The numbers themselves.
 @overflow(wrap)
-priv fn Levels.read(g: Levels, mut from: Symbols, d: [u8], mut cdf: [i16; 8216], mut lv: [u8; 2304], orders: [u32], mut some: [u32; 1024], by: [u8], high: u32, mut out: Vec<i32>) -> Told {
+priv fn Levels.read(g: Levels, mut from: Symbols, d: [u8], mut cdf: [i16; 8216], mut lv: [u8; 2304], orders: [u32], mut some: [u32; 1024], by: [u8], high: u32, mut out: [i32]) -> Told {
     let b = Symbols { at: from.at, end: from.end, value: from.value, ahead: from.ahead, range: from.range, fixed: from.fixed }
     let order = orders[g.order..(g.order + g.all)]
     let (n, far_r, far_c) = (1u64, 0u32, 0u32)
@@ -814,38 +817,54 @@ priv fn Levels.read(g: Levels, mut from: Symbols, d: [u8], mut cdf: [i16; 8216],
         some[n & 1023] = v << 10
         if v > 0 { n += 1 }
     }
-    let (total, mark) = (0u32, 0u8)
-    let i = n
+    // The signs, the other way round. The first of all has one that's more or less likely.
+    let (total, mark, done) = (0u32, 0u8, 0u64)
+    if out.len() < 1024 || n > 1024 { return Told { mark: 0, many: 0, rows: 1, cols: 1 } }
+    if some[n - 1 & 1023] & 1023 == 0 {
+        let (x, k) = one_of(Symbols { at: b.at, end: b.end, value: b.value, ahead: b.ahead, range: b.range, fixed: b.fixed }, d, mut cdf, g.sign, 2)
+        b.becomes(x)
+        let (minus, v) = (k.to_u32(), some[n - 1 & 1023] >> 10)
+        lv[0] = 0
+        if v > 14 { v = b.much(d) }
+        mark = if minus == 1 { 64 } else { 128 }
+        total = v
+        out[0] = g.wave(v, if by.len() > 0 { g.dc * by[0].to_u32() + 16 >> 5 } else { g.dc }, minus, 0)
+        done = 1
+    }
+    let i = n - done
     while i > 0 {
         i -= 1
         let (pos, v) = (some[i & 1023] & 1023, some[i & 1023] >> 10)
         lv[(pos + (pos >> 5) * 4).to_u64() & 2047] = 0
         far_r = std.num.max(far_r, pos & 31)
         far_c = std.num.max(far_c, pos >> 5)
-        let minus: u32 = 0
-        if pos == 0 {
-            let (x, k) = one_of(Symbols { at: b.at, end: b.end, value: b.value, ahead: b.ahead, range: b.range, fixed: b.fixed }, d, mut cdf, g.sign, 2)
-            b.becomes(x)
-            minus = k.to_u32()
-        } else { minus = b.bit(d) }
-        if v > 14 {
-            let z: u64 = 1
-            while z < 32 && b.bit(d) == 0 { z += 1 }
-            let rest: u32 = 1
-            for _ in 1..z { rest = rest << 1 | b.bit(d) }
-            v = rest + 14 & 0xFFFFF
-        }
-        if pos == 0 { mark = if minus == 1 { 64 } else { 128 } }
-        total = std.num.min(total + v, 1 << 24)
-        let q = if pos == 0 { g.dc } else { g.ac }
-        if by.len() > 0 { q = q * by[((pos >> 5 << high) + (pos & 31)).to_u64()].to_u32() + 16 >> 5 }
-        let x = (((v.to_u64() * q.to_u64() & 0xFFFFFF) >> g.shift.to_u64()).to_u32())
-        x = std.num.min(x, g.most - 1 + minus)
-        // Its place with it, ten bits.
-        out.push((((x ^ 0 - minus) + minus) << 10 | pos).to_i32())
+        let minus = b.bit(d)
+        if v > 14 { v = b.much(d) }
+        total += v
+        out[done & 1023] = g.wave(v, if by.len() > 0 { g.ac * by[((pos >> 5 << high) + (pos & 31)).to_u64()].to_u32() + 16 >> 5 } else { g.ac }, minus, pos)
+        done += 1
     }
     from.becomes(b)
     Told { mark: mark | std.num.min(total, 63).to_u8(), many: n, rows: far_r + 1, cols: far_c + 1 }
+}
+
+/// What a number stands for, with its place in the lower ten bits.
+@inline(always)
+@overflow(wrap)
+priv fn Levels.wave(g: Levels, v: u32, q: u32, minus: u32, pos: u32) -> i32 {
+    let x = std.num.min((v * q & 0xFFFFFF) >> (g.shift & 31), g.most - 1 + minus)
+    (((x ^ 0 - minus) + minus) << 10 | pos).to_i32()
+}
+
+/// A number above fourteen.
+@inline(always)
+@overflow(wrap)
+priv fn Symbols.much(mut b: Symbols, d: [u8]) -> u32 {
+    let z: u64 = 1
+    while z < 32 && b.bit(d) == 0 { z += 1 }
+    let rest: u32 = 1
+    for _ in 1..z { rest = rest << 1 | b.bit(d) }
+    rest + 14 & 0xFFFFF
 }
 
 /// Which waves a copied square has.
