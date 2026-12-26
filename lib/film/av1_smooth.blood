@@ -93,8 +93,8 @@ priv fn Av.strip(s: Av, p: u64, n: u64, m: Maps1, mut ways: Vec<(u8, i32)>, mut 
     let raw = std.mem.take(mut kit.raws[p])
     if !s.rough && (s.level[0] > 0 || s.level[1] > 0) && (p == 0 || s.level[1 + p] > 0) {
         let r = raw.slice_mut(0, raw.len())
-        s.ironed(p, m, mut r, first, 0, 0, (end - first + 3) / 4)
-        s.ironed(p, m, mut r, first, 1, if n == 0 { 1 } else { 2 }, (top - first + rows) / 4 + (if end > top + rows { 1u64 } else { 0 }))
+        s.ironed(p, m, mut r, first, 0, 0, (end - first + 3) / 4, mut kit.long, mut kit.strong)
+        s.ironed(p, m, mut r, first, 1, if n == 0 { 1 } else { 2 }, (top - first + rows) / 4 + (if end > top + rows { 1u64 } else { 0 }), mut kit.long, mut kit.strong)
     }
     let here = (top - first) * wide
     let many = std.num.min(rows, ph - top) * wide
@@ -235,161 +235,210 @@ priv fn parted(px: Vec<u16>, from: u64, mut to: Vec<u16>) needs { std.tasks.Task
 
 /// Smooths the edges of one kind in the fours from `from` to `to` of `px`, which begins at the row
 /// `top`: first those that go down, then those that go across. Edges of one kind never reach into
-/// each other, so two fours are done at a time.
+/// each other, so four fours are done at a time.
 @overflow(wrap)
-priv fn Av.ironed(s: Av, p: u64, m: Maps1, mut px: [i16], top: u64, pass: u64, from: u64, to: u64) {
+priv fn Av.ironed(s: Av, p: u64, m: Maps1, mut px: [i16], top: u64, pass: u64, from: u64, to: u64, mut long: [Vec<u8>; 4], mut strong: [Vec<u8>; 4]) {
     let (sx, sy) = s.halves(p)
     // As far as the picture goes, in fours.
     let (nx, ny) = ((s.w + 3 >> 2) + sx >> sx, (s.h + 3 >> 2) + sy >> sy)
     let wide = s.wide[p]
     let end = std.num.min(top / 4 + to, ny)
     let k = (s.o.bits - 8).to_i32()
+    let sharp = s.sharp
     if pass == 0 {
-        for y2 in 0..(if end > top / 4 + from { end - top / 4 - from + 1 >> 1 } else { 0 }) {
-            let y = top / 4 + from + y2 * 2
-            for x in 1..nx {
-                let a = s.edge_at(m, p, 0, x, y, wide)
-                let b = if y + 1 < end { s.edge_at(m, p, 0, x, y + 1, wide) } else { Edge1 {} }
-                if a.long + b.long > 0 { iron8(mut px, (y * 4 - top) * wide + x * 4, 1, wide, a, b, k) }
+        let y = top / 4 + from
+        while y < end {
+            for j in 0..4u64 {
+                if y + j < end { s.edges(m, p, 0, y + j, nx, mut long[j], mut strong[j]) } else { std.slice.fill(mut long[j][0..(nx + 1)], 0) }
             }
+            let at = (y * 4 - top) * wide
+            for x in 1..nx {
+                let (a, b, c, d) = (long[0][x], long[1][x], long[2][x], long[3][x])
+                if a | b | c | d == 0 { continue }
+                iron16(mut px, at + x * 4, 1, wide, fours([a, b, c, d]), fours([strong[0][x], strong[1][x], strong[2][x], strong[3][x]]), std.num.max(std.num.max(a, b), std.num.max(c, d)).to_u64(), sharp, k)
+            }
+            y += 4
         }
         return
     }
-    for y in (top / 4 + from)..end { for x2 in 0..(nx + 1 >> 1) {
-        let x = x2 * 2
-        let a = s.edge_at(m, p, 1, x, y, wide)
-        let b = if x + 1 < nx { s.edge_at(m, p, 1, x + 1, y, wide) } else { Edge1 {} }
-        if a.long + b.long > 0 { iron8(mut px, (y * 4 - top) * wide + x * 4, wide, 1, a, b, k) }
-    } }
+    for y in (top / 4 + from)..end {
+        s.edges(m, p, 1, y, nx, mut long[0], mut strong[0])
+        let at = (y * 4 - top) * wide
+        for x4 in 0..(nx + 3 >> 2) {
+            let x = x4 * 4
+            let (a, b, c, d) = (long[0][x], long[0][x + 1], long[0][x + 2], long[0][x + 3])
+            if a | b | c | d == 0 { continue }
+            iron16(mut px, at + x * 4, wide, 1, fours([a, b, c, d]), fours([strong[0][x], strong[0][x + 1], strong[0][x + 2], strong[0][x + 3]]), std.num.max(std.num.max(a, b), std.num.max(c, d)).to_u64(), sharp, k)
+        }
+    }
 }
 
-/// How an edge of four points is smoothed: across how many points, and up to which differences.
-@derive(Copy)
-struct Edge1 { long: u32 = 0, limit: i16 = -1, both: i16 = -1, high: i16 = 0 }
-
-@inline
-@overflow(wrap)
-priv fn Av.edge_at(s: Av, m: Maps1, p: u64, pass: u64, x: u64, y: u64, wide: u64) -> Edge1 {
-    let (sx, sy) = s.halves(p)
-    let mw = s.mw >> sx
-    let i = (y - (m.from >> sy)) * mw + x
-    let back = if pass == 0 { 1 } else { mw }
-    let (t, u) = if p == 0 { (m.size_y[i], m.size_y[i - back]) } else { (m.size_c[i], m.size_c[i - back]) }
-    let (a, b) = if pass == 0 { (TX_W[t.to_u64()], TX_W[u.to_u64()]) } else { (TX_H[t.to_u64()], TX_H[u.to_u64()]) }
-    if (if pass == 0 { x } else { y }) & (1u64 << a.to_u64() - 2) - 1 != 0 { return Edge1 {} }
-    let j = (((y << sy) | sy) - m.from) * s.mw + ((x << sx) | sx)
-    let which = (if p == 0 { pass } else { p + 1 }).to_u32() * 8
-    let l = m.levels[j] >> which & 63
-    if l == 0 { l = m.levels[j - (if pass == 0 { 1u64 << sx } else { s.mw << sy })] >> which & 63 }
-    if l == 0 { return Edge1 {} }
-    let l = l.to_i32()
-    let n = std.num.min(std.num.min(a, b), if p == 0 { 4 } else { 3 })
-    let limit = std.num.max(l >> (if s.sharp > 4 { 2 } else if s.sharp > 0 { 1 } else { 0 }), 1)
-    if s.sharp > 0 { limit = std.num.min(limit, 9 - s.sharp) }
-    let limit = std.num.max(limit, 1)
-    let k = (s.o.bits - 8).to_i32()
-    Edge1 { long: if n == 2 { 4 } else if p > 0 { 6 } else if n == 3 { 8 } else { 14 }, limit: (limit << k).to_i16(), both: (2 * (l + 2) + limit << k).to_i16(), high: (l >> 4 << k).to_i16() }
-}
-
-/// The same for four points and for the next four.
+/// What holds for each of four fours, for all their points.
 @inline(always)
 @overflow(wrap)
-priv fn halved(a: i16, b: i16) -> simd<i16, 8> { std.simd.i16x8.from_array([a, a, a, a, b, b, b, b]) }
+priv fn fours(v: [u8; 4]) -> simd<i16, 16> {
+    let (a, b, c, d) = (v[0].to_i16(), v[1].to_i16(), v[2].to_i16(), v[3].to_i16())
+    std.simd.i16x16.from_array([a, a, a, a, b, b, b, b, c, c, c, c, d, d, d, d])
+}
+
+priv const ALL_OF: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const THE_ONE_BEFORE: [u8; 16] = [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+/// A square's place is a multiple of its size, by which the size is a power of two.
+priv const INSIDE: [u8; 16] = [0, 1, 3, 7, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+/// Across how many points an edge is smoothed, by the smaller one of the squares beside it.
+priv const LONG: [u8; 32] = [4, 8, 14, 14, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 6, 6, 6, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// For the fours of row `y`: across how many points the edge before each is smoothed, none if there
+/// isn't any, and how strongly. Before the first there's never one.
+@overflow(wrap)
+priv fn Av.edges(s: Av, m: Maps1, p: u64, pass: u64, y: u64, nx: u64, mut long: Vec<u8>, mut strong: Vec<u8>) {
+    let (sx, sy) = s.halves(p)
+    let mw = s.mw >> sx
+    if long.len() < s.mw + 16 {
+        long = std.Vec.zeroed_u8(s.mw + 16)
+        strong = std.Vec.zeroed_u8(s.mw + 16)
+    }
+    let row = (y - (m.from >> sy)) * mw
+    let map: [u8] = if p == 0 { m.size_y[0..m.size_y.len()] } else { m.size_c[0..m.size_c.len()] }
+    let (inside, longs, low) = (std.simd.u8x16.load_slice(INSIDE, 0), std.simd.u8x16.load_slice(LONG, if p == 0 { 0 } else { 16 }), std.simd.u8x16.splat(15))
+    let (zero, one) = (std.simd.u8x16.splat(0), std.simd.u8x16.splat(1))
+    for i in 0..(nx + 15 >> 4) {
+        let at = row + i * 16
+        let t = std.simd.u8x16.load_slice(map, at)
+        let (a, b, place) = if pass == 0 {
+            let u = if at == 0 { std.simd.u8x16.swizzle(t, std.simd.u8x16.load_slice(THE_ONE_BEFORE, 0)) } else { std.simd.u8x16.load_slice(map, at - 1) }
+            (t & low, u & low, std.simd.u8x16.load_slice(ALL_OF, 0))
+        } else { (t >> std.simd.u8x16.splat(4), std.simd.u8x16.load_slice(map, at - mw) >> std.simd.u8x16.splat(4), std.simd.u8x16.splat((y & 15).to_u8())) }
+        let off = place & std.simd.u8x16.swizzle(inside, a)
+        std.simd.u8x16.store_slice(std.simd.u8x16.select(off < one, std.simd.u8x16.swizzle(longs, std.simd.u8x16.min(a, b)), zero), mut long, i * 16)
+    }
+    for i in nx..(nx + 4) { long[i] = 0 }
+    if pass == 0 { long[0] = 0 }
+    let which = (if p == 0 { pass } else { p + 1 }).to_u32() * 8
+    if !s.leveled && !s.zoned {
+        let l = (m.levels[0] >> which & 63).to_u8()
+        std.slice.fill(mut strong[0..nx], l)
+        if l == 0 { std.slice.fill(mut long[0..nx], 0) }
+        return
+    }
+    let (line, back) = (((y << sy | sy) - m.from) * s.mw, if pass == 0 { 1u64 << sx } else { s.mw << sy })
+    for x in 0..nx { if long[x] > 0 {
+        let j = line + (x << sx | sx)
+        let l = m.levels[j] >> which & 63
+        if l == 0 { l = m.levels[j - back] >> which & 63 }
+        strong[x] = l.to_u8()
+        if l == 0 { long[x] = 0 }
+    } }
+}
 
 /// All ones where `a` is larger.
 @inline(always)
 @overflow(wrap)
-priv fn past8(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { b - a >> shorts(15) }
+priv fn past16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { b - a >> shorts16(15) }
 
 @inline(always)
 @overflow(wrap)
-priv fn gap8(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(a - b, b - a) }
+priv fn gap16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(a - b, b - a) }
 
 @inline(always)
 @overflow(wrap)
-priv fn chosen(m: simd<i16, 8>, a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { b ^ (a ^ b) & m }
+priv fn chosen(m: simd<i16, 16>, a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { b ^ (a ^ b) & m }
 
 @inline(always)
 @overflow(wrap)
-priv fn kept8(v: simd<i16, 8>, lo: simd<i16, 8>, hi: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.min(std.simd.i16x8.max(v, lo), hi) }
+priv fn kept16(v: simd<i16, 16>, lo: simd<i16, 16>, hi: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.min(std.simd.i16x16.max(v, lo), hi) }
 
 @inline(always)
 @overflow(wrap)
-priv fn mix(a: simd<i16, 8>, b: simd<i16, 8>, k: u64, by: u64) -> simd<i16, 8> {
-    let (a, b) = (std.simd.i16x8.to_array(a), std.simd.i16x8.to_array(b))
-    if by == 1 { std.simd.i16x8.from_array([a[k], b[k], a[k + 1], b[k + 1], a[k + 2], b[k + 2], a[k + 3], b[k + 3]]) } else if by == 2 { std.simd.i16x8.from_array([a[k], a[k + 1], b[k], b[k + 1], a[k + 2], a[k + 3], b[k + 2], b[k + 3]]) } else { std.simd.i16x8.from_array([a[k], a[k + 1], a[k + 2], a[k + 3], b[k], b[k + 1], b[k + 2], b[k + 3]]) }
+priv fn mix16(a: simd<i16, 16>, b: simd<i16, 16>, k: u64, by: u64) -> simd<i16, 16> {
+    let (a, b) = (std.simd.i16x16.to_array(a), std.simd.i16x16.to_array(b))
+    if by == 1 { std.simd.i16x16.from_array([a[k], b[k], a[k + 1], b[k + 1], a[k + 2], b[k + 2], a[k + 3], b[k + 3], a[k + 8], b[k + 8], a[k + 9], b[k + 9], a[k + 10], b[k + 10], a[k + 11], b[k + 11]]) } else if by == 2 { std.simd.i16x16.from_array([a[k], a[k + 1], b[k], b[k + 1], a[k + 2], a[k + 3], b[k + 2], b[k + 3], a[k + 8], a[k + 9], b[k + 8], b[k + 9], a[k + 10], a[k + 11], b[k + 10], b[k + 11]]) } else { std.simd.i16x16.from_array([a[k], a[k + 1], a[k + 2], a[k + 3], b[k], b[k + 1], b[k + 2], b[k + 3], a[k + 8], a[k + 9], a[k + 10], a[k + 11], b[k + 8], b[k + 9], b[k + 10], b[k + 11]]) }
 }
 
-/// Eight lines of eight become columns.
+/// Eight lines of eight become columns, twice.
 @inline(always)
 @overflow(wrap)
-priv fn turned8(r: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
-    let a: [simd<i16, 8>; 8] = [mix(r[0], r[1], 0, 1), mix(r[0], r[1], 4, 1), mix(r[2], r[3], 0, 1), mix(r[2], r[3], 4, 1), mix(r[4], r[5], 0, 1), mix(r[4], r[5], 4, 1), mix(r[6], r[7], 0, 1), mix(r[6], r[7], 4, 1)]
-    let b: [simd<i16, 8>; 8] = [mix(a[0], a[2], 0, 2), mix(a[0], a[2], 4, 2), mix(a[1], a[3], 0, 2), mix(a[1], a[3], 4, 2), mix(a[4], a[6], 0, 2), mix(a[4], a[6], 4, 2), mix(a[5], a[7], 0, 2), mix(a[5], a[7], 4, 2)]
-    [mix(b[0], b[4], 0, 4), mix(b[0], b[4], 4, 4), mix(b[1], b[5], 0, 4), mix(b[1], b[5], 4, 4), mix(b[2], b[6], 0, 4), mix(b[2], b[6], 4, 4), mix(b[3], b[7], 0, 4), mix(b[3], b[7], 4, 4)]
+priv fn turned16(r: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let a: [simd<i16, 16>; 8] = [mix16(r[0], r[1], 0, 1), mix16(r[0], r[1], 4, 1), mix16(r[2], r[3], 0, 1), mix16(r[2], r[3], 4, 1), mix16(r[4], r[5], 0, 1), mix16(r[4], r[5], 4, 1), mix16(r[6], r[7], 0, 1), mix16(r[6], r[7], 4, 1)]
+    let b: [simd<i16, 16>; 8] = [mix16(a[0], a[2], 0, 2), mix16(a[0], a[2], 4, 2), mix16(a[1], a[3], 0, 2), mix16(a[1], a[3], 4, 2), mix16(a[4], a[6], 0, 2), mix16(a[4], a[6], 4, 2), mix16(a[5], a[7], 0, 2), mix16(a[5], a[7], 4, 2)]
+    [mix16(b[0], b[4], 0, 4), mix16(b[0], b[4], 4, 4), mix16(b[1], b[5], 0, 4), mix16(b[1], b[5], 4, 4), mix16(b[2], b[6], 0, 4), mix16(b[2], b[6], 4, 4), mix16(b[3], b[7], 0, 4), mix16(b[3], b[7], 4, 4)]
 }
 
-/// Eight points along an edge, four of each kind. `t` has the points across it: seven before it,
-/// from the farthest on, and seven after it.
+/// The same way back.
+@inline(always)
 @overflow(wrap)
-priv fn iron8(mut px: [i16], at: u64, step: u64, next: u64, a: Edge1, b: Edge1, k: i32) {
-    let most = std.num.max(a.long, b.long)
-    let zero = shorts(0)
-    let t: [simd<i16, 8>; 16] = [zero; 16]
+priv fn put2(mut px: [i16], at: u64, line: u64, v: simd<i16, 16>) {
+    let v = std.simd.i16x16.to_array(v)
+    std.simd.i16x8.store_slice(std.simd.i16x8.from_array([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]), mut px, at)
+    std.simd.i16x8.store_slice(std.simd.i16x8.from_array([v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]]), mut px, at + line)
+}
+
+/// Sixteen points along an edge, four of each kind. `t` has the points across it: seven before it,
+/// from the farthest on, and seven after it. `long` says across how many it's smoothed.
+@overflow(wrap)
+priv fn iron16(mut px: [i16], at: u64, step: u64, next: u64, long: simd<i16, 16>, strong: simd<i16, 16>, most: u64, sharpness: i32, k: i32) {
+    let zero = shorts16(0)
+    let t: [simd<i16, 16>; 16] = [zero; 16]
     let reach: u64 = if most == 14 { 8 } else { 4 }
     if step == 1 {
-        let q: [simd<i16, 8>; 8] = [zero; 8]
-        for j in 0..8u64 { q[j] = std.simd.i16x8.load_slice(px, at + j * next - reach) }
-        let q = turned8(q)
+        let q: [simd<i16, 16>; 8] = [zero; 8]
+        for j in 0..8u64 { q[j] = lines2(px, at + j * next - reach, 8 * next, true) }
+        let q = turned16(q)
         for j in 0..8u64 { t[8 - reach + j] = q[j] }
         if most == 14 {
-            let q: [simd<i16, 8>; 8] = [zero; 8]
-            for j in 0..8u64 { q[j] = std.simd.i16x8.load_slice(px, at + j * next) }
-            let q = turned8(q)
+            let q: [simd<i16, 16>; 8] = [zero; 8]
+            for j in 0..8u64 { q[j] = lines2(px, at + j * next, 8 * next, true) }
+            let q = turned16(q)
             for j in 0..8u64 { t[8 + j] = q[j] }
         }
     } else {
         // Of the farthest nothing's needed.
         let n: u64 = if most == 14 { 7 } else if most == 4 { 2 } else { 4 }
         // An edge at the top has less above it.
-        for j in (8 - n)..(8 + n) { t[j] = std.simd.i16x8.load_slice(px, at + j * step - 8 * step) }
+        for j in (8 - n)..(8 + n) { t[j] = std.simd.i16x16.load_slice(px, at + j * step - 8 * step) }
     }
     let (p3, p2, p1, p0, q0, q1, q2, q3) = (t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11])
-    let (limit, both, high, one) = (halved(a.limit, b.limit), halved(a.both, b.both), halved(a.high, b.high), shorts(1i32 << k))
-    let (dp, dq) = (gap8(p1, p0), gap8(q1, q0))
-    let steep = std.simd.i16x8.max(dp, dq)
-    let bad = past8(steep, limit) | past8(gap8(p0, q0) * shorts(2) + (gap8(p1, q1) >> shorts(1)), both)
-    let six = halved(if a.long > 4 { -1 } else { 0 }, if b.long > 4 { -1 } else { 0 })
-    let eight = halved(if a.long > 6 { -1 } else { 0 }, if b.long > 6 { -1 } else { 0 })
+    let limit = strong >> shorts16(if sharpness > 4 { 2 } else if sharpness > 0 { 1 } else { 0 })
+    if sharpness > 0 { limit = std.simd.i16x16.min(limit, shorts16(9 - sharpness)) }
+    limit = std.simd.i16x16.max(limit, shorts16(1))
+    let both = strong * shorts16(2) + shorts16(4) + limit << shorts16(k)
+    let high = strong >> shorts16(4) << shorts16(k)
+    let one = shorts16(1i32 << k)
+    let limit = limit << shorts16(k)
+    let (dp, dq) = (gap16(p1, p0), gap16(q1, q0))
+    let steep = std.simd.i16x16.max(dp, dq)
+    let bad = past16(shorts16(1), long) | past16(steep, limit) | past16(gap16(p0, q0) * shorts16(2) + (gap16(p1, q1) >> shorts16(1)), both)
+    let six = past16(long, shorts16(4))
+    let eight = past16(long, shorts16(6))
     let calm = zero
     if most > 4 {
-        bad = bad | six & past8(std.simd.i16x8.max(gap8(p2, p1), gap8(q2, q1)), limit) | eight & past8(std.simd.i16x8.max(gap8(p3, p2), gap8(q3, q2)), limit)
-        let far = std.simd.i16x8.max(steep, std.simd.i16x8.max(gap8(p2, p0), gap8(q2, q0)))
-        calm = six & (past8(far, one) ^ shorts(-1)) & (eight & past8(std.simd.i16x8.max(gap8(p3, p0), gap8(q3, q0)), one) ^ shorts(-1))
+        bad = bad | six & past16(std.simd.i16x16.max(gap16(p2, p1), gap16(q2, q1)), limit) | eight & past16(std.simd.i16x16.max(gap16(p3, p2), gap16(q3, q2)), limit)
+        let far = std.simd.i16x16.max(steep, std.simd.i16x16.max(gap16(p2, p0), gap16(q2, q0)))
+        calm = six & (past16(far, one) ^ shorts16(-1)) & (eight & past16(std.simd.i16x16.max(gap16(p3, p0), gap16(q3, q0)), one) ^ shorts16(-1))
     }
-    let good = bad ^ shorts(-1)
-    if std.simd.i16x8.reduce_add(good) == 0 { return }
+    let good = bad ^ shorts16(-1)
+    if std.simd.i16x16.reduce_add(good) == 0 { return }
     calm = calm & good
-    let some = most > 4 && std.simd.i16x8.reduce_add(calm) != 0
+    let some = most > 4 && std.simd.i16x16.reduce_add(calm) != 0
     // A little, for all.
-    let (lo, hi) = (shorts(0 - (128i32 << k)), shorts((128i32 << k) - 1))
-    let top = shorts((256i32 << k) - 1)
-    let sharp = past8(steep, high)
-    let f = kept8((kept8(p1 - q1, lo, hi) & sharp) + (q0 - p0) * shorts(3), lo, hi)
-    let (f1, f2) = (kept8(f + shorts(4), lo, hi) >> shorts(3), kept8(f + shorts(3), lo, hi) >> shorts(3))
-    let g = (f1 + shorts(1) >> shorts(1)) & (sharp ^ shorts(-1))
-    let slight = good & (calm ^ shorts(-1))
+    let (lo, hi) = (shorts16(0 - (128i32 << k)), shorts16((128i32 << k) - 1))
+    let top = shorts16((256i32 << k) - 1)
+    let sharp = past16(steep, high)
+    let f = kept16((kept16(p1 - q1, lo, hi) & sharp) + (q0 - p0) * shorts16(3), lo, hi)
+    let (f1, f2) = (kept16(f + shorts16(4), lo, hi) >> shorts16(3), kept16(f + shorts16(3), lo, hi) >> shorts16(3))
+    let g = (f1 + shorts16(1) >> shorts16(1)) & (sharp ^ shorts16(-1))
+    let slight = good & (calm ^ shorts16(-1))
     let o = t
-    o[6] = chosen(slight, kept8(p1 + g, zero, top), p1)
-    o[7] = chosen(slight, kept8(p0 + f2, zero, top), p0)
-    o[8] = chosen(slight, kept8(q0 - f1, zero, top), q0)
-    o[9] = chosen(slight, kept8(q1 - g, zero, top), q1)
+    o[6] = chosen(slight, kept16(p1 + g, zero, top), p1)
+    o[7] = chosen(slight, kept16(p0 + f2, zero, top), p0)
+    o[8] = chosen(slight, kept16(q0 - f1, zero, top), q0)
+    o[9] = chosen(slight, kept16(q1 - g, zero, top), q1)
     let n: u64 = 2
     if some {
         n = 3
-        let (four, three, two) = (shorts(4), shorts(3), shorts(2))
+        let (four, three, two) = (shorts16(4), shorts16(3), shorts16(2))
         // Six are for colour, which has all edges of a kind.
-        let m = calm & (eight ^ shorts(-1))
+        let m = calm & (eight ^ shorts16(-1))
         o[6] = chosen(m, p2 * three + p1 * two + p0 * two + q0 + four >> three, o[6])
         o[7] = chosen(m, p2 + p1 * two + p0 * two + q0 * two + q1 + four >> three, o[7])
         o[8] = chosen(m, p1 + p0 * two + q0 * two + q1 * two + q2 + four >> three, o[8])
@@ -404,17 +453,17 @@ priv fn iron8(mut px: [i16], at: u64, step: u64, next: u64, a: Edge1, b: Edge1, 
         o[10] = chosen(m, q1 + q2 * two + q3 * three + mid >> three, q2)
         if most == 14 {
             let far = zero
-            for j in 1..4u64 { far = std.simd.i16x8.max(far, std.simd.i16x8.max(gap8(t[4 - j], p0), gap8(t[11 + j], q0))) }
-            let m = calm & halved(if a.long == 14 { -1 } else { 0 }, if b.long == 14 { -1 } else { 0 }) & (past8(far, one) ^ shorts(-1))
-            if std.simd.i16x8.reduce_add(m) != 0 {
+            for j in 1..4u64 { far = std.simd.i16x16.max(far, std.simd.i16x16.max(gap16(t[4 - j], p0), gap16(t[11 + j], q0))) }
+            let m = calm & past16(long, shorts16(8)) & (past16(far, one) ^ shorts16(-1))
+            if std.simd.i16x16.reduce_add(m) != 0 {
                 n = 6
                 // Each becomes the mean of those around it, the outermost going on for ever. With
                 // twelve bits a sum has all sixteen.
-                let sum = t[1] * shorts(6)
+                let sum = t[1] * shorts16(6)
                 for j in 1..8u64 { sum = sum + t[j + 1] }
                 for j in 1..13u64 {
-                    let v = sum + t[j] + t[j + 1] + t[j + 2] + shorts(8)
-                    o[j + 1] = chosen(m, v >> shorts(4) & shorts(4095), o[j + 1])
+                    let v = sum + t[j] + t[j + 1] + t[j + 2] + shorts16(8)
+                    o[j + 1] = chosen(m, v >> shorts16(4) & shorts16(4095), o[j + 1])
                     sum = sum + t[std.num.min(j + 7, 13) + 1] - t[(if j > 6 { j - 6 } else { 0 }) + 1]
                 }
             }
@@ -422,19 +471,19 @@ priv fn iron8(mut px: [i16], at: u64, step: u64, next: u64, a: Edge1, b: Edge1, 
     }
     if step == 1 {
         if n == 6 {
-            let q: [simd<i16, 8>; 8] = [zero; 8]
+            let q: [simd<i16, 16>; 8] = [zero; 8]
             for j in 0..8u64 { q[j] = o[8 + j] }
-            let q = turned8(q)
-            for j in 0..8u64 { std.simd.i16x8.store_slice(q[j], mut px, at + j * next) }
-            let q: [simd<i16, 8>; 8] = [zero; 8]
+            let q = turned16(q)
+            for j in 0..8u64 { put2(mut px, at + j * next, 8 * next, q[j]) }
+            let q: [simd<i16, 16>; 8] = [zero; 8]
             for j in 0..8u64 { q[j] = o[j] }
-            let q = turned8(q)
-            for j in 0..8u64 { std.simd.i16x8.store_slice(q[j], mut px, at + j * next - 8) }
+            let q = turned16(q)
+            for j in 0..8u64 { put2(mut px, at + j * next - 8, 8 * next, q[j]) }
         } else {
-            let q = turned8([o[4], o[5], o[6], o[7], o[8], o[9], o[10], o[11]])
-            for j in 0..8u64 { std.simd.i16x8.store_slice(q[j], mut px, at + j * next - 4) }
+            let q = turned16([o[4], o[5], o[6], o[7], o[8], o[9], o[10], o[11]])
+            for j in 0..8u64 { put2(mut px, at + j * next - 4, 8 * next, q[j]) }
         }
-    } else { for j in (8 - n)..(8 + n) { std.simd.i16x8.store_slice(o[j], mut px, at + j * step - 8 * step) } }
+    } else { for j in (8 - n)..(8 + n) { std.simd.i16x16.store_slice(o[j], mut px, at + j * step - 8 * step) } }
 }
 
 /// Where the points along a direction lie, near and far: rows and columns.
@@ -633,7 +682,7 @@ priv const ROOM: u64 = 400
 
 /// Room to work in. It's kept and used again: given back each time, the system would have to clear
 /// it anew.
-struct Kit { raws: [Vec<i16>; 3] = [[], [], []], out: Vec<u16> = [], known: Maps1 = Maps1 {}, src: Vec<i32>, tmp: Vec<i32>, sums: [Vec<i32>; 4], near: Vec<i16> }
+struct Kit { raws: [Vec<i16>; 3] = [[], [], []], long: [Vec<u8>; 4] = [[], [], [], []], strong: [Vec<u8>; 4] = [[], [], [], []], out: Vec<u16> = [], known: Maps1 = Maps1 {}, src: Vec<i32>, tmp: Vec<i32>, sums: [Vec<i32>; 4], near: Vec<i16> }
 
 priv fn a_kit(kits: std.sync.Channel<Kit>) -> Kit {
     let had = kits.try_recv()
