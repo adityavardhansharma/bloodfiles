@@ -1,0 +1,269 @@
+/// Points of an H.264 picture: guessed from those beside (section 8.3), and waves turned back into
+/// differences (8.5).
+namespace movie
+
+/// Fills `n` points of a line with one value.
+@inline(always)
+@overflow(wrap)
+priv fn flat(p: u64, n: u64, v: i32) needs { std.Unsafe } { if n == 16 { pb(p, std.simd.i16x16.splat(v.to_i16())) } else if n == 8 { pa(p, std.simd.i16x8.splat(v.to_i16())) } else { std.ffi.MutPtr.from_raw<[i16; 4]>(p).write([v.to_i16(); 4]) } }
+
+/// Four points.
+@inline(always)
+priv fn four(p: u64, v: [i32; 4]) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[i16; 4]>(p).write([v[0].to_i16(), v[1].to_i16(), v[2].to_i16(), v[3].to_i16()]) }
+
+/// The points around a square: up the left side from below, the corner at 17, then along the top.
+const CORNER: u64 = 17
+
+@inline(always)
+@overflow(wrap)
+priv fn soft(q: [i32; 48], k: u64) -> i32 { q[k - 1] + 2 * q[k] + q[k + 1] + 2 >> 2 }
+@inline(always)
+@overflow(wrap)
+priv fn between(q: [i32; 48], k: u64) -> i32 { q[k] + q[k + 1] + 1 >> 1 }
+
+/// Guesses a square of `n` in one of nine ways. `up`: where the line above lies.
+@inline(always)
+@overflow(wrap)
+priv fn guessed(p: u64, s: u64, n: u64, mode: u8, l: bool, a: bool, q: [i32; 48], top: i32) needs { std.Unsafe } {
+    let o = CORNER
+    if mode == 0 {
+        for y in 0..n { for x in 0..n { p16(p + y * s + x * 2, q[o + 1 + x].to_i16()) } }
+        return
+    }
+    if mode == 1 {
+        for y in 0..n { flat(p + y * s, n, q[o - 1 - y]) }
+        return
+    }
+    if mode == 2 {
+        let (sl, sa): (i32, i32) = (0, 0)
+        for i in 0..n {
+            sl += q[o - 1 - i]
+            sa += q[o + 1 + i]
+        }
+        let k = n.to_i32()
+        let v = if l && a { (sl + sa + k) / (2 * k) } else if l { (sl + k / 2) / k } else if a { (sa + k / 2) / k } else { top + 1 >> 1 }
+        for y in 0..n { flat(p + y * s, n, v) }
+        return
+    }
+    // The others run along slopes: each line is the one before, moved.
+    let r: [i16; 48] = [0; 48]
+    let t: [i16; 48] = [0; 48]
+    match mode {
+        3 => {
+            for k in 0..(2 * n - 1) { r[k] = soft(q, o + 2 + k).to_i16() }
+            for y in 0..n { for x in 0..n { p16(p + y * s + x * 2, r[x + y]) } }
+        }
+        4 => {
+            for k in 0..(2 * n - 1) { r[k] = soft(q, o + 1 + k - n).to_i16() }
+            for y in 0..n { for x in 0..n { p16(p + y * s + x * 2, r[x + n - 1 - y]) } }
+        }
+        5 => {
+            // Even lines and odd ones; what comes in at the left was guessed from the side.
+            for k in 0..n {
+                r[8 + k] = between(q, o + k).to_i16()
+                t[8 + k] = soft(q, o + k).to_i16()
+            }
+            for i in 1..(n / 2) {
+                r[8 - i] = soft(q, o + 1 - 2 * i).to_i16()
+                t[8 - i] = soft(q, o - 2 * i).to_i16()
+            }
+            for y in 0..n { for x in 0..n { p16(p + y * s + x * 2, if y & 1 == 0 { r[8 + x - y / 2] } else { t[8 + x - y / 2] }) } }
+        }
+        6 => for y in 0..n { for x in 0..n {
+            let j = y - x / 2
+            let z = 2 * y.to_i32() - x.to_i32()
+            let v = if z >= 0 && z & 1 == 0 { between(q, o - 1 - j) } else if z >= 0 { soft(q, o - j) } else if z == -1 { soft(q, o) } else { soft(q, o + x - 2 * y - 1) }
+            p16(p + y * s + x * 2, v.to_i16())
+        } }
+        7 => {
+            for k in 0..(n + n / 2) {
+                r[k] = between(q, o + 1 + k).to_i16()
+                t[k] = soft(q, o + 2 + k).to_i16()
+            }
+            for y in 0..n { for x in 0..n { p16(p + y * s + x * 2, if y & 1 == 0 { r[x + y / 2] } else { t[x + y / 2] }) } }
+        }
+        _ => for y in 0..n { for x in 0..n {
+            let j = y + x / 2
+            let v = if j >= n - 1 { q[o - n] } else if x & 1 == 0 { between(q, o - 2 - j) } else { soft(q, o - 2 - j) }
+            p16(p + y * s + x * 2, v.to_i16())
+        } }
+    }
+}
+
+/// What lies around a square of `n`.
+@inline(always)
+@overflow(wrap)
+priv fn edge(p: u64, s: u64, up: u64, n: u64, l: bool, a: bool, corner: bool, right: bool) -> [i32; 48] needs { std.Unsafe } {
+    let q: [i32; 48] = [0; 48]
+    let o = CORNER
+    if l { for i in 0..n { q[o - 1 - i] = g16(p + i * s - 2).to_i32() } }
+    q[o - 1 - n] = q[o - n]
+    if corner { q[o] = g16(up - 2).to_i32() }
+    if a {
+        for i in 0..n { q[o + 1 + i] = g16(up + i * 2).to_i32() }
+        if right { for i in n..(2 * n) { q[o + 1 + i] = g16(up + i * 2).to_i32() } } else { for i in n..(2 * n) { q[o + 1 + i] = q[o + n] } }
+        q[o + 1 + 2 * n] = q[o + 2 * n]
+    }
+    q
+}
+
+fn small4(p: u64, s: u64, up: u64, mode: u8, l: bool, a: bool, corner: bool, right: bool, top: i32) needs { std.Unsafe } { guessed(p, s, 4, mode, l, a, edge(p, s, up, 4, l, a, corner, right), top) }
+
+/// Squares of eight smooth what's around them first.
+@overflow(wrap)
+fn small8(p: u64, s: u64, up: u64, mode: u8, l: bool, a: bool, corner: bool, right: bool, top: i32) needs { std.Unsafe } {
+    let q = edge(p, s, up, 8, l, a, corner, right)
+    let o = CORNER
+    let r = q
+    if a {
+        r[o + 1] = if corner { soft(q, o + 1) } else { 3 * q[o + 1] + q[o + 2] + 2 >> 2 }
+        for i in 1..15u64 { r[o + 1 + i] = soft(q, o + 1 + i) }
+        r[o + 16] = q[o + 15] + 3 * q[o + 16] + 2 >> 2
+        r[o + 17] = r[o + 16]
+    }
+    if corner { r[o] = if l && a { soft(q, o) } else if a { 3 * q[o] + q[o + 1] + 2 >> 2 } else if l { 3 * q[o] + q[o - 1] + 2 >> 2 } else { q[o] } }
+    if l {
+        r[o - 1] = if corner { soft(q, o - 1) } else { 3 * q[o - 1] + q[o - 2] + 2 >> 2 }
+        for i in 1..7u64 { r[o - 1 - i] = soft(q, o - 1 - i) }
+        r[o - 8] = q[o - 7] + 3 * q[o - 8] + 2 >> 2
+        r[o - 9] = r[o - 8]
+    }
+    guessed(p, s, 8, mode, l, a, r, top)
+}
+
+/// Guesses a whole block, `n` wide: 0 down, 1 across, 2 the middle, 3 a slope.
+@overflow(wrap)
+fn whole16(p: u64, s: u64, up: u64, n: u64, mode: u8, l: bool, a: bool, corner: bool, top: i32) needs { std.Unsafe } {
+    let _ = corner
+    if mode == 0 { for y in 0..n { if n == 16 { pb(p + y * s, gb(up)) } else { pa(p + y * s, ga(up)) } } } else if mode == 1 { for y in 0..n { flat(p + y * s, n, g16(p + y * s - 2).to_i32()) } } else if mode == 2 {
+        let (sl, sa): (i32, i32) = (0, 0)
+        for i in 0..n {
+            if l { sl += g16(p + i * s - 2).to_i32() }
+            if a { sa += g16(up + i * 2).to_i32() }
+        }
+        let k = n.to_i32()
+        let v = if l && a { (sl + sa + k) / (2 * k) } else if l { (sl + k / 2) / k } else if a { (sa + k / 2) / k } else { top + 1 >> 1 }
+        for y in 0..n { flat(p + y * s, n, v) }
+    } else {
+        let half = n / 2
+        let (dx, dy): (i32, i32) = (0, 0)
+        for i in 0..half {
+            let k = (i + 1).to_i32()
+            dx += k * (g16(up + (half + i) * 2).to_i32() - g16(up + (half - 2 - i) * 2).to_i32())
+            let above = if i + 1 == half { g16(up - 2).to_i32() } else { g16(p + (half - 2 - i) * s - 2).to_i32() }
+            dy += k * (g16(p + (half + i) * s - 2).to_i32() - above)
+        }
+        let (b, c) = if n == 16 { (5 * dx + 32 >> 6, 5 * dy + 32 >> 6) } else { (17 * dx + 16 >> 5, 17 * dy + 16 >> 5) }
+        let first = 16 * (g16(p + (n - 1) * s - 2).to_i32() + g16(up + (n - 1) * 2).to_i32()) + 16 - (half - 1).to_i32() * (b + c)
+        for y in 0..n { for x in 0..n { p16(p + y * s + x * 2, film.clamp(0, top, first + b * x.to_i32() + c * y.to_i32() >> 5).to_i16()) } }
+    }
+}
+
+/// Colour's middle, for each quarter from what's nearest.
+@overflow(wrap)
+fn middles(p: u64, s: u64, up: u64, l: bool, a: bool, top: i32) needs { std.Unsafe } {
+    let (sl, sa): ([i32; 2], [i32; 2]) = ([0; 2], [0; 2])
+    for i in 0..8u64 {
+        if l { sl[i / 4] += g16(p + i * s - 2).to_i32() }
+        if a { sa[i / 4] += g16(up + i * 2).to_i32() }
+    }
+    for k in 0..4u64 {
+        let (x, y) = (k & 1, k >> 1)
+        let v = if x != y {
+            // Beside the middle one side counts more.
+            if x == 1 { if a { sa[1] + 2 >> 2 } else if l { sl[0] + 2 >> 2 } else { top + 1 >> 1 } } else if l { sl[1] + 2 >> 2 } else if a { sa[0] + 2 >> 2 } else { top + 1 >> 1 }
+        } else if l && a { sl[y] + sa[x] + 4 >> 3 } else if l { sl[y] + 2 >> 2 } else if a { sa[x] + 2 >> 2 } else { top + 1 >> 1 }
+        for j in 0..4u64 { flat(p + (y * 4 + j) * s + x * 8, 4, v) }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn plus4(p: u64, d: simd<i32, 4>, top: simd<i32, 4>) needs { std.Unsafe } {
+    let a = std.ffi.Ptr.from_raw<[i16; 4]>(p).read()
+    let v = std.simd.i32x4.from_array([a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32()]) + d
+    four(p, std.simd.i32x4.min(top, std.simd.i32x4.max(std.simd.i32x4.splat(0), v)).to_array())
+}
+
+/// Turns sixteen numbers, laid out by columns at `c`, into differences and adds them. `first` takes
+/// the first one's place when it isn't zero; `one`: there are no others. The numbers are wiped.
+@overflow(wrap)
+fn add4(p: u64, s: u64, c: u64, first: i32, one: bool, top: i32) needs { std.Unsafe } {
+    let high = std.simd.i32x4.splat(top)
+    if first != 0 { p32(c, first.to_u32()) }
+    if one {
+        let v = std.simd.i32x4.splat(g32(c).to_i32() + 32 >> 6)
+        p32(c, 0)
+        for y in 0..4u64 { plus4(p + y * s, v, high) }
+        return
+    }
+    let one = std.simd.i32x4.splat(1)
+    let (a, b, d, e) = (ge(c), ge(c + 16), ge(c + 32), ge(c + 48))
+    let (i, j, k, l) = (a + d, a - d, (b >> one) - e, b + (e >> one))
+    let (a, b, d, e) = (i + l, j + k, j - k, i - l)
+    let (x, y, z, w) = (std.simd.i32x4.from_array([a.lane(0), b.lane(0), a.lane(1), b.lane(1)]), std.simd.i32x4.from_array([d.lane(0), e.lane(0), d.lane(1), e.lane(1)]), std.simd.i32x4.from_array([a.lane(2), b.lane(2), a.lane(3), b.lane(3)]), std.simd.i32x4.from_array([d.lane(2), e.lane(2), d.lane(3), e.lane(3)]))
+    let a = std.simd.i32x4.from_array([x.lane(0), x.lane(1), y.lane(0), y.lane(1)])
+    let b = std.simd.i32x4.from_array([x.lane(2), x.lane(3), y.lane(2), y.lane(3)])
+    let d = std.simd.i32x4.from_array([z.lane(0), z.lane(1), w.lane(0), w.lane(1)])
+    let e = std.simd.i32x4.from_array([z.lane(2), z.lane(3), w.lane(2), w.lane(3)])
+    let (i, j, k, l) = (a + d, a - d, (b >> one) - e, b + (e >> one))
+    let (r, six) = (std.simd.i32x4.splat(32), std.simd.i32x4.splat(6))
+    plus4(p, i + l + r >> six, high)
+    plus4(p + s, j + k + r >> six, high)
+    plus4(p + 2 * s, j - k + r >> six, high)
+    plus4(p + 3 * s, i - l + r >> six, high)
+    let z = std.simd.i32x8.splat(0)
+    pd(c, z)
+    pd(c + 32, z)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wave8(v: [simd<i32, 8>; 8]) -> [simd<i32, 8>; 8] {
+    let (one, two) = (std.simd.i32x8.splat(1), std.simd.i32x8.splat(2))
+    let (a, c, b, d) = (v[0] + v[4], v[0] - v[4], (v[2] >> one) - v[6], v[2] + (v[6] >> one))
+    let (e0, e2, e4, e6) = (a + d, c + b, c - b, a - d)
+    let o1 = v[5] - v[3] - v[7] - (v[7] >> one)
+    let o3 = v[1] + v[7] - v[3] - (v[3] >> one)
+    let o5 = v[7] - v[1] + v[5] + (v[5] >> one)
+    let o7 = v[3] + v[5] + v[1] + (v[1] >> one)
+    let (f1, f7) = (o1 + (o7 >> two), o7 - (o1 >> two))
+    let (f3, f5) = (o3 + (o5 >> two), (o3 >> two) - o5)
+    [e0 + f7, e2 + f5, e4 + f3, e6 + f1, e6 - f1, e4 - f3, e2 - f5, e0 - f7]
+}
+
+@inline(always)
+priv fn lows(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.from_array([a.lane(0), b.lane(0), a.lane(1), b.lane(1), a.lane(4), b.lane(4), a.lane(5), b.lane(5)]) }
+@inline(always)
+priv fn highs(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.from_array([a.lane(2), b.lane(2), a.lane(3), b.lane(3), a.lane(6), b.lane(6), a.lane(7), b.lane(7)]) }
+@inline(always)
+priv fn lows2(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.from_array([a.lane(0), a.lane(1), b.lane(0), b.lane(1), a.lane(4), a.lane(5), b.lane(4), b.lane(5)]) }
+@inline(always)
+priv fn highs2(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.from_array([a.lane(2), a.lane(3), b.lane(2), b.lane(3), a.lane(6), a.lane(7), b.lane(6), b.lane(7)]) }
+
+/// Rows become columns.
+@inline(always)
+fn turned8(v: [simd<i32, 8>; 8]) -> [simd<i32, 8>; 8] {
+    let (a, b, c, d) = (lows(v[0], v[1]), highs(v[0], v[1]), lows(v[2], v[3]), highs(v[2], v[3]))
+    let (e, f, g, h) = (lows(v[4], v[5]), highs(v[4], v[5]), lows(v[6], v[7]), highs(v[6], v[7]))
+    let (i, j, k, l) = (lows2(a, c), highs2(a, c), lows2(b, d), highs2(b, d))
+    let (m, n, o, p) = (lows2(e, g), highs2(e, g), lows2(f, h), highs2(f, h))
+    [front(i, m), front(j, n), front(k, o), front(l, p), back(i, m), back(j, n), back(k, o), back(l, p)]
+}
+@inline(always)
+priv fn front(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)]) }
+@inline(always)
+priv fn back(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.from_array([a.lane(4), a.lane(5), a.lane(6), a.lane(7), b.lane(4), b.lane(5), b.lane(6), b.lane(7)]) }
+
+/// The same for 64.
+@overflow(wrap)
+fn add8(p: u64, s: u64, c: u64, top: i32) needs { std.Unsafe } {
+    let v: [simd<i32, 8>; 8] = [gd(c), gd(c + 32), gd(c + 64), gd(c + 96), gd(c + 128), gd(c + 160), gd(c + 192), gd(c + 224)]
+    let v = wave8(turned8(wave8(v)))
+    let (r, six, low, high) = (std.simd.i32x8.splat(32), std.simd.i32x8.splat(6), std.simd.i32x8.splat(0), std.simd.i32x8.splat(top))
+    for y in 0..8u64 {
+        let x = std.simd.i32x8.min(high, std.simd.i32x8.max(low, std.simd.i32x8.widen_i16(ga(p + y * s)) + (v[y] + r >> six))).to_array()
+        std.ffi.MutPtr.from_raw<[i16; 8]>(p + y * s).write([x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), x[4].to_i16(), x[5].to_i16(), x[6].to_i16(), x[7].to_i16()])
+        pd(c + y * 32, low)
+    }
+}

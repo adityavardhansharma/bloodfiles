@@ -1,0 +1,798 @@
+/// Making an H.264 picture: what its blocks are (ITU-T H.264, sections 7.3.5 and 9).
+namespace movie
+
+/// What a block is. Whole ones and copied ones; a bit each.
+const I_SMALL: u8 = 1
+const I_WHOLE: u8 = 2
+const I_RAW: u8 = 4
+const COPIED: u8 = 8
+const SKIPPED: u8 = 16
+const DIRECT: u8 = 32
+/// Copied in one piece and nothing added: no edges inside.
+const EVEN: u8 = 64
+const INTRA: u8 = 7
+
+/// Whoever makes pictures, one after another. Its tables stay.
+struct Make4 {
+    pic: Pic = Pic {}, seq: Seq = Seq {}, set: Set = Set {}, head: Head = Head {}, lists: [Vec<From>; 2] = [[], []], poc: i32 = 0, holder: Option<Pic> = .None
+    a: film.Arith = film.Arith { d: [] }, b: film.Bits = film.Bits { d: [] }, arith: bool = false
+    mw: u64 = 0, mh: u64 = 0, grey: bool = false, top: i32 = 255, top_c: i32 = 255
+    of: Vec<u16> = [], kind: Vec<u8> = [], qp: Vec<i8> = [], parts: Vec<u8> = [], cmode: Vec<u8> = [], dc: Vec<u8> = [], t8: Vec<bool> = []
+    /// How many numbers each small square has: sixteen of brightness, four of each colour.
+    count: Vec<[u8; 24]> = []
+    /// Which squares have any, for smoothing.
+    any: Vec<u16> = []
+    /// Guesses of the lowest row and the last column; movements told there, and whether what they
+    /// point at isn't the first.
+    mode: Vec<[u8; 8]> = [], told: [Vec<[u16; 8]>; 2] = [[], []], far: Vec<u8> = []
+    heads: Vec<(u32, i32, i32, i32, i32)> = [], now: u16 = 0, last_qp: i32 = 0, moved: bool = false
+    spots: [u8; 64] = [0; 64], level: [i32; 64] = [0; 64]
+    small: Vec<i32> = [], large: Vec<i32> = []
+    /// Movements around and in the block at hand: rows of eight, the block itself from 9 on.
+    mvs: [[u32; 40]; 2] = [[0; 40]; 2], refs: [[i8; 40]; 2] = [[0; 40]; 2]
+    /// How far the others are known to be.
+    seen: Vec<u32> = [], seen_col: u32 = 0
+    /// For each pair how much counts, when it's by distance in time.
+    near: Vec<i32> = [], scale: Vec<i32> = [], home: Vec<i8> = []
+    /// Memory of its own: numbers, half made copies, and the line above before it was smoothed.
+    room: u64 = 0, line: [u64; 3] = [0; 3], room_size: u64 = 0, final: u64 = 0
+}
+
+/// Where things lie in `room`.
+const NUMBERS: u64 = 0
+const TALL: u64 = 1024
+const OTHER: u64 = 4096
+const TURNED: u64 = 6144
+const LINES: u64 = 8192
+
+fn Make4.free(mut h: Make4) needs { Own } { if h.room != 0 { let _ = Own.munmap(h.room, h.room_size) } }
+
+fn Make4.ready(mut h: Make4, pic: Pic, seq: Seq, poc: i32, holder: Option<Pic>) needs { std.Unsafe, Own } {
+    let n = seq.mw * seq.mh
+    if h.of.len() != n || h.mw != seq.mw {
+        h.of = std.Vec.filled(n, 0u16)
+        h.kind = std.Vec.filled(n, 0u8)
+        h.qp = std.Vec.filled(n, 0i8)
+        h.parts = std.Vec.filled(n, 0u8)
+        h.cmode = std.Vec.filled(n, 0u8)
+        h.dc = std.Vec.filled(n, 0u8)
+        h.t8 = std.Vec.filled(n, false)
+        h.count = std.Vec.filled(n, [0u8; 24])
+        h.any = std.Vec.filled(n, 0u16)
+        h.mode = std.Vec.filled(n, [2u8; 8])
+        h.told = [std.Vec.filled(n, [0u16; 8]), std.Vec.filled(n, [0u16; 8])]
+        h.far = std.Vec.filled(n, 0u8)
+        h.free()
+        let line = seq.mw * 32 + 256
+        h.room_size = LINES + 3 * line
+        h.room = Own.mmap(0, h.room_size, 3, 0x22, -1, 0)
+        for c in 0..3u64 { h.line[c] = h.room + LINES + c * line + 128 }
+    } else { for i in 0..n { h.of[i] = 0 } }
+    h.pic = pic
+    h.seq = seq.clone()
+    h.poc = poc
+    h.holder = holder
+    h.mw = seq.mw
+    h.mh = seq.mh
+    h.grey = seq.grey
+    h.top = (1i32 << seq.bd.to_i32()) - 1
+    h.top_c = (1i32 << seq.bdc.to_i32()) - 1
+    h.heads = []
+    h.now = 0
+    h.final = 0
+    h.seen_col = 0
+}
+
+/// Makes a whole picture. What can't be read is taken from the one before.
+@overflow(wrap)
+fn Make4.make(mut h: Make4, d: [u8], pool: Pool, mine: u64) needs { std.Unsafe, Own } {
+    let r = Reader { at: 8 }
+    let pic = r.pic(d)
+    // Who comes after us, should this go wrong, finds what to let go.
+    let many = std.num.min(r.n(d), 100)
+    set_number(mine + 8, many)
+    for k in 0..many { set_number(mine + 16 + k * 8, r.n(d)) }
+    set_number(mine, pic.done)
+    let poc = r.n(d).to_i32()
+    let seqs: Map<u32, Seq> = Map.new()
+    let (a, b) = r.span(d)
+    let got = try Seq.read(d[a..b])
+    let Ok(x) = move got else {
+        pic.tell(1, ALL_DONE)
+        pic.tell(0, ALL_DONE)
+        for k in 0..many { pool.drop(number(mine + 16 + k * 8).to_u32()) }
+        return
+    }
+    let (id, seq) = move x
+    let holder: Option<Pic> = if r.n(d) == 1 { .Some(r.pic(d)) } else { .None }
+    h.ready(pic, seq, poc, holder)
+    seqs.insert(id, seq)
+    let next: u64 = 0
+    let n = h.mw * h.mh
+    let last: Vec<u8> = []
+    for _ in 0..r.n(d) {
+        let (a, b) = r.span(d)
+        let set = d[a..b]
+        if h.now == 0 || set != last.view_of() {
+            let got = try Set.read(set, seqs)
+            if move got is .Ok(x) {
+                let (_, p) = move x
+                let (a, b) = p.factors()
+                h.small = move a
+                h.large = move b
+                h.set = move p
+                last = set.to_vec()
+            }
+        }
+        let (a, b) = r.span(d)
+        let u = film.plain(d[a..b])
+        for l in 0..2u64 {
+            let list: Vec<From> = []
+            for _ in 0..r.n(d) {
+                let pic = r.pic(d)
+                let poc = r.n(d).to_i32()
+                list.push(From { pic, poc, long: r.n(d) == 1 })
+            }
+            h.lists[l] = move list
+        }
+        let got = try Head.read(u, h.seq, h.set)
+        let Ok(head) = move got else { continue }
+        let first = head.first
+        if first < next { continue }
+        while next < first {
+            h.lost(next)
+            next += 1
+        }
+        h.head = move head
+        h.arith = h.set.arith
+        h.heads.push((h.head.smooth, h.head.alpha, h.head.beta, h.set.cb, h.set.cr))
+        h.now = h.heads.len().to_u16()
+        h.distances()
+        next = h.slice(move u, next)
+    }
+    while next < n {
+        h.lost(next)
+        next += 1
+    }
+    set_number(mine, 0)
+    for k in 0..many { pool.drop(number(mine + 16 + k * 8).to_u32()) }
+}
+
+/// Reads and makes blocks from `at` on; where it stopped.
+@overflow(wrap)
+fn Make4.slice(mut h: Make4, move d: Vec<u8>, first: u64) -> u64 needs { std.Unsafe, Own } {
+    let n = h.mw * h.mh
+    let at = first
+    h.last_qp = h.head.qp
+    h.moved = false
+    let end = d.len() * 8
+    if h.arith {
+        let ctx: Vec<u8> = Vec.with_capacity(460)
+        let q = film.clamp(0, 51, h.head.qp)
+        if h.head.kind == I { for i in 0..460u64 { ctx.push(film.state(film.clamp(1, 126, (film.LIKELY[2 * i].to_i32() * q >> 4) + film.LIKELY[2 * i + 1].to_i32()))) } } else {
+            let from = (h.head.init - 1) * 920
+            for i in 0..460u64 { ctx.push(film.state(film.clamp(1, 126, (LIKELY4[from + 2 * i].to_i32() * q >> 4) + LIKELY4[from + 2 * i + 1].to_i32()))) }
+        }
+        h.a.ctx = move ctx
+        h.a.d = move d
+        h.a.start(h.head.at + 7 >> 3)
+    } else {
+        while end > 0 && d[(end - 1) / 8] >> (7 - (end - 1) % 8).to_u8() & 1 == 0 { end -= 1 }
+        h.b = film.Bits { d: move d, at: h.head.at }
+    }
+    let run: u64 = 0
+    let counted = false
+    while at < n {
+        h.of[at] = h.now
+        let skipped = false
+        if h.head.kind != I {
+            if h.arith { skipped = h.skips(at) } else {
+                if !counted {
+                    run = h.b.ue().to_u64()
+                    counted = true
+                    if run > n - at {
+                        h.of[at] = 0
+                        return at
+                    }
+                }
+                skipped = run > 0
+                if run > 0 { run -= 1 } else { counted = false }
+            }
+        }
+        if skipped { h.skip(at) } else if (try h.block(at)) is .Err(_) {
+            h.of[at] = 0
+            return at
+        }
+        at += 1
+        if at % h.mw == 0 { h.row(at / h.mw - 1) }
+        if h.arith {
+            if h.a.over() || h.a.last() { break }
+        } else if h.b.at + 1 >= end && run == 0 {
+            break
+        }
+    }
+    at
+}
+
+@inline(always)
+fn Make4.left(h: Make4, at: u64) -> bool { at % h.mw > 0 && h.of[at - 1] == h.now }
+@inline(always)
+fn Make4.above(h: Make4, at: u64) -> bool { at >= h.mw && h.of[at - h.mw] == h.now }
+
+@overflow(wrap)
+fn Make4.skips(mut h: Make4, at: u64) -> bool {
+    let c = (if h.left(at) && h.kind[at - 1] & SKIPPED == 0 { 1u64 } else { 0 }) + (if h.above(at) && h.kind[at - h.mw] & SKIPPED == 0 { 1u64 } else { 0 })
+    h.a.bin((if h.head.kind == B { 24u64 } else { 11 }) + c) == 1
+}
+
+/// What every block begins with.
+@inline
+@overflow(wrap)
+fn Make4.clear(mut h: Make4, at: u64) {
+    h.count[at] = [0; 24]
+    h.any[at] = 0
+    h.t8[at] = false
+    h.dc[at] = 0
+    h.parts[at] = 0
+    h.cmode[at] = 0
+    h.mode[at] = [2; 8]
+}
+
+@overflow(wrap)
+fn Make4.skip(mut h: Make4, at: u64) needs { std.Unsafe, Own } {
+    h.clear(at)
+    h.qp[at] = h.last_qp.to_i8()
+    h.moved = false
+    h.far[at] = 0
+    h.told[0][at] = [0; 8]
+    h.told[1][at] = [0; 8]
+    let (mx, my) = (at % h.mw, at / h.mw)
+    h.around(at, mx, my, 0)
+    if h.head.kind == B {
+        h.around(at, mx, my, 1)
+        h.kind[at] = COPIED | SKIPPED | DIRECT
+        h.direct(mx, my, 15)
+        h.gather(at, mx, my)
+        return
+    }
+    h.kind[at] = COPIED | SKIPPED | EVEN
+    let (a, b) = (h.refs[0][8], h.refs[0][1])
+    let v: u32 = 0
+    if a != -2 && b != -2 && !(a == 0 && h.mvs[0][8] == 0) && !(b == 0 && h.mvs[0][1] == 0) { v = h.guess(0, 0, 0, 4, 0) }
+    h.lay(0, 0, 0, 4, 4, 0, v)
+    h.stow(mx, my, false)
+    h.fetch(mx, my, 0, 0, 4, 4)
+}
+
+/// A block that can't be known: the one before in its place.
+@overflow(wrap)
+fn Make4.lost(mut h: Make4, at: u64) needs { std.Unsafe, Own } {
+    let (mx, my) = (at % h.mw, at / h.mw)
+    h.of[at] = 0
+    h.kind[at] = COPIED | EVEN
+    h.refs = [[-1; 40]; 2]
+    h.mvs = [[0; 40]; 2]
+    h.stow(mx, my, true)
+    let to = h.pic.y + my * 16 * h.pic.ys + mx * 32
+    let old: Option<Pic> = h.holder
+    if old is .Some(o) {
+        let _ = o.wait(0, ALL_DONE)
+        for y in 0..16u64 { pb(to + y * h.pic.ys, gb(o.y + (my * 16 + y) * o.ys + mx * 32)) }
+        if !h.grey { for y in 0..8u64 {
+            let k = (my * 8 + y) * o.cs + mx * 16
+            pa(h.pic.u + k, ga(o.u + k))
+            pa(h.pic.v + k, ga(o.v + k))
+        } }
+    } else {
+        for y in 0..16u64 { pb(to + y * h.pic.ys, std.simd.i16x16.splat((h.top >> 1).to_i16())) }
+        if !h.grey { for y in 0..8u64 {
+            let k = (my * 8 + y) * h.pic.cs + mx * 16
+            pa(h.pic.u + k, std.simd.i16x8.splat((h.top_c >> 1).to_i16()))
+            pa(h.pic.v + k, std.simd.i16x8.splat((h.top_c >> 1).to_i16()))
+        } }
+    }
+    if (at + 1) % h.mw == 0 { h.row(my) }
+}
+
+/// The kind of a whole block's code: 0 for small squares, 25 for raw points.
+@overflow(wrap)
+fn Make4.whole_kind(mut h: Make4, c: u64) -> u32 {
+    if h.a.bin(c) == 0 { return 0 }
+    if h.a.last() { return 25 }
+    let kind = 1 + 12 * h.a.bin(c + 1)
+    if h.a.bin(c + 2) == 1 { kind += 4 + 4 * h.a.bin(c + 2) }
+    kind += 2 * h.a.bin(c + 3)
+    kind + h.a.bin(c + 3)
+}
+
+@overflow(wrap)
+fn Make4.block(mut h: Make4, at: u64) needs { std.Unsafe, Own } fails { film.Trouble } {
+    let (mx, my) = (at % h.mw, at / h.mw)
+    let (l, a) = (h.left(at), h.above(at))
+    let up = if a { at - h.mw } else { 0 }
+    let side = if l { at - 1 } else { 0 }
+    h.clear(at)
+    // Up to 25: whole. From 32 on: copied.
+    let kind: u32 = 0
+    if h.head.kind == I {
+        if h.arith {
+            let c: u64 = 3 + (if l && h.kind[side] != I_SMALL { 1u64 } else { 0 }) + (if a && h.kind[up] != I_SMALL { 1u64 } else { 0 })
+            if h.a.bin(c) == 1 {
+                if h.a.last() { kind = 25 } else {
+                    kind = 1 + 12 * h.a.bin(6)
+                    if h.a.bin(7) == 1 { kind += 4 + 4 * h.a.bin(8) }
+                    kind += 2 * h.a.bin(9)
+                    kind += h.a.bin(10)
+                }
+            }
+        } else { kind = h.b.ue() }
+    } else if h.head.kind == P {
+        if h.arith {
+            if h.a.bin(14) == 0 { kind = if h.a.bin(15) == 0 { 32 + 3 * h.a.bin(16) } else { 34 - h.a.bin(17) } } else { kind = h.whole_kind(17) }
+        } else {
+            kind = h.b.ue()
+            kind = if kind < 5 { 32 + kind } else { kind - 5 }
+        }
+    } else {
+        if h.arith {
+            let c: u64 = 27 + (if l && h.kind[side] & DIRECT == 0 { 1u64 } else { 0 }) + (if a && h.kind[up] & DIRECT == 0 { 1u64 } else { 0 })
+            if h.a.bin(c) == 0 { kind = 32 } else if h.a.bin(30) == 0 { kind = 33 + h.a.bin(32) } else {
+                let bits = h.a.bin(31) << 3
+                bits |= h.a.bin(32) << 2
+                bits |= h.a.bin(32) << 1
+                bits |= h.a.bin(32)
+                if bits < 8 { kind = 32 + bits + 3 } else if bits == 13 { kind = h.whole_kind(32) } else if bits == 14 { kind = 32 + 11 } else if bits == 15 { kind = 32 + 22 } else { kind = 32 + (bits << 1 | h.a.bin(32)) - 4 }
+            }
+        } else {
+            kind = h.b.ue()
+            kind = if kind < 23 { 32 + kind } else { kind - 23 }
+        }
+    }
+    if kind > 25 && kind < 32 { fail film.Trouble.Broken }
+    // Whether the block may be stored in squares of eight.
+    let eight = h.set.eight
+    if kind >= 32 {
+        h.kind[at] = COPIED
+        eight = h.copied(at, mx, my, kind - 32)? && eight
+    } else {
+        h.far[at] = 0
+        if h.head.kind != I {
+            h.told[0][at] = [0; 8]
+            h.told[1][at] = [0; 8]
+        }
+        h.refs = [[-1; 40]; 2]
+        h.mvs = [[0; 40]; 2]
+        h.stow(mx, my, true)
+        if kind == 25 {
+            h.kind[at] = I_RAW
+            h.raw(at, mx, my)
+            return
+        }
+    }
+    let modes: [u8; 16] = [2; 16]
+    let parts: u32 = 0
+    // Copied neighbours don't count for guessing when whole blocks stand alone.
+    let alone = h.set.alone
+    let (gl, ga) = (l && !(alone && h.kind[side] & INTRA == 0), a && !(alone && h.kind[up] & INTRA == 0))
+    let whole = kind > 0 && kind < 32
+    if whole {
+        h.kind[at] = I_WHOLE
+        parts = (if kind >= 13 { 15u32 } else { 0 }) | (kind - 1) / 4 % 3 << 4
+    } else if kind == 0 {
+        h.kind[at] = I_SMALL
+        if eight { h.t8[at] = if h.arith { h.a.bin(399 + (if l && h.t8[side] { 1u64 } else { 0 }) + (if a && h.t8[up] { 1u64 } else { 0 })) == 1 } else { h.b.flag() } }
+        let large = h.t8[at]
+        for i in 0..(if large { 4u64 } else { 16 }) {
+            let (x, y) = if large { (i % 2 * 2, i / 2 * 2) } else { spot4(i) }
+            let known = if h.arith { h.a.bin(68) == 1 } else { h.b.flag() }
+            let mode: u8 = 2
+            if (x > 0 || gl) && (y > 0 || ga) { mode = std.num.min(if x > 0 { modes[y * 4 + x - 1] } else { h.mode[side][4 + y] }, if y > 0 { modes[y * 4 + x - 4] } else { h.mode[up][x] }) }
+            if !known {
+                let r: u8 = if h.arith { (h.a.bin(69) | h.a.bin(69) << 1 | h.a.bin(69) << 2).to_u8() } else { h.b.n(3).to_u8() }
+                mode = if r < mode { r } else { r + 1 }
+            }
+            modes[y * 4 + x] = mode
+            if large {
+                modes[y * 4 + x + 1] = mode
+                modes[y * 4 + x + 4] = mode
+                modes[y * 4 + x + 5] = mode
+            }
+        }
+        h.mode[at] = [modes[12], modes[13], modes[14], modes[15], modes[3], modes[7], modes[11], modes[15]]
+    }
+    let colour: u32 = 0
+    if kind < 32 && !h.grey {
+        if h.arith {
+            if h.a.bin(64 + (if l && h.cmode[side] != 0 { 1u64 } else { 0 }) + (if a && h.cmode[up] != 0 { 1u64 } else { 0 })) == 1 { colour = 1 + (if h.a.bin(67) == 1 { 1 + h.a.bin(67) } else { 0 }) }
+        } else { colour = h.b.ue() }
+        if colour > 3 { fail film.Trouble.Broken }
+        h.cmode[at] = colour.to_u8()
+    }
+    if !whole { parts = h.which(at, l, a, side, up, kind == 0)? }
+    h.parts[at] = parts.to_u8()
+    if kind >= 32 && eight && parts & 15 != 0 { h.t8[at] = if h.arith { h.a.bin(399 + (if l && h.t8[side] { 1u64 } else { 0 }) + (if a && h.t8[up] { 1u64 } else { 0 })) == 1 } else { h.b.flag() } }
+    if whole || parts != 0 {
+        let d: i32 = 0
+        if h.arith {
+            let v: u32 = 0
+            let c: u64 = 60 + (if h.moved { 1u64 } else { 0 })
+            while v < 120 && h.a.bin(c) == 1 {
+                c = if v == 0 { 62 } else { 63 }
+                v += 1
+            }
+            d = if v & 1 == 1 { (v / 2 + 1).to_i32() } else { 0 - (v / 2).to_i32() }
+        } else { d = h.b.se() }
+        h.moved = d != 0
+        let off = 6 * (h.seq.bd.to_i32() - 8)
+        if d > 26 + off / 2 || d < -26 - off / 2 { fail film.Trouble.Broken }
+        h.last_qp = (h.last_qp + d + 52 + 2 * off) % (52 + off) - off
+    } else { h.moved = false }
+    h.qp[at] = h.last_qp.to_i8()
+    let q = (h.last_qp + 6 * (h.seq.bd.to_i32() - 8)).to_u64()
+    let to = h.pic.y + my * 16 * h.pic.ys + mx * 32
+    let s = h.pic.ys
+    let ones = kind < 32
+    let corner = l && a && h.of[at - h.mw - 1] == h.now && !(alone && h.kind[at - h.mw - 1] & INTRA == 0)
+    let ahead = a && mx + 1 < h.mw && h.of[at - h.mw + 1] == h.now && !(alone && h.kind[at - h.mw + 1] & INTRA == 0)
+    let above = h.line[0] + mx * 32
+    if whole {
+        whole16(to, s, above, 16, ((kind - 1) % 4).to_u8(), gl, ga, corner, h.top)
+        let dc: [i32; 16] = [0; 16]
+        let any = h.numbers(DC16, 16, if h.arith { h.dc_near(at, 0, l, a, side, up) } else { h.about(at, 0, 0, 0, l, a, side, up) })?
+        if any > 0 {
+            h.dc[at] |= 1
+            for i in 0..any { dc[film.ZIG4[h.spots[i].to_u64() & 15].to_u64()] = h.level[i] }
+            let m = h.small[q % 6 * 16].to_i64()
+            film.hadamard(mut dc)
+            for i in 0..16u64 { dc[i] = (if q >= 36 { dc[i].to_i64() * m << (q / 6 - 6).to_i64() } else { dc[i].to_i64() * m + (1i64 << (5 - q / 6).to_i64()) >> (6 - q / 6).to_i64() }).to_i32() }
+        }
+        for i in 0..16u64 {
+            let (x, y) = spot4(i)
+            let n: u64 = 0
+            if parts & 15 != 0 {
+                n = h.numbers(AC16, 15, if h.arith { h.flags(at, 0, x, y, l, a, side, up, true) } else { h.about(at, 0, x, y, l, a, side, up) })?
+                h.count[at][y * 4 + x] = (if h.arith && n > 0 { 1 } else { n }).to_u8()
+            }
+            let first = dc[y * 4 + x]
+            if n == 0 && first == 0 { continue }
+            h.square(n, 1, q, 0)
+            add4(to + y * 4 * s + x * 8, s, h.room, first, n == 0, h.top)
+        }
+        h.any[at] = 0xFFFF
+    } else if h.t8[at] {
+        for i in 0..4u64 {
+            let (x, y) = (i % 2 * 2, i / 2 * 2)
+            let p = to + y * 4 * s + x * 8
+            if ones {
+                let right = if y == 0 { if x == 0 { ga } else { ahead } } else { x == 0 }
+                let back = if x > 0 && y > 0 { true } else if x > 0 { ga } else if y > 0 { gl } else { corner }
+                small8(p, s, if y == 0 { above + x * 8 } else { p - s }, modes[y * 4 + x], x > 0 || gl, y > 0 || ga, back, right, h.top)
+            }
+            if parts >> i.to_u32() & 1 == 1 {
+                let n: u64 = 0
+                if h.arith {
+                    n = h.numbers(EIGHT, 64, 0)?
+                    h.eight(q, 0, 1, n, ones)
+                    for k in [0u64, 1, 4, 5] { h.count[at][y * 4 + x + k] = 1 }
+                } else {
+                    for j in 0..4u64 {
+                        let (cx, cy) = (x + j % 2, y + j / 2)
+                        let k = h.numbers(FOUR, 16, h.about(at, 0, cx, cy, l, a, side, up))?
+                        h.count[at][cy * 4 + cx] = k.to_u8()
+                        h.eight(q, j, 4, k, ones)
+                        n += k
+                    }
+                }
+                if n > 0 {
+                    h.any[at] |= 0x33u16 << (y * 4 + x).to_u16()
+                    add8(p, s, h.room, h.top)
+                }
+            }
+        }
+    } else {
+        for i in 0..16u64 {
+            let (x, y) = spot4(i)
+            let p = to + y * 4 * s + x * 8
+            if ones {
+                let right = if y == 0 { if x < 3 { ga } else { ahead } } else { x != 3 && (x != 1 || y == 2) }
+                let back = if x > 0 && y > 0 { true } else if x > 0 { ga } else if y > 0 { gl } else { corner }
+                small4(p, s, if y == 0 { above + x * 8 } else { p - s }, modes[y * 4 + x], x > 0 || gl, y > 0 || ga, back, right, h.top)
+            }
+            if parts >> (i / 4).to_u32() & 1 == 1 {
+                let n = h.numbers(FOUR, 16, if h.arith { h.flags(at, 0, x, y, l, a, side, up, ones) } else { h.about(at, 0, x, y, l, a, side, up) })?
+                h.count[at][y * 4 + x] = (if h.arith && n > 0 { 1 } else { n }).to_u8()
+                if n > 0 {
+                    h.any[at] |= 1u16 << (y * 4 + x).to_u16()
+                    let one = n == 1 && h.spots[0] == 0
+                    h.square(n, 0, q, if ones { 0 } else { 3 })
+                    add4(p, s, h.room, 0, one, h.top)
+                }
+            }
+        }
+    }
+    if h.any[at] != 0 { h.kind[at] &= ~EVEN }
+    if !h.grey { h.colour(at, mx, my, parts >> 4, colour, l, a, side, up, ones, gl, ga, corner)? }
+}
+
+/// The place of the four by four square `i`, in squares.
+@inline(always)
+@overflow(wrap)
+fn spot4(i: u64) -> (u64, u64) { ((i & 1) | (i >> 1 & 2), (i >> 1 & 1) | (i >> 2 & 2)) }
+
+const DC16: u64 = 0
+const AC16: u64 = 1
+const FOUR: u64 = 2
+const DC2: u64 = 3
+const AC2: u64 = 4
+const EIGHT: u64 = 5
+
+priv const COPIED_PARTS: [u8; 48] = [0,16,1,2,4,8,32,3,5,10,12,15,47,7,11,13,14,6,9,31,35,37,42,44,33,34,36,40,39,43,45,46,17,18,20,24,19,21,26,28,23,27,29,30,22,25,38,41]
+priv const COPIED_GREY: [u8; 16] = [0, 1, 2, 4, 8, 3, 5, 10, 12, 15, 7, 11, 13, 14, 6, 9]
+
+/// Which parts have numbers at all.
+@overflow(wrap)
+fn Make4.which(mut h: Make4, at: u64, l: bool, a: bool, side: u64, up: u64, ones: bool) -> u32 fails { film.Trouble } {
+    if !h.arith {
+        let v = h.b.ue().to_u64()
+        if h.grey { if v > 15 { fail film.Trouble.Broken } else { return (if ones { film.PARTS_GREY[v] } else { COPIED_GREY[v] }).to_u32() } }
+        if v > 47 { fail film.Trouble.Broken }
+        return (if ones { film.PARTS[v] } else { COPIED_PARTS[v] }).to_u32()
+    }
+    let v: u32 = 0
+    // Raw blocks have theirs set to everything.
+    let pl: u32 = if l { h.parts[side].to_u32() & 15 } else { 15 }
+    let pa: u32 = if a { h.parts[up].to_u32() & 15 } else { 15 }
+    for i in 0..4u32 {
+        let x = if i & 1 == 1 { v >> (i - 1) & 1 } else { pl >> (i + 1) & 1 }
+        let y = if i > 1 { v >> (i - 2) & 1 } else { pa >> (i + 2) & 1 }
+        v |= h.a.bin(73 + (1 - x).to_u64() + 2 * (1 - y).to_u64()) << i
+    }
+    if h.grey { return v }
+    let cl: u32 = if l { h.parts[side].to_u32() >> 4 } else { 0 }
+    let ca: u32 = if a { h.parts[up].to_u32() >> 4 } else { 0 }
+    if h.a.bin(77 + (if cl > 0 { 1u64 } else { 0 }) + (if ca > 0 { 2u64 } else { 0 })) == 1 { v |= 1 + h.a.bin(81 + (if cl == 2 { 1u64 } else { 0 }) + (if ca == 2 { 2u64 } else { 0 })) << 4 }
+    v
+}
+
+/// The counts of the squares to the left of and above one: of plane `c`, whose own begin at 0, 16
+/// and 20.
+@inline(always)
+@overflow(wrap)
+fn Make4.beside(h: Make4, at: u64, c: u64, x: u64, y: u64, side: u64, up: u64) -> (u64, u64) {
+    let (base, w): (u64, u64) = if c == 0 { (0, 4) } else { (12 + 4 * c, 2) }
+    let k = base + y * w + x
+    ((if x > 0 { h.count[at][k - 1] } else { h.count[side][k + w - 1] }).to_u64(), (if y > 0 { h.count[at][k - w] } else { h.count[up][k + w * (w - 1)] }).to_u64())
+}
+
+/// How many numbers they have, about.
+@inline
+@overflow(wrap)
+fn Make4.about(h: Make4, at: u64, c: u64, x: u64, y: u64, l: bool, a: bool, side: u64, up: u64) -> u64 {
+    let (m, n) = h.beside(at, c, x, y, side, up)
+    let (l, a) = (x > 0 || l, y > 0 || a)
+    if l && a { m + n + 1 >> 1 } else if l { m } else if a { n } else { 0 }
+}
+
+/// Whether they have any: one for the left, two for above. Where there's nothing, whole blocks
+/// say yes and copied ones no.
+@inline
+@overflow(wrap)
+fn Make4.flags(h: Make4, at: u64, c: u64, x: u64, y: u64, l: bool, a: bool, side: u64, up: u64, ones: bool) -> u64 {
+    let (m, n) = h.beside(at, c, x, y, side, up)
+    (if (if x > 0 || l { m > 0 } else { ones }) { 1u64 } else { 0 }) + (if (if y > 0 || a { n > 0 } else { ones }) { 2u64 } else { 0 })
+}
+
+@inline
+@overflow(wrap)
+fn Make4.dc_near(h: Make4, at: u64, bit: u8, l: bool, a: bool, side: u64, up: u64) -> u64 {
+    let ones = h.kind[at] & INTRA != 0
+    (if (if l { h.dc[side] >> bit & 1 == 1 } else { ones }) { 1u64 } else { 0 }) + (if (if a { h.dc[up] >> bit & 1 == 1 } else { ones }) { 2u64 } else { 0 })
+}
+
+/// Points as they are.
+@overflow(wrap)
+fn Make4.raw(mut h: Make4, at: u64, mx: u64, my: u64) needs { std.Unsafe } {
+    let b = if h.arith { film.Bits { d: std.mem.take(mut h.a.d), at: h.a.byte() * 8 } } else { film.Bits { d: std.mem.take(mut h.b.d), at: h.b.at + 7 & ~7u64 } }
+    for c in 0..(if h.grey { 1u64 } else { 3 }) {
+        let (n, bits, p, s): (u64, u64, u64, u64) = if c == 0 { (16, h.seq.bd.to_u64(), h.pic.y, h.pic.ys) } else { (8, h.seq.bdc.to_u64(), if c == 1 { h.pic.u } else { h.pic.v }, h.pic.cs) }
+        for y in 0..n { for x in 0..n { p16(p + (my * n + y) * s + (mx * n + x) * 2, b.n(bits).to_i16()) } }
+    }
+    if h.arith {
+        let from = b.at + 7 >> 3
+        h.a.d = std.mem.take(mut b.d)
+        h.a.start(from)
+    } else {
+        h.b.at = b.at
+        h.b.d = std.mem.take(mut b.d)
+    }
+    h.qp[at] = (0 - 6 * (h.seq.bd.to_i32() - 8)).to_i8()
+    h.parts[at] = 0x2F
+    h.dc[at] = 7
+    h.moved = false
+    h.count[at] = [16; 24]
+    h.any[at] = 0xFFFF
+}
+
+/// The `n` numbers of a square of four, multiplied and laid out by columns. `from`: which is the
+/// first that was read.
+@inline
+@overflow(wrap)
+fn Make4.square(mut h: Make4, n: u64, from: u64, q: u64, plane: u64) needs { std.Unsafe } {
+    let s = q / 6
+    let table = (plane * 6 + q % 6) * 16
+    for i in 0..n {
+        let at = film.ZIG4[(h.spots[i].to_u64() & 15) + from & 15].to_u64()
+        let x = h.level[i] * h.small[table + at]
+        p32(h.room + ((at & 3) << 2 | at >> 2) * 4, (if q >= 24 { x << (s - 4).to_i32() } else { x + (1i32 << (3 - s).to_i32()) >> (4 - s).to_i32() }).to_u32())
+    }
+}
+
+/// The same for a square of eight, where they're every `step`th from the one numbered `from`.
+@inline
+@overflow(wrap)
+fn Make4.eight(mut h: Make4, q: u64, from: u64, step: u64, n: u64, ones: bool) needs { std.Unsafe } {
+    let s = q / 6
+    let table = ((if ones { 0u64 } else { 6 }) + q % 6) * 64
+    for i in 0..n {
+        let at = film.ZIG8[h.spots[i].to_u64() * step + from & 63].to_u64()
+        let x = h.level[i] * h.large[table + at]
+        p32(h.room + ((at & 7) << 3 | at >> 3) * 4, (if q >= 36 { x << (s - 6).to_i32() } else { x + (1i32 << (5 - s).to_i32()) >> (6 - s).to_i32() }).to_u32())
+    }
+}
+
+@overflow(wrap)
+fn Make4.colour(mut h: Make4, at: u64, mx: u64, my: u64, parts: u32, mode: u32, l: bool, a: bool, side: u64, up: u64, ones: bool, gl: bool, ga: bool, corner: bool) needs { std.Unsafe } fails { film.Trouble } {
+    let s = h.pic.cs
+    let to: [u64; 2] = [h.pic.u + my * 8 * s + mx * 16, h.pic.v + my * 8 * s + mx * 16]
+    if ones { for c in 0..2u64 { if mode == 0 { middles(to[c], s, h.line[c + 1] + mx * 16, gl, ga, h.top_c) } else {
+        // Of colour the middle comes first, then up and down.
+        whole16(to[c], s, h.line[c + 1] + mx * 16, 8, match mode { 1 => 1, 2 => 0, _ => 3 }, gl, ga, corner, h.top_c)
+    } } }
+    if parts == 0 { return }
+    let more = 6 * (h.seq.bdc.to_i32() - 8)
+    let q: [u64; 2] = [(film.colour_qp(h.last_qp, h.set.cb, 0 - more) + more).to_u64(), (film.colour_qp(h.last_qp, h.set.cr, 0 - more) + more).to_u64()]
+    let dc: [i32; 8] = [0; 8]
+    let which: u64 = if ones { 1 } else { 4 }
+    for c in 0..2u64 {
+        let n = h.numbers(DC2, 4, h.dc_near(at, (c + 1).to_u8(), l, a, side, up))?
+        if n == 0 { continue }
+        h.dc[at] |= 2u8 << c.to_u8()
+        let v: [i32; 4] = [0; 4]
+        for i in 0..n { v[h.spots[i].to_u64() & 3] = h.level[i] }
+        let (p, r, t, u) = (v[0], v[1], v[2], v[3])
+        let m = h.small[((c + which) * 6 + q[c] % 6) * 16].to_i64()
+        let d: [i32; 4] = [p + r + t + u, p - r + t - u, p + r - t - u, p - r - t + u]
+        for i in 0..4u64 { dc[c * 4 + i] = (d[i].to_i64() * m << (q[c] / 6).to_i64() >> 5).to_i32() }
+    }
+    for c in 0..2u64 { for i in 0..4u64 {
+        let (x, y) = (i & 1, i >> 1)
+        let n: u64 = 0
+        if parts == 2 {
+            n = h.numbers(AC2, 15, if h.arith { h.flags(at, c + 1, x, y, l, a, side, up, ones) } else { h.about(at, c + 1, x, y, l, a, side, up) })?
+            h.count[at][16 + c * 4 + i] = n.to_u8()
+        }
+        let first = dc[c * 4 + i]
+        if n == 0 && first == 0 { continue }
+        h.square(n, 1, q[c], c + which)
+        add4(to[c] + y * 4 * s + x * 8, s, h.room, first, n == 0, h.top_c)
+    } }
+}
+
+/// The kinds of squares numbers come in.
+priv const KIND_AT: [u64; 5] = [0, 15, 29, 44, 47]
+priv const SIZE_AT: [u64; 5] = [0, 10, 20, 30, 39]
+
+/// Reads `n` numbers into `spots` and `level`. `near`: which likelihood says whether there are any,
+/// or with plain codes how many the ones beside have. How many there are.
+@overflow(wrap)
+fn Make4.numbers(mut h: Make4, kind: u64, n: u64, near: u64) -> u64 fails { film.Trouble } {
+    if !h.arith { return h.plain_numbers(kind, n, near)? }
+    if kind != EIGHT && h.a.bin(85 + 4 * kind + near) == 0 { return 0 }
+    let (m, all, d) = (h.a.m, std.mem.take(mut h.a.ctx), std.mem.take(mut h.a.d))
+    let ctx = all.slice_mut(0, all.len())
+    let count: u64 = 0
+    let i: u64 = 0
+    if kind == EIGHT {
+        while i < 63 {
+            if m.bin(mut ctx, d, 402 + film.SIG8[i].to_u64()) == 1 {
+                h.spots[count] = i.to_u8()
+                count += 1
+                if m.bin(mut ctx, d, 417 + film.LAST8[i].to_u64()) == 1 { break }
+            }
+            i += 1
+        }
+    } else {
+        let base = KIND_AT[kind]
+        while i < n - 1 {
+            let k = if kind == DC2 { std.num.min(i, 2) } else { i }
+            if m.bin(mut ctx, d, 105 + base + k) == 1 {
+                h.spots[count] = i.to_u8()
+                count += 1
+                if m.bin(mut ctx, d, 166 + base + k) == 1 { break }
+            }
+            i += 1
+        }
+    }
+    if i == n - 1 {
+        h.spots[count] = i.to_u8()
+        count += 1
+    }
+    let base = if kind == EIGHT { 426 } else { 227 + SIZE_AT[kind] }
+    let (ones, more): (u64, u64) = (0, 0)
+    let most: u64 = if kind == DC2 { 3 } else { 4 }
+    let k = count
+    while k > 0 {
+        k -= 1
+        let v: u32 = 1
+        if m.bin(mut ctx, d, base + (if more > 0 { 0 } else { std.num.min(4, 1 + ones) })) == 1 {
+            let c = base + 5 + std.num.min(most, more)
+            v = 2
+            while v < 15 && m.bin(mut ctx, d, c) == 1 { v += 1 }
+            if v == 15 {
+                let e: u32 = 0
+                while e < 20 && m.even(d) == 1 {
+                    v += 1u32 << e
+                    e += 1
+                }
+                v += m.evens(d, e)
+            }
+            more += 1
+        } else { ones += 1 }
+        let sign = m.even(d).to_i32()
+        h.level[k] = (v.to_i32() ^ 0 - sign) + sign
+    }
+    h.a.m = m
+    h.a.ctx = move all
+    h.a.d = move d
+    count
+}
+
+@overflow(wrap)
+fn Make4.plain_numbers(mut h: Make4, kind: u64, n: u64, near: u64) -> u64 fails { film.Trouble } {
+    let e: u64 = 0
+    if kind == DC2 { e = h.b.code(film.TOLD, 3) } else if near >= 8 {
+        let v = h.b.n(6).to_u64()
+        e = if v == 3 { 0 } else { v + 4 }
+    } else { e = h.b.code(film.TOLD, if near < 2 { 0 } else if near < 4 { 1 } else { 2 }) }
+    let (count, ones) = (e >> 2, e & 3)
+    if count == 0 && ones == 0 { return 0 }
+    if count > n || ones > count { fail film.Trouble.Broken }
+    let v: [i32; 16] = [0; 16]
+    let long: u32 = if count > 10 && ones < 3 { 1 } else { 0 }
+    for i in 0..count {
+        if i < ones {
+            v[i] = if h.b.bit() == 1 { -1 } else { 1 }
+            continue
+        }
+        let z = h.b.show().leading_zeros()
+        if z > 20 { fail film.Trouble.Broken }
+        h.b.at += z.to_u64() + 1
+        let code = std.num.min(z, 15) << long
+        let more = if z == 14 && long == 0 { 4 } else if z >= 15 { z - 3 } else { long }
+        code += h.b.n(more.to_u64())
+        if z >= 15 && long == 0 { code += 15 }
+        if z >= 16 { code += (1u32 << (z - 3)) - 4096 }
+        if i == ones && ones < 3 { code += 2 }
+        v[i] = if code & 1 == 0 { (code / 2 + 1).to_i32() } else { 0 - (code / 2 + 1).to_i32() }
+        if long == 0 { long = 1 }
+        if v[i].abs() > 3i32 << (long - 1).to_i32() && long < 6 { long += 1 }
+    }
+    let left: u64 = 0
+    if count < n {
+        left = h.b.code(film.GAP, if kind == DC2 { 14 + count } else { count - 1 })
+        if left > n - count { fail film.Trouble.Broken }
+    }
+    let at = left + count
+    for i in 0..count {
+        at -= 1
+        h.spots[i] = at.to_u8()
+        h.level[i] = v[i]
+        if left > 0 && i + 1 < count {
+            let gap = h.b.code(film.GAP, 17 + std.num.min(left, 7))
+            if gap > left { fail film.Trouble.Broken }
+            left -= gap
+            at -= gap
+        }
+    }
+    count
+}
