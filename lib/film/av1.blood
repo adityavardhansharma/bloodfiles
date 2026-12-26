@@ -228,13 +228,12 @@ struct Av {
     lost: bool = false
     /// What's done already of the large square, for each plane.
     done: [Vec<u8>; 3] = [[], [], []]
-    co: Vec<i32> = []
-    mid: Vec<i32> = []
     lv: Vec<u8> = []
     order: Vec<u16> = []
     map: [Vec<u8>; 2] = [[], []]
-    edge_a: [i32; 304] = [0; 304]
-    edge_b: [i32; 304] = [0; 304]
+    /// What's to be built, and with what if it's done at once.
+    load: Load = Load {}
+    tools: Tools
 }
 
 /// What a block leaves behind for the ones next to it.
@@ -273,7 +272,7 @@ pub fn av1(setup: [u8], data: [u8], most: u64) -> Frame needs { std.tasks.Tasks 
     let known = false
     let o = Order {}
     let begun = false
-    let s = Av {}
+    let s = Av { tools: Tools.new() }
     let s = move s
     let at: u64 = 0
     let tiles: u64 = 0
@@ -677,8 +676,6 @@ priv fn Av.ready(mut s: Av) {
         s.sizes = std.Vec.zeroed_u8(1024)
     }
     s.ring_map = std.Vec.filled((mw / 16) * (mh / 16), 255u8)
-    s.co = std.Vec.filled(1032, 0i32)
-    s.mid = std.Vec.filled(64 * 64 + 8, 0i32)
     s.order = orders()
     s.lv = std.Vec.zeroed_u8(36 * 40)
     for p in 0..s.planes {
@@ -719,7 +716,7 @@ priv fn whole_matrix(level: u64, colour: u64) -> Vec<u8> {
 }
 
 /// The tiles in a group, from a byte on: how many there were.
-priv fn Av.group(mut s: Av, from: u64) -> u64 fails { Trouble } {
+priv fn Av.group(mut s: Av, from: u64) -> u64 needs { std.tasks.Tasks } fails { Trouble } {
     let across = s.tile_c.len() - 1
     let all = across * (s.tile_r.len() - 1)
     let (first, last) = (0u64, all - 1)
@@ -735,6 +732,78 @@ priv fn Av.group(mut s: Av, from: u64) -> u64 fails { Trouble } {
         s.d = std.mem.take(mut b.d)
     }
     if last >= all || first > last { fail Trouble.Broken }
+    // A few large squares are done sooner than others can be called.
+    if s.copies || s.cols * s.rows < 16384 {
+        let none: Vec<Row> = []
+        let went = try s.read_tiles(first, last, at, none)
+        for r in move none { r.release() }
+        went?
+        return last + 1 - first
+    }
+    let rows: Vec<Row> = []
+    let side: u64 = if s.o.big { 32 } else { 16 }
+    for i in first..(last + 1) {
+        let (r0, r1, c0, c1) = (s.tile_r[i / across], s.tile_r[i / across + 1], s.tile_c[i % across], s.tile_c[i % across + 1])
+        let n = steps_to(r0, r1, side)
+        for j in 0..n {
+            let g = s.ground()
+            g.x = c0
+            g.y = r0 + j * side
+            rows.push(Row { g, n: steps_to(c0, c1, side), side, w: (if c1 == s.cols { s.mw } else { c1 }) - c0, h: side, load: std.sync.Channel.unbounded<Load>(), above: std.sync.Channel.unbounded<Vec<u16>>(), first: j == 0, last: j + 1 == n })
+        }
+    }
+    let next = std.sync.Atomic.new<u64>(0)
+    // The first worker reads; it has the frame for itself meanwhile.
+    let held = std.sync.Mutex.new(std.mem.replace(mut s, Av { tools: Tools.new() }))
+    let all: Vec<Built> = []
+    for w in move std.tasks.run_workers<Vec<Built>>(std.num.min(17u64, rows.len() + 1), |n: u64| -> Vec<Built> { if n == 0 { reader(held, first, last, at, rows) } else { builder(rows, next) } }) { all.append_move(move w) }
+    s = std.sync.Mutex.into_inner(move held)
+    for r in move rows { r.release() }
+    let _ = std.sync.Atomic.into_inner(move next)
+    if s.lost { fail Trouble.Broken }
+    s.joined(all)
+    last + 1 - first
+}
+
+priv fn reader(held: std.sync.Mutex<Av>, first: u64, last: u64, at: u64, rows: Vec<Row>) -> Vec<Built> {
+    std.sync.Mutex.with<Av, ()>(held, |mut s: Av| { if (try s.read_tiles(first, last, at, rows)) is .Err(_) { s.lost = true } })
+    for r in rows { r.load.close() }
+    []
+}
+
+/// What building has to know of the frame.
+priv fn Av.ground(s: Av) -> Ground { Ground { base: s.base, wide: s.wide, x: 0, y: 0, sub: s.o.sub, planes: s.planes, bits: s.o.bits, soft: s.o.soft } }
+
+/// Builds what was read so far, right in the picture.
+fn Av.at_once(mut s: Av) {
+    let g = s.ground()
+    s.load.build(g, mut s.px, mut s.tools)
+    s.load.clear()
+}
+
+/// Puts the rows that were built into the picture.
+priv fn Av.joined(mut s: Av, all: Vec<Built>) needs { std.tasks.Tasks } {
+    let side: u64 = if s.o.big { 32 } else { 16 }
+    let px = std.mem.take(mut s.px)
+    for p in 0..s.planes {
+        let (sx, sy) = s.halves(p)
+        let wide = s.wide[p]
+        let end = if p + 1 < s.planes { s.base[p + 1] } else { px.len() }
+        let (from, high) = (s.base[p], side * 4 >> sy)
+        std.tasks.par_for_chunks_mut(mut px[from..end], high * wide, |n: u64, mut b: [u16]| -> () {
+            for t in all { if t.g.y == n * side {
+                let (x, w) = (t.g.x * 4 >> sx, t.g.wide[p])
+                for j in 0..std.num.min(high, b.len() / wide) { let _ = std.slice.copy_from(mut b[(j * wide + x)..(j * wide + x + w)], t.px[(t.g.base[p] + j * w)..(t.g.base[p] + (j + 1) * w)]) }
+            } }
+        })
+    }
+    s.px = move px
+}
+
+/// Reads tiles one after another. With `rows` each large square goes there, in order.
+priv fn Av.read_tiles(mut s: Av, first: u64, last: u64, from: u64, rows: Vec<Row>) fails { Trouble } {
+    let across = s.tile_c.len() - 1
+    let (at, row) = (from, 0u64)
     for i in first..(last + 1) {
         let size = if at < s.d.len() { s.d.len() - at } else { 0 }
         if i < last {
@@ -751,17 +820,16 @@ priv fn Av.group(mut s: Av, from: u64) -> u64 fails { Trouble } {
         s.b.start(s.d, at, at + size)
         s.b.fixed = s.fixed
         s.cdf = s.first.clone()
-        s.tile()?
+        s.tile(rows, mut row)?
         at += size
     }
-    last + 1 - first
 }
 
 /// A symbol, by where its likelihoods are.
 @inline
 fn Av.one(mut s: Av, at: u64, n: u64) -> u64 { s.b.one(s.d, mut s.cdf, at, n) }
 
-priv fn Av.tile(mut s: Av) fails { Trouble } {
+priv fn Av.tile(mut s: Av, rows: Vec<Row>, mut row: u64) fails { Trouble } {
     s.now_q = s.q
     s.now_level = [0; 4]
     for p in 0..3u64 {
@@ -788,7 +856,9 @@ priv fn Av.tile(mut s: Av) fails { Trouble } {
             }
             s.divide(r, c, l)
             if s.lost || s.b.at > s.b.end + 16 { fail Trouble.Broken }
+            if rows.len() == 0 { s.at_once() } else { let _ = rows[row].load.send(std.mem.replace(mut s.load, Load {})) }
         }
+        row += 1
     }
 }
 

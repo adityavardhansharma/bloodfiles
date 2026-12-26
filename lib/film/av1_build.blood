@@ -1,0 +1,203 @@
+/// Building an AV1 picture from what was read. One worker reads the stream and writes down what's
+/// to be done; the others do it, each at a row of large squares, a little behind the row above.
+///
+/// Nobody shares points: a row is built in a place of its own, and gets the last line of the row
+/// above piece by piece, as it's done.
+namespace film
+
+/// What's to be done at one square.
+@derive(Copy)
+struct Deed {
+    /// 0 no guess, 1 a guess, 2 colours that were told.
+    what: u8 = 0
+    p: u8 = 0
+    wl: u8 = 0
+    hl: u8 = 0
+    way: u8 = 0
+    spread: u8 = 5
+    left: bool = false
+    up: bool = false
+    fading: bool = false
+    /// Its place in fours.
+    x: u16 = 0
+    y: u16 = 0
+    angle: i16 = 0
+    /// Of the points beside it.
+    ups: u16 = 0
+    lefts: u16 = 0
+    room: [u32; 2] = [0; 2]
+    /// Colour that follows brightness: how much, and how far that's known.
+    follows: i8 = 0
+    far: [u16; 2] = [0; 2]
+    /// Its waves: how many numbers, and what they mean.
+    many: u16 = 0
+    kind: u8 = 0
+    t: u8 = 0
+    rows: u8 = 0
+    cols: u8 = 0
+    lossless: bool = false
+}
+
+/// What was read about a large square. Numbers are kept with their places, ten bits each.
+struct Load { deeds: Vec<Deed> = [], waves: Vec<i32> = [], paint: Vec<u16> = [] }
+
+/// How the place lies that a row is built in, the first line of a plane above the row; and what
+/// holds for the whole frame.
+@derive(Copy)
+struct Ground {
+    base: [u64; 3] = [0; 3]
+    wide: [u64; 3] = [0; 3]
+    /// Where it begins in the frame, in fours of brightness.
+    x: u64 = 0
+    y: u64 = 0
+    sub: [u64; 2] = [0; 2]
+    planes: u64 = 1
+    bits: u32 = 8
+    soft: bool = false
+}
+
+/// What a worker needs to work.
+struct Tools {
+    co: Vec<i32>
+    mid: Vec<i32>
+    edge_a: [i32; 304] = [0; 304]
+    edge_b: [i32; 304] = [0; 304]
+}
+
+fn Tools.new() -> Tools { Tools { co: std.Vec.filled(1032, 0i32), mid: std.Vec.filled(64 * 64 + 8, 0i32) } }
+
+fn Load.clear(mut l: Load) {
+    l.deeds.clear()
+    l.waves.clear()
+    l.paint.clear()
+}
+
+/// Does it all, in order.
+fn Load.build(l: Load, g: Ground, mut px: Vec<u16>, mut t: Tools) {
+    let (wave, paint): (u64, u64) = (0, 0)
+    for d in l.deeds {
+        let p = d.p.to_u64()
+        let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (g.sub[0], g.sub[1]) }
+        let wide = g.wide[p]
+        let (x, y) = (d.x.to_u64(), d.y.to_u64())
+        let at = g.base[p] + (y - (g.y >> sy)) * 4 * wide + (x - (g.x >> sx)) * 4
+        let (wl, hl) = (d.wl.to_u64(), d.hl.to_u64())
+        if d.what == 2 {
+            let (w, h) = (1u64 << wl, 1u64 << hl)
+            for j in 0..h { let _ = std.slice.copy_from(mut px[(at + j * wide)..(at + j * wide + w)], l.paint[(paint + j * w)..(paint + j * w + w)]) }
+            paint += w * h
+        } else if d.what == 1 {
+            let q = Guess {
+                wl, hl, way: d.way.to_u64(), angle: d.angle.to_i32(), left: d.left, up: d.up, ups: d.ups.to_u64(), lefts: d.lefts.to_u64(), room: (d.room[0].to_u64(), d.room[1].to_u64())
+                fading: d.fading, soft: g.soft, spread: d.spread.to_u64(), bits: g.bits
+            }
+            guess1(mut px, at, wide, q, mut t.edge_a, mut t.edge_b)
+            if d.follows != 0 {
+                let luma = g.base[0] + ((y << sy) - g.y) * 4 * g.wide[0] + ((x << sx) - g.x) * 4
+                follow(mut px, at, wide, wl, hl, luma, g.wide[0], (d.far[0].to_u64(), d.far[1].to_u64()), g.sub, d.follows.to_i32(), g.bits, mut t.mid)
+            }
+        }
+        if d.many > 0 {
+            for i in wave..(wave + d.many.to_u64()) {
+                let v = l.waves[i]
+                t.co[(v & 1023).to_u64()] = v >> 10
+            }
+            wave += d.many.to_u64()
+            add_waves(mut px, at, wide, mut t.co, mut t.mid, d.t.to_u64(), wl, hl, d.kind.to_u64(), d.rows.to_u64(), d.cols.to_u64(), d.lossless, g.bits)
+        }
+    }
+}
+
+/// A row of large squares in a tile, and how its worker hears of what's been read and of the row
+/// above.
+linear struct Row {
+    g: Ground
+    /// How many large squares, and their side in fours.
+    n: u64
+    side: u64
+    /// How many fours across and down.
+    w: u64
+    h: u64
+    load: std.sync.Channel<Load>
+    above: std.sync.Channel<Vec<u16>>
+    first: bool
+    last: bool
+}
+
+fn Row.release(move r: Row) {
+    let Row { load, above, .. } = move r
+    std.sync.Channel.release(move load)
+    std.sync.Channel.release(move above)
+}
+
+/// One row, built.
+struct Built { g: Ground, w: u64, h: u64, px: Vec<u16> }
+
+/// Where large square `i` lies across a plane, and how wide it is.
+priv fn Row.part(r: Row, p: u64, i: u64) -> (u64, u64) {
+    let sx = if p == 0 { 0 } else { r.g.sub[0] }
+    let (a, b) = (i * r.side, std.num.min((i + 1) * r.side, r.w))
+    (a * 4 >> sx, (b - a) * 4 >> sx)
+}
+
+/// Builds rows until none are left, or nothing more is read.
+fn builder(rows: Vec<Row>, next: std.sync.Atomic<u64>) -> Vec<Built> {
+    let out: Vec<Built> = []
+    let t = Tools.new()
+    loop {
+        let k = next.fetch_add(1, .Relaxed)
+        if k >= rows.len() { break }
+        let r: view Row = rows[k]
+        let size: u64 = 0
+        let g = r.g
+        for p in 0..g.planes {
+            let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (g.sub[0], g.sub[1]) }
+            g.wide[p] = r.w * 4 >> sx
+            // A line more, for what's above.
+            g.base[p] = size + g.wide[p]
+            size += g.wide[p] * ((r.h * 4 >> sy) + 1)
+        }
+        let px = std.Vec.filled(size, 0u16)
+        let heard: u64 = 0
+        let whole = true
+        for i in 0..r.n {
+            let got = try r.load.recv()
+            let Ok(l) = move got else {
+                whole = false
+                break
+            }
+            // The one above to the right has to be done as well.
+            while !r.first && heard < std.num.min(i + 2, r.n) {
+                let line = try r.above.recv()
+                let Ok(line) = move line else { break }
+                let from: u64 = 0
+                for p in 0..g.planes {
+                    let (x, n) = r.part(p, heard)
+                    let to = g.base[p] - g.wide[p] + x
+                    let _ = std.slice.copy_from(mut px[to..(to + n)], line[from..(from + n)])
+                    from += n
+                }
+                heard += 1
+            }
+            if !r.first && heard < std.num.min(i + 2, r.n) {
+                whole = false
+                break
+            }
+            l.build(g, mut px, mut t)
+            if !r.last {
+                let line: Vec<u16> = Vec.with_capacity(r.side * 12)
+                for p in 0..g.planes {
+                    let (x, n) = r.part(p, i)
+                    let sy = if p == 0 { 0 } else { g.sub[1] }
+                    let from = g.base[p] + ((r.h * 4 >> sy) - 1) * g.wide[p] + x
+                    for v in px[from..(from + n)] { line.push(v) }
+                }
+                let _ = rows[k + 1].above.send(move line)
+            }
+        }
+        // Nobody shall wait for what doesn't come.
+        if !whole && !r.last { rows[k + 1].above.close() }
+        out.push(Built { g, w: r.w, h: r.h, px: move px })
+    }
+    out
+}
