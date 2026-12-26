@@ -1,0 +1,505 @@
+/// What's defined in a file, and which lines belong together.
+namespace code
+
+/// Something that has a name: a function, a type, a title. `line` counts from 0.
+pub struct Part { pub name: str, pub line: u32, pub level: u32 }
+
+pub struct Outline {
+    pub parts: Vec<Part>
+    /// Lines that can be put away: by the line they hang on, up to the last one. In order.
+    pub folds: Vec<(u32, u32)>
+    /// How far in each line begins; 255 where there's nothing on it.
+    pub depths: Vec<u8>
+    /// How far one step is, and whether it's made with tabs. 0: there are no steps.
+    pub step: u32
+    pub tabs: bool
+}
+
+/// Follows the lines as they're coloured.
+pub struct Shape {
+    mine: u64
+    out: Outline
+    /// Brackets that are open: the line, and whether anything stood before it there.
+    open: Vec<u32>
+    /// What the next part may be in: how far in it begins, and whether it's a type.
+    within: Vec<(u32, bool)>
+    tabbed: u32
+    spaced: u32
+    last: str
+    /// Steps of 2, 3, 4 and 8.
+    steps: [u32; 4]
+    before: u32
+}
+
+/// More parts than this aren't an outline any more.
+priv const MOST: u64 = 20000
+
+pub fn Shape.of(p: Painter) -> Shape {
+    Shape { mine: p.mine, out: Outline { parts: [], folds: [], depths: [], step: 0, tabs: false }, open: [], within: [], tabbed: 0, spaced: 0, last: "", steps: [0, 0, 0, 0], before: 0 }
+}
+
+/// Words that say more about what follows, before it's named.
+priv const EARLY: str = " pub priv public private protected internal static final abstract export default async unsafe extern inline const constexpr open override sealed data case virtual partial readonly declare local func proc impl shared mut ref unmanaged fileprivate noncomputable pure elemental recursive global with without sharing overriding external native synchronized strictfp suspend tailrec operator infix inner companion annotation enum value lazy implicit transparent opaque @staticmethod create or replace temp temporary if not exists unique get set is new class noinline comptime rec signed final: "
+/// The C family names a function by what it gives back.
+priv const TYPED: str = " C C++ Objective-C Java C# Dart D Vala CUDA GLSL HLSL OpenCL Groovy Apex Processing "
+/// In these a type's functions have no word before them.
+priv const BARE: str = " JavaScript TypeScript Vue Svelte ActionScript "
+/// Types, rather than what does something.
+priv const TYPES: str = " class struct enum interface trait impl object module namespace protocol extension record union actor mixin service contract type data instance newtype package defmodule defprotocol defimpl mod library role grammar structure signature functor @interface @implementation @protocol implementation given "
+
+priv fn space(c: u8) -> bool { c == ' ' || c == 9 }
+priv fn named(c: u8) -> bool { letter(c) || digit(c) }
+
+/// Takes the next line, with its tones.
+pub fn Shape.line(mut s: Shape, line: [u8], spans: Vec<(u32, u32)>) {
+    let no = s.out.depths.len().to_u32()
+    let n = line.len()
+    let (i, deep): (u64, u32) = (0, 0)
+    while i < n && space(line[i]) {
+        deep += if line[i] == 9 { 4 - deep % 4 } else { 1 }
+        i += 1
+    }
+    if i >= n {
+        s.out.depths.push(255)
+        return
+    }
+    let quiet = spans.len() > 0 && (spans[0].1 == 4 || spans.len() > 1 && spans[0].1 == 1 && spans[1].1 == 4)
+    s.out.depths.push(std.num.min(deep, 250).to_u8())
+    if line[0] == 9 { s.tabbed += 1 } else if line[0] == ' ' { s.spaced += 1 }
+    if !quiet {
+        if deep > s.before { match deep - s.before { 2 => { s.steps[0] += 1 }, 3 => { s.steps[1] += 1 }, 4 => { s.steps[2] += 1 }, 8 => { s.steps[3] += 1 }, _ => {} } }
+        s.before = deep
+    }
+    if s.mine == NONE { return }
+    let sort = SPEECHES[s.mine].sort
+    if sort == .Braces || sort == .Style || sort == .Lisp || SPEECHES[s.mine].words == "*" && sort != .Indent && sort != .Diff {
+        // Brackets, but not those in remarks and quotes.
+        let from: u64 = 0
+        for x in spans {
+            let to = std.num.min(x.0.to_u64(), n)
+            if x.1 != 3 && x.1 != 4 { for k in from..to { match line[k] {
+                '{' | '(' | '[' => s.open.push(no)
+                '}' | ')' | ']' => { if (try s.open.pop()).ok() is .Some(at) { if at < no {
+                    // The end stays in sight when it begins its line.
+                    let last = if k == i { no - 1 } else { no }
+                    if last > at { s.out.folds.push((at, last)) }
+                } } }
+                _ => {}
+            } } }
+            from = std.num.max(from, to)
+        }
+    }
+    if quiet && sort != .Diff || s.out.parts.len() >= MOST { return }
+    let (name, kind) = s.names(line, i, deep, sort, spans)
+    if name.len() == 0 { return }
+    let level: u32 = 0
+    if kind >= 10 { level = kind - 10 } else {
+        while s.within.len() > 0 && s.within[s.within.len() - 1].0 >= deep { let _ = try s.within.pop() }
+        level = s.within.len().to_u32()
+        s.within.push((deep, kind == 1))
+    }
+    s.out.parts.push(Part { name: std.text.from_utf8_lossy(name), line: no, level })
+}
+
+/// Up to 80 letters of it, without what's around.
+priv fn short(b: [u8]) -> Vec<u8> {
+    let (a, z) = (0u64, b.len())
+    while a < z && space(b[a]) { a += 1 }
+    while z > a && (space(b[z - 1]) || b[z - 1] == 13) { z -= 1 }
+    if z - a > 80 {
+        z = a + 80
+        while z > a && b[z] & 0xC0 == 0x80 { z -= 1 }
+    }
+    b[a..z].to_vec()
+}
+
+/// Whether what a line that far in belongs to is a type, if it belongs to anything.
+priv fn Shape.owner(s: Shape, deep: u32) -> Option<bool> {
+    let i = s.within.len()
+    while i > 0 {
+        i -= 1
+        if s.within[i].0 < deep { return .Some(s.within[i].1) }
+    }
+    .None
+}
+
+/// What a line gives a name to. The number: 0 it does something, 1 it's a type, 10 and more are
+/// titles, by how deep.
+priv fn Shape.names(mut s: Shape, line: [u8], first: u64, deep: u32, sort: Sort, spans: Vec<(u32, u32)>) -> (Vec<u8>, u32) {
+    let sp: view Speech = SPEECHES[s.mine]
+    let n = line.len()
+    let none: (Vec<u8>, u32) = ([], 0)
+    let end = n
+    while end > first && (space(line[end - 1]) || line[end - 1] == 13) { end -= 1 }
+    let c = line[first]
+    match sort {
+        .Mark | .Adoc | .Org => {
+            let mark: u8 = if sort == .Org { '*' } else if sort == .Adoc || sp.name == "Typst" { '=' } else { '#' }
+            let k = first
+            while k < n && line[k] == mark { k += 1 }
+            if k == first || k >= n || line[k] != ' ' || k - first > 6 || spans.len() == 1 && spans[0].1 == 3 { return none }
+            return (short(line[k..end]), 9 + (k - first).to_u32())
+        }
+        .Style => {
+            let k = std.num.min(line.find_byte(first, end, '{'), end)
+            if k >= end || k == first { return none }
+            return (short(line[first..k]), 1)
+        }
+        .Data => {
+            if c != '[' { return none }
+            let (a, z) = (first, end)
+            while a < z && line[a] == '[' { a += 1 }
+            let k = a
+            while k < z && line[k] != ']' { k += 1 }
+            return (short(line[a..k]), 10)
+        }
+        .Yaml => {
+            let k = first
+            while k < end && line[k] != ':' && line[k] != '#' && line[k] != '"' { k += 1 }
+            if k >= end || line[k] != ':' || deep > 2 || c == '-' || c == '{' || k + 1 < end && (deep > 0 || !space(line[k + 1])) { return none }
+            return (short(line[first..k]), if deep == 0 { 10 } else { 11 })
+        }
+        .Diff => {
+            if !line.starts_with(b"diff ") { return none }
+            let k = end
+            while k > 0 && line[k - 1] != ' ' { k -= 1 }
+            return (short(line[(if line[k..end].starts_with(b"b/") { k + 2 } else { k })..end]), 10)
+        }
+        .Tex => {
+            let titles: [[u8]; 6] = ["\\part", "\\chapter", "\\section", "\\subsection", "\\subsubsection", "\\begin{frame}"]
+            for q in 0..6u64 { if line[first..n].starts_with(titles[q]) {
+                let k = line.find_byte(first + (if q == 5 { titles[q].len() } else { 0 }), n, '{')
+                if k >= n || k > first + titles[q].len() + 1 && q < 5 && line[first + titles[q].len()] != '[' { return none }
+                let z = n
+                while z > k && line[z - 1] != '}' { z -= 1 }
+                return (short(line[(k + 1)..std.num.max(z, k + 2) - 1]), 10 + std.num.min(q, 5).to_u32())
+            } }
+            return none
+        }
+        .Bib => {
+            if c != '@' { return none }
+            let k = line.find_byte(first, n, '{')
+            if k >= n { return none }
+            return (short(line[(k + 1)..std.num.min(line.find_byte(k, n, ','), n)]), 10)
+        }
+        .Make => {
+            if first > 0 || !named(c) && c != '$' && c != '.' && c != '/' && c != '%' { return none }
+            let k = first
+            while k < n && line[k] != ':' && line[k] != '=' { k += 1 }
+            if k >= n || line[k] == '=' || k + 1 < n && line[k + 1] == '=' || c == '.' { return none }
+            return (short(line[first..k]), 10)
+        }
+        .Docker => {
+            if !line[first..n].starts_with(b"FROM ") { return none }
+            return (short(line[(first + 5)..end]), 10)
+        }
+        .Batch => {
+            if c != ':' || first + 1 >= n || line[first + 1] == ':' { return none }
+            return (short(line[(first + 1)..end]), 10)
+        }
+        .Asm => {
+            let k = first
+            while k < n && (named(line[k]) || line[k] == '.' || line[k] == '$') { k += 1 }
+            if first > 0 || k >= n || line[k] != ':' || c == '.' || digit(c) || c == 'L' && k > 1 && digit(line[1]) { return none }
+            return (short(line[first..k]), 10)
+        }
+        .Forth => {
+            if c != ':' || first + 2 >= n || line[first + 1] != ' ' { return none }
+            let k = first + 2
+            while k < n && line[k] != ' ' { k += 1 }
+            return (short(line[(first + 2)..k]), 10)
+        }
+        .Erlang => {
+            if first > 0 || !(c >= 'a' && c <= 'z') { return none }
+            let k = first
+            while k < n && named(line[k]) { k += 1 }
+            if k >= n || line[k] != '(' { return none }
+            let name = std.text.from_utf8_lossy(line[first..k])
+            if name == s.last { return none }
+            s.last = name.clone()
+            return (std.bytes.of_str(name), 10)
+        }
+        .R => {
+            if first > 0 || !letter(c) && c != '.' { return none }
+            let k = first
+            while k < n && (named(line[k]) || line[k] == '.') { k += 1 }
+            let q = k
+            while q < n && (space(line[q]) || line[q] == '<' || line[q] == '-' || line[q] == '=') { q += 1 }
+            if q == k || !line[q..n].starts_with(b"function") { return none }
+            return (short(line[first..k]), 0)
+        }
+        .Lisp => {
+            if c != '(' || first + 1 >= n { return none }
+            let k = first + 1
+            while k < n && !space(line[k]) && line[k] != '(' { k += 1 }
+            let word = line[(first + 1)..k]
+            if !(word.starts_with(b"def") || word == b"func" || word == b"fn" || word == b"module" || word == b"ns" || word == b"struct") || deep > 4 { return none }
+            while k < n && (space(line[k]) || line[k] == '(' || line[k] == '^') { k += 1 }
+            let z = k
+            while z < n && !space(line[z]) && line[z] != '(' && line[z] != ')' && line[z] != '[' { z += 1 }
+            if z == k { return none }
+            return (short(line[k..z]), if word == b"module" || word == b"ns" || word == b"struct" { 1 } else { 0 })
+        }
+        .Log | .Markup => return none
+        _ => {}
+    }
+    if sp.name == "JSON" {
+        // The names on the first step.
+        if c != '"' || s.open.len() > (if line[end - 1] == '{' || line[end - 1] == '[' { 2 } else { 1 }) { return none }
+        let k = line.find_byte(first + 1, n, '"')
+        let q = k + 1
+        while q < n && space(line[q]) { q += 1 }
+        if q >= n || line[q] != ':' { return none }
+        return (short(line[(first + 1)..k]), 10)
+    }
+    if sp.name == "COBOL" {
+        for w in [b" DIVISION", b" SECTION."] { if line[first..end].len() > w.len() {
+            let i = first
+            while i + w.len() <= end { 
+                if line[i..(i + w.len())] == w { return (short(line[first..i]), if w[1] == 'D' { 10 } else { 11 }) }
+                i += 1
+            }
+        } }
+        return none
+    }
+    let (i, words): (u64, u64) = (first, 0)
+    let given = false
+    let table = sp.name == "SQL"
+    if table && !(line[first..n].starts_with(b"CREATE ") || line[first..n].starts_with(b"create ") || line[first..n].starts_with(b"Create ")) { return none }
+    let bare = holds(BARE, std.bytes.of_str(sp.name))
+    // Up to the word that says something is named here.
+    while i < n && words < 8 {
+        while i < n && (space(line[i]) || line[i] == '*' || line[i] == '#' && bare) { i += 1 }
+        if i >= n { break }
+        let from = i
+        if line[i] == '(' && words > 0 {
+            // `pub(crate)`
+            i = line.find_byte(i, n, ')') + 1
+            continue
+        }
+        if line[i] == '@' && i + 1 < n && letter(line[i + 1]) { i += 1 }
+        while i < n && (named(line[i]) || line[i] == '!' && i + 1 < n && line[i + 1] == ' ' || line[i] == ':' && i + 1 == n) { i += 1 }
+        if i < n && line[i] == ':' && holds(sp.defs, line[from..(i + 1)]) { i += 1 }
+        if i == from && line[i] == ':' && holds(sp.defs, b":") { i += 1 }
+        if i == from { break }
+        let word = line[from..i]
+        words += 1
+        // Values only count where they're for everyone.
+        let small = word == b"const" || word == b"static" || word == b"let" || word == b"local" || word == b"val" || word == b"signal" || word == b"property" || word == b"external" || word == b"var"
+        if sp.defs.len() > 0 && holds(sp.defs, word) && (!small || deep == 0) && !(word == b"class" && words > 1 && line[first..from].starts_with(b"enum")) {
+            let kind: u32 = if holds(TYPES, word) { 1 } else { 0 }
+            while i < n && space(line[i]) { i += 1 }
+            if i >= n { return none }
+            // More of the same: `enum class X`, `const fn x`, `static async function x`.
+            let k = i
+            while k < n && letter(line[k]) { k += 1 }
+            if k < n && k > i && space(line[k]) && (holds(sp.defs, line[i..k]) || holds(" mut recursive rec not unsafe extern async inline ", line[i..k])) && !table {
+                given = true
+                continue
+            }
+            if table {
+                while i < n && (line[i..n].starts_with(b"IF NOT EXISTS ") || line[i..n].starts_with(b"if not exists ")) { i += 14 }
+            }
+            if word == b"impl" || sp.sort == .Indent && line[i - 1] == ' ' && word[word.len() - 1] == ':' || word == b"location" || word == b"instance" || word == b"extension" {
+                let z = i
+                while z < end && line[z] != '{' && !line[z..n].starts_with(b" where") { z += 1 }
+                return (short(line[i..z]), kind)
+            }
+            // Go's functions of a type.
+            let of: Vec<u8> = []
+            if line[i] == '(' && sp.name == "Go" {
+                let z = std.num.min(line.find_byte(i, n, ')'), n - 1)
+                let a = z
+                while a > i && (named(line[a - 1])) { a -= 1 }
+                of = line[a..z].to_vec()
+                of.push('.')
+                i = z + 1
+                while i < n && space(line[i]) { i += 1 }
+            }
+            if i < n && line[i] == '<' { i = line.find_byte(i, n, '>') + 1 }
+            while i < n && space(line[i]) { i += 1 }
+            if i >= n { return none }
+            if line[i] == '"' || line[i] == 39 || line[i] == '`' || line[i] == '[' && table {
+                // A name in quotes; Terraform has two.
+                let out: Vec<u8> = []
+                while i < n && (line[i] == '"' || line[i] == 39 || line[i] == '`' || line[i] == '[') {
+                    let q: u8 = if line[i] == '[' { ']' } else { line[i] }
+                    let z = std.num.min(line.find_byte(i + 1, n, q), n)
+                    if out.len() > 0 { out.push('.') }
+                    out.push_bytes(line[(i + 1)..z])
+                    i = std.num.min(z + 1, n)
+                    while i < n && (space(line[i]) || line[i] == '.') { i += 1 }
+                }
+                return (short(out), kind)
+            }
+            // What libraries put before a name: `class EXPORT Name`.
+            if sp.name == "C" || sp.name == "C++" || sp.name == "CUDA" {
+                let z = i
+                while z < n && (named(line[z]) && !(line[z] >= 'a' && line[z] <= 'z')) { z += 1 }
+                if z > i + 2 && z + 1 < n && space(line[z]) && letter(line[z + 1]) && line[z + 1] < 128 && !line[z..n].starts_with(b" final") { i = z + 1 }
+            }
+            let z = i
+            while z < n && (named(line[z]) || line[z] == '.' || line[z] == '$' || line[z] == '~' || line[z] == ':' && z + 2 < n && line[z + 1] == ':' || line[z] == ':' && z > i && line[z - 1] == ':' || (line[z] == '?' || line[z] == '!' || line[z] == 39) && z > i || line[z] == '-' && z + 1 < n && letter(line[z + 1]) && sp.name != "C" && sp.name != "C++") { z += 1 }
+            if z == i { return none }
+            // A type that's only mentioned: `struct stat s;`, `enum X x = 1`.
+            if holds(TYPED, std.bytes.of_str(sp.name)) && kind == 1 {
+                let q = z
+                while q < n && space(line[q]) { q += 1 }
+                if q < end && line[q] != '{' && line[q] != ':' && line[q] != '<' && line[q] != '(' && !letter(line[q]) || line[end - 1] == ';' && line.find_byte(first, n, '{') >= n && line.find_byte(first, n, '(') >= n || line[end - 1] == ')' { break }
+            }
+            of.push_bytes(line[i..z])
+            return (short(of), kind)
+        }
+        if !holds(EARLY, word) && !(table && holds(" CREATE OR REPLACE TEMP TEMPORARY UNIQUE GLOBAL MATERIALIZED materialized ", word)) { break }
+    }
+    if given { return none }
+    if sp.name == "Zig" {
+        // `const Name = struct {`
+        let k = std.num.min(line.find_byte(first, n, '='), n)
+        let rest = line[k..n]
+        if !has(rest, b"= struct") && !has(rest, b"= enum") && !has(rest, b"= union") && !has(rest, b"= error{") && !has(rest, b"= packed struct") && !has(rest, b"= extern struct") { return none }
+        let z = k
+        while z > first && space(line[z - 1]) { z -= 1 }
+        let a = z
+        while a > first && named(line[a - 1]) { a -= 1 }
+        return (short(line[a..z]), 1)
+    }
+    if sp.name == "Shell script" {
+        let k = first
+        while k < n && (named(line[k]) || line[k] == '-' || line[k] == '.' || line[k] == ':') { k += 1 }
+        if k == first || !line[k..n].starts_with(b"()") && !line[k..n].starts_with(b" ()") { return none }
+        return (short(line[first..k]), 0)
+    }
+    // `const name = (…) =>`, `name(…) {` in a class.
+    if bare {
+        let k = first
+        let early: [[u8]; 16] = ["export ", "default ", "const ", "let ", "var ", "async ", "static ", "public ", "private ", "protected ", "readonly ", "override ", "get ", "set ", "*", "#"]
+        for w in early { if line[k..n].starts_with(w) && k + w.len() < n { k += w.len() } }
+        let z = k
+        while z < n && (named(line[z]) || line[z] == '$') { z += 1 }
+        if z == k || digit(line[k]) { return none }
+        let word = line[k..z]
+        if line[z..n].starts_with(b" = ") || line[z..n].starts_with(b": ") && k > first {
+            if deep > 0 || !(line[end - 1] == '{' || line[end - 1] == '>' || line[end - 1] == '(') { return none }
+            let i = z
+            while i + 1 < n && !(line[i] == '=' && line[i + 1] == '>') && !line[i..n].starts_with(b"function") { i += 1 }
+            if i + 1 >= n { return none }
+            return (short(word), 0)
+        }
+        let inside = s.owner(deep) == .Some(true)
+        if !inside || z >= n || line[z] != '(' && line[z] != '<' || line[end - 1] != '{' || holds(" if for while switch catch function return with do else super ", word) { return none }
+        return (short(word), 0)
+    }
+    if sort == .Haskell {
+        if first > 0 { return none }
+        let k = first
+        while k < n && (named(line[k]) || line[k] == 39) { k += 1 }
+        if k == first || !line[k..n].starts_with(b" ::") && !line[k..n].starts_with(b" : ") { return none }
+        return (short(line[first..k]), 0)
+    }
+    if holds(TYPED, std.bytes.of_str(sp.name)) {
+        // `type name(…)`, with nothing that would make it a call.
+        if sp.name == "Objective-C" && (c == '-' || c == '+') && first == 0 {
+            let k = std.num.min(line.find_byte(0, n, ')') + 1, n)
+            let z = k
+            while z < n && line[z] != '{' && line[z] != ';' && line[z] != ' ' { z += 1 }
+            return (short(line[k..z]), 0)
+        }
+        let owner = s.owner(deep)
+        if owner == .Some(false) || owner is .None && deep > 0 { return none }
+        if line[end - 1] == ';' || c == '#' || c == '@' || c == '}' || c == ')' { return none }
+        let k = first
+        while k < n && line[k] != '(' && line[k] != '=' && line[k] != '"' && line[k] != '{' && line[k] != ';' { k += 1 }
+        if k >= n || line[k] != '(' || k == first { return none }
+        let z = k
+        while z > first && space(line[z - 1]) { z -= 1 }
+        let a = z
+        while a > first && (named(line[a - 1]) || line[a - 1] == ':' || line[a - 1] == '~') { a -= 1 }
+        if a == z || digit(line[a]) || line[a] == ':' { return none }
+        let word = line[a..z]
+        if holds(" if for while switch return sizeof catch else do new throw using defined synchronized lock foreach typeof assert __attribute__ ", word) { return none }
+        let owned = owner is .Some(_)
+        // Alone it's a call, unless it makes its type, or what it gives back is on the line before.
+        let loud = true
+        for x in word { if x >= 'a' && x <= 'z' { loud = false } }
+        if a == first && !owned && (deep > 0 || loud || line[end - 1] != ')' && line[end - 1] != '{' && line[end - 1] != ',') && !has(word, b"::") { return none }
+        if has(line[first..a], b"return ") || has(line[first..a], b"new ") || has(line[first..a], b"else ") { return none }
+        return (short(word), 0)
+    }
+    none
+}
+
+/// All of it, once the last line was there.
+pub fn Shape.done(move s: Shape) -> Outline {
+    let s = move s
+    let o = std.mem.replace(mut s.out, Outline { parts: [], folds: [], depths: [], step: 0, tabs: false })
+    let o = move o
+    o.tabs = s.tabbed > s.spaced
+    let most: u32 = 0
+    for i in 0..4u64 { if s.steps[i] > most {
+        most = s.steps[i]
+        o.step = match i { 0 => 2, 1 => 3, 2 => 4, _ => 8 }
+    } }
+    if o.tabs { o.step = 4 } else if s.spaced == 0 { o.step = 0 }
+    if s.mine == NONE { return move o }
+    let sort = SPEECHES[s.mine].sort
+    let n = o.depths.len()
+    let all: Vec<(u32, u32)> = []
+    if sort == .Mark || sort == .Adoc || sort == .Org || sort == .Tex || sort == .Data || sort == .Diff || sort == .Make {
+        // Titles hold what's below them, up to the next that's no deeper.
+        for i in 0..o.parts.len() {
+            let k = i + 1
+            while k < o.parts.len() && o.parts[k].level > o.parts[i].level { k += 1 }
+            let last = if k < o.parts.len() { o.parts[k].line.to_u64() } else { n }
+            while last > 0 && o.depths[last - 1] == 255 { last -= 1 }
+            if last > o.parts[i].line.to_u64() + 1 { all.push((o.parts[i].line, (last - 1).to_u32())) }
+        }
+        o.folds = move all
+        return move o
+    }
+    if o.folds.len() == 0 && sort != .Log && sort != .Plain {
+        // By how far in the lines begin.
+        let open: Vec<(u32, u8)> = []
+        let (before, last): (u32, u8) = (0, 255)
+        for i in 0..n {
+            let d = o.depths[i]
+            if d == 255 { continue }
+            while open.len() > 0 && open[open.len() - 1].1 >= d {
+                let at = open[open.len() - 1].0
+                let _ = try open.pop()
+                if before > at { all.push((at, before)) }
+            }
+            open.push((i.to_u32(), d))
+            before = i.to_u32()
+            last = d
+        }
+        while open.len() > 0 {
+            let at = open[open.len() - 1].0
+            let _ = try open.pop()
+            if before > at { all.push((at, before)) }
+        }
+        o.folds = move all
+    }
+    o.folds.sort_by_key(|x| (x.0, std.u32.MAX - x.1))
+    // One for each line: the longest.
+    let one: Vec<(u32, u32)> = []
+    for x in o.folds { if one.len() == 0 || one[one.len() - 1].0 != x.0 { one.push(x) } }
+    o.folds = move one
+    move o
+}
+
+/// The outline of a whole text.
+pub fn outline(d: [u8], name: [u8]) -> Outline {
+    let p = Painter.for_file(name, d[0..std.num.min(d.len(), 4096)])
+    let s = Shape.of(p)
+    let spans: Vec<(u32, u32)> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let end = d.find_byte(at, d.len(), 10)
+        let e = if end > at && d[end - 1] == 13 { end - 1 } else { end }
+        p.line(d[at..e], mut spans)
+        s.line(d[at..e], spans)
+        at = end + 1
+    }
+    s.done()
+}

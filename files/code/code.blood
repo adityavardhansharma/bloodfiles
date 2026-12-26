@@ -1,0 +1,769 @@
+/// Finds out which language something is written in, and colours it.
+namespace code
+
+/// How it stands at the start of a line: inside a remark or a quote that began above, or in a
+/// script on a web page.
+@derive(Copy)
+pub struct Mood { theirs: syntax.Lexer, inside: u32 = 0, deep: u32 = 0, within: u32 = 0 }
+
+/// Colours lines one after another. Blood's own `syntax` knows ten languages well; for the others
+/// it's enough to know their words, remarks and quotes.
+pub struct Painter {
+    /// Which of `SPEECHES`; NONE for plain text.
+    mine: u64
+    has: bool
+    pub mood: Mood
+    fold: bool
+    /// The words that mean something, by a number made from them.
+    table: Vec<u64>
+    /// The same for the styles on a web page.
+    style: Vec<u64>
+    spans: Vec<syntax.Span>
+}
+
+priv const NONE: u64 = 9999
+priv const ROOM: u64 = 1024
+
+/// Languages that don't care about large and small letters.
+priv const FOLDED: str = " Fortran COBOL Pascal Ada VHDL ABAP Batch PowerShell SAS Cypher SPARQL "
+
+/// `word` is one of the words in `all`, which has a space around each.
+fn holds(all: str, word: [u8]) -> bool {
+    let a: [u8] = all
+    let n = word.len()
+    if n == 0 || n + 2 > a.len() { return false }
+    let i: u64 = 0
+    while i + n + 1 < a.len() {
+        let j = a.find_byte(i, a.len(), ' ')
+        if j + n + 1 >= a.len() { return false }
+        if a[j + n + 1] == ' ' && a[(j + 1)..(j + 1 + n)] == word { return true }
+        i = j + 1
+    }
+    false
+}
+
+priv fn stamp(w: [u8], fold: bool) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for c in w { h = (h ^ (if fold && c >= 'A' && c <= 'Z' { c + 32 } else { c }).to_u64()).wrapping_mul(0x100_0000_01B3) }
+    h | 1
+}
+
+priv fn fill(mut t: Vec<u64>, words: str, tone: u64, fold: bool) {
+    for w in words.split(" ") { if w != "" {
+        let h = stamp(std.bytes.of_str("$w"), fold) >> 8 << 8 | tone
+        let i = (h >> 20) % ROOM
+        while t[i] != 0 && t[i] >> 8 != h >> 8 { i = (i + 1) % ROOM }
+        if t[i] == 0 { t[i] = h }
+    } }
+}
+
+priv fn seek(t: Vec<u64>, w: [u8], fold: bool) -> u32 {
+    let h = stamp(w, fold)
+    let i = (h >> 20) % ROOM
+    while t[i] != 0 {
+        if t[i] >> 8 == h >> 8 { return (t[i] & 255).to_u32() }
+        i = (i + 1) % ROOM
+    }
+    0
+}
+
+priv fn table_of(s: Speech, fold: bool) -> Vec<u64> {
+    let t = std.Vec.filled<u64>(ROOM, 0)
+    fill(mut t, s.words, 2, fold)
+    fill(mut t, s.types, 6, fold)
+    fill(mut t, s.values, 11, fold)
+    t
+}
+
+priv fn find(word: [u8]) -> u64 {
+    let low: Vec<u8> = []
+    for c in word { low.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    for i in 0..SPEECHES.len() { if holds(SPEECHES[i].ends, low) { return i } }
+    for i in 0..SPEECHES.len() { if std.text.ascii_lower_str(SPEECHES[i].name) == std.text.from_utf8_lossy(low) { return i } }
+    NONE
+}
+
+priv fn has(d: [u8], what: [u8]) -> bool {
+    let i: u64 = 0
+    while i + what.len() <= d.len() {
+        i = d.find_byte(i, d.len(), what[0])
+        if i + what.len() > d.len() { return false }
+        if d[i..(i + what.len())] == what { return true }
+        i += 1
+    }
+    false
+}
+
+/// By a file's name and how it starts; `head` may be empty.
+priv fn which(name: [u8], head: [u8]) -> u64 {
+    let (n, slash) = (name.len(), 0u64)
+    for i in 0..n { if name[i] == '/' { slash = i + 1 } }
+    let base = name[slash..n]
+    let dot = base.len()
+    while dot > 0 && base[dot - 1] != '.' { dot -= 1 }
+    let end = base[dot..base.len()]
+    let low = std.text.ascii_lower_str(std.text.from_utf8_lossy(base))
+    // Some endings belong to more than one.
+    match std.text.ascii_lower_str(std.text.from_utf8_lossy(end)) {
+        "v" => {
+            if has(head, b"endmodule") || has(head, b"module ") && has(head, b"input ") { return find(b"verilog") }
+            if has(head, b"Proof.") || has(head, b"Theorem ") || has(head, b"Require ") { return find(b"coq") }
+        }
+        "m" => if !has(head, b"@interface") && !has(head, b"#import") && !has(head, b"#include") && !has(head, b"@implementation") && (has(head, b"%") || has(head, b"function ") || has(head, b"end")) { return find(b"matlab") }
+        "pl" => if has(head, b":-") && !has(head, b"use strict") { return find(b"prolog") }
+        "cls" => if has(head, b"public ") || has(head, b"global ") { return find(b"apex") }
+        "h" => if has(head, b"namespace ") || has(head, b"class ") || has(head, b"template") { return find(b"cpp") } else if has(head, b"@interface") || has(head, b"#import ") { return find(b"objc") }
+        "conf" => if low.contains("nginx") || has(head, b"server_name") { return find(b"nginx") }
+        "txt" => { return if low == "cmakelists.txt" { find(b"cmake") } else { NONE } }
+        _ => {}
+    }
+    let whole = std.bytes.of_str(low)
+    let bare: [u8] = if whole.len() > 1 && whole[0] == '.' { whole[1..whole.len()] } else { whole.view_of() }
+    let by = find(bare)
+    if by != NONE { return by }
+    if dot > 0 {
+        by = find(end)
+        if by != NONE { return by }
+        // Dockerfile.dev, Makefile.am
+        let first = bare.find_byte(0, bare.len(), '.')
+        if first < bare.len() {
+            by = find(bare[0..first])
+            if by != NONE && SPEECHES[by].words != "*" { return by }
+        }
+    }
+    if head.len() > 4 && head[0] == '#' && head[1] == '!' {
+        // `#!/usr/bin/env python3 -u`
+        let line = head[2..std.num.min(head.find_byte(0, head.len(), 10), head.len())]
+        let best = NONE
+        for part in std.text.from_utf8_lossy(line).split(" ") {
+            let b = std.bytes.of_str("$part")
+            let k: u64 = 0
+            for i in 0..b.len() { if b[i] == '/' { k = i + 1 } }
+            let m = b.len()
+            while m > k && (b[m - 1] >= '0' && b[m - 1] <= '9' || b[m - 1] == '.') { m -= 1 }
+            if m == k || b.view_range(k, m) == b"env" || b[k] == '-' { continue }
+            best = find(b.view_range(k, m))
+            break
+        }
+        return best
+    }
+    if head.starts_with(b"<?xml") { return find(b"xml") }
+    if head.starts_with(b"<!DOCTYPE") || head.starts_with(b"<!doctype") || head.starts_with(b"<html") { return find(b"html") }
+    if head.starts_with(b"diff --git") { return find(b"diff") }
+    NONE
+}
+
+/// For a file.
+pub fn Painter.for_file(name: [u8], head: [u8]) -> Painter { painter(which(name, head)) }
+
+/// `word` is what a language is called, or how its files end.
+pub fn Painter.of(word: [u8]) -> Painter { painter(if word.len() == 0 { NONE } else { find(word) }) }
+
+priv fn painter(n: u64) -> Painter {
+    let p = Painter { mine: n, has: false, mood: Mood { theirs: syntax.start("") }, fold: false, table: [], style: [], spans: [] }
+    if n == NONE { return p }
+    let s: view Speech = SPEECHES[n]
+    p.has = s.words == "*"
+    if p.has {
+        p.mood.theirs = syntax.start(match s.name { "Blood" => "blood", "Rust" => "rs", "JavaScript" | "TypeScript" => "tsx", "Python" => "py", "Shell script" => "sh", "JSON" => "json", "SQL" => "sql", "Changes" => "diff", _ => "cpp" })
+        return p
+    }
+    p.fold = holds(FOLDED, s.name)
+    p.table = table_of(s, p.fold)
+    if s.sort == .Markup {
+        p.mood.theirs = syntax.start("tsx")
+        p.style = table_of(SPEECHES[find(b"css")], false)
+    }
+    p
+}
+
+pub fn Painter.knows(p: Painter) -> bool { p.mine != NONE }
+
+/// What the language is called; empty for plain text.
+pub fn Painter.name(p: Painter) -> str { if p.mine == NONE { "" } else { SPEECHES[p.mine].name.clone() } }
+
+/// How many languages there are.
+pub fn languages() -> Vec<str> {
+    let out: Vec<str> = []
+    for s in SPEECHES { out.push(s.name.clone()) }
+    out
+}
+
+@inline
+pub fn letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 128 }
+@inline
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The tones of one line, up to where each goes: lines have to come one after another.
+pub fn Painter.line(mut p: Painter, line: [u8], mut out: Vec<(u32, u32)>) {
+    out.clear()
+    let n = line.len()
+    if p.mine == NONE {
+        out.push((n.to_u32(), 0))
+        return
+    }
+    if p.has {
+        p.theirs(line, 0, n, mut out)
+        return
+    }
+    let s: view Speech = SPEECHES[p.mine]
+    match s.sort {
+        .Markup => p.markup(line, mut out)
+        .Mark => p.prose(line, s.name == "Typst", mut out)
+        .Adoc | .Org => {
+            let k: u64 = 0
+            let c: u8 = if s.sort == .Org { '*' } else { '=' }
+            while k < n && line[k] == c { k += 1 }
+            out.push((n.to_u32(), if k > 0 && k < n && line[k] == ' ' { 7 } else if s.sort == .Org && line.starts_with(b"#+") { 4 } else { 0 }))
+        }
+        .Log => log(line, mut out)
+        .Style => p.styles(line, 0, n, 0, mut out)
+        _ => p.words(line, 0, n, s, mut out)
+    }
+}
+
+/// Blood's package does it.
+priv fn Painter.theirs(mut p: Painter, line: [u8], from: u64, to: u64, mut out: Vec<(u32, u32)>) {
+    p.spans.clear()
+    let s = std.text.from_utf8_lossy(line[from..to])
+    syntax.lex_line(mut p.mood.theirs, s, mut p.spans)
+    for x in p.spans { out.push(((from + x.end).to_u32(), tone_of(x.tone))) }
+}
+
+/// The word of `all` that `d` starts with at `i`, by its length; 0 if none does.
+priv fn begins(all: str, d: [u8], i: u64, to: u64, first: bool) -> u64 {
+    let a: [u8] = all
+    let k: u64 = 1
+    let best: u64 = 0
+    while k < a.len() {
+        let e = a.find_byte(k, a.len(), ' ')
+        let n = e - k
+        if n > best && i + n <= to && d[i] == a[k] && d[i..(i + n)] == a[k..e] {
+            let ok = true
+            // Words have to end; a # has to stand alone; some only count when they come first.
+            if letter(a[k]) && i + n < to && (letter(d[i + n]) || digit(d[i + n])) { ok = false }
+            if a[k] == '#' && n == 1 && i > 0 && d[i - 1] != ' ' && d[i - 1] != 9 && d[i - 1] != ';' && d[i - 1] != '(' { ok = false }
+            if (a[k] == '*' && n == 1 || a[k] == '"' || a[k] == '.') && !first { ok = false }
+            if ok { best = n }
+        }
+        k = e + 1
+    }
+    best
+}
+
+/// The same for quotes that go on over lines, which are numbered; None if none does.
+priv fn long_quote(all: str, d: [u8], i: u64, to: u64) -> Option<(u32, u64)> {
+    let a: [u8] = all
+    let (k, at): (u64, u32) = (1, 0)
+    while k < a.len() {
+        let e = a.find_byte(k, a.len(), ' ')
+        if i + e - k <= to && d[i..(i + e - k)] == a[k..e] { return .Some((at, e - k)) }
+        k = e + 1
+        at += 1
+    }
+    .None
+}
+
+priv fn nth(all: str, at: u32) -> Vec<u8> {
+    let i: u32 = 0
+    for w in all.split(" ") { if w != "" {
+        if i == at { return if w == "[[" { b"]]".to_vec() } else { std.bytes.of_str("$w") } }
+        i += 1
+    } }
+    []
+}
+
+/// Most languages: remarks, quotes, numbers and words.
+priv fn Painter.words(mut p: Painter, line: [u8], from: u64, n: u64, s: Speech, mut out: Vec<(u32, u32)>) {
+    let open: [u8] = s.open
+    let shut: [u8] = s.shut
+    let quotes: [u8] = s.quotes
+    let nests = open == b"(*" || open == b"{-" || open == b"#|" || open == b"#=" || open == b"/-"
+    let first = from
+    while first < n && (line[first] == ' ' || line[first] == 9) { first += 1 }
+    let i = from
+    let named = false
+    let started = false
+    let data = s.sort == .Data || s.sort == .Yaml
+    let dashes = data || s.sort == .Lisp || s.name == "COBOL" || s.name == "PowerShell" || s.sort == .Forth || s.name == "Nix"
+    if first > from && p.mood.inside == 0 { out.push((first.to_u32(), 1)) }
+    if p.mood.inside == 0 { i = first }
+    // Perl's and Ruby's long remarks only begin at the margin.
+    let margin = open.len() > 1 && open[0] == '='
+    while i < n {
+        let at = i
+        if p.mood.inside == 1 {
+            while i < n {
+                if shut.len() > 0 && line[i..n].starts_with(shut) {
+                    i += shut.len()
+                    if margin { i = n }
+                    p.mood.deep -= std.num.min(p.mood.deep, 1)
+                    if p.mood.deep == 0 {
+                        p.mood.inside = 0
+                        break
+                    }
+                } else if nests && line[i..n].starts_with(open) {
+                    p.mood.deep += 1
+                    i += open.len()
+                } else { i += 1 }
+            }
+            out.push((i.to_u32(), 4))
+            continue
+        }
+        if p.mood.inside >= 10 {
+            let q = nth(s.long, p.mood.inside - 10)
+            while i < n && !line[i..n].starts_with(q) { i += if line[i] == 92 && q.len() > 0 && q[0] != 39 && s.name != "Go" { 2 } else { 1 } }
+            if i < n {
+                i += q.len()
+                p.mood.inside = 0
+            }
+            i = std.num.min(i, n)
+            out.push((i.to_u32(), 3))
+            continue
+        }
+        let c = line[i]
+        if c == ' ' || c == 9 {
+            while i < n && (line[i] == ' ' || line[i] == 9) { i += 1 }
+            out.push((i.to_u32(), 1))
+            continue
+        }
+        if open.len() > 0 && line[i..n].starts_with(open) && (!margin || i == 0) && !(open.len() == 1 && open[0] == '(' && s.sort == .Forth && !(i + 1 < n && line[i + 1] == ' ')) {
+            p.mood.inside = 1
+            p.mood.deep = 1
+            if open.len() == 2 && i + 2 < n {
+                // Its own end can't be part of how it starts.
+                i += 2
+                while i < n && p.mood.inside == 1 {
+                    if line[i..n].starts_with(shut) {
+                        i += shut.len()
+                        p.mood.deep -= 1
+                        if p.mood.deep == 0 { p.mood.inside = 0 }
+                    } else if nests && line[i..n].starts_with(open) {
+                        p.mood.deep += 1
+                        i += open.len()
+                    } else { i += 1 }
+                }
+                out.push((i.to_u32(), 4))
+            } else if margin {
+                i = n
+                out.push((i.to_u32(), 4))
+            } else {
+                i += open.len()
+                out.push((i.to_u32(), 4))
+            }
+            continue
+        }
+        if s.note.len() > 0 && begins(s.note, line, i, n, i == first) > 0 && !(s.sort == .Tex && i > 0 && line[i - 1] == 92) {
+            out.push((n.to_u32(), 4))
+            return
+        }
+        if s.long.len() > 0 { if long_quote(s.long, line, i, n) is .Some((k, m)) {
+            p.mood.inside = 10 + k
+            i += m
+            // An end on the same line is found when it goes on.
+            out.push((i.to_u32(), 3))
+            continue
+        } }
+        if quotes.find_byte(0, quotes.len(), c) < quotes.len() && !(c == 39 && i > from && (letter(line[i - 1]) || digit(line[i - 1]) || line[i - 1] == ')' || line[i - 1] == ']')) {
+            let k = i + 1
+            while k < n && line[k] != c { k += if line[k] == 92 { 2 } else { 1 } }
+            if k < n || c != 39 {
+                i = std.num.min(k + 1, n)
+                started = true
+                // What's before a colon is a name, not something said.
+                let e = i
+                while e < n && line[e] == ' ' { e += 1 }
+                out.push((i.to_u32(), if named { 7 } else if data && e < n && line[e] == ':' { 6 } else { 3 }))
+                named = false
+                continue
+            }
+        }
+        if c == '#' && i + 3 < n && (data || s.sort == .Plain || s.sort == .Braces) {
+            let k = i + 1
+            while k < n && (digit(line[k]) || line[k] >= 'a' && line[k] <= 'f' || line[k] >= 'A' && line[k] <= 'F') { k += 1 }
+            if k - i == 4 || k - i == 7 || k - i == 9 {
+                i = k
+                out.push((i.to_u32(), 5))
+                continue
+            }
+        }
+        if digit(c) || c == '.' && i + 1 < n && digit(line[i + 1]) && !(i > from && (letter(line[i - 1]) || digit(line[i - 1]))) {
+            while i < n && (letter(line[i]) || digit(line[i]) || line[i] == '.' && !(i + 1 < n && line[i + 1] == '.') || (line[i] == '-' || line[i] == '+') && (line[i - 1] == 'e' || line[i - 1] == 'E') && digit(line[at]) && !(at + 1 < n && line[at + 1] == 'x')) { i += 1 }
+            if i == at { i += 1 }
+            started = true
+            out.push((i.to_u32(), 5))
+            continue
+        }
+        if s.sort == .Tex && c == 92 {
+            i += 1
+            if i < n && !letter(line[i]) { i += 1 } else { while i < n && letter(line[i]) { i += 1 } }
+            if i < n && line[i] == '*' { i += 1 }
+            out.push((i.to_u32(), 2))
+            let word = line[at..i]
+            if (word == b"\\begin" || word == b"\\end") && i < n && line[i] == '{' {
+                out.push(((i + 1).to_u32(), 13))
+                i += 1
+                while i < n && line[i] != '}' { i += 1 }
+                out.push((i.to_u32(), 6))
+            }
+            continue
+        }
+        if s.sort == .Tex {
+            if c == '$' {
+                let k = i + 1
+                while k < n && line[k] != '$' { k += 1 }
+                i = std.num.min(k + 1, n)
+                out.push((i.to_u32(), 3))
+                continue
+            }
+            if letter(c) {
+                while i < n && letter(line[i]) { i += 1 }
+                out.push((i.to_u32(), 0))
+                continue
+            }
+        }
+        if (c == '$' || c == '%' && s.sort == .Batch) && i + 1 < n {
+            // Something that stands for something else.
+            i += 1
+            if line[i] == '(' || line[i] == '{' {
+                let e: u8 = if line[i] == '(' { ')' } else { '}' }
+                let k = i
+                while k < n && line[k] != e && line[k] != ' ' { k += 1 }
+                if k < n && line[k] == e { i = k + 1 }
+            } else { while i < n && (letter(line[i]) || digit(line[i])) { i += 1 } }
+            if c == '%' && i < n && line[i] == '%' { i += 1 }
+            started = true
+            out.push((i.to_u32(), if i > at + 1 { 9 } else { 13 }))
+            continue
+        }
+        if s.sort == .Lisp && c == ':' || c == '@' && i + 1 < n && letter(line[i + 1]) {
+            i += 1
+            while i < n && (letter(line[i]) || digit(line[i]) || line[i] == '-' && dashes || line[i] == '.') { i += 1 }
+            started = true
+            out.push((i.to_u32(), if c == '@' { 2 } else { 11 }))
+            continue
+        }
+        if s.sort == .Lisp && !(c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == 39 || c == '`' || c == ',') {
+            while i < n && !(line[i] == ' ' || line[i] == 9 || line[i] == '(' || line[i] == ')' || line[i] == '[' || line[i] == ']' || line[i] == '{' || line[i] == '}' || line[i] == '"' || line[i] == ';') { i += 1 }
+            let tone = seek(p.table, line[at..i], p.fold)
+            let head = at > from && line[at - 1] == '('
+            if tone == 0 && head { tone = 7 }
+            if named { tone = 7 }
+            named = head && (line[at..i].starts_with(b"def") || line[at..i] == b"func")
+            if named { tone = 2 }
+            out.push((i.to_u32(), tone))
+            continue
+        }
+        if letter(c) {
+            while i < n && (letter(line[i]) || digit(line[i]) || dashes && line[i] == '-' && i + 1 < n && (letter(line[i + 1]) || digit(line[i + 1]))) { i += 1 }
+            // Ruby and its kin end words with these.
+            if i < n && (line[i] == '?' || line[i] == '!') && s.sort == .Indent && !(i + 1 < n && line[i + 1] == '=') && (s.name == "Ruby" || s.name == "Elixir" || s.name == "Crystal" || s.name == "Julia" || s.name == "Vim script") { i += 1 }
+            let word = line[at..i]
+            let after = i
+            while after < n && (line[after] == ' ' || line[after] == 9) { after += 1 }
+            let next: u8 = if after < n { line[after] } else { 0 }
+            let tone = seek(p.table, word, p.fold)
+            let defines = s.defs.len() > 0 && holds(s.defs, word)
+            if defines && tone == 0 { tone = 2 }
+            if named && !defines { tone = 7 }
+            else if !started && s.sort == .Asm { tone = if next == ':' { 7 } else { 2 } }
+            else if !started && s.sort == .Docker { tone = 2 }
+            else if !started && data && (next == '=' || next == ':') || data && next == '=' || s.sort == .Yaml && next == ':' && (after + 1 >= n || line[after + 1] == ' ') && !started || s.sort == .Bib && next == '=' { tone = 6 }
+            else if s.sort == .Make && at == 0 && tone == 0 {
+                let k = i
+                while k < n && line[k] != ':' && line[k] != '=' { k += 1 }
+                tone = if k < n && line[k] == ':' && !(k + 1 < n && line[k + 1] == '=') { 7 } else if k < n { 6 } else { 0 }
+            }
+            else if tone == 0 && !data {
+                let caps = word.len() > 2
+                for x in word { if x >= 'a' && x <= 'z' { caps = false } }
+                tone = if i < n && line[i] == '(' || i + 1 < n && line[i] == '!' && line[i + 1] == '(' { 7 } else if caps && !p.fold && s.sort != .Plain { 11 } else if c >= 'A' && c <= 'Z' && !p.fold { 6 } else { 0 }
+            }
+            named = defines
+            started = true
+            out.push((i.to_u32(), tone))
+            continue
+        }
+        if data && c == '[' && i == first && s.sort == .Data {
+            let e = i
+            while e < n && line[e] != ']' { e += 1 }
+            while e < n && line[e] == ']' { e += 1 }
+            i = std.num.max(e, i + 1)
+            out.push((i.to_u32(), 7))
+            continue
+        }
+        if s.sort == .Batch && c == ':' && i == first {
+            out.push((n.to_u32(), 7))
+            return
+        }
+        if s.sort == .Yaml && (c == '&' || c == '*') && i + 1 < n && letter(line[i + 1]) {
+            i += 1
+            while i < n && (letter(line[i]) || digit(line[i]) || line[i] == '-') { i += 1 }
+            out.push((i.to_u32(), 11))
+            continue
+        }
+        // A dash that begins an entry leaves room for its name.
+        if !(s.sort == .Yaml && c == '-' || c == '.' && s.sort == .Asm) { started = true }
+        i += 1
+        if c != '*' && c != '(' && c != ' ' && c != '&' && c != '<' { named = false }
+        let sum = c == '+' || c == '-' || c == '*' || c == '/' || c == '=' || c == '<' || c == '>' || c == '!' || c == '&' || c == '|' || c == '^' || c == '%' || c == '~' || c == '?'
+        out.push((i.to_u32(), if sum { 12 } else { 13 }))
+    }
+}
+
+/// Stylesheets: what's chosen, what's set, and to what.
+priv fn Painter.styles(mut p: Painter, line: [u8], from: u64, n: u64, which: u32, mut out: Vec<(u32, u32)>) {
+    let s: view Speech = SPEECHES[if which == 0 { p.mine } else { find(b"css") }]
+    let table: view Vec<u64> = if which == 0 { p.table } else { p.style }
+    let e = n
+    while e > from && (line[e - 1] == ' ' || line[e - 1] == 9) { e -= 1 }
+    let brace = from
+    while brace < n && line[brace] != '{' { brace += 1 }
+    let chooses = brace < n || e > from && line[e - 1] == ','
+    let colon = false
+    let i = from
+    while i < n {
+        let at = i
+        if p.mood.inside == 1 {
+            while i < n && !line[i..n].starts_with(b"*/") { i += 1 }
+            if i < n {
+                i += 2
+                p.mood.inside = 0
+            }
+            out.push((i.to_u32(), 4))
+            continue
+        }
+        let c = line[i]
+        if c == '/' && i + 1 < n && line[i + 1] == '*' {
+            p.mood.inside = 1
+            i += 2
+            out.push((i.to_u32(), 4))
+            continue
+        }
+        if s.note.len() > 0 && c == '/' && i + 1 < n && line[i + 1] == '/' && !(i > from && line[i - 1] == ':') {
+            out.push((n.to_u32(), 4))
+            return
+        }
+        if c == '"' || c == 39 {
+            i += 1
+            while i < n && line[i] != c { i += if line[i] == 92 { 2 } else { 1 } }
+            i = std.num.min(i + 1, n)
+            out.push((i.to_u32(), 3))
+            continue
+        }
+        let picks = chooses && at < brace
+        if c == '@' || c == '$' || c == '#' || c == '.' && i + 1 < n && !digit(line[i + 1]) || letter(c) || c == '-' && i + 1 < n && (letter(line[i + 1]) || line[i + 1] == '-') {
+            i += 1
+            while i < n && (letter(line[i]) || digit(line[i]) || line[i] == '-') { i += 1 }
+            let after = i
+            while after < n && line[after] == ' ' { after += 1 }
+            let sets = !colon && !picks && after < n && line[after] == ':'
+            let tone: u32 = if c == '@' { 2 } else if c == '$' { 9 } else if sets { 6 } else if c == '#' && !picks { 5 } else if picks { 7 } else if i < n && line[i] == '(' { 7 } else { seek(table, line[at..i], false) }
+            out.push((i.to_u32(), tone))
+            continue
+        }
+        if digit(c) || c == '.' {
+            i += 1
+            while i < n && (letter(line[i]) || digit(line[i]) || line[i] == '.' || line[i] == '%') { i += 1 }
+            out.push((i.to_u32(), 5))
+            continue
+        }
+        if c == ':' { colon = true }
+        if c == ';' || c == '{' || c == '}' { colon = false }
+        i += 1
+        out.push((i.to_u32(), if c == ' ' || c == 9 { 1 } else { 13 }))
+    }
+}
+
+/// Pages and their kin. Scripts and styles in them are what they are.
+priv fn Painter.markup(mut p: Painter, line: [u8], mut out: Vec<(u32, u32)>) {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let at = i
+        if p.mood.inside == 2 {
+            while i < n && !line[i..n].starts_with(b"-->") { i += 1 }
+            if i < n {
+                i += 3
+                p.mood.inside = 0
+            }
+            out.push((i.to_u32(), 4))
+            continue
+        }
+        if p.mood.within > 0 {
+            let e = i
+            while e < n && !(line[e] == '<' && e + 1 < n && line[e + 1] == '/' && (line[e..n].starts_with(b"</script") || line[e..n].starts_with(b"</style"))) { e += 1 }
+            if e > i { if p.mood.within == 1 { p.theirs(line, i, e, mut out) } else { p.styles(line, i, e, 1, mut out) } }
+            i = e
+            if i >= n { return }
+            p.mood.within = 0
+            p.mood.inside = 0
+            p.mood.theirs = syntax.start("tsx")
+        }
+        if p.mood.inside != 3 && line[i..n].starts_with(b"<!--") {
+            p.mood.inside = 2
+            i += 4
+            out.push((i.to_u32(), 4))
+            continue
+        }
+        if p.mood.inside != 3 && line[i] == '<' && i + 1 < n && (letter(line[i + 1]) || line[i + 1] == '/' || line[i + 1] == '!' || line[i + 1] == '?') {
+            i += 1
+            while i < n && line[i] != ' ' && line[i] != '>' && line[i] != 9 { i += 1 }
+            out.push((i.to_u32(), 2))
+            let tag = line[(at + 1)..i]
+            p.mood.deep = if tag == b"script" { 1 } else if tag == b"style" { 2 } else { 0 }
+            p.mood.inside = 3
+            continue
+        }
+        if p.mood.inside == 3 {
+            // What a tag is given.
+            let c = line[i]
+            if c == '>' {
+                i += 1
+                out.push((i.to_u32(), 2))
+                p.mood.inside = 0
+                p.mood.within = if at > 0 && line[at - 1] == '/' { 0 } else { p.mood.deep }
+            } else if c == '"' || c == 39 {
+                i = std.num.min(line.find_byte(i + 1, n, c) + 1, n)
+                out.push((i.to_u32(), 3))
+            } else if letter(c) || c == ':' || c == '@' {
+                while i < n && line[i] != '=' && line[i] != ' ' && line[i] != '>' && line[i] != 9 && !(line[i] == '/' && i + 1 < n && line[i + 1] == '>') { i += 1 }
+                out.push((i.to_u32(), 6))
+            } else {
+                i += 1
+                out.push((i.to_u32(), if c == ' ' || c == 9 { 1 } else if c == '/' || c == '?' { 2 } else { 13 }))
+            }
+            continue
+        }
+        if line[i] == '&' {
+            let k = i + 1
+            while k < n && k < i + 12 && (letter(line[k]) || digit(line[k]) || line[k] == '#') { k += 1 }
+            if k < n && line[k] == ';' && k > i + 1 {
+                i = k + 1
+                out.push((i.to_u32(), 5))
+                continue
+            }
+        }
+        if (line[i] == '{' || line[i] == '%') && i + 1 < n && (line[i + 1] == '{' || line[i + 1] == '%' || line[i + 1] == '>') {
+            i += 2
+            out.push((i.to_u32(), 2))
+            continue
+        }
+        i += 1
+        while i < n && line[i] != '<' && line[i] != '&' && line[i] != '{' && line[i] != '%' { i += 1 }
+        out.push((i.to_u32(), 0))
+    }
+}
+
+/// Markdown as it's written.
+priv fn Painter.prose(mut p: Painter, line: [u8], equals: bool, mut out: Vec<(u32, u32)>) {
+    let n = line.len()
+    let first: u64 = 0
+    while first < n && (line[first] == ' ' || line[first] == 9) { first += 1 }
+    if line[first..n].starts_with(b"```") || line[first..n].starts_with(b"~~~") {
+        p.mood.inside = if p.mood.inside == 0 { 1 } else { 0 }
+        out.push((n.to_u32(), 4))
+        return
+    }
+    if p.mood.inside == 1 {
+        out.push((n.to_u32(), 3))
+        return
+    }
+    let k = first
+    while k < n && line[k] == (if equals { '=' } else { '#' }) { k += 1 }
+    if k > first && k < n && line[k] == ' ' {
+        out.push((k.to_u32(), 2))
+        out.push((n.to_u32(), 7))
+        return
+    }
+    if first < n && line[first] == '>' {
+        out.push((n.to_u32(), 4))
+        return
+    }
+    let i = first
+    if first > 0 { out.push((first.to_u32(), 1)) }
+    if i + 1 < n && (line[i] == '-' || line[i] == '*' || line[i] == '+') && line[i + 1] == ' ' {
+        i += 1
+        out.push((i.to_u32(), 2))
+    } else if i < n && digit(line[i]) {
+        let k = i
+        while k < n && digit(line[k]) { k += 1 }
+        if k + 1 < n && (line[k] == '.' || line[k] == ')') && line[k + 1] == ' ' {
+            i = k + 1
+            out.push((i.to_u32(), 2))
+        }
+    }
+    while i < n {
+        let c = line[i]
+        if c == '`' || c == '*' && i + 1 < n && line[i + 1] == '*' {
+            let m: u64 = if c == '*' { 2 } else { 1 }
+            let k = i + m
+            while k < n && !(line[k] == c && (m == 1 || k + 1 < n && line[k + 1] == c)) { k += 1 }
+            if k < n {
+                i = k + m
+                out.push((i.to_u32(), if c == '`' { 3 } else { 7 }))
+                continue
+            }
+        }
+        if c == '[' {
+            let k = line.find_byte(i, n, ']')
+            if k + 1 < n && (line[k + 1] == '(' || line[k + 1] == '[' || line[k + 1] == ':') {
+                out.push(((k + 1).to_u32(), 6))
+                let e = line.find_byte(k + 1, n, if line[k + 1] == '(' { ')' } else { ']' })
+                i = if line[k + 1] == ':' { k + 1 } else { std.num.min(e + 1, n) }
+                if i > k + 1 { out.push((i.to_u32(), 4)) }
+                continue
+            }
+        }
+        i += 1
+        while i < n && line[i] != '`' && line[i] != '*' && line[i] != '[' { i += 1 }
+        out.push((i.to_u32(), 0))
+    }
+}
+
+/// What programs write down: when, how bad, and what.
+priv fn log(line: [u8], mut out: Vec<(u32, u32)>) {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let at = i
+        let c = line[i]
+        if c == '"' {
+            i = std.num.min(line.find_byte(i + 1, n, '"') + 1, n)
+            out.push((i.to_u32(), 3))
+            continue
+        }
+        if digit(c) {
+            while i < n && (digit(line[i]) || line[i] == ':' || line[i] == '.' || line[i] == '-' || line[i] == '/' || line[i] == ',' && i + 1 < n && digit(line[i + 1]) || (line[i] == 'T' || line[i] == 'Z') && i > at + 4) { i += 1 }
+            // Times stand back; other numbers don't.
+            let when = false
+            for x in line[at..i] { if x == ':' || x == '-' { when = true } }
+            out.push((i.to_u32(), if when { 4 } else { 5 }))
+            continue
+        }
+        if letter(c) {
+            while i < n && (letter(line[i]) || digit(line[i])) { i += 1 }
+            let tone: u32 = match std.text.ascii_lower_str(std.text.from_utf8_lossy(line[at..i])) {
+                "error" | "err" | "fatal" | "critical" | "crit" | "panic" | "emerg" | "alert" | "failed" | "failure" | "exception" | "e" | "denied" => 15
+                "warn" | "warning" | "w" | "deprecated" => 3
+                "info" | "notice" | "ok" | "success" | "started" | "passed" => 14
+                "debug" | "trace" | "verbose" => 4
+                "true" | "false" | "null" | "none" => 11
+                _ => 0
+            }
+            if i - at == 1 && !(i < n && line[i] == '/' || at > 0 && line[at - 1] == '[' || at == 0) { tone = 0 }
+            out.push((i.to_u32(), tone))
+            continue
+        }
+        i += 1
+        out.push((i.to_u32(), if c == ' ' || c == 9 { 1 } else { 13 }))
+    }
+}
+
+/// By its place among the inks.
+priv fn tone_of(t: syntax.Tone) -> u32 {
+    match t {
+        .Plain => 0, .Space => 1, .Keyword => 2, .StringLit => 3, .Comment => 4, .Number => 5, .Type => 6, .Function => 7, .Property => 8
+        .Parameter => 9, .Variable => 10, .Constant => 11, .Operator => 12, .Punctuation => 13, .Addition => 14, .Deletion => 15, .Info => 16
+    }
+}
