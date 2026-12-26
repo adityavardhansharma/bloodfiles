@@ -137,41 +137,6 @@ priv fn l_tree6(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut t: [u
     n - 64
 }
 
-/// A step of a letter where a match has just ended. Chances depend on the letter `like` that
-/// would have gone on with it, for as long as they agree: until then `off` is 256.
-@inline(always)
-@overflow(wrap)
-priv fn q_along(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u32, mut m: u32, mut ix: u32, mut p: u32, mut off: u32, mut like: u32) {
-    let want = like & off
-    like = like << 1
-    let off0 = off ^ want
-    let ix0 = base + off0 + (like & off0) + m * 2
-    let ix1 = base + want + (like & want) + m * 2 + 1
-    let a = all.probs[(ix0 & 16383).to_u64()].to_u32()
-    let b = all.probs[(ix1 & 16383).to_u64()].to_u32()
-    let zero = q_step(src, mut range, mut code, mut at, mut all, ix, p)
-    p = b ^ (a ^ b) & zero
-    ix = ix1 ^ (ix0 ^ ix1) & zero
-    off = want ^ (off0 ^ want) & zero
-    m = m * 2 + 1 + zero
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn q_like(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u32, letter: u32) -> u64 {
-    let (m, off, like) = (1u32, 0x100u32, letter << 1)
-    let ix = base + 0x101 + (like & 0x100)
-    let p = all.probs[(ix & 16383).to_u64()].to_u32()
-    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
-    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
-    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
-    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
-    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
-    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
-    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
-    (m * 2 + 1 + q_step(src, mut range, mut code, mut at, mut all, ix, p)).to_u64()
-}
-
 @inline(always)
 @overflow(wrap)
 priv fn q_len(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u64, ps: u64) -> u64 {
@@ -193,9 +158,58 @@ priv struct Going {
     priv lc: u64
     priv lp_mask: u64
     priv pb_mask: u64
+    priv rep0: u64
 }
 
-/// Plain letters up to the next match, of which the first bit is read already when it returns
+/// The last `n` bits of a letter, below `m`.
+@inline(always)
+@overflow(wrap)
+priv fn l_rest(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut t: [u16], from: u64, n: u64) -> u64 {
+    if n == 0 { return from }
+    let m = from
+    let p = t[m & 255].to_u32()
+    if n >= 7 { l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 128) }
+    if n >= 6 { l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 128) }
+    if n >= 5 { l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 128) }
+    if n >= 4 { l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 128) }
+    if n >= 3 { l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 128) }
+    if n >= 2 { l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 128) }
+    let k = m & 255
+    let (all8, _) = std.u64.borrowing_sub(k * 2 + 1, 0, l_step(src, mut range, mut code, mut at, mut t, k, p))
+    all8
+}
+
+/// The bit with `n` more below it, of a letter that has been the same as `like` so far. True when
+/// this one is too.
+@inline(always)
+@overflow(wrap)
+priv fn l_same(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut t: [u16], like: u64, n: u64) -> bool {
+    let one = like >> n & 1
+    let ix = 0x100 + ((one << 8 | (0x100 | like) >> (n + 1)) & 511)
+    let p = t[ix].to_u32()
+    let bit: u64 = if l_step(src, mut range, mut code, mut at, mut t, ix, p) { 0 } else { 1 }
+    // One question, not two: neither bit is one that can be foreseen, only that they're the same.
+    std.u64.black_box(bit ^ one) == 0
+}
+
+/// A letter where a match has just ended. Its chances depend on the letter `like` that would have
+/// gone on with it, for as long as they agree. Up to there it's known beforehand which they are,
+/// so nothing has to wait; from there on it's a plain one.
+@inline(always)
+@overflow(wrap)
+priv fn l_like(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut t: [u16], like: u64) -> u64 {
+    if t.len() < 0x300 { return 0 }
+    if !l_same(src, mut range, mut code, mut at, mut t, like, 7) { return l_rest(src, mut range, mut code, mut at, mut t, ((0x100 | like) >> 7) ^ 1, 7) }
+    if !l_same(src, mut range, mut code, mut at, mut t, like, 6) { return l_rest(src, mut range, mut code, mut at, mut t, ((0x100 | like) >> 6) ^ 1, 6) }
+    if !l_same(src, mut range, mut code, mut at, mut t, like, 5) { return l_rest(src, mut range, mut code, mut at, mut t, ((0x100 | like) >> 5) ^ 1, 5) }
+    if !l_same(src, mut range, mut code, mut at, mut t, like, 4) { return l_rest(src, mut range, mut code, mut at, mut t, ((0x100 | like) >> 4) ^ 1, 4) }
+    if !l_same(src, mut range, mut code, mut at, mut t, like, 3) { return l_rest(src, mut range, mut code, mut at, mut t, ((0x100 | like) >> 3) ^ 1, 3) }
+    if !l_same(src, mut range, mut code, mut at, mut t, like, 2) { return l_rest(src, mut range, mut code, mut at, mut t, ((0x100 | like) >> 2) ^ 1, 2) }
+    if !l_same(src, mut range, mut code, mut at, mut t, like, 1) { return l_rest(src, mut range, mut code, mut at, mut t, ((0x100 | like) >> 1) ^ 1, 1) }
+    if l_same(src, mut range, mut code, mut at, mut t, like, 0) { like } else { like ^ 1 }
+}
+
+/// Letters up to the next match, of which the first bit is read already when it returns
 /// true. They're by themselves so that all they work with has a register: a third of the time
 /// goes here.
 @inline(never)
@@ -209,10 +223,12 @@ priv fn letters(src: [u8], mut all: Lzma2, mut dst: [u8], mut g: Going) -> bool 
         let seen = pos - g.start
         let prev: u64 = if seen == 0 { 0 } else { dst[pos - 1].to_u64() }
         let base = OFF_LITERAL + (((seen & g.lp_mask) << g.lc) + (prev >> (8 - g.lc))) * 0x300
-        let s = l_tree(src, mut range, mut code, mut at, mut all.probs[base..base + 256])
+        let s = if state >= 7 {
+            l_like(src, mut range, mut code, mut at, mut all.probs[base..base + 0x300], dst[pos - g.rep0 - 1].to_u64())
+        } else { l_tree(src, mut range, mut code, mut at, mut all.probs[base..base + 0x300]) }
         dst[pos] = (s & 255).to_u8()
         pos += 1
-        state = if state < 4 { 0 } else { state - 3 }
+        state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
         if pos >= g.stop || at >= g.enough { break }
         if q_bit(src, mut range, mut code, mut at, mut all, OFF_IS_MATCH + state * 16 + (seen + 1 & g.pb_mask)) != 0 {
             more = true
@@ -238,27 +254,18 @@ priv fn lzma_quick(src: [u8], mut rc: RangeDec, mut place: u64, stop: u64, goal:
     let state = st.state
     let (rep0, rep1, rep2, rep3) = (st.rep0, st.rep1, st.rep2, st.rep3)
     let pb_mask = (1u64 << st.pb) - 1
-    let lp_mask = (1u64 << st.lp) - 1
-    let lc = st.lc
     let dict = st.dict_size
     let bad = false
-    let g = Going { range: range, code: code, at: at, pos: pos, state: state, enough: enough, stop: stop, start: dict_start, lc: lc, lp_mask: lp_mask, pb_mask: pb_mask }
+    let g = Going { range: range, code: code, at: at, pos: pos, state: state, enough: enough, stop: stop, start: dict_start, lc: st.lc, lp_mask: (1u64 << st.lp) - 1, pb_mask: pb_mask, rep0: rep0 }
     while pos < stop && at < enough {
         let seen = pos - dict_start
         let ps = seen & pb_mask
         if q_bit(src, mut range, mut code, mut at, mut all, OFF_IS_MATCH + state * 16 + ps) == 0 {
-            if state >= 7 {
-                if rep0 >= seen {
-                    bad = true
-                    break
-                }
-                let base = OFF_LITERAL + (((seen & lp_mask) << lc) + (dst[pos - 1].to_u64() >> (8 - lc))) * 0x300
-                let s = q_like(src, mut range, mut code, mut at, mut all, base.to_u32(), dst[pos - rep0 - 1].to_u32())
-                state = if state < 10 { state - 3 } else { state - 6 }
-                dst[pos] = (s & 255).to_u8()
-                pos += 1
-                continue
+            if state >= 7 && rep0 >= seen {
+                bad = true
+                break
             }
+            g.rep0 = rep0
             g.range = range
             g.code = code
             g.at = at
