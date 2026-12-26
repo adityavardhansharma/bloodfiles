@@ -6,12 +6,14 @@ fn no(why: str) -> reach.Unreached { reach.Unreached { why: why.clone() } }
 /// What the server says: a number, and words for people.
 struct Said { code: u64, text: str }
 
-/// One who's logged in. `last`: when anything was said last.
-struct Talk { wire: veil.Wire, last: u64 }
+/// One who's logged in. `last`: when anything was said last. `ahead`: when a door for the next file
+/// was asked for before there was one to fetch, which saves a way there and back; 0 is not at all.
+/// `door`: the answer, once heard.
+struct Talk { wire: veil.Wire, last: u64, ahead: u64, unheard: bool, door: u64 }
 
-/// What the server is able to do beyond the oldest things.
+/// What the server is able to do beyond the oldest things. `modeless`: not even permissions.
 @derive(Copy)
-struct Can { facts: bool, times: bool, plainer: bool }
+struct Can { facts: bool, times: bool, plainer: bool, modeless: bool }
 
 fn Talk.hear(mut t: Talk) -> Option<Said> needs { line.Net, std.sys.Clock } {
     let l = t.wire.words()?
@@ -30,7 +32,40 @@ fn Talk.hear(mut t: Talk) -> Option<Said> needs { line.Net, std.sys.Clock } {
     .Some(Said { code, text })
 }
 
-fn Talk.say(mut t: Talk, what: [u8]) -> bool needs { line.Net } {
+/// Asks for a door for the next file, and doesn't wait.
+fn Talk.knock(mut t: Talk, old: bool) needs { line.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if t.say(if old { b"PASV" } else { b"EPSV" }) {
+        t.ahead = now
+        t.unheard = true
+    }
+}
+
+/// The answer to that has to be heard before anything else.
+priv fn Talk.settle(mut t: Talk) needs { line.Net, std.sys.Clock } {
+    if !t.unheard { return }
+    t.unheard = false
+    t.door = if t.hear() is .Some(s) { door(s) } else { 0 }
+}
+
+/// The door that was asked for before, if it's still open for sure.
+fn Talk.asked(mut t: Talk) -> u64 needs { line.Net, std.sys.Clock } {
+    t.settle()
+    let fresh = std.sys.Clock.now() - t.ahead < 5_000_000_000
+    let n = std.mem.replace(mut t.door, 0)
+    if fresh { n } else { 0 }
+}
+
+/// The number in what a server says about where it waits; 0 when there's none.
+/// It says a number for itself as well, which is wrong behind many routers, and could be someone
+/// else's on purpose.
+fn door(s: Said) -> u64 {
+    let n = number_in(s.text, 40, 41)
+    if s.code == 229 && n.len() == 1 { n[0] } else if s.code == 227 && n.len() == 6 { n[4] * 256 + n[5] } else { 0 }
+}
+
+fn Talk.say(mut t: Talk, what: [u8]) -> bool needs { line.Net, std.sys.Clock } {
+    t.settle()
     let l: Vec<u8> = std.Vec.with_capacity(what.len() + 2)
     l.push_bytes(what)
     l.push_bytes(b"\r\n")
@@ -72,9 +107,7 @@ pub struct Host {
     most: std.sync.Atomic<u64>
     files: std.sync.Mutex<Vec<Open>>
     names: std.sync.Atomic<u64>
-    lists: std.sync.Mutex<Vec<(Vec<u8>, u64, Vec<reach.Thing>)>>
-    /// Goes up whenever something changes: a list from before isn't right.
-    turn: std.sync.Atomic<u64>
+    shelf: std.sync.Mutex<Shelf>
     alive: std.sync.Atomic<u32>
     over: std.sync.Semaphore
 }
@@ -99,7 +132,7 @@ fn Host.greet(h: Host, first: bool) -> Talk needs { line.Net, std.sys.Dns, std.s
     let (cord, ip) = reach.Cord.found(if ip == "" { h.host.clone() } else { ip }, h.port)?
     h.ip.with(|mut x: str| -> () { x = ip.clone() })
     cord.patience(60000)
-    let t = Talk { wire: veil.Wire.new(cord), last: 0 }
+    let t = Talk { wire: veil.Wire.new(cord), last: 0, ahead: 0, unheard: false, door: 0 }
     let went = try h.greeted(mut t, first)
     if went is .Err(e) {
         t.wire.shut()
@@ -274,21 +307,16 @@ priv fn Host.start(h: Host, mut t: Talk, folder: [u8], what: [u8], from: u64) ->
         let Some(s) = t.ask(words("CWD", folder)) else { fail gone }
         if s.code / 100 != 2 { fail meaning(s, 2) }
     }
-    let port: u64 = 0
+    let port = t.asked()
     let old = h.can.with(|mut c: Can| -> bool { c.plainer })
-    if !old {
+    if port == 0 && !old {
         let Some(s) = t.ask(b"EPSV") else { fail gone }
-        if s.code == 229 {
-            let n = number_in(s.text, 40, 41)
-            if n.len() == 1 { port = n[0] }
-        } else { h.can.with(|mut c: Can| -> () { c.plainer = true }) }
+        port = door(s)
+        if s.code != 229 { h.can.with(|mut c: Can| -> () { c.plainer = true }) }
     }
     if port == 0 {
         let Some(s) = t.ask(b"PASV") else { fail gone }
-        let n = number_in(s.text, 40, 41)
-        // It says a number for itself as well, which is wrong behind many routers, and could be
-        // someone else's on purpose.
-        if s.code == 227 && n.len() == 6 { port = n[4] * 256 + n[5] }
+        port = door(s)
     }
     if port == 0 || port > 65535 { fail std.os.Errno { code: 71 } }
     if from > 0 && !what.starts_with(b"APPE") {
@@ -338,6 +366,7 @@ fn Host.finish(h: Host, move f: Flow, all: bool) needs { line.Net, std.sys.Clock
         if all { fail std.os.Errno { code: 107 } }
         return
     }
+    if all { t.knock(h.can.with(|mut c: Can| -> bool { c.plainer })) }
     h.give(move t)
     if all && s is .Some(x) && x.code / 100 != 2 { fail meaning(x, 5) }
 }

@@ -127,10 +127,12 @@ list of 1,000 names, 1,000 small files.
 
 | | | here | there |
 |---|---|--:|--:|
-| FTP, curl | read | **261–378** | 199–224 |
-| | write | **604–658** | 504–594 |
-| | list | **55** | 29 |
-| | small files | **1,966** | 1,740 (one connection) |
+| FTP (vsftpd), curl | one file to disk | 205–211 | 698–812 |
+| | the same, thrown away | **283–296** | 168–171 |
+| | write | 529–548 | 521–528 |
+| | list | **39–58** | 17–20 |
+| | small files, down | 170–271 | 596–865 (eight connections: 414–536) |
+| | small files, up | 201–232 | |
 | FTPS, curl | read | 808–835 | 823–881 |
 | | write | **876–1,031** | 790–872 |
 | | small files | 2,442–2,513 | 2,492–2,772 |
@@ -146,7 +148,8 @@ list of 1,000 names, 1,000 small files.
 | | write | **5,589–5,649** | 5,230–5,269 |
 | | list | 324 | 747 |
 
-The FTP rows are from 26 December, the others from the 23rd. Since then SMB signs what it sends, and
+The FTP rows are from 26 December, against vsftpd, which is a real server; the ones before were
+against one in Python that was the limit itself. The others are from the 23rd. Since then SMB signs what it sends, and
 was faster than `smbclient` with signing on; the SMB rows are from before, without it.
 
 ## Pictures and films

@@ -62,18 +62,35 @@ priv fn Host.stop(h: Host, id: u64) needs { line.Net, std.sys.Clock } fails { st
     let f = h.flow_of(id)
     if move f is .Some(f) {
         let up = f.up
-        h.finish(move f, up)?
-        if up { h.forget() }
+        let went = try h.finish(move f, up)
+        if up { if went is .Err(e) {
+            h.forget()
+            fail e
+        } }
+        if up { h.arrived(id) }
     }
 }
 
 /// The lists that were kept aren't right any more.
 priv fn Host.forget(h: Host) {
-    let _ = h.turn.fetch_add(1, .AcqRel)
-    h.lists.with(|mut l: Vec<(Vec<u8>, u64, Vec<reach.Thing>)>| -> () { l.clear() })
+    h.shelf.with(|mut s: Shelf| -> () { s.clear() })
 }
 
+/// One file is different now.
+priv fn Host.learned(h: Host, path: [u8], now: Option<reach.Look>) { h.shelf.with(|mut s: Shelf| -> () { s.learn(path, now) }) }
+
 /// What to know of an open file.
+/// All of a file is on the server.
+priv fn Host.arrived(h: Host, id: u64) {
+    let path: Vec<u8> = []
+    let l = reach.Look { kind: .File }
+    h.files.with(|mut o: Vec<Open>| -> () { one(mut o, id, |mut x: Open| -> () {
+        path = x.path.clone()
+        l = reach.Look { kind: .File, size: x.size, changed: x.changed }
+    }) })
+    if path.len() > 0 { h.learned(path, .Some(l)) }
+}
+
 @derive(Copy)
 priv struct State { fd: i32, size: u64, fresh: bool, dirty: bool, gone: bool }
 priv fn Host.about(h: Host, id: u64) -> (Vec<u8>, State) {
@@ -103,24 +120,16 @@ priv fn Host.lines(h: Host, path: [u8]) -> Vec<Vec<u8>> needs { line.Net, std.sy
     move out
 }
 
-/// What's in a folder on the server. Kept for a moment where it's the only way to look at a file.
+/// What's in a folder on the server.
 priv fn Host.theirs(h: Host, path: [u8]) -> Vec<reach.Thing> needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
     let can = h.can.with(|mut c: Can| -> Can { c })
-    let turn = h.turn.load(.Acquire)
+    let turn = h.shelf.with(|mut s: Shelf| -> u64 { s.turn })
     let all = h.lines(path)?
     let now = seconds()
     let out: Vec<reach.Thing> = []
     for l in all { if (if can.facts { fact(l) } else { listed(l, now) }) is .Some(t) { if t.name.view_of().find_byte(0, t.name.len(), 47) == t.name.len() { out.push(reach.Thing { name: t.name.clone(), look: t.look }) } } }
-    if !can.facts {
-        let kept: Vec<reach.Thing> = []
-        for t in out { kept.push(reach.Thing { name: t.name.clone(), look: t.look }) }
-        let at = std.sys.Clock.now()
-        h.lists.with(|mut l: Vec<(Vec<u8>, u64, Vec<reach.Thing>)>| -> () {
-            l.retain(|x: (Vec<u8>, u64, Vec<reach.Thing>)| at - x.1 < 3_000_000_000 && x.0.view_of() != path)
-            // Something may have changed since we asked.
-            if h.turn.load(.Acquire) == turn { l.push((path.to_vec(), at, std.mem.take(mut kept))) }
-        })
-    }
+    let at = std.sys.Clock.now()
+    h.shelf.with(|mut s: Shelf| -> () { s.keep(path, turn, at, out) })
     move out
 }
 
@@ -156,6 +165,9 @@ pub fn Host.look(h: Host, path: [u8]) -> reach.Look needs { line.Net, std.sys.Dn
 priv fn Host.there(h: Host, path: [u8]) -> reach.Look needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
     if path == b"/" { return reach.Look { kind: .Dir } }
     let can = h.can.with(|mut c: Can| -> Can { c })
+    let at = std.sys.Clock.now()
+    let had = h.shelf.with(|mut s: Shelf| -> Option<Option<reach.Look>> { s.find(path, at, if can.facts { 1_000_000_000 } else { 3_000_000_000 }) })
+    if had is .Some(x) { match x { .Some(l) => return l, .None => fail wrong(2) } }
     if can.facts {
         let s = h.tell(words("MLST", path))?
         if s.code != 250 { fail meaning(s, 2) }
@@ -164,15 +176,6 @@ priv fn Host.there(h: Host, path: [u8]) -> reach.Look needs { line.Net, std.sys.
     }
     let up = disk.parent(path).to_vec()
     let name = disk.name_of(path)
-    let at = std.sys.Clock.now()
-    let had = h.lists.with(|mut l: Vec<(Vec<u8>, u64, Vec<reach.Thing>)>| -> Option<Option<reach.Look>> {
-        for x in l { if x.0 == up && at - x.1 < 3_000_000_000 {
-            for t in x.2 { if t.name == name { return .Some(.Some(t.look)) } }
-            return .Some(.None)
-        } }
-        .None
-    })
-    if had is .Some(x) { match x { .Some(l) => return l, .None => fail wrong(2) } }
     for t in h.theirs(up)? { if t.name == name { return t.look } }
     fail wrong(2)
 }
@@ -491,8 +494,11 @@ priv fn Host.over_held(h: Host, id: u64) needs { line.Net, std.sys.Dns, std.sys.
         }
         let sent = f.at
         h.finish(move f, true)?
-        if bad != 0 || s.dirty && sent < s.size { fail wrong(if bad != 0 { bad } else { 5 }) }
-        h.forget()
+        if bad != 0 || s.dirty && sent < s.size {
+            h.forget()
+            fail wrong(if bad != 0 { bad } else { 5 })
+        }
+        h.arrived(id)
     }
     let mode: Option<u32> = .None
     let time: Option<i64> = .None
@@ -538,8 +544,17 @@ pub fn Host.shut(h: Host, file: [u8]) needs { line.Net, std.sys.Dns, std.sys.Ran
 
 pub fn Host.make_dir(h: Host, path: [u8]) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
     let s = h.tell(words("MKD", path))?
+    if s.code / 100 == 2 {
+        h.learned(path, .Some(reach.Look { kind: .Dir, changed: seconds() }))
+        // There's nothing in it yet.
+        let at = std.sys.Clock.now()
+        h.shelf.with(|mut s: Shelf| -> () {
+            let turn = s.turn
+            s.keep(path, turn, at, [])
+        })
+        return
+    }
     h.forget()
-    if s.code / 100 == 2 { return }
     let e = meaning(s, 13)
     if (try h.there(path)) is .Ok(_) { fail wrong(17) }
     fail e
@@ -553,6 +568,10 @@ pub fn Host.remove(h: Host, path: [u8], dir: bool) needs { line.Net, std.sys.Dns
     } } }) }
     if only_here { return }
     let s = h.tell(words(if dir { "RMD" } else { "DELE" }, path))?
+    if s.code / 100 == 2 && !dir {
+        h.learned(path, .None)
+        return
+    }
     h.forget()
     if s.code / 100 == 2 { return }
     let e = meaning(s, 13)
@@ -607,12 +626,23 @@ pub fn Host.rename(h: Host, from: [u8], to: [u8], over: bool) needs { line.Net, 
 }
 
 priv fn Host.mode(h: Host, path: [u8], mode: u32) needs { line.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, kernel.Calls, reach.Doorman } fails { std.os.Errno } {
+    if h.can.with(|mut c: Can| -> bool { c.modeless }) { return }
     let m = mode & 0o777
     let s = h.tell(words("SITE CHMOD ${m >> 6 & 7}${m >> 3 & 7}${m & 7}", path))?
-    h.forget()
-    if s.code / 100 == 2 { return }
+    if s.code == 200 || s.code == 250 {
+        let at = std.sys.Clock.now()
+        h.shelf.with(|mut s: Shelf| -> () { if s.find(path, at, 3_000_000_000) is .Some(.Some(l)) {
+            let l = l
+            l.mode = l.mode & 0o7000 | m
+            s.learn(path, .Some(l))
+        } else { s.clear() } })
+        return
+    }
     // Servers without such things have nothing to set.
-    if s.code == 500 || s.code == 501 || s.code == 502 || s.code == 504 || s.code == 202 { return }
+    if s.code / 100 == 2 || s.code == 500 || s.code == 501 || s.code == 502 || s.code == 504 {
+        h.can.with(|mut c: Can| -> () { c.modeless = true })
+        return
+    }
     fail meaning(s, 13)
 }
 
