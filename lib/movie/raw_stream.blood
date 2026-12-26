@@ -1,0 +1,54 @@
+/// A bare H.264 stream from beginning to end, for trying things out.
+namespace movie
+
+/// A stream being decoded: one task feeds, one takes what comes out.
+pub struct Line { priv d: Vec<u8>, priv shown: std.sync.Channel<Shown>, jobs: Queue, pub pool: Pool, ahead: u64 }
+
+pub fn Line.new(move d: Vec<u8>, crew: Crew) -> Line { Line { d: move d, shown: std.sync.Channel.unbounded<Shown>(), jobs: crew.jobs, pool: crew.pool, ahead: crew.hands.len() + 5 } }
+
+pub fn Line.feed(l: Line) needs { Own } {
+    let f = Front4.new(l.ahead)
+    for u in film.units(l.d) {
+        let got = try f.unit(u, 0, l.pool)
+        if move got is .Ok(j) { if move j is .Some(job) { l.jobs.push(job) } }
+        for s in f.out { let _ = l.shown.send(s) }
+        f.out = []
+    }
+    if f.flush(l.pool) is .Some(job) { l.jobs.push(job) }
+    for s in f.out { let _ = l.shown.send(s) }
+    l.shown.close()
+}
+
+/// The next picture in the order of showing, finished.
+pub fn Line.next(l: Line) -> Option<Shown> needs { Own } {
+    let Ok(s) = try l.shown.recv() else { return .None }
+    while !s.pic.finished() {}
+    .Some(s)
+}
+
+pub fn Line.close(move l: Line) {
+    let Line { d: _, shown, .. } = move l
+    std.sync.Channel.release(move shown)
+}
+
+/// A picture's points as bytes, without what's cut off: one byte each, or two with more than eight
+/// bits.
+pub fn Shown.bytes(s: Shown) -> Vec<u8> needs { Own } {
+    let l = s.look
+    let (w, h) = (l.w - l.crop[0] - l.crop[1], l.h - l.crop[2] - l.crop[3])
+    let two: u64 = if l.bits > 8 { 2 } else { 1 }
+    let out = std.Vec.zeroed_u8((w * h + (if l.grey { 0 } else { 2 * (w + l.sub[0] >> l.sub[0]) * (h + l.sub[1] >> l.sub[1]) })) * two)
+    let line = std.Vec.zeroed_u8(w * 2 + 2)
+    let at: u64 = 0
+    for c in 0..(if l.grey { 1u64 } else { 3 }) {
+        let (p, step) = match c { 0 => (s.pic.y, s.pic.ys), 1 => (s.pic.u, s.pic.cs), _ => (s.pic.v, s.pic.cs) }
+        let (sx, sy) = if c == 0 { (0u64, 0u64) } else { (l.sub[0], l.sub[1]) }
+        let n = (w + sx >> sx) * two
+        for y in 0..(h + sy >> sy) {
+            Own.get(p + (y + (l.crop[2] >> sy)) * step + (l.crop[0] >> sx) * 2, mut line[0..((w + sx >> sx) * 2)])
+            if two == 2 { let _ = std.slice.copy_from(mut out[at..(at + n)], line[0..n]) } else { for x in 0..n { out[at + x] = line[x * 2] } }
+            at += n
+        }
+    }
+    move out
+}
