@@ -2,10 +2,13 @@
 namespace film
 
 /// Reads one of several things, each as likely as a table says, and keeps the table up to date.
-/// `value` has `ahead` bits below the ones that count, all of them turned over.
+/// `value` has `ahead` bits below the ones that count, all of them turned over. Loops keep one of
+/// their own and give it back: that way it stays out of memory.
+@derive(Copy)
 struct Symbols { at: u64 = 0, end: u64 = 0, value: u64 = 0, ahead: u32 = 0, range: u32 = 32768, fixed: bool = false }
 
-fn Symbols.start(mut b: Symbols, d: Vec<u8>, from: u64, to: u64) {
+@overflow(wrap)
+fn Symbols.start(mut b: Symbols, d: [u8], from: u64, to: u64) {
     b.at = from
     b.end = to
     b.value = 0
@@ -17,21 +20,31 @@ fn Symbols.start(mut b: Symbols, d: Vec<u8>, from: u64, to: u64) {
 }
 
 @inline
-priv fn Symbols.more(mut b: Symbols, d: Vec<u8>) {
+@overflow(wrap)
+priv fn Symbols.more(mut b: Symbols, d: [u8]) {
     b.value = b.value << 8 | (if b.at < b.end { (d[b.at] ^ 255).to_u64() } else { 255 })
     b.at += 1
     b.ahead += 8
 }
 
+/// The last few bytes, one at a time.
+@overflow(wrap)
+priv fn trickle(b: Symbols, d: [u8]) -> Symbols {
+    let b = b
+    while b.ahead <= 40 { b.more(d) }
+    b
+}
+
 /// Takes what lies between `cut` and `before`.
-@inline
-fn Symbols.took(mut b: Symbols, d: Vec<u8>, before: u32, cut: u32) {
+@inline(always)
+@overflow(wrap)
+fn Symbols.took(mut b: Symbols, d: [u8], before: u32, cut: u32) {
     b.value -= cut.to_u64() << b.ahead.to_u64()
     let r = before - cut
     let by = r.leading_zeros() - 16
     b.range = r << by
     if b.ahead < 16 + by {
-        if b.at + 8 > b.end { while b.ahead <= 40 { b.more(d) } } else {
+        if b.at + 8 > b.end { b = trickle(b, d) } else {
             // As many bytes at once as there's room for.
             let n = 48 - b.ahead >> 3
             b.value = b.value << (8 * n).to_u64() | (std.bytes.load_u64_be(d, b.at) ^ 0xFFFF_FFFF_FFFF_FFFF) >> (64 - 8 * n).to_u64()
@@ -43,56 +56,83 @@ fn Symbols.took(mut b: Symbols, d: Vec<u8>, before: u32, cut: u32) {
 }
 
 /// One of `n`: the row of likelihoods is at `at` in `c`.
-@inline
-fn Symbols.one(mut b: Symbols, d: Vec<u8>, mut c: Vec<u16>, at: u64, n: u64) -> u64 {
+@overflow(wrap)
+fn Symbols.one(mut b: Symbols, d: [u8], mut c: [u16], at: u64, n: u64) -> u64 {
     let v = (b.value >> b.ahead.to_u64()).to_u32()
     let r = b.range >> 8
     let before = b.range
-    let row = c.slice_mut(at, at + n + 1)
     let left = (n.to_u32() - 1) * 4
     let k: u64 = 0
-    let cut = (r * (row[0] >> 6).to_u32() >> 1) + left
+    let cut = (r * (c[at] >> 6).to_u32() >> 1) + left
     while v < cut {
         before = cut
         k += 1
         left -= 4
-        cut = (r * (row[k] >> 6).to_u32() >> 1) + left
+        cut = (r * (c[at + k] >> 6).to_u32() >> 1) + left
     }
     if !b.fixed {
-        let many = row[n]
-        let rate = 3u16 + (if many > 15 { 1u16 } else { 0 }) + (if many > 31 { 1u16 } else { 0 }) + (if n > 3 { 2u16 } else { 1 })
+        let many = c[at + n]
+        let rate = 3 + (many >> 4) + (if n > 3 { 2u16 } else { 1 })
         for i in 0..(n - 1) {
-            let x = row[i]
-            row[i] = if i < k { x + ((32768 - x) >> rate) } else { x - (x >> rate) }
+            let x = c[at + i]
+            c[at + i] = if i < k { x + ((32768 - x) >> rate) } else { x - (x >> rate) }
         }
-        if many < 32 { row[n] = many + 1 }
+        c[at + n] = many + (if many < 32 { 1u16 } else { 0 })
     }
     b.took(d, before, cut)
     k
 }
 
-/// A bit, one as likely as the other.
-@inline
-fn Symbols.bit(mut b: Symbols, d: Vec<u8>) -> u32 {
-    let v = (b.value >> b.ahead.to_u64()).to_u32()
-    let cut = ((b.range >> 8) << 7) + 4
-    if v >= cut {
-        b.took(d, b.range, cut)
-        0
-    } else {
-        b.took(d, cut, 0)
-        1
-    }
+/// A likelihood, a step closer to what it was this time. `m` is all ones if it lay beyond.
+@inline(always)
+@overflow(wrap)
+priv fn nearer(x: u16, m: u32, rate: u32) -> u16 {
+    let x = x.to_i32()
+    (x + ((m & 32768 | (m ^ 0xFFFF_FFFF) & (1u32 << rate) - 1).to_i32() - x >> rate.to_i32())).to_u16()
 }
 
-fn Symbols.bits(mut b: Symbols, d: Vec<u8>, n: u64) -> u32 {
+/// One of four, without a branch: which it is can't be foreseen.
+@inline(always)
+@overflow(wrap)
+fn Symbols.four(mut b: Symbols, d: [u8], mut c: [u16], at: u64) -> u64 {
+    if b.fixed { return b.one(d, mut c, at, 4) }
+    let v = (b.value >> b.ahead.to_u64()).to_u32()
+    let r = b.range >> 8
+    let (x0, x1, x2, many) = (c[at], c[at + 1], c[at + 2], c[at + 4].to_u32())
+    let cuts: [u32; 8] = [b.range, (r * (x0 >> 6).to_u32() >> 1) + 12, (r * (x1 >> 6).to_u32() >> 1) + 8, (r * (x2 >> 6).to_u32() >> 1) + 4, 0, 0, 0, 0]
+    let (k0, k1, k2) = (if v < cuts[1] { 1u32 } else { 0 }, if v < cuts[2] { 1u32 } else { 0 }, if v < cuts[3] { 1u32 } else { 0 })
+    let k = (k0 + k1 + k2).to_u64()
+    let rate = 5 + (many >> 4)
+    c[at] = nearer(x0, 0 - k0, rate)
+    c[at + 1] = nearer(x1, 0 - k1, rate)
+    c[at + 2] = nearer(x2, 0 - k2, rate)
+    c[at + 4] = (many + 1 - (many >> 5)).to_u16()
+    b.took(d, cuts[k & 7], cuts[k + 1 & 7])
+    k
+}
+
+/// A bit, one as likely as the other.
+@inline(always)
+@overflow(wrap)
+fn Symbols.bit(mut b: Symbols, d: [u8]) -> u32 {
+    let v = (b.value >> b.ahead.to_u64()).to_u32()
+    let cut = ((b.range >> 8) << 7) + 4
+    let less = if v < cut { 1u32 } else { 0 }
+    let m = 0 - less
+    b.took(d, b.range ^ ((b.range ^ cut) & m), cut & (m ^ 0xFFFF_FFFF))
+    less
+}
+
+@overflow(wrap)
+fn Symbols.bits(mut b: Symbols, d: [u8], n: u64) -> u32 {
     let v: u32 = 0
     for _ in 0..n { v = v << 1 | b.bit(d) }
     v
 }
 
 /// A number below `n`, all as likely.
-fn Symbols.below(mut b: Symbols, d: Vec<u8>, n: u32) -> u32 {
+@overflow(wrap)
+fn Symbols.below(mut b: Symbols, d: [u8], n: u32) -> u32 {
     let w = 32 - n.leading_zeros()
     let m = (1u32 << w) - n
     let v = b.bits(d, (w - 1).to_u64())
@@ -237,7 +277,9 @@ struct Av {
     /// What's done already of the large square, for each plane.
     done: [Vec<u8>; 3] = [[], [], []]
     lv: Vec<u8> = []
-    order: Vec<u16> = []
+    order: Vec<u32> = []
+    /// The numbers of a square that aren't zero, by their places.
+    some: Vec<u32> = []
     map: [Vec<u8>; 2] = [[], []]
     /// What's to be built, and with what if it's done at once.
     load: Load = Load {}
@@ -686,6 +728,7 @@ priv fn Av.ready(mut s: Av) {
     s.ring_map = std.Vec.filled((mw / 16) * (mh / 16), 255u8)
     s.order = orders()
     s.lv = std.Vec.zeroed_u8(36 * 40)
+    s.some = std.Vec.filled(1025, 0u32)
     for p in 0..s.planes {
         if s.mend[p] > 0 {
             let (sx, sy) = s.halves(p)
@@ -835,7 +878,7 @@ priv fn Av.read_tiles(mut s: Av, first: u64, last: u64, from: u64, rows: Vec<Row
 
 /// A symbol, by where its likelihoods are.
 @inline
-fn Av.one(mut s: Av, at: u64, n: u64) -> u64 { s.b.one(s.d, mut s.cdf, at, n) }
+fn Av.one(mut s: Av, at: u64, n: u64) -> u64 { s.b.one(s.d, mut s.cdf[0..s.cdf.len()], at, n) }
 
 priv fn Av.tile(mut s: Av, rows: Vec<Row>, mut row: u64) fails { Trouble } {
     s.now_q = s.q
