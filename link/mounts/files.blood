@@ -42,7 +42,7 @@ struct File {
 }
 
 /// Work for the ones who talk to the server.
-enum Job { Fetch { file: u64, n: u64, at: u64, long: u64 }, Store { file: u64, at: u64, data: Vec<u8> }, Safe { file: u64, id: u64 }, Shut { file: u64 }, Lane { file: u64 } }
+enum Job { Fetch { file: u64, n: u64, at: u64, long: u64 }, Store { file: u64, at: u64, data: Vec<u8> }, Safe { file: u64, id: u64 }, Shut { file: u64 }, Lane { file: u64 }, Give { id: u64, gift: Gift } }
 
 const BIG: u64 = 1 << 20
 const SMALL: u64 = 1 << 17
@@ -50,24 +50,40 @@ const SMALL: u64 = 1 << 17
 const AHEAD: u64 = 16
 const HOLD: u64 = 40 << 20
 
-/// What's there for a read: the whole answer to the kernel, head and all, or none yet.
-priv fn File.gather(f: File, w: Want) -> Option<(Vec<u8>, i32)> {
-    let p = fuse.Pen.to(w.id)
-    let out = std.mem.take(mut p.b)
-    let pos = w.at
+/// An answer to a read: `d` from `from` to `to`, or what went wrong.
+struct Gift { d: Vec<u8>, from: u64, to: u64, wrong: i32 }
+
+/// What's there for a read, or none yet. A piece that's read to its end is given away and not
+/// copied: the kernel keeps what it has read.
+priv fn File.gather(mut f: File, w: Want) -> Option<Gift> {
     let end = w.at + w.long
+    for i in 0..f.blocks.len() {
+        let at = f.blocks[i].at
+        let last = at + f.blocks[i].long
+        if w.at < at || w.at >= last || f.blocks[i].wrong != 0 { continue }
+        let long: u64 = if f.blocks[i].data is .Some(d) { d.len() } else { break }
+        let from = w.at - at
+        let ends = at + long < last
+        if from >= long || w.long * 2 < long || end < at + long || end > last && !ends { break }
+        if f.wants.any(|x: Want| x.id != w.id && x.at < last && at < x.at + x.long) { break }
+        let b = (try f.blocks.remove(i)).ok()?
+        let Some(d) = move b.data else { return .None }
+        return .Some(Gift { d: move d, from, to: std.num.min(long, from + w.long), wrong: 0 })
+    }
+    let out: Vec<u8> = []
+    let pos = w.at
     while pos < end {
         let found = false
         for b in f.blocks {
             if pos < b.at || pos >= b.at + b.long { continue }
             if b.data is .Some(d) {
-                if b.wrong != 0 { return .Some(([], b.wrong)) }
+                if b.wrong != 0 { return .Some(Gift { d: [], from: 0, to: 0, wrong: b.wrong }) }
                 let from = pos - b.at
                 // It came shorter than asked for: that's where the file ends.
-                if from >= d.len() { return .Some((move out, 0)) }
+                if from >= d.len() { return .Some(joined(move out)) }
                 let to = std.num.min(d.len(), end - b.at)
                 // Room for all of it at once, but only when there's something.
-                if out.len() == 16 { out.reserve(w.long) }
+                if out.len() == 0 { out.reserve(w.long) }
                 out.push_bytes(d.view_of()[from..to])
                 pos = b.at + to
                 found = true
@@ -75,9 +91,14 @@ priv fn File.gather(f: File, w: Want) -> Option<(Vec<u8>, i32)> {
             }
             return .None
         }
-        if !found { return if out.len() > 16 { .Some((move out, 0)) } else { .None } }
+        if !found { return if out.len() > 0 { .Some(joined(move out)) } else { .None } }
     }
-    .Some((move out, 0))
+    .Some(joined(move out))
+}
+
+priv fn joined(move d: Vec<u8>) -> Gift {
+    let n = d.len()
+    Gift { d: move d, from: 0, to: n, wrong: 0 }
 }
 
 /// Adds what's missing between `from` and `to` to what's on its way.
@@ -101,7 +122,7 @@ priv fn File.fetch(mut f: File, file: u64, from: u64, to: u64, step: u64, mut jo
 }
 
 /// The kernel wants to read. What it gets, if it's there; and the work there is now.
-fn File.read(mut f: File, file: u64, w: Want, stream: bool, mut jobs: Vec<Job>) -> Option<(Vec<u8>, i32)> {
+fn File.read(mut f: File, file: u64, w: Want, stream: bool, mut jobs: Vec<Job>) -> Option<Gift> {
     let end = std.num.min(w.at + w.long, std.num.max(f.size, w.at + 1))
     let along = w.at + BIG >= f.next && w.at <= f.next + BIG && f.next > 0
     if along { f.run = std.num.clamp(f.run * 2, 1, AHEAD) } else { f.run = 0 }
@@ -133,7 +154,7 @@ fn File.read(mut f: File, file: u64, w: Want, stream: bool, mut jobs: Vec<Job>) 
 }
 
 /// A piece came. The reads that can be answered now.
-fn File.came(mut f: File, n: u64, move data: Vec<u8>, wrong: i32) -> Vec<(Want, Vec<u8>, i32)> {
+fn File.came(mut f: File, n: u64, move data: Vec<u8>, wrong: i32) -> Vec<(Want, Gift)> {
     let i: u64 = 0
     while i < f.blocks.len() && f.blocks[i].n != n { i += 1 }
     // Someone wrote to the file meanwhile, and the piece is of no use.
@@ -141,10 +162,15 @@ fn File.came(mut f: File, n: u64, move data: Vec<u8>, wrong: i32) -> Vec<(Want, 
         f.blocks[i].data = .Some(move data)
         f.blocks[i].wrong = wrong
     }
-    let out: Vec<(Want, Vec<u8>, i32)> = []
-    let keep: Vec<Want> = []
-    for w in f.wants { match f.gather(w) { .Some(x) => out.push((w, x.0, x.1)), .None => keep.push(w) } }
-    f.wants = move keep
+    let out: Vec<(Want, Gift)> = []
+    let i: u64 = 0
+    while i < f.wants.len() {
+        let w = f.wants[i]
+        if f.gather(w) is .Some(x) {
+            out.push((w, move x))
+            let _ = try f.wants.remove(i)
+        } else { i += 1 }
+    }
     // What went wrong once may work the next time.
     if wrong != 0 { f.blocks.retain(|b: Block| b.wrong == 0) }
     move out
