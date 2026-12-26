@@ -26,33 +26,115 @@ priv fn q_bit(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lz
     1
 }
 
-/// The same without a branch on the bit, for bits that can't be foreseen.
+/// One bit with the chance `p`, which is the one at `ix`. All ones when it's 0.
 @inline(always)
 @overflow(wrap)
-priv fn q_even(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, ix: u64) -> u64 {
+priv fn q_step(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, ix: u32, p: u32) -> u32 {
     if range < RANGE_TOP {
         range = range << 8
         code = code << 8 | src[at].to_u32()
         at += 1
     }
-    let p = all.probs[ix & 16383].to_u32()
     let bound = (range >> 11) * p
-    // All ones when the bit is 0: what's below the bound borrows.
-    let zero = ((code.to_u64() - bound.to_u64()) >> 32 & 0xffff_ffff).to_u32()
-    let rest = range - bound
-    range = rest ^ (rest ^ bound) & zero
-    code -= bound & ~zero
-    all.probs[ix & 16383] = (p + ((2048 - p >> 5) & zero) - ((p >> 5) & ~zero) & 0xffff).to_u16()
-    (zero + 1).to_u64()
+    let low = code < bound
+    let zero: u32 = if low { 0xffff_ffff } else { 0 }
+    let (rest, over) = (range - bound, code - bound)
+    range = if low { bound } else { rest }
+    code = if low { code } else { over }
+    // One formula for up and down: 31 and the shift round like the two would.
+    let to = p.to_i32() + (zero.to_i32() & -2017)
+    all.probs[(ix & 16383).to_u64()] = ((p.to_i32() - (to >> 5)).to_u32() & 0xffff).to_u16()
+    zero
+}
+
+/// A step down a tree. Both chances the next step may need are fetched before it's known which:
+/// waiting for memory is most of what a step takes.
+@inline(always)
+@overflow(wrap)
+priv fn q_down(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u32, mut m: u32, mut p: u32) {
+    let a = all.probs[(base + m * 2 & 16383).to_u64()].to_u32()
+    let b = all.probs[(base + m * 2 + 1 & 16383).to_u64()].to_u32()
+    let zero = q_step(src, mut range, mut code, mut at, mut all, base + m, p)
+    p = if zero != 0 { a } else { b }
+    m = m * 2 + 1 + zero
 }
 
 @inline(always)
 @overflow(wrap)
+priv fn q_last(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u32, m: u32, p: u32) -> u64 { (m * 2 + 1 + q_step(src, mut range, mut code, mut at, mut all, base + m, p)).to_u64() }
+
+/// Three bits of a tree, with a one in front.
+@inline(always)
+@overflow(wrap)
 priv fn q_tree3(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u64) -> u64 {
-    let m = 2 | q_bit(src, mut range, mut code, mut at, mut all, base + 1)
-    m = m << 1 | q_bit(src, mut range, mut code, mut at, mut all, base + m)
-    m = m << 1 | q_bit(src, mut range, mut code, mut at, mut all, base + m)
-    m - 8
+    let t = base.to_u32()
+    let (m, p) = (1u32, all.probs[base + 1 & 16383].to_u32())
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_last(src, mut range, mut code, mut at, mut all, t, m, p) - 8
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_tree6(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u64) -> u64 {
+    let t = base.to_u32()
+    let (m, p) = (1u32, all.probs[base + 1 & 16383].to_u32())
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_last(src, mut range, mut code, mut at, mut all, t, m, p) - 64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_tree8(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u64) -> u64 {
+    let t = base.to_u32()
+    let (m, p) = (1u32, all.probs[base + 1 & 16383].to_u32())
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+    q_last(src, mut range, mut code, mut at, mut all, t, m, p) - 256
+}
+
+/// A step of a letter where a match has just ended. Chances depend on the letter `like` that
+/// would have gone on with it, for as long as they agree: until then `off` is 256.
+@inline(always)
+@overflow(wrap)
+priv fn q_along(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u32, mut m: u32, mut ix: u32, mut p: u32, mut off: u32, mut like: u32) {
+    let want = like & off
+    like = like << 1
+    let off0 = off ^ want
+    let ix0 = base + off0 + (like & off0) + m * 2
+    let ix1 = base + want + (like & want) + m * 2 + 1
+    let a = all.probs[(ix0 & 16383).to_u64()].to_u32()
+    let b = all.probs[(ix1 & 16383).to_u64()].to_u32()
+    let zero = q_step(src, mut range, mut code, mut at, mut all, ix, p)
+    p = b ^ (a ^ b) & zero
+    ix = ix1 ^ (ix0 ^ ix1) & zero
+    off = want ^ (off0 ^ want) & zero
+    m = m * 2 + 1 + zero
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_like(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u32, letter: u32) -> u64 {
+    let (m, off, like) = (1u32, 0x100u32, letter << 1)
+    let ix = base + 0x101 + (like & 0x100)
+    let p = all.probs[(ix & 16383).to_u64()].to_u32()
+    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
+    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
+    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
+    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
+    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
+    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
+    q_along(src, mut range, mut code, mut at, mut all, base, mut m, mut ix, mut p, mut off, mut like)
+    (m * 2 + 1 + q_step(src, mut range, mut code, mut at, mut all, ix, p)).to_u64()
 }
 
 @inline(always)
@@ -60,9 +142,7 @@ priv fn q_tree3(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: 
 priv fn q_len(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u64, ps: u64) -> u64 {
     if q_bit(src, mut range, mut code, mut at, mut all, base) == 0 { return 2 + q_tree3(src, mut range, mut code, mut at, mut all, base + 2 + ps * 8) }
     if q_bit(src, mut range, mut code, mut at, mut all, base + 1) == 0 { return 10 + q_tree3(src, mut range, mut code, mut at, mut all, base + 130 + ps * 8) }
-    let m: u64 = 1
-    while m < 256 { m = m << 1 | q_bit(src, mut range, mut code, mut at, mut all, base + 258 + m) }
-    m - 238
+    18 + q_tree8(src, mut range, mut code, mut at, mut all, base + 258)
 }
 
 /// Stops at `stop`, or when the input gets short. The coder's state is the one between two steps
@@ -92,16 +172,8 @@ priv fn lzma_quick(src: [u8], mut rc: RangeDec, mut place: u64, stop: u64, goal:
                     bad = true
                     break
                 }
-                let m = dst[pos - rep0 - 1].to_u64()
-                let off: u64 = 0x100
-                while s < 0x100 {
-                    m = m << 1
-                    let want = m & off
-                    let bit = q_even(src, mut range, mut code, mut at, mut all, base + off + want + s)
-                    s = s << 1 | bit
-                    off = off & (want ^ bit - 1)
-                }
-            } else { while s < 0x100 { s = s << 1 | q_even(src, mut range, mut code, mut at, mut all, base + s) } }
+                s = q_like(src, mut range, mut code, mut at, mut all, base.to_u32(), dst[pos - rep0 - 1].to_u32())
+            } else { s = q_tree8(src, mut range, mut code, mut at, mut all, base) }
             state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
             dst[pos] = (s & 255).to_u8()
             pos += 1
@@ -112,9 +184,7 @@ priv fn lzma_quick(src: [u8], mut rc: RangeDec, mut place: u64, stop: u64, goal:
             state = if state < 7 { 7 } else { 10 }
             len = q_len(src, mut range, mut code, mut at, mut all, OFF_LEN, ps)
             let base = OFF_POS_SLOT + (if len > 5 { 3 } else { len - 2 }) * 64
-            let m: u64 = 1
-            while m < 64 { m = m << 1 | q_even(src, mut range, mut code, mut at, mut all, base + m) }
-            let slot = m - 64
+            let slot = q_tree6(src, mut range, mut code, mut at, mut all, base)
             let dist = slot
             if slot >= 4 {
                 let n = (slot >> 1) - 1
@@ -142,12 +212,14 @@ priv fn lzma_quick(src: [u8], mut rc: RangeDec, mut place: u64, stop: u64, goal:
                         v = (v << 1) + less + 1
                     }
                     dist += v.to_u64() << 4
-                    let m: u64 = 1
-                    for i in 0..4u64 {
-                        let bit = q_even(src, mut range, mut code, mut at, mut all, OFF_ALIGN + m)
-                        m = m << 1 | bit
-                        dist += bit << i
-                    }
+                    let t = OFF_ALIGN.to_u32()
+                    let (m, p) = (1u32, all.probs[OFF_ALIGN + 1].to_u32())
+                    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+                    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+                    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
+                    let m = q_last(src, mut range, mut code, mut at, mut all, t, m, p)
+                    // The four bits came the other way round.
+                    dist += (m & 1) << 3 | (m & 2) << 1 | m >> 1 & 2 | m >> 3 & 1
                 }
             }
             rep3 = rep2
