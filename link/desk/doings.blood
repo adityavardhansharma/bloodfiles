@@ -148,7 +148,7 @@ fn sized(n: u64) -> str {
 }
 
 /// Something happened on the link.
-fn Desk.happened(mut d: Desk, crew: share.Crew, e: line.Event) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process, ipc.Messages } {
+fn Desk.happened(mut d: Desk, crew: share.Crew, e: line.Event) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Env, ipc.Messages } {
     match e {
         .Up { peer } => {
             let b = own_status(d.places).body()
@@ -271,7 +271,7 @@ fn Desk.peers_new(mut d: Desk) {
 }
 
 /// The phone tells something.
-priv fn Desk.news(mut d: Desk, peer: u64, m: line.Said) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process, ipc.Messages } {
+priv fn Desk.news(mut d: Desk, peer: u64, m: line.Said) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Env, ipc.Messages } {
     d.spread(FROM, to_phone(peer, m.op, m.body))
     match m.op {
         line.DICTATE => d.dictated(peer, talk.Voice.of(m.body))
@@ -336,7 +336,7 @@ priv fn Desk.news(mut d: Desk, peer: u64, m: line.Said) needs { line.Net, kernel
 }
 
 /// The phone asks something that isn't about files.
-priv fn Desk.question(mut d: Desk, peer: u64, m: line.Said) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process, ipc.Messages } {
+priv fn Desk.question(mut d: Desk, peer: u64, m: line.Said) needs { line.Net, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Env, ipc.Messages } {
     match m.op {
         line.CLIP => {
             // With something in it: to be copied here. Without: what's copied here?
@@ -379,7 +379,7 @@ priv fn Desk.question(mut d: Desk, peer: u64, m: line.Said) needs { line.Net, ke
             let all = d.orders()
             let n = r.n()
             if n < all.len() {
-                d.launch(["sh", "-c", all[n].run.clone()])
+                d.obey(all[n].run)
                 d.s.answer(peer, m.id, m.op, "")
             } else { d.s.sorry(peer, m.id, m.op, "there's no such command") }
         }
@@ -419,7 +419,7 @@ fn Desk.hear_clip(mut d: Desk) needs { line.Net, std.os.Libc, ipc.Messages, kern
 }
 
 /// Turns this computer's own "do not disturb" on or off: Omarchy's, or that of mako.
-priv fn Desk.keep_quiet(mut d: Desk, on: bool) needs { std.sys.Process } {
+priv fn Desk.keep_quiet(mut d: Desk, on: bool) needs { kernel.Calls } {
     if d.quiet == .Some(on) { return }
     d.quiet = .Some(on)
     d.launch(["sh", "-c", "omarchy-shell notifications setDnd ${if on { "on" } else { "off" }} || makoctl mode ${if on { "-a" } else { "-r" }} do-not-disturb"])
@@ -427,7 +427,7 @@ priv fn Desk.keep_quiet(mut d: Desk, on: bool) needs { std.sys.Process } {
 
 /// The other way: what was turned on here goes on on the phones. Nobody tells when it changes, so
 /// it's written down now and then, and read the next time.
-fn Desk.quiet_together(mut d: Desk) needs { line.Net, std.os.Libc, std.sys.Process, std.sys.Clock, kernel.Calls } {
+fn Desk.quiet_together(mut d: Desk) needs { line.Net, std.os.Libc, std.sys.Clock, kernel.Calls } {
     if !d.set.phone.dnd_sync { return }
     let file = "${std.text.from_utf8_lossy(d.places.state)}/blood_file/quiet"
     let said = file_text(file)
@@ -444,23 +444,39 @@ fn Desk.quiet_together(mut d: Desk) needs { line.Net, std.os.Libc, std.sys.Proce
 }
 
 /// Starts a program that goes on without us.
-fn Desk.launch(d: Desk, words: Vec<str>) needs { std.sys.Process } {
-    let all: Vec<std.bytes.Bytes> = []
-    for w in ["setsid", "-f"] { all.push(owned(w)) }
-    for w in words { all.push(owned(w)) }
-    let c = std.sys.RawCommand.new(move all)
-    std.sys.RawCommand.in_dir(mut c, std.text.from_utf8_lossy(d.places.home))
-    let _ = try std.sys.run_raw_inherit(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })
+fn Desk.launch(d: Desk, words: Vec<str>) needs { kernel.Calls } {
+    let all: Vec<Vec<u8>> = []
+    for w in words { all.push(std.bytes.of_str(w)) }
+    let _ = kernel.away(all, d.places.home)
 }
 
-priv fn owned(s: str) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    b.push_bytes(std.bytes.of_str(s))
-    move b
+/// What the computer itself does when it's told: `Lock`, `Suspend`, `PowerOff`. The one who keeps
+/// the logins is asked, and says no if this user may not.
+priv fn computer(what: str) needs { std.os.Libc, std.sys.Env } {
+    let Some(b) = bus.Bus.open(true) else { return }
+    let (at, face): (str, str) = if what == "Lock" { ("/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session") } else { ("/org/freedesktop/login1", "org.freedesktop.login1.Manager") }
+    let body: Vec<bus.Value> = if what == "Lock" { [] } else { [.Bool(false)] }
+    let _ = b.hear_back("org.freedesktop.login1", at, face, what, move body, 2000)
+    b.shut()
+}
+
+/// Locks the screen, as `loginctl lock-session` does.
+fn lock_up() needs { std.os.Libc, std.sys.Env } { computer("Lock") }
+
+/// Runs a line of `commands`. What the usual ones ask of the computer needs no program.
+priv fn Desk.obey(d: Desk, run: str) needs { kernel.Calls, std.os.Libc, std.sys.Env } {
+    match run {
+        "loginctl lock-session" => computer("Lock")
+        "systemctl suspend" => computer("Suspend")
+        "systemctl poweroff" => computer("PowerOff")
+        "systemctl reboot" => computer("Reboot")
+        "systemctl hibernate" => computer("Hibernate")
+        _ => d.launch(["sh", "-c", run.clone()])
+    }
 }
 
 /// Opens a web address or a file with the program for it.
-fn Desk.open(d: Desk, what: str) needs { std.sys.Process } { if what.starts_with("http://") || what.starts_with("https://") || what.starts_with("/") || what.starts_with("mailto:") { d.launch(["xdg-open", what.clone()]) } }
+fn Desk.open(d: Desk, what: str) needs { kernel.Calls, std.os.Libc } { if what.starts_with("http://") || what.starts_with("https://") || what.starts_with("/") || what.starts_with("mailto:") { let _ = programs.open(programs.Shelves { home: d.places.home.clone(), config: d.places.config.clone() }, std.bytes.of_str(what)) } }
 
 struct Order { name: str, icon: str, run: str, ask: bool }
 
