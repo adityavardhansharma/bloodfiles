@@ -9,9 +9,21 @@ priv fn reader() -> tar.Reader {
 }
 
 /// Stretches on their way from who unpresses to who uses them, and the empty ones back.
-struct Tube { full: std.sync.Channel<Vec<u8>>, empty: std.sync.Channel<Vec<u8>> }
+struct Tube { full: std.sync.Channel<Stretch>, empty: std.sync.Channel<Vec<u8>> }
 
-fn Tube.new() -> Tube { Tube { full: std.sync.Channel.new<Vec<u8>>(3), empty: std.sync.Channel.unbounded<Vec<u8>>() } }
+/// See `Flow.apart`.
+struct Stretch { buf: Vec<u8>, begins: Option<xz.Check>, ends: Option<Vec<u8>> }
+
+/// Sums it up. False when the sum isn't what it should be.
+fn Stretch.good(s: Stretch, mut t: xz.Tally) -> bool {
+    if s.begins is .Some(check) { t = xz.Tally.new(check) }
+    t.add(s.buf)
+    let good = match s.ends { .Some(end) => t.same(end), .None => true }
+    if s.ends is .Some(_) { t = xz.Tally.new(.None) }
+    good
+}
+
+fn Tube.new() -> Tube { Tube { full: std.sync.Channel.new<Stretch>(3), empty: std.sync.Channel.unbounded<Vec<u8>>() } }
 
 fn Tube.release(move t: Tube) {
     let Tube { full, empty } = move t
@@ -25,13 +37,15 @@ fn fill(d: [u8], width: u64, t: Tube, meter: ops.Meter, done: u64) -> i32 needs 
         std.sync.Channel.close(t.full)
         return BROKEN
     }
+    let flow = move flow
+    flow.apart = true
     let code: i32 = 0
     while !flow.over && code == 0 && meter.goes() {
         let buf = t.empty.try_recv().ok() ?? []
         buf.clear()
         code = flow.next(d, width, mut buf)
         meter.bytes.store(done + flow.come(), .Relaxed)
-        if code == 0 && t.full.send(move buf) is .Err(_) { break }
+        if code == 0 && t.full.send(Stretch { buf: move buf, begins: std.mem.replace(mut flow.begins, .None), ends: std.mem.replace(mut flow.ends, .None) }) is .Err(_) { break }
     }
     std.sync.Channel.close(t.full)
     code
@@ -45,14 +59,19 @@ fn feed_tar(d: [u8], within: str, mut to: Sink, lines: Lines, meter: ops.Meter, 
     let r = reader()
     let code: i32 = 0
     let t = Tube.new()
+    let tally = xz.Tally.new(.None)
     scope {
         let h = fork { fill(d, width, t, meter, done) }
         while code == 0 {
             lines.wait()
             let got = try t.full.recv()
-            let Ok(buf) = move got else { break }
-            r.push(buf)
-            let _ = t.empty.try_send(move buf)
+            let Ok(s) = move got else { break }
+            if !s.good(mut tally) {
+                code = BROKEN
+                break
+            }
+            r.push(s.buf)
+            let _ = t.empty.try_send(move s.buf)
             code = pieces(mut r, within, mut to, lines, meter)
         }
         std.sync.Channel.close(t.full)
@@ -103,13 +122,14 @@ fn single(path: [u8], to: [u8], meter: ops.Meter, width: u64) -> i32 needs { ker
         // Something else that only has its name.
         if sniff(d) == .Copy { code = BROKEN }
         let t = Tube.new()
+        let tally = xz.Tally.new(.None)
         scope {
             let h = fork { fill(d, width, t, meter, 0) }
             while code == 0 {
                 let got = try t.full.recv()
-                let Ok(buf) = move got else { break }
-                code = write_all(out, buf)
-                let _ = t.empty.try_send(move buf)
+                let Ok(s) = move got else { break }
+                code = if s.good(mut tally) { write_all(out, s.buf) } else { BROKEN }
+                let _ = t.empty.try_send(move s.buf)
             }
             std.sync.Channel.close(t.full)
             let filled = std.tasks.Task.join_ok(move h)
