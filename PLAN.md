@@ -105,7 +105,7 @@ Read from the Blood repository at commit `5c5e48d`. "Pure" means its manifest an
 | Archives | `zip`, `tar`, `xz`, `lz4`, `brotli` |
 | Java calls on Android | `jni` |
 | Saved key/value data | `kv` |
-| Markdown, CSV, syntax colours, PDF parsing | `md`, `csv`, `syntax`, `pdf` |
+| Markdown, CSV, PDF parsing | `md`, `csv`, `pdf` |
 | Springs and easing, audio resampling, FLAC | `motion`, `audio`, `flac` |
 | Property tests and model checking | `verify` |
 
