@@ -98,3 +98,75 @@ Recorded in September, 100,000 files: EchoFiles 117 to the window, 638 still, 22
 Against a pretend phone on the same machine, so this is the protocol's own cost, encrypted: 567 MB/s
 sending, 861 MB/s fetching, 2,001 small files at 131 MB/s. The list of 100,000 files on a phone, read,
 sent, checked and saved: 0.16 s.
+
+## Archives
+
+Seconds for the same real folder, next to the usual program. Bold: behind.
+
+| | unpack here | unpack there | pack here | pack there |
+|---|--:|--:|--:|--:|
+| tar | 0.12–0.21 | 0.15–0.17 | | |
+| tar.gz | 0.50–0.54 | 0.79–0.82 | 0.57 | 9.1 |
+| tar.zst | 0.27–0.32 | 0.35 | 0.73 | 1.45 |
+| tar.xz, our own | 0.62–0.75 | 2.2 | 13.1 | 88 |
+| tar.xz, one stream | **3.2** | 2.1 | | |
+| zip | 0.24–0.25 | 0.82–0.87 | 0.64 | 8.3 |
+| 7z, our own | 0.65–0.73 | 2.25 | 12.7 | 93 |
+| 7z, another's | **4.3** | 2.9 | | |
+
+"There" is `bsdtar`. Ours packs on all cores and `bsdtar` on one, which is most of the difference.
+
+## Servers
+
+Milliseconds against a server on the same machine, so there's no network in it. 400 MB in one file, a
+list of 1,000 names, 1,000 small files.
+
+| | | here | there |
+|---|---|--:|--:|
+| FTP, curl | read | **331–374** | 164–176 |
+| | write | **553–606** | 436–476 |
+| | list | **25** | 19 |
+| | small files | **1,450** | 1,213 (one connection) |
+| FTPS, curl | read | 808–835 | 823–881 |
+| | write | **876–1,031** | 790–872 |
+| | small files | 2,442–2,513 | 2,492–2,772 |
+| SMB, smbclient | read | **527–682** | 298–347 |
+| | write | 669–706 | 587–963 |
+| | list | 50 | 96 |
+| | small files | 498 | 590 |
+| SFTP, OpenSSH (test build) | read | 594–599 | 630–637 |
+| | write | 847–981 | 909–957 |
+| | list | 59 | 143 |
+| | small files | 234 | 1,030 |
+| SFTP, 20 ms away (test build) | read | 1,259–1,291 | 5,277 |
+| | write | **5,589–5,649** | 5,230–5,269 |
+| | list | 324 | 747 |
+
+## Pictures and films
+
+Milliseconds for one picture, 12 megapixels unless it says so. "One thread" is the usual decoder held
+to one, because ours decodes on one.
+
+| | here | there |
+|---|--:|--:|
+| H.264 | 236–254 | ffmpeg 223 |
+| H.265 | 286 | ffmpeg 309 |
+| VP9 | 382–404 | ffmpeg, one thread 374–396 |
+| AV1 | **521–563** | dav1d, one thread 57–61 |
+| A frame of a film, 640×360 | 4–25 | |
+| Raw photo | 17–245 | |
+| Sound: tags, cover, waves | 0.04–3; FLAC **45–57** | |
+| Font | 5, with Chinese 32 | |
+
+AV1 is nine times slower than dav1d, whose inner loops are written by hand for each processor. The
+pictures are the same, bit for bit, on every stream that was compared.
+
+## Programs in colours
+
+`efblood show --color` next to `bat`, on TypeScript.
+
+| | efblood | bat |
+|---|--:|--:|
+| 65 KB | 9 ms | 237 ms |
+| 19 MB | 1.3 s | 57 s |
+| What it defines, 19 MB | 1.1 s | |

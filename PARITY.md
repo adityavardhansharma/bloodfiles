@@ -1,6 +1,8 @@
 # Everything EchoFiles, `ef` and EchoConnect can do
 
-Taken from their own sources on 23 December 2026: every message the window handles, every `ef` command, every Android module. `[x]` works in Blood and has been tried; for the phone that means on an emulator, not yet on a real one. The rewrite is done when every box is ticked.
+Taken from their own sources on 23 December 2026: every message the window handles, every `ef` command, every Android module. `[x]` works in Blood and has been tried; for the phone that means on an emulator, not yet on a real one. An open box says what's missing. The rewrite is done when every box is ticked.
+
+What stood in for the real thing: an Android emulator for the phone, a simulated radio for Bluetooth, and a pretend Google for Drive. None of them has met the real one yet.
 
 Marked `+` are things the old programs can't do.
 
@@ -19,7 +21,8 @@ Marked `+` are things the old programs can't do.
 - [x] Hidden files on and off
 - [x] Filter as you type; with subfolders
 - [x] Folder sizes
-- [ ] Thumbnails: pictures, videos, PDFs, fonts
+- [x] Thumbnails: pictures, videos, PDFs, fonts
+- [x] `+` Thumbnails of raw photos, documents, covers and waves of sound
 - [x] `+` How large each file is next to the largest, drawn under its size
 
 ## Getting around
@@ -28,7 +31,7 @@ Marked `+` are things the old programs can't do.
 - [x] Two folders side by side; switch side; open in the other side
 - [x] Back, forward, up, home, reload
 - [x] Path bar with parts to click; type a path
-- [ ] `~` in a typed path; addresses such as `smb://`
+- [x] `~` in a typed path; addresses such as `smb://`
 - [x] Sidebar: places
 - [x] Sidebar: pinned folders, turning it off
 - [x] Sidebar: sections that fold, dragging its edge
@@ -38,7 +41,7 @@ Marked `+` are things the old programs can't do.
 - [x] F1 sheet of shortcuts
 - [x] Footer with the keys that matter now, and what's on the clipboard
 - [x] 10xer keys (Yazi's)
-- [ ] Opens a folder given on the command line; one running program for many windows
+- [x] Opens a folder given on the command line, in the window that's open or in one of its own (each window is a program of its own)
 - [x] Runs in the background, starts at login
 
 ## Selecting and file work
@@ -46,7 +49,7 @@ Marked `+` are things the old programs can't do.
 - [x] Click, Ctrl, Shift, everything, invert, nothing; dragging a box
 - [x] Copy, cut, paste; into a folder; as links; with other programs' clipboards
 - [x] Drag and drop inside the window
-- [ ] Drag and drop with other programs
+- [ ] Drag and drop with other programs: written, both ways, but never tried against another program
 - [x] Copy and move with progress, pause, cancel
 - [x] Conflicts: replace, keep both, skip, for all of them
 - [x] To the other side (F5, F6)
@@ -68,8 +71,11 @@ Marked `+` are things the old programs can't do.
 ## Preview and media
 
 - [x] Preview pane: pictures, text, folders, facts
-- [ ] `+` PDF pages, Markdown, coloured code, tables, archive contents, sound waves, video frames
-- [ ] Decoders of our own: PNG, JPEG, WebP, GIF, BMP, TIFF, SVG, AVIF, HEIC, H.264, H.265, VP9, AV1
+- [x] `+` PDF pages, Markdown, tables, archive contents, sound waves, video frames
+- [x] `+` A code viewer: 147 languages, an outline, folds, guides, a map, go to a line, the same word marked, colours shown as colours, the source of pages and drawings; `efblood show`
+- [x] `+` What files say about themselves: singer, camera, place, font; `efblood about`
+- [x] Decoders of our own or Blood's: PNG, JPEG, WebP, GIF, BMP, TIFF, SVG, AVIF, HEIC, H.264, H.265, VP9, AV1; raw photos through the picture inside them. Not: interlaced H.264, tiled H.265, MPEG-1/2, DivX, WMV, WOFF2, film grain
+- [ ] `+` Playing sound and films
 
 ## Searching
 
@@ -77,72 +83,73 @@ Marked `+` are things the old programs can't do.
 - [x] The search box: this folder, everywhere
 - [x] Results: open, show in folder, act on them
 - [x] The phone's files in "everywhere", on the command line
-- [ ] The phone's files in the window's search; Drive in both
+- [x] The phone's files in the window's search; Drive in both
 - [x] Settings for the index: folders, exclusions, caches, drives, rebuild
 
 ## Drives and Windows
 
-- [ ] Mount, unmount, eject; ask before writing to Windows drives
+- [ ] Mount, unmount, eject; ask before writing to Windows drives: written, never tried on a real drive
 - [x] Drive letters for Windows volumes
 
 ## Network places
 
-- [ ] SMB, SFTP, FTP, FTPS (`+` WebDAV) of our own
-- [ ] Look for servers nearby; shares of a server; saved places; logins; copy the address
+- [x] SMB, SFTP, FTP, FTPS (`+` WebDAV) of our own, tried against Samba, OpenSSH and test servers
+- [x] Look for servers nearby; shares of a server; saved places; logins; copy the address
 
 ## Google Drive
 
-- [ ] Sign in; several accounts; My Drive, shared drives, single folders as places
-- [ ] Browse, open, copy both ways, trash and restore, rename the account
-- [ ] Room left; trouble shown and tried again; leaving safely with uploads under way
-- [ ] Index and live search; full text; cache size and clearing it
-- [ ] Google documents saved as files
+- [x] Sign in; several accounts; My Drive, shared drives, single folders as places
+- [x] Browse, open, copy both ways, trash and restore, rename the account
+- [x] Room left; trouble shown and tried again; leaving safely with uploads under way
+- [x] Index and live search; full text; cache size and clearing it
+- [x] Google documents saved as files
 
 ## Phone, in the window
 
-- [ ] Pair by QR code or by hand; forget; several phones
-- [ ] Over Wi-Fi, USB, Bluetooth and the internet
-- [ ] Phone screen: battery, signal, ring, do not disturb
-- [ ] Photos: grid, sorting, filters, queue, copy, import new ones
-- [ ] Files of the phone as folders; send files; accept or decline what it sends
-- [ ] Clipboard both ways, text and pictures
-- [ ] Notifications: see, dismiss, reply, press their buttons, mute an app
-- [ ] Texts: threads, write, contacts
-- [ ] Calls: who rings, mute, answer with a text
-- [ ] Media controls both ways; laptop battery warnings; laptop commands
-- [ ] Dictation (EchoScribe) from the phone's microphone
-- [ ] What the phone may do: files, clipboard, messages, notifications, auto-accept, relay, save folder, its picture
+- [x] Pair by QR code or by hand; forget; several phones
+- [x] Over Wi-Fi, USB and Bluetooth
+- [ ] Over the internet: only through a VPN such as Tailscale, and that's untested; EchoFiles' own relay was a switch with nothing behind it
+- [x] Phone screen: battery, signal, ring, do not disturb
+- [x] Photos: grid, sorting, filters, queue, copy, import new ones
+- [x] Files of the phone as folders; send files; accept or decline what it sends
+- [x] Clipboard both ways, text and pictures
+- [x] Notifications: see, dismiss, reply, press their buttons, mute an app
+- [x] Texts: threads, write, contacts
+- [x] Calls: who rings, mute, answer with a text
+- [x] Media controls both ways; laptop battery warnings; laptop commands
+- [x] Dictation (EchoScribe) from the phone's microphone
+- [x] What the phone may do: files, clipboard, messages, notifications, auto-accept, relay, save folder, its picture
 
 ## Settings and the desktop
 
-- [ ] General, appearance, search, sidebar, phone, network, Drive, agents
-- [ ] The system's folder opener and file chooser; tray icon; notifications
+- [x] General, appearance, search, sidebar, phone, network, Drive, agents
+- [x] The system's folder opener and file chooser; tray icon; notifications
 
 ## `ef`, as `efblood`
 
 - [x] find with all its filters, live and from the index; `-x`, `-X`; `--json`
 - [x] status, related, recent, map, mark, changed, dupes, why, wait, watch by the keeper
 - [x] `+` The phone's files by size, date and ending too, not only by name; while it's away as well
-- [ ] `--drive`, `--drive-live`
+- [x] `--drive`, `--drive-live`
 - [x] phone photos, videos, media with all times and filters
 - [x] phone send, get, ls, find, clip, notify, capture, status, cache
 - [x] `+` pack, unpack, thumb, copy, move, trash, restore, undo, sizes: everything the window can do
 
 ## EchoConnect, as `echoblood`
 
-- [ ] Connection kept in the background, starts with the phone, widget, quick actions
+- [x] Connection kept in the background, starts with the phone, widget, quick actions
 - [x] Pairing: camera QR scan, by hand
 - [x] Battery and signal
-- [ ] Bluetooth link
-- [ ] Calls, contacts, messages
+- [x] Bluetooth link
+- [x] Calls, contacts, messages
 - [x] Capture: photo and document scan for the laptop
-- [ ] Clipboard, with the system activities that make it work in the background
-- [ ] Do not disturb both ways
-- [ ] Laptop commands and laptop media controls
+- [x] Clipboard, with the system activities that make it work in the background
+- [ ] Do not disturb both ways: from the phone to the laptop works; the other way was never tried
+- [x] Laptop commands and laptop media controls
 - [x] Files served to the laptop
-- [ ] Notifications and their buttons and replies
-- [ ] Photos list, thumbnails and backup
-- [ ] Ring
-- [ ] Share to the laptop from any app
+- [x] Notifications and their buttons and replies
+- [x] Photos list, thumbnails and backup
+- [x] Ring
+- [x] Share to the laptop from any app
 - [x] Dictation: microphone to the laptop
-- [ ] All screens, themes and settings; the playful side of Blood
+- [x] All screens, themes and settings; the playful side of Blood
