@@ -719,11 +719,44 @@ priv fn Seven.feed(s: Seven, data: [u8], pass: [u8], mut to: Sink, lines: Lines,
 
 priv fn Inside.thing(f: Inside) -> Thing { Thing { name: f.name.clone(), kind: if f.mode() & 0o170000 == 0o120000 { .Link } else { .File }, size: f.size, mode: f.mode(), time: f.time, crc: f.crc } }
 
-/// One folder, a stretch at a time.
-priv fn Seven.one(s: Seven, k: u64, files: [u64], data: [u8], pass: [u8], mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+/// Unpresses a folder into the tube until all is through or nobody takes it any more.
+priv fn Seven.fill(s: Seven, k: u64, data: [u8], pass: [u8], width: u64, t: Tube, meter: ops.Meter) -> i32 needs { std.sys.Clock, std.tasks.Tasks } {
+    let code = s.poured(k, data, pass, width, t, meter)
+    std.sync.Channel.close(t.full)
+    code
+}
+
+priv fn Seven.poured(s: Seven, k: u64, data: [u8], pass: [u8], width: u64, t: Tube, meter: ops.Meter) -> i32 needs { std.sys.Clock, std.tasks.Tasks } {
     let f: view Folder = s.folders[k]
     let Some(o) = f.outlet() else { return BROKEN }
     let w = match s.way(f, o, data, pass, width, 0) { .Ok(w) => move w, .Err(e) => { return e } }
+    let code: i32 = 0
+    while !w.over() && code == 0 && meter.goes() {
+        let buf = t.empty.try_recv().ok() ?? []
+        buf.clear()
+        code = w.next(data, width, mut buf)
+        if code == 0 && t.full.send(Stretch { buf: move buf, begins: .None, ends: .None }) is .Err(_) { break }
+    }
+    code
+}
+
+/// One folder, a stretch at a time. One core unpresses while another cuts it into files.
+priv fn Seven.one(s: Seven, k: u64, files: [u64], data: [u8], pass: [u8], mut to: Sink, lines: Lines, meter: ops.Meter, width: u64) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let t = Tube.new()
+    let code: i32 = 0
+    scope {
+        let h = fork { s.fill(k, data, pass, width, t, meter) }
+        code = s.cut(files, t, mut to, lines, meter)
+        std.sync.Channel.close(t.full)
+        let filled = std.tasks.Task.join_ok(move h)
+        // What went wrong there is why too little came.
+        if filled != 0 { code = filled }
+    }
+    t.release()
+    code
+}
+
+priv fn Seven.cut(s: Seven, files: [u64], t: Tube, mut to: Sink, lines: Lines, meter: ops.Meter) -> i32 needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
     let buf: Vec<u8> = []
     let (n, left) = (0u64, 0u64)
     let open = false
@@ -748,11 +781,11 @@ priv fn Seven.one(s: Seven, k: u64, files: [u64], data: [u8], pass: [u8], mut to
             n += 1
         }
         if n == files.len() || !meter.goes() { return 0 }
-        if w.over() { return BROKEN }
         lines.wait()
-        buf.clear()
-        let code = w.next(data, width, mut buf)
-        if code != 0 { return code }
+        let got = try t.full.recv()
+        let Ok(next) = move got else { return BROKEN }
+        let _ = t.empty.try_send(move buf)
+        buf = move next.buf
         let _ = meter.bytes.fetch_add(buf.len(), .Relaxed)
     }
 }
