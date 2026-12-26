@@ -1,0 +1,417 @@
+/// The front of the H.264 decoder: takes units one after another, keeps the pictures that others
+/// will copy from, and hands out what's to be made (sections 8.2.1, 8.2.4, 8.2.5 and C.4).
+namespace movie
+
+/// A picture that's kept.
+@derive(Copy)
+struct Kept { pic: Pic, num: u32 = 0, wrap: i32 = 0, short: bool = false, long: i32 = -1, poc: i32 = 0 }
+
+/// One to copy from, as a slice sees it.
+@derive(Copy)
+struct From { pic: Pic, poc: i32, long: bool }
+
+struct Part4 { set: Vec<u8>, d: Vec<u8>, lists: [Vec<From>; 2] }
+
+/// Everything one picture needs to be made, by whoever comes along.
+struct Job4 { pic: Pic, poc: i32, seq: Seq, parts: Vec<Part4>, holds: Vec<u32>, instead: Option<Pic> }
+
+/// The same as plain bytes: that's how it goes to another task.
+priv fn Job4.packed(j: Job4) -> Vec<u8> {
+    let n: u64 = 1024
+    for p in j.parts { n += p.set.len() + p.d.len() + 8192 }
+    let w = Words { d: Vec.with_capacity(n) }
+    w.n(H264)
+    w.pic(j.pic)
+    w.n(j.holds.len() + 1)
+    for n in j.holds { w.n(n.to_u64()) }
+    w.n(j.pic.slot.to_u64())
+    w.n(j.poc.to_u64())
+    w.bytes(j.seq.raw)
+    w.n(if j.instead is .Some(_) { 1 } else { 0 })
+    if j.instead is .Some(p) { w.pic(p) }
+    w.n(j.parts.len())
+    for p in j.parts {
+        w.bytes(p.set)
+        w.bytes(p.d)
+        for l in 0..2u64 {
+            w.n(p.lists[l].len())
+            for f in p.lists[l] {
+                w.pic(f.pic)
+                w.n(f.poc.to_u64())
+                w.n(if f.long { 1 } else { 0 })
+            }
+        }
+    }
+    let Words { d } = move w
+    move d
+}
+
+struct Wait { shown: Shown, poc: i32 }
+
+pub struct Front4 {
+    seqs: Map<u32, Seq>, sets: Map<u32, Set>, kept: Vec<Kept>, waits: Vec<Wait>, room: Vec<Pic>, size: (u64, u64, bool)
+    priv job: Option<Job4>, priv head: Head, time: i64
+    /// Of the pictures before, for telling the order.
+    msb: i32, lsb: i32, last_num: u32, last_off: i32, last_kept: u32, all_new: bool
+    ahead: u64, used: u64
+    pub out: Vec<Shown>, started: bool
+}
+
+/// `ahead`: how many pictures there may be besides those that are kept: being made, being shown.
+pub fn Front4.new(ahead: u64) -> Front4 { Front4 { ahead, used: 0, seqs: Map.new(), sets: Map.new(), kept: [], waits: [], room: [], size: (0, 0, false), job: .None, head: Head {}, time: 0, msb: 0, lsb: 0, last_num: 0, last_off: 0, last_kept: 0, all_new: false, out: [], started: false } }
+
+/// One unit of the stream; a whole picture's job as soon as the next one begins.
+pub fn Front4.unit(mut f: Front4, u: [u8], time: i64, pool: Pool) -> Option<Vec<u8>> needs { Own } fails { film.Trouble } {
+    if u.len() < 2 { return .None }
+    let kind = u[0] & 31
+    if kind == 7 {
+        let done = f.finish(pool)
+        let (id, s) = Seq.read(u)?
+        f.seqs.insert(id, s)
+        return move done
+    }
+    if kind == 8 {
+        let done = f.finish(pool)
+        let (id, p) = Set.read(u, f.seqs)?
+        f.sets.insert(id, p)
+        return move done
+    }
+    if kind == 9 || kind == 10 || kind == 11 { return f.finish(pool) }
+    if kind != 1 && kind != 5 { return .None }
+    let Some(id) = set_of(u) else { fail film.Trouble.Broken }
+    let Some(p) = f.sets.get_cloned(id) else { fail film.Trouble.Broken }
+    let Some(s) = f.seqs.get_cloned(p.seq) else { fail film.Trouble.Broken }
+    let h = Head.read(film.plain(u[0..std.num.min(u.len(), 4096)]), s, p)?
+    if h.again { return .None }
+    let done: Option<Vec<u8>> = .None
+    if f.job is .Some(_) { if f.head.other(h) || h.first == 0 { done = f.finish(pool) } }
+    if f.job is .None {
+        // Nothing can be made before there's a whole picture.
+        if !f.started && h.kind != I && !h.fresh { return move done }
+        f.begin(h, s, time, pool)?
+    }
+    let lists = f.lists(h, s)
+    let raw = p.raw.clone()
+    let holds: Vec<u32> = []
+    for l in 0..2u64 { for r in lists[l] { if !holds.contains(r.pic.slot) { holds.push(r.pic.slot) } } }
+    let missing = h.kind != I && lists[0].len() == 0
+    if missing { fail film.Trouble.Broken }
+    let j = std.mem.replace(mut f.job, .None)
+    if move j is .Some(got) {
+        let j = move got
+        for n in holds { if !j.holds.contains(n) {
+            pool.hold(n)
+            j.holds.push(n)
+        } }
+        j.parts.push(Part4 { set: move raw, d: u.to_vec(), lists: move lists })
+        f.job = .Some(move j)
+    }
+    f.head = move h
+    move done
+}
+
+/// Whether two slices belong to different pictures.
+priv fn Head.other(a: Head, b: Head) -> bool { a.num != b.num || a.set != b.set && a.first >= b.first || a.kept != b.kept || a.fresh != b.fresh || a.idr != b.idr || a.lsb != b.lsb || a.below != b.below || a.off[0] != b.off[0] || a.off[1] != b.off[1] }
+
+/// Everything that's still waiting, at the end or before a jump.
+pub fn Front4.flush(mut f: Front4, pool: Pool) -> Option<Vec<u8>> needs { Own } {
+    let j = f.finish(pool)
+    f.show_all()
+    for k in f.kept { pool.drop(k.pic.slot) }
+    f.kept = []
+    f.started = false
+    move j
+}
+
+priv fn Front4.begin(mut f: Front4, h: Head, s: Seq, time: i64, pool: Pool) needs { Own } fails { film.Trouble } {
+    if h.fresh {
+        f.show_all()
+        for k in f.kept { pool.drop(k.pic.slot) }
+        f.kept = []
+    }
+    let size = (s.mw * 16, s.mh * 16, s.grey)
+    if size != f.size {
+        f.show_all()
+        for k in f.kept { pool.drop(k.pic.slot) }
+        f.kept = []
+        f.size = size
+        f.room = []
+    }
+    let most = 1u32 << s.num_bits.to_u32()
+    // Pictures that got lost on the way are taken to look like the one before.
+    if !h.fresh && h.num != f.last_kept && h.num != (f.last_kept + 1) % most && f.kept.len() > 0 {
+        let n = (f.last_kept + 1) % most
+        let twin = f.kept[f.kept.len() - 1]
+        let tries: u64 = 0
+        while n != h.num && tries < s.refs {
+            if (h.num + most - n) % most <= s.refs.to_u32() {
+                pool.hold(twin.pic.slot)
+                f.slide(s, pool)
+                f.kept.push(Kept { pic: twin.pic, num: n, short: true, poc: twin.poc })
+                f.last_kept = n
+                tries += 1
+            }
+            n = (n + 1) % most
+        }
+        f.last_num = f.last_kept
+    }
+    let poc = f.order(h, s)
+    let pic = Pic {}
+    let slot: u32 = 0
+    let known = false
+    // As many as are kept at most, those being made and those being shown; but only when needed.
+    let full = f.room.len() >= s.room + f.ahead
+    while !known {
+        let got = pool.take(full)
+        if got is .None {
+            if full { fail film.Trouble.Broken }
+            let mbs = s.mw * s.mh
+            let p = Pic.new(s.mw * 16, s.mh * 16, [1, 1], s.grey, mbs * 64, mbs * 4, 0, pool.add(), pool.at - POOL_AT + PICS_AT + f.used)
+            f.used += p.size + 0x1F_FFFF & ~0x1F_FFFFu64
+            if f.used > GROUND - PICS_AT { fail film.Trouble.Unsupported }
+            let _ = Own.madvise(p.base, p.size, 14)
+            f.room.push(p)
+            continue
+        }
+        // One of an earlier size stays taken for good.
+        slot = got ?? 0
+        for p in f.room { if p.slot == slot {
+            pic = p
+            known = true
+        } }
+    }
+    pic.begin()
+    f.started = true
+    f.time = time
+    let instead: Option<Pic> = .None
+    if f.kept.len() > 0 {
+        instead = .Some(f.kept[f.kept.len() - 1].pic)
+        pool.hold(f.kept[f.kept.len() - 1].pic.slot)
+    }
+    // It's held while it's made, and once more until it's shown.
+    pool.hold(slot)
+    f.job = .Some(Job4 { pic, poc, seq: s.clone(), parts: [], holds: if instead is .Some(i) { [i.slot] } else { [] }, instead })
+}
+
+/// Which one in the order of showing this is.
+@overflow(wrap)
+priv fn Front4.order(mut f: Front4, h: Head, s: Seq) -> i32 {
+    if h.fresh {
+        f.msb = 0
+        f.lsb = 0
+        f.last_off = 0
+        f.last_num = 0
+    }
+    if s.order == 0 {
+        let most = 1i32 << s.order_bits.to_i32()
+        let lsb = h.lsb.to_i32()
+        let msb = if lsb < f.lsb && f.lsb - lsb >= most / 2 { f.msb + most } else if lsb > f.lsb && lsb - f.lsb > most / 2 { f.msb - most } else { f.msb }
+        if h.kept {
+            f.msb = msb
+            f.lsb = lsb
+        }
+        let top = msb + lsb
+        return if h.field { top } else { std.num.min(top, top + h.below) }
+    }
+    let off = if f.last_num > h.num { f.last_off + (1i32 << s.num_bits.to_i32()) } else { f.last_off }
+    f.last_off = off
+    f.last_num = h.num
+    if s.order == 2 { return if h.fresh { 0 } else { 2 * (off + h.num.to_i32()) - (if h.kept { 0 } else { 1 }) } }
+    let n = s.cycle.len().to_i32()
+    let abs = if n > 0 { off + h.num.to_i32() } else { 0 }
+    if !h.kept && abs > 0 { abs -= 1 }
+    let want: i32 = 0
+    if abs > 0 {
+        let sum: i32 = 0
+        for c in s.cycle { sum += c }
+        want = (abs - 1) / n * sum
+        for i in 0..((abs - 1) % n + 1) { want += s.cycle[i.to_u64()] }
+    }
+    if !h.kept { want += s.off_other }
+    let top = want + h.off[0]
+    std.num.min(top, top + s.off_bottom + h.off[1])
+}
+
+/// The pictures a slice copies from, in its own order.
+priv fn Front4.lists(mut f: Front4, h: Head, s: Seq) -> [Vec<From>; 2] {
+    let out: [Vec<From>; 2] = [[], []]
+    if h.kind == I { return move out }
+    let most = 1i32 << s.num_bits.to_i32()
+    let poc = if f.job is .Some(j) { j.poc } else { 0 }
+    for i in 0..f.kept.len() {
+        let k = f.kept[i]
+        k.wrap = if k.num > h.num { k.num.to_i32() - most } else { k.num.to_i32() }
+        f.kept[i] = k
+    }
+    let short: Vec<Kept> = []
+    let long: Vec<Kept> = []
+    for k in f.kept { if k.long >= 0 { long.push(k) } else if k.short { short.push(k) } }
+    long.sort_by_key(|k: Kept| -> i32 { k.long })
+    for l in 0..(if h.kind == B { 2u64 } else { 1 }) {
+        let all: Vec<Kept> = []
+        if h.kind == P {
+            short.sort_by_key(|k: Kept| -> i32 { 0 - k.wrap })
+            all = short.clone()
+        } else {
+            let (before, after): (Vec<Kept>, Vec<Kept>) = ([], [])
+            for k in short { if k.poc <= poc { before.push(k) } else { after.push(k) } }
+            before.sort_by_key(|k: Kept| -> i32 { 0 - k.poc })
+            after.sort_by_key(|k: Kept| -> i32 { k.poc })
+            if l == 0 {
+                all = move before
+                all.append_move(move after)
+            } else {
+                all = move after
+                all.append_move(move before)
+            }
+        }
+        for k in long { all.push(k) }
+        if l == 1 && all.len() > 1 {
+            let same = true
+            for i in 0..all.len() { if i < out[0].len() && out[0][i].pic.slot != all[i].pic.slot { same = false } }
+            if same && all.len() == out[0].len() {
+                let a = all[0]
+                all[0] = all[1]
+                all[1] = a
+            }
+        }
+        // The untouched first list is needed whole for the comparison above.
+        for k in all { out[l].push(From { pic: k.pic, poc: k.poc, long: k.long >= 0 }) }
+    }
+    for l in 0..(if h.kind == B { 2u64 } else { 1 }) {
+        let list: Vec<From> = std.mem.take(mut out[l])
+        if list.len() == 0 { if f.kept.len() > 0 { for k in f.kept { list.push(From { pic: k.pic, poc: k.poc, long: false }) } } else { return [[], []] } }
+        let n = h.many[l]
+        while list.len() < n { list.push(list[0]) }
+        list.truncate(n)
+        let guess = h.num.to_i32()
+        let at: u64 = 0
+        for (op, v) in h.moves[l] {
+            if at >= n { break }
+            let found: Option<Kept> = .None
+            if op < 2 {
+                let by = v.to_i32() + 1
+                guess = if op == 0 { guess - by } else { guess + by }
+                guess = (guess + 2 * most) % most
+                let want = if guess > h.num.to_i32() { guess - most } else { guess }
+                for k in f.kept { if k.short && k.long < 0 && k.wrap == want { found = .Some(k) } }
+            } else { for k in f.kept { if k.long == v.to_i32() { found = .Some(k) } } }
+            if found is .Some(k) {
+                let rest: Vec<From> = list[0..at].to_vec()
+                rest.push(From { pic: k.pic, poc: k.poc, long: k.long >= 0 })
+                for i in at..n { if list[i].pic.slot != k.pic.slot || list[i].long != (k.long >= 0) { rest.push(list[i]) } }
+                rest.truncate(n)
+                while rest.len() < n { rest.push(rest[0]) }
+                list = move rest
+                at += 1
+            }
+        }
+        out[l] = move list
+    }
+    move out
+}
+
+/// The oldest makes room for another.
+priv fn Front4.slide(mut f: Front4, s: Seq, pool: Pool) needs { Own } {
+    let most = 1i32 << s.num_bits.to_i32()
+    let _ = most
+    while f.kept.len() > 0 && f.kept.len() >= std.num.max(s.refs, 1) {
+        let (at, least): (u64, i32) = (f.kept.len(), 0)
+        for i in 0..f.kept.len() { if f.kept[i].long < 0 && (at == f.kept.len() || f.kept[i].wrap < least) {
+            at = i
+            least = f.kept[i].wrap
+        } }
+        if at == f.kept.len() { at = 0 }
+        pool.drop(f.kept[at].pic.slot)
+        let _ = try f.kept.remove(at)
+    }
+}
+
+/// The picture at hand is complete: it's kept or not, and others may be let go.
+priv fn Front4.finish(mut f: Front4, pool: Pool) -> Option<Vec<u8>> needs { Own } {
+    let j = std.mem.replace(mut f.job, .None)
+    let Some(job) = move j else { return .None }
+    let h = f.head.clone()
+    let s = job.seq
+    let most = 1i32 << s.num_bits.to_i32()
+    let reset = false
+    let poc = job.poc
+    let num = h.num
+    if h.kept {
+        for i in 0..f.kept.len() {
+            let k = f.kept[i]
+            k.wrap = if k.num > h.num { k.num.to_i32() - most } else { k.num.to_i32() }
+            f.kept[i] = k
+        }
+        let mine = Kept { pic: job.pic, num, short: true, poc }
+        if h.fresh { if h.long {
+            mine.long = 0
+            mine.short = false
+        } } else if h.told {
+            for (op, a, b) in h.marks {
+                let want = h.num.to_i32() - a.to_i32() - 1
+                match op {
+                    1 => f.drop_where(|k: Kept| -> bool { k.short && k.long < 0 && k.wrap == want }, pool)
+                    2 => f.drop_where(|k: Kept| -> bool { k.long == a.to_i32() }, pool)
+                    3 => {
+                        f.drop_where(|k: Kept| -> bool { k.long == b.to_i32() && k.wrap != want }, pool)
+                        for i in 0..f.kept.len() { if f.kept[i].short && f.kept[i].long < 0 && f.kept[i].wrap == want {
+                            let k = f.kept[i]
+                            k.long = b.to_i32()
+                            k.short = false
+                            f.kept[i] = k
+                        } }
+                    }
+                    4 => f.drop_where(|k: Kept| -> bool { k.long >= a.to_i32() }, pool)
+                    5 => {
+                        f.drop_where(|k: Kept| -> bool { true }, pool)
+                        reset = true
+                    }
+                    6 => {
+                        f.drop_where(|k: Kept| -> bool { k.long == a.to_i32() }, pool)
+                        mine.long = a.to_i32()
+                        mine.short = false
+                    }
+                    _ => {}
+                }
+            }
+            if f.kept.len() >= std.num.max(s.refs, 1) { f.slide(s, pool) }
+        } else { f.slide(s, pool) }
+        if reset {
+            mine.num = 0
+            mine.poc = 0
+            f.msb = 0
+            f.lsb = 0
+            f.last_num = 0
+            f.last_off = 0
+        }
+        pool.hold(job.pic.slot)
+        f.kept.push(mine)
+        f.last_kept = mine.num
+    }
+    if reset { f.show_all() }
+    let look = Look { w: s.mw * 16, h: s.mh * 16, crop: s.crop, bits: s.bd, grey: s.grey, full: s.full, prim: s.prim, trans: s.trans, matrix: s.matrix, sar: s.sar }
+    f.waits.push(Wait { shown: Shown { pic: job.pic, time: f.time, look }, poc: if reset { 0 } else { poc } })
+    let n = s.reorder ?? s.room
+    while f.waits.len() > n { f.show_one() }
+    .Some(job.packed())
+}
+
+priv fn Front4.drop_where(mut f: Front4, which: |Kept| -> bool, pool: Pool) needs { Own } {
+    let i: u64 = 0
+    while i < f.kept.len() {
+        if which(f.kept[i]) {
+            pool.drop(f.kept[i].pic.slot)
+            let _ = try f.kept.remove(i)
+        } else { i += 1 }
+    }
+}
+
+priv fn Front4.show_one(mut f: Front4) {
+    let at: u64 = 0
+    for i in 0..f.waits.len() { if f.waits[i].poc < f.waits[at].poc { at = i } }
+    f.out.push(f.waits[at].shown)
+    let _ = try f.waits.remove(at)
+}
+
+priv fn Front4.show_all(mut f: Front4) { while f.waits.len() > 0 { f.show_one() } }
