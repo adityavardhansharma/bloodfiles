@@ -18,23 +18,37 @@ const GIVEN: u8 = 16
 /// A row of blocks as it was read. A number is its place in the square and its value; `ends` says
 /// how many steps there are up to the end of each block.
 @derive(std.Default)
-struct Sheaf { steps: Vec<Step> = [], numbers: Vec<u32> = [], ends: Vec<u32> = [] }
+struct Sheaf { steps: Vec<Step> = [], numbers: Vec<u32> = [], ends: Vec<u32> = [], seams: Seams = Seams {} }
+
+/// What smoothing has to know of a row, four by four points: the last four lines of the row above
+/// come first. `how`: for each block, how strongly, and whether it's there.
+@derive(std.Default)
+struct Seams { edge: Vec<u8> = [], qp: Vec<i8> = [], keep: Vec<bool> = [], how: Vec<(i32, i32, bool)> = [] }
 
 @derive(Copy)
-struct Plan { w: u64, h: u64, cw: u64, ctb: u64, bw: u64, bh: u64, bd: u32, bdc: u32, strong: bool, grey: bool }
+struct Plan { w: u64, h: u64, cw: u64, ctb: u64, bw: u64, bh: u64, bd: u32, bdc: u32, strong: bool, grey: bool, smooth: bool, cb: i32, cr: i32 }
 
-linear struct Lane { sheaf: std.sync.Channel<Sheaf>, above: std.sync.Channel<Vec<u16>> }
+/// So many lines of the row above are kept over a row.
+const TOP: u64 = 4
 
-fn Lane.new() -> Lane { Lane { sheaf: std.sync.Channel.unbounded<Sheaf>(), above: std.sync.Channel.unbounded<Vec<u16>>() } }
+/// `seam`: the last lines of the row above, once nothing changes across anymore.
+linear struct Lane { sheaf: std.sync.Channel<Sheaf>, above: std.sync.Channel<Vec<u16>>, seam: std.sync.Channel<[Vec<u16>; 3]> }
+
+fn Lane.new() -> Lane { Lane { sheaf: std.sync.Channel.unbounded<Sheaf>(), above: std.sync.Channel.unbounded<Vec<u16>>(), seam: std.sync.Channel.unbounded<[Vec<u16>; 3]>() } }
 
 fn Lane.release(move l: Lane) {
-    let Lane { sheaf, above } = move l
+    let Lane { sheaf, above, seam } = move l
     std.sync.Channel.release(move sheaf)
     std.sync.Channel.release(move above)
+    std.sync.Channel.release(move seam)
 }
 
-/// One row, built; the first line of each plane is the last of the row above.
+/// One row, built and smooth but for its last four lines: those are over the next one. A line more
+/// at the end is for who looks at what's below.
 struct Strip { r: u64, px: [Vec<u16>; 3] }
+
+/// What each of those who work on a picture brings back.
+struct Haul { strips: Vec<Strip>, room: Option<[Vec<u16>; 3]> }
 
 /// What a builder keeps at hand.
 priv struct Bench { refs: Vec<i32>, smooth: Vec<i32>, line: Vec<i32>, coef: Vec<i32>, res: Vec<i32> }
@@ -51,8 +65,8 @@ fn lay(lanes: Vec<Lane>, g: Plan, next: std.sync.Atomic<u64>) -> Vec<Strip> {
         let r = next.fetch_add(1, .Relaxed)
         if r >= lanes.len() { break }
         let s = (try lanes[r].sheaf.recv()).ok() ?? Sheaf {}
-        let half: u64 = if g.grey { 0 } else { (side / 2 + 1) * g.cw }
-        let px: [Vec<u16>; 3] = [std.Vec.filled((side + 1) * g.w, 0u16), std.Vec.filled(half, 0u16), std.Vec.filled(half, 0u16)]
+        let half: u64 = if g.grey { 0 } else { (side / 2 + TOP + 1) * g.cw }
+        let px: [Vec<u16>; 3] = [std.Vec.filled((side + TOP + 1) * g.w, 0u16), std.Vec.filled(half, 0u16), std.Vec.filled(half, 0u16)]
         let (here, at, told): (u64, u64, u64) = (0, 0, if r == 0 { groups } else { 0 })
         for k in 0..groups {
             while told < std.num.min(k + 2, groups) {
@@ -65,14 +79,31 @@ fn lay(lanes: Vec<Lane>, g: Plan, next: std.sync.Atomic<u64>) -> Vec<Strip> {
                 let d = s.steps[i]
                 let c = d.c.to_u64()
                 let (w, y, bd) = if c == 0 { (g.w, d.y.to_u64() & side - 1, g.bd) } else { (g.cw, d.y.to_u64() & (side / 2 - 1), g.bdc) }
-                t.step(d, mut px[c], w, (y + 1) * w + d.x.to_u64(), bd, g.strong, s.numbers, mut at)
+                t.step(d, mut px[c], w, (y + TOP) * w + d.x.to_u64(), bd, g.strong, s.numbers, mut at)
             }
             here = end
             if r + 1 < lanes.len() { let _ = lanes[r + 1].above.send(line_of(px, k * 64, side, g)) }
         }
+        if g.smooth { settle(mut px, lanes, r, s.seams, g) }
         out.push(Strip { r, px: move px })
     }
     move out
+}
+
+/// Smooths over the edges in a row and over the one to the row above.
+priv fn settle(mut px: [Vec<u16>; 3], lanes: Vec<Lane>, r: u64, s: Seams, g: Plan) {
+    let many: u64 = if g.grey { 1 } else { 3 }
+    for c in 0..many { s.iron(mut px[c], c, 0, g) }
+    if r + 1 < lanes.len() {
+        let last: [Vec<u16>; 3] = [[], [], []]
+        for c in 0..many {
+            let (w, tall) = if c == 0 { (g.w, 1u64 << g.ctb) } else { (g.cw, 1u64 << g.ctb - 1) }
+            last[c] = px[c][(tall * w)..((tall + TOP) * w)].to_vec()
+        }
+        let _ = lanes[r + 1].seam.send(move last)
+    }
+    if r > 0 && (try lanes[r].seam.recv()) is .Ok(l) { for c in 0..many { let _ = std.slice.copy_from(mut px[c][0..l[c].len()], l[c]) } }
+    for c in 0..many { s.iron(mut px[c], c, 1, g) }
 }
 
 /// The last line of sixty-four across, all planes.
@@ -80,17 +111,18 @@ priv fn line_of(px: [Vec<u16>; 3], x: u64, side: u64, g: Plan) -> Vec<u16> {
     let end = std.num.min(x + 64, g.w)
     let n = end - x
     let l = std.Vec.filled(if g.grey { n } else { 2 * n }, 0u16)
-    let _ = std.slice.copy_from(mut l[0..n], px[0][(side * g.w + x)..(side * g.w + end)])
-    if !g.grey { for c in 1..3u64 { let _ = std.slice.copy_from(mut l[(n + (c - 1) * n / 2)..(n + c * n / 2)], px[c][(side / 2 * g.cw + x / 2)..(side / 2 * g.cw + end / 2)]) } }
+    let _ = std.slice.copy_from(mut l[0..n], px[0][((side + TOP - 1) * g.w + x)..((side + TOP - 1) * g.w + end)])
+    if !g.grey { for c in 1..3u64 { let _ = std.slice.copy_from(mut l[(n + (c - 1) * n / 2)..(n + c * n / 2)], px[c][((side / 2 + TOP - 1) * g.cw + x / 2)..((side / 2 + TOP - 1) * g.cw + end / 2)]) } }
     move l
 }
 
 priv fn put_line(mut px: [Vec<u16>; 3], l: Vec<u16>, x: u64, g: Plan) {
     let n = std.num.min(x + 64, g.w) - x
-    let _ = std.slice.copy_from(mut px[0][x..(x + n)], l[0..n])
+    let (a, b) = ((TOP - 1) * g.w + x, (TOP - 1) * g.cw + x / 2)
+    let _ = std.slice.copy_from(mut px[0][a..(a + n)], l[0..n])
     if !g.grey {
-        let _ = std.slice.copy_from(mut px[1][(x / 2)..(x + n) / 2], l[n..(n + n / 2)])
-        let _ = std.slice.copy_from(mut px[2][(x / 2)..(x + n) / 2], l[(n + n / 2)..(2 * n)])
+        let _ = std.slice.copy_from(mut px[1][b..(b + n / 2)], l[n..(n + n / 2)])
+        let _ = std.slice.copy_from(mut px[2][b..(b + n / 2)], l[(n + n / 2)..(2 * n)])
     }
 }
 
@@ -159,21 +191,49 @@ priv fn Bench.around(mut t: Bench, plane: Vec<u16>, w: u64, at: u64, n: u64, d: 
     for i in (mid + over + 1)..(2 * mid + 1) { t.refs[i] = v }
 }
 
-/// Puts the rows into the picture, and smooths over the edges that stand while they're at hand.
-fn Hevc.join(mut h: Hevc, all: Vec<Strip>, smooth: bool) needs { std.tasks.Tasks } {
+/// Empty planes for the picture. Getting that much memory takes a while, so it's done while others
+/// are still busy: the system only gives it when it's written to.
+fn planes(g: Plan) -> [Vec<u16>; 3] {
+    let n = if g.grey { 0 } else { g.cw * (g.h / 2) }
+    let out: [Vec<u16>; 3] = [std.Vec.filled(g.w * g.h, 0u16), std.Vec.filled(n, 0u16), std.Vec.filled(n, 0u16)]
+    for c in 0..3u64 {
+        let i: u64 = 0
+        while i < out[c].len() {
+            out[c][i] = 1
+            i += 2048
+        }
+    }
+    move out
+}
+
+/// Puts the rows into the picture, with the corrections if there are any.
+fn Hevc.join(mut h: Hevc, move all: Vec<Strip>, smooth: bool, move room: [Vec<u16>; 3]) needs { std.tasks.Tasks } {
     let side = 1u64 << h.s.ctb.to_u64()
+    let all = move all
     let place: Vec<u64> = std.Vec.filled(h.bh, all.len())
     for i in 0..all.len() { place[all[i].r] = i }
+    if smooth { for r in 1..h.bh { if place[r] < all.len() && place[r - 1] < all.len() { h.tie(mut all, place[r - 1], place[r]) } } }
+    let room = move room
     for c in 0..(if h.s.grey { 1u64 } else { 3 }) {
         let (w, tall, high) = if c == 0 { (h.w, h.h, side) } else { (h.cw, h.ch, side / 2) }
-        let px = std.Vec.filled(w * tall, 0u16)
+        let px = std.mem.take(mut room[c])
+        if px.len() != w * tall { px = std.Vec.filled(w * tall, 0u16) }
         h.each(mut px, high * w, |n: u64, mut b: [u16]| -> () {
-            if place[n] < all.len() { let _ = std.slice.copy_from(mut b, all[place[n]].px[c][w..(w + b.len())]) }
-            if smooth { h.edges(mut b, c, 0, n * high) }
+            if place[n] >= all.len() { return }
+            let from: view Vec<u16> = all[place[n]].px[c]
+            let _ = std.slice.copy_from(mut b, from[(TOP * w)..(TOP * w + b.len())])
+            if smooth && h.s.sao { h.offsets(mut b, from, c, n) }
         })
-        // Edges that lie, half a square off: so none is between two pieces.
-        if smooth && tall > 4 { h.each(mut px[(4 * w)..(w * tall)], high * w, |n: u64, mut b: [u16]| -> () { h.edges(mut b, c, 1, n * high + 4) }) }
         match c { 0 => h.y = move px, 1 => h.u = move px, _ => h.v = move px }
+    }
+}
+
+/// The last lines of a row are finished over the next one: they come back, and one more.
+priv fn Hevc.tie(h: Hevc, mut all: Vec<Strip>, up: u64, low: u64) {
+    for c in 0..(if h.s.grey { 1u64 } else { 3 }) {
+        let (w, tall) = if c == 0 { (h.w, 1u64 << h.s.ctb.to_u64()) } else { (h.cw, 1u64 << h.s.ctb.to_u64() - 1) }
+        let l = all[low].px[c][0..((TOP + 1) * w)].to_vec()
+        let _ = std.slice.copy_from(mut all[up].px[c][(tall * w)..((tall + TOP + 1) * w)], l)
     }
 }
 

@@ -315,11 +315,12 @@ priv fn Known.look(mut k: Known, u: [u8]) -> Option<Hevc> fails { Trouble } {
 
 /// The picture whose first part is the first of `units`.
 priv fn picture(move h: Hevc, units: [Vec<u8>], most: u64) -> Frame needs { std.tasks.Tasks } fails { Trouble } {
-    let g = Plan { w: h.w, h: h.h, cw: h.cw, ctb: h.s.ctb.to_u64(), bw: h.bw, bh: h.bh, bd: h.s.bd, bdc: h.s.bdc, strong: h.s.strong, grey: h.s.grey }
+    let g = Plan { w: h.w, h: h.h, cw: h.cw, ctb: h.s.ctb.to_u64(), bw: h.bw, bh: h.bh, bd: h.s.bd, bdc: h.s.bdc, strong: h.s.strong, grey: h.s.grey, smooth: !rough(h.w, h.h, most), cb: h.p.cb, cr: h.p.cr }
     let lanes: Vec<Lane> = []
     for _ in 0..h.bh { lanes.push(Lane.new()) }
     let next = std.sync.Atomic.new<u64>(0)
     let all: Vec<Strip> = []
+    let room: [Vec<u16>; 3] = [[], [], []]
     let x = move h
     if x.w * x.h < FEW {
         x.read(units, lanes)
@@ -327,22 +328,27 @@ priv fn picture(move h: Hevc, units: [Vec<u8>], most: u64) -> Frame needs { std.
     } else {
         // The first reads, and helps when that's done.
         let held = std.sync.Mutex.new(move x)
-        for w in move std.tasks.run_workers<Vec<Strip>>(std.num.min(16u64, g.bh + 1), |n: u64| -> Vec<Strip> { if n == 0 { ahead(held, units, lanes, g, next) } else { lay(lanes, g, next) } }) { all.append_move(move w) }
+        for w in move std.tasks.run_workers<Haul>(std.num.clamp(g.bh + 1, 2, 9), |n: u64| -> Haul { haul(n, held, units, lanes, g, next) }) {
+            let w = move w
+            all.append_move(std.mem.take(mut w.strips))
+            let r = std.mem.replace(mut w.room, .None)
+            if move r is .Some(p) { room = move p }
+        }
         x = std.sync.Mutex.into_inner(move held)
     }
     for l in move lanes { l.release() }
     let _ = std.sync.Atomic.into_inner(move next)
     if x.lost || x.made * 2 < x.bw * x.bh { fail Trouble.Broken }
-    let smooth = !rough(x.w, x.h, most)
-    x.join(all, smooth)
-    if smooth { x.offsets() }
+    x.join(move all, g.smooth, move room)
     let c = x.s.crop
     Frame { w: x.w, h: x.h, y: std.mem.take(mut x.y), u: std.mem.take(mut x.u), v: std.mem.take(mut x.v), grey: x.s.grey, bits: x.s.bd, bits_c: x.s.bdc, crop: c, full: x.s.full, matrix: x.s.matrix }
 }
 
-priv fn ahead(held: std.sync.Mutex<Hevc>, units: [Vec<u8>], lanes: Vec<Lane>, g: Plan, next: std.sync.Atomic<u64>) -> Vec<Strip> {
-    held.with(|mut x: Hevc| -> () { x.read(units, lanes) })
-    lay(lanes, g, next)
+priv fn haul(n: u64, held: std.sync.Mutex<Hevc>, units: [Vec<u8>], lanes: Vec<Lane>, g: Plan, next: std.sync.Atomic<u64>) -> Haul {
+    if n == 0 { held.with(|mut x: Hevc| -> () { x.read(units, lanes) }) }
+    let room: Option<[Vec<u16>; 3]> = .None
+    if n == 1 { room = .Some(planes(g)) }
+    Haul { strips: lay(lanes, g, next), room: move room }
 }
 
 /// All parts of the picture. Every row is sent in the end, whether there's something in it or not:
