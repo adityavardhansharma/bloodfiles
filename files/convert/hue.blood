@@ -1,0 +1,159 @@
+/// Colours as they were meant. Phones and cameras say what their red, green and blue are; most
+/// other programs assume the usual ones, so points are brought there.
+namespace convert
+
+/// What a file says its colours are. Empty: the usual ones.
+fn told(d: [u8]) -> Vec<u8> {
+    if d.len() < 16 { return [] }
+    if d[0] == 0xFF && d[1] == 0xD8 { return jpeg_told(d) }
+    if d[0..4] == b"RIFF" && d[8..12] == b"WEBP" { return riff(d, b"ICCP") }
+    if d[1..4] == b"PNG" {
+        let at: u64 = 8
+        while at + 12 <= d.len() {
+            let n = big(d, at)
+            let kind = d[at + 4..at + 8]
+            if kind == b"IDAT" || at + 12 + n > d.len() { return [] }
+            if kind == b"iCCP" {
+                let from = at + 8
+                let end = d.find_byte(from, from + n, 0)
+                if end + 2 >= from + n { return [] }
+                return tiff.inflate(d[end + 2..from + n])
+            }
+            at += 12 + n
+        }
+        return []
+    }
+    // Photos packed like films: in the box that says so.
+    let i = seek(d, b"colrprof", 1 << 20)
+    if i + 8 >= d.len() || i < 4 { return [] }
+    let n = big(d, i - 4)
+    if n < 12 || i - 4 + n > d.len() { return [] }
+    d[i + 8..i - 4 + n].to_vec()
+}
+
+fn big(d: [u8], at: u64) -> u64 { if at + 4 > d.len() { 0 } else { d[at].to_u64() << 24 | d[at + 1].to_u64() << 16 | d[at + 2].to_u64() << 8 | d[at + 3].to_u64() } }
+fn small(d: [u8], at: u64) -> u64 { if at + 4 > d.len() { 0 } else { d[at + 3].to_u64() << 24 | d[at + 2].to_u64() << 16 | d[at + 1].to_u64() << 8 | d[at].to_u64() } }
+
+/// A named part of a WebP.
+fn riff(d: [u8], name: [u8]) -> Vec<u8> {
+    let at: u64 = 12
+    while at + 8 <= d.len() {
+        let n = small(d, at + 4)
+        if at + 8 + n > d.len() { return [] }
+        if d[at..at + 4] == name { return d[at + 8..at + 8 + n].to_vec() }
+        at += 8 + n + (n & 1)
+    }
+    []
+}
+
+/// A JPEG's is cut in pieces.
+priv fn jpeg_told(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 2
+    while at + 4 < d.len() && d[at] == 0xFF && d[at + 1] != 0xDA {
+        let n = d[at + 2].to_u64() << 8 | d[at + 3].to_u64()
+        if n < 2 || at + 2 + n > d.len() { break }
+        if d[at + 1] == 0xE2 && n > 16 && d[at + 4..at + 15] == b"ICC_PROFILE" { out.push_bytes(d[at + 18..at + 2 + n]) }
+        at += 2 + n
+    }
+    out
+}
+
+/// A curve from what's stored to how bright it is.
+priv fn curve(p: [u8], name: [u8], mut out: [f32; 256]) -> bool {
+    let Some(at) = tag(p, name) else { return false }
+    if at + 12 > p.len() { return false }
+    let kind = p[at..at + 4]
+    if kind == b"curv" {
+        let n = big(p, at + 8)
+        if at + 12 + n * 2 > p.len() { return false }
+        for i in 0..256u64 {
+            let x = i.to_f32() / 255.0
+            out[i] = if n == 0 { x } else if n == 1 { std.f32.pow(x, half(p, at + 12).to_f32() / 256.0) } else {
+                let f = x * (n - 1).to_f32()
+                let k = std.num.min(f.to_u64(), n - 1)
+                let m = std.num.min(k + 1, n - 1)
+                let (a, b) = (half(p, at + 12 + k * 2).to_f32(), half(p, at + 12 + m * 2).to_f32())
+                (a + (b - a) * (f - k.to_f32())) / 65535.0
+            }
+        }
+        return true
+    }
+    if kind != b"para" { return false }
+    let how = half(p, at + 8)
+    let v = [0.0f32; 7]
+    let many: [u64; 5] = [1, 3, 4, 5, 7]
+    if how > 4 { return false }
+    for i in 0..many[how] { v[i] = fixed(p, at + 12 + i * 4) }
+    let (g, a, b, c, d, e, f) = (v[0], v[1], v[2], v[3], v[4], v[5], v[6])
+    for i in 0..256u64 {
+        let x = i.to_f32() / 255.0
+        out[i] = match how {
+            0 => std.f32.pow(x, g)
+            1 => if x >= -b / a { std.f32.pow(a * x + b, g) } else { 0.0 }
+            2 => if x >= -b / a { std.f32.pow(a * x + b, g) + c } else { c }
+            3 => if x >= d { std.f32.pow(a * x + b, g) } else { c * x }
+            _ => if x >= d { std.f32.pow(a * x + b, g) + e } else { c * x + f }
+        }
+    }
+    true
+}
+
+priv fn half(d: [u8], at: u64) -> u64 { if at + 2 > d.len() { 0 } else { d[at].to_u64() << 8 | d[at + 1].to_u64() } }
+@overflow(wrap)
+priv fn fixed(d: [u8], at: u64) -> f32 { big(d, at).to_u32().to_i32().to_f32() / 65536.0 }
+
+priv fn tag(p: [u8], name: [u8]) -> Option<u64> {
+    for i in 0..std.num.min(big(p, 128), 100) {
+        let at = 132 + i * 12
+        if at + 12 > p.len() { break }
+        if p[at..at + 4] == name { return .Some(big(p, at + 4)) }
+    }
+    .None
+}
+
+/// From what the file says its colours are to the usual ones, in place. False if there's nothing
+/// to do, or it says so in a way only printers do.
+@overflow(wrap)
+fn usual(p: [u8], mut px: Vec<u8>) -> bool {
+    if p.len() < 132 || p[16..20] != b"RGB " { return false }
+    let r = [0.0f32; 256]
+    let g = [0.0f32; 256]
+    let b = [0.0f32; 256]
+    if !curve(p, b"rTRC", mut r) || !curve(p, b"gTRC", mut g) || !curve(p, b"bTRC", mut b) { return false }
+    let m = [0.0f32; 9]
+    // Everything in a profile is told in the light of paper.
+    let home: [f32; 9] = [3.1338561, -1.6168667, -0.4906146, -0.9787684, 1.9161415, 0.033454, 0.0719453, -0.2289914, 1.4052427]
+    let names: [[u8]; 3] = [b"rXYZ", b"gXYZ", b"bXYZ"]
+    for c in 0..3u64 {
+        let Some(at) = tag(p, names[c]) else { return false }
+        for y in 0..3u64 { for k in 0..3u64 { m[y * 3 + c] = m[y * 3 + c] + home[y * 3 + k] * fixed(p, at + 8 + k * 4) } }
+    }
+    let far: f32 = 0.0
+    for y in 0..3u64 { for x in 0..3u64 { far = std.f32.max(far, (m[y * 3 + x] - (if x == y { 1.0f32 } else { 0.0f32 })).abs()) } }
+    // Close enough to the usual ones to be them.
+    if far < 0.02 && (r[128] - 0.2158605).abs() < 0.004 && (r[20] - 0.0069954).abs() < 0.002 { return false }
+    let back: Vec<u8> = Vec.with_capacity<u8>(4097)
+    for i in 0..4097u32 {
+        let v = i.to_f32() / 4096.0
+        back.push(((if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055 }) * 255.0 + 0.5).to_u8())
+    }
+    let last: u32 = 0
+    let made: u32 = 0
+    let first = true
+    for i in 0..px.len() / 4 {
+        let at = i * 4
+        let was = std.bytes.load_u32_le(px, at)
+        if first || (was ^ last) & 0xFFFFFF != 0 {
+            let (x, y, z) = (r[was & 255], g[was >> 8 & 255], b[was >> 16 & 255])
+            made = back[place(m[0] * x + m[1] * y + m[2] * z)].to_u32() | back[place(m[3] * x + m[4] * y + m[5] * z)].to_u32() << 8 | back[place(m[6] * x + m[7] * y + m[8] * z)].to_u32() << 16
+            last = was
+            first = false
+        }
+        std.bytes.store_u32_le_slice(mut px, at, made | was & 0xFF000000)
+    }
+    true
+}
+
+@inline(always)
+priv fn place(v: f32) -> u64 { if v <= 0.0 { 0 } else if v >= 1.0 { 4096 } else { (v * 4096.0 + 0.5).to_u64() } }

@@ -1,0 +1,227 @@
+/// Pictures into other kinds of pictures.
+namespace convert
+
+/// A kind a picture can be made into. `usual`: how good it's made unless told otherwise; 0: always exact.
+pub struct Form { pub ending: str, pub name: str, pub why: str, pub usual: u32 }
+
+/// Those worth offering first come first.
+pub const FORMS: [Form; 9] = [
+    Form { ending: "jpg", name: "JPEG", why: "Opens everywhere", usual: 90 }
+    Form { ending: "png", name: "PNG", why: "Exact, and can be see-through", usual: 0 }
+    Form { ending: "webp", name: "WebP", why: "Small, for the web", usual: 82 }
+    Form { ending: "gif", name: "GIF", why: "256 colours, opens everywhere", usual: 0 }
+    Form { ending: "tiff", name: "TIFF", why: "Exact, for printing and scanning", usual: 0 }
+    Form { ending: "bmp", name: "BMP", why: "Plain, for old programs", usual: 0 }
+    Form { ending: "ico", name: "ICO", why: "Icons for programs and websites", usual: 0 }
+    Form { ending: "pdf", name: "PDF", why: "Pages to send or print", usual: 90 }
+    Form { ending: "qoi", name: "QOI", why: "Exact, and very fast to read", usual: 0 }
+]
+
+/// The kind an ending stands for.
+pub fn form_of(ending: [u8]) -> Option<u64> {
+    let e = std.text.from_utf8_lossy(ending)
+    let e = match e { "jpeg" | "jpe" | "jfif" => "jpg", "tif" => "tiff", _ => e }
+    for i in 0..FORMS.len() { if FORMS[i].ending == e { return .Some(i) } }
+    .None
+}
+
+/// Files that can be made into something else.
+pub fn can(name: [u8]) -> bool { thumbs.picture(name) || thumbs.plated(name) || thumbs.packed(name) || kinds.ending(name) == b"svg" }
+
+pub struct Want {
+    pub form: u64
+    /// 1 to 100; 0: the usual.
+    pub quality: u32 = 0
+    /// WebP without losing anything.
+    pub exact: bool = false
+    /// No side longer than this; 0: as it is.
+    pub most: u32 = 0
+    /// Leaves out what the camera noted.
+    pub bare: bool = false
+}
+
+pub enum No { Unreadable, Unmakeable }
+
+/// As large as pictures are read.
+const WHOLE: u32 = 65535
+
+/// A picture as it's meant to look: upright, and in the usual colours. With it, the camera's notes.
+pub fn read(path: [u8], most: u32) -> (image.Image, Vec<u8>) needs { std.os.Libc, std.tasks.Tasks } fails { No } {
+    let name = disk.name_of(path)
+    let drawn = kinds.ending(name) == b"svg"
+    // Pages have no points of their own; this is enough to read and print them.
+    let limit = if most > 0 { most } else if drawn { drawn_size(path) } else if thumbs.paged(name) { 2400 } else { WHOLE }
+    let Some(s) = thumbs.of(path, limit) else { fail No.Unreadable }
+    let s = move s
+    let px = std.mem.take(mut s.px)
+    if drawn { return (image.Image { w: s.w, h: s.h, pixels: move px }, []) }
+    // What's told about it is at its beginning.
+    let head = disk.read_upto(path, 4 << 20) ?? []
+    let _ = usual(told(head), mut px)
+    (image.Image { w: s.w, h: s.h, pixels: move px }, noted(head))
+}
+
+/// Drawings have no size of their own that means much; small ones are made larger.
+priv fn drawn_size(path: [u8]) -> u32 needs { std.os.Libc } {
+    let got = try svg.probe_svg_viewport(disk.read_upto(path, 64 << 20) ?? [], 0, 0)
+    let Ok(v) = got else { return 1024 }
+    std.num.min(std.num.max(std.num.max(v.width, v.height).to_u32(), 1024), 16384)
+}
+
+/// The bytes of a picture of the wanted kind.
+pub fn make(i: image.Image, want: Want) -> Vec<u8> fails { No } {
+    let f: view Form = FORMS[want.form]
+    let q = if want.quality > 0 { std.num.min(want.quality, 100) } else { f.usual }
+    let made = match f.ending {
+        "jpg" => try jpeg(i, q)
+        "png" => try image.png_encode(i)
+        "webp" => if want.exact || i.w > 16383 || i.h > 16383 { try image.webp_encode(i) } else { try image.webp_encode_lossy(i, q) }
+        "gif" => {
+            let exact = try image.gif_encode(i)
+            if exact is .Ok(_) { exact } else { try image.gif_encode(image.with_fewer(i, 256)) }
+        }
+        "tiff" => { return tiff.encode(i) }
+        "bmp" => try image.bmp_encode(i)
+        "ico" => try icon(i)
+        "qoi" => try image.qoi_encode(i)
+        _ => {
+            let got = try jpeg(i, q)
+            let Ok(j) = move got else { fail No.Unmakeable }
+            return scan.pdf([scan.Page { jpeg: move j, w: i.w, h: i.h }])
+        }
+    }
+    let Ok(d) = move made else { fail No.Unmakeable }
+    d
+}
+
+/// On white, as paper would be. The best ones keep all of their colours' detail.
+priv fn jpeg(i: image.Image, q: u32) -> Vec<u8> fails { image.Error } {
+    let at: u64 = 3
+    let clear = false
+    while at < i.pixels.len() { if i.pixels[at] != 255 { clear = true; break }; at += 4 }
+    if clear {
+        let flat = image.flatten_rgba(i, 0xFFFFFF)?
+        return if q >= 90 { image.jpeg_encode(flat, q)? } else { image.jpeg_encode_420(flat, q)? }
+    }
+    if q >= 90 { image.jpeg_encode(i, q)? } else { image.jpeg_encode_420(i, q)? }
+}
+
+/// An icon has the picture in all the sizes it's shown at, each in a square.
+priv fn icon(i: image.Image) -> Vec<u8> fails { image.Error } {
+    let sizes: Vec<u32> = []
+    for s in [16u32, 24, 32, 48, 64, 128, 256] { if s == 16 || s <= std.num.max(i.w, i.h) { sizes.push(s) } }
+    let out: Vec<u8> = [0, 0, 1, 0, sizes.len().to_u8(), 0]
+    let body: Vec<u8> = []
+    for s in sizes {
+        let (w, h) = thumbs.fit(std.num.max(i.w, 1), std.num.max(i.h, 1), s)
+        let small = image.resample(i, w, h, .Lanczos)?
+        let px: Vec<u8> = std.Vec.zeroed_u8((s * s * 4).to_u64())
+        let (dx, dy) = (((s - w) / 2).to_u64(), ((s - h) / 2).to_u64())
+        for y in 0..h.to_u64() { for x in 0..w.to_u64() * 4 { px[((y + dy) * s.to_u64() + dx) * 4 + x] = small.pixels[y * w.to_u64() * 4 + x] } }
+        let png = image.png_encode(image.Image { w: s, h: s, pixels: move px })?
+        out.push_bytes([(s & 255).to_u8(), (s & 255).to_u8(), 0, 0, 1, 0, 32, 0])
+        for v in [png.len(), 6 + sizes.len() * 16 + body.len()] { for b in 0..4u64 { out.push((v >> b * 8 & 255).to_u8()) } }
+        body.push_bytes(png)
+    }
+    out.push_bytes(body)
+    out
+}
+
+/// Reads the picture at `from` and writes it as wanted to `to`. 0, or what went wrong.
+pub fn one(from: [u8], to: [u8], want: Want) -> i32 needs { std.os.Libc, std.tasks.Tasks, kernel.Calls } {
+    let got = try read(from, want.most)
+    let Ok(r) = move got else { return UNREADABLE }
+    let (i, notes) = move r
+    let made = try make(i, want)
+    let Ok(d) = move made else { return UNREADABLE }
+    let d = if want.bare { move d } else { note(move d, move notes, i.w, i.h) }
+    save(to, d)
+}
+
+/// The same number `packs` has for what it can't read.
+pub const UNREADABLE: i32 = 1001
+
+pub fn save(to: [u8], d: [u8]) -> i32 needs { std.os.Libc, kernel.Calls } {
+    let done = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(to), d)
+    if done is .Err(_) { return 5 }
+    let _ = try kernel.Calls.fchmodat(kernel.HERE, kernel.z(to), 0o644, 0)
+    0
+}
+
+/// Where a picture goes: next to the original or into a folder, with another ending.
+pub fn place_for(from: [u8], into: [u8], form: u64) -> Vec<u8> {
+    let name = disk.name_of(from).to_vec()
+    let e = kinds.ending(name).len()
+    if e > 0 && e + 1 < name.len() { name.truncate(name.len() - e - 1) }
+    name.push('.')
+    name.push_bytes(std.bytes.of_str(FORMS[form].ending))
+    disk.join(if into.len() > 0 { into } else { disk.parent(from) }, name)
+}
+
+/// Pictures still to go through, and what became of them.
+struct Pile { todo: std.sync.Channel<u64>, done: std.sync.Channel<(u64, Vec<u8>, i32)> }
+
+/// Makes all of `paths` into the wanted kind, several at once. Nothing that's there is replaced.
+pub fn all(paths: Vec<Vec<u8>>, into: [u8], want: Want, meter: ops.Meter, width: u64) -> ops.Report needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let r = ops.Report.new()
+    let _ = meter.all_things.fetch_add(paths.len(), .Relaxed)
+    let p = Pile { todo: std.sync.Channel.unbounded<u64>(), done: std.sync.Channel.unbounded<(u64, Vec<u8>, i32)>() }
+    for i in 0..paths.len() { let _ = p.todo.try_send(i) }
+    // Names are given out one at a time, so that two that become the same don't collide.
+    let names: Vec<Vec<u8>> = []
+    for x in paths {
+        let to = ops.free_name(place_for(x, into, want.form))
+        let n: u64 = 1
+        while names.contains(to) {
+            n += 1
+            let plain = place_for(x, into, want.form)
+            let e = FORMS[want.form].ending.len() + 1
+            to = plain[0..plain.len() - e].to_vec()
+            to.push_bytes(std.bytes.of_str(" ($n).${FORMS[want.form].ending}"))
+            to = ops.free_name(to)
+        }
+        names.push(move to)
+    }
+    // Each picture is held whole, so not as many at once as there are processors.
+    let hands = std.num.min(std.num.max(width / 2, 1), std.num.max(paths.len(), 1))
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..hands { all.push(fork { p.work(paths, names, want, meter) }) }
+        for x in move all { std.tasks.Task.join_ok(move x) }
+    }
+    while true {
+        let got = p.done.try_recv()
+        let Ok(x) = move got else { break }
+        let (i, to, code) = move x
+        if code == 0 { r.deeds.push(.Made { path: move to }) } else { r.blame(paths[i], code) }
+    }
+    let Pile { todo, done } = move p
+    std.sync.Channel.release(move todo)
+    std.sync.Channel.release(move done)
+    r.stopped = meter.stopped()
+    r
+}
+
+priv fn Pile.work(p: Pile, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>, want: Want, meter: ops.Meter) needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    while meter.goes() {
+        let got = p.todo.try_recv()
+        let Ok(i) = move got else { return }
+        let code = one(paths[i], names[i], want)
+        let _ = p.done.try_send((i, names[i].clone(), code))
+        let _ = meter.things.fetch_add(1, .Relaxed)
+    }
+}
+
+/// Several pictures as one PDF, a page each. Which one can't be read, if any.
+pub fn album(paths: Vec<Vec<u8>>, to: [u8], want: Want) -> Option<u64> needs { std.os.Libc, std.tasks.Tasks, kernel.Calls } {
+    let pages: Vec<scan.Page> = []
+    for n in 0..paths.len() {
+        let got = try read(paths[n], want.most)
+        let Ok(r) = move got else { return .Some(n) }
+        let (i, _) = move r
+        let made = try jpeg(i, if want.quality > 0 { want.quality } else { 90 })
+        let Ok(j) = move made else { return .Some(n) }
+        pages.push(scan.Page { jpeg: move j, w: i.w, h: i.h })
+    }
+    if save(to, scan.pdf(pages)) == 0 { .None } else { .Some(paths.len()) }
+}

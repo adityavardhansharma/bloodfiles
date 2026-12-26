@@ -1,0 +1,111 @@
+/// What cameras write into photos: when, where and how they were taken. It comes along unless it's
+/// asked to stay behind.
+namespace convert
+
+/// The camera's notes, from the byte that says how its numbers lie. Empty if there are none.
+fn noted(d: [u8]) -> Vec<u8> {
+    if d.len() < 16 { return [] }
+    if d[0] == 0xFF && d[1] == 0xD8 {
+        let at: u64 = 2
+        while at + 4 < d.len() && d[at] == 0xFF && d[at + 1] != 0xDA {
+            let n = d[at + 2].to_u64() << 8 | d[at + 3].to_u64()
+            if n < 2 || at + 2 + n > d.len() { break }
+            if d[at + 1] == 0xE1 && n > 16 && d[at + 4..at + 8] == b"Exif" { return d[at + 10..at + 2 + n].to_vec() }
+            at += 2 + n
+        }
+        return []
+    }
+    if d[0..4] == b"RIFF" {
+        let e = riff(d, b"EXIF")
+        return if e.len() > 6 && e[0..4] == b"Exif" { e[6..e.len()].to_vec() } else { move e }
+    }
+    if d[1..4] == b"PNG" {
+        let at: u64 = 8
+        while at + 12 <= d.len() {
+            let n = big(d, at)
+            if at + 12 + n > d.len() { break }
+            if d[at + 4..at + 8] == b"eXIf" { return d[at + 8..at + 8 + n].to_vec() }
+            at += 12 + n
+        }
+        return []
+    }
+    // Apple and others keep them as they are in a TIFF, after `Exif`.
+    if d[4..8] == b"ftyp" {
+        let from: u64 = 0
+        for mark in [b"Exif\0\0MM\0*", b"Exif\0\0II*\0"] { let i = seek(d, mark, 1 << 20); if i < d.len() { from = i + 6 } }
+        if from > 0 { return d[from..std.num.min(from + 60_000, d.len())].to_vec() }
+    }
+    []
+}
+
+/// The picture is turned by now, so the notes must say it's upright.
+fn upright(mut e: Vec<u8>) {
+    if e.len() < 14 { return }
+    let little = e[0] == 'I'
+    let dir = if little { small(e, 4) } else { big(e, 4) }
+    if dir + 2 > e.len() { return }
+    let n = if little { e[dir].to_u64() | e[dir + 1].to_u64() << 8 } else { e[dir].to_u64() << 8 | e[dir + 1].to_u64() }
+    for i in 0..n {
+        let at = dir + 2 + i * 12
+        if at + 12 > e.len() { return }
+        let t = if little { e[at].to_u64() | e[at + 1].to_u64() << 8 } else { e[at].to_u64() << 8 | e[at + 1].to_u64() }
+        if t == 0x112 { e[at + 8] = if little { 1 } else { 0 }; e[at + 9] = if little { 0 } else { 1 } }
+    }
+}
+
+/// Puts the notes into a JPEG, PNG or WebP. Others stay without.
+fn note(move d: Vec<u8>, move e: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
+    if e.len() == 0 || e.len() > 65000 || d.len() < 33 { return d }
+    let e = move e
+    upright(mut e)
+    if d[0] == 0xFF {
+        let out: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE1, ((e.len() + 8) >> 8).to_u8(), ((e.len() + 8) & 255).to_u8()]
+        out.push_bytes(b"Exif\0\0")
+        out.push_bytes(e)
+        out.push_bytes(d[2..d.len()])
+        return out
+    }
+    if d[1..4] == b"PNG" {
+        let out = d[0..33].to_vec()
+        for b in 0..4u64 { out.push((e.len() >> 24 - b * 8 & 255).to_u8()) }
+        let from = out.len()
+        out.push_bytes(b"eXIf")
+        out.push_bytes(e)
+        let crc = std.hash.crc32(out[from..out.len()])
+        for b in 0..4u32 { out.push((crc >> 24 - b * 8 & 255).to_u8()) }
+        out.push_bytes(d[33..d.len()])
+        return out
+    }
+    if d[0..4] != b"RIFF" { return d }
+    let out = d[0..12].to_vec()
+    if d[12..16] == b"VP8X" {
+        out.push_bytes(d[12..d.len()])
+        out[20] = out[20] | 8
+    } else {
+        // Whether it's see-through is said in the first bytes of a lossless picture.
+        let clear = d[12..16] == b"VP8L" && d[24] & 16 != 0
+        out.push_bytes(b"VP8X")
+        out.push_bytes([10, 0, 0, 0, if clear { 24 } else { 8 }, 0, 0, 0])
+        for n in [w - 1, h - 1] { for b in 0..3u32 { out.push((n >> b * 8 & 255).to_u8()) } }
+        out.push_bytes(d[12..d.len()])
+    }
+    out.push_bytes(b"EXIF")
+    for b in 0..4u64 { out.push((e.len() >> b * 8 & 255).to_u8()) }
+    out.push_bytes(e)
+    if e.len() & 1 == 1 { out.push(0) }
+    let n = out.len() - 8
+    for b in 0..4u64 { out[4 + b] = (n >> b * 8 & 255).to_u8() }
+    out
+}
+
+/// Where `what` is among the first `most` bytes; the end if it isn't.
+fn seek(d: [u8], what: [u8], most: u64) -> u64 {
+    let end = std.num.min(d.len(), most)
+    let at: u64 = 0
+    while at + what.len() <= end {
+        at = d.find_byte(at, end, what[0])
+        if at + what.len() <= end && d[at..at + what.len()] == what { return at }
+        at += 1
+    }
+    d.len()
+}
