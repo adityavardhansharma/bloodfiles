@@ -36,9 +36,10 @@ priv fn q_step(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: L
         at += 1
     }
     let bound = (range >> 11) * p
-    let low = code < bound
+    // The one subtraction says all there is to know.
+    let (over, low) = std.u32.borrowing_sub(code, bound, false)
     let zero: u32 = if low { 0xffff_ffff } else { 0 }
-    let (rest, over) = (range - bound, code - bound)
+    let rest = range - bound
     range = if low { bound } else { rest }
     code = if low { code } else { over }
     // One formula for up and down: 31 and the shift round like the two would.
@@ -47,59 +48,93 @@ priv fn q_step(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: L
     zero
 }
 
-/// A step down a tree. Both chances the next step may need are fetched before it's known which:
-/// waiting for memory is most of what a step takes.
+/// `q_step` on the chances of one tree. True when it's 0.
 @inline(always)
 @overflow(wrap)
-priv fn q_down(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u32, mut m: u32, mut p: u32) {
-    let a = all.probs[(base + m * 2 & 16383).to_u64()].to_u32()
-    let b = all.probs[(base + m * 2 + 1 & 16383).to_u64()].to_u32()
-    let zero = q_step(src, mut range, mut code, mut at, mut all, base + m, p)
-    p = if zero != 0 { a } else { b }
-    m = m * 2 + 1 + zero
+priv fn l_step(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut t: [u16], m: u64, p: u32) -> bool {
+    if range < RANGE_TOP {
+        range = range << 8
+        code = code << 8 | src[at].to_u32()
+        at += 1
+    }
+    let bound = (range >> 11) * p
+    let (over, low) = std.u32.borrowing_sub(code, bound, false)
+    let rest = range - bound
+    range = if low { bound } else { rest }
+    code = if low { code } else { over }
+    let to: i32 = if low { p.to_i32() + -2017 } else { p.to_i32() }
+    t[m] = ((p.to_i32() - (to >> 5)).to_u32() & 0xffff).to_u16()
+    low
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn q_last(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u32, m: u32, p: u32) -> u64 { (m * 2 + 1 + q_step(src, mut range, mut code, mut at, mut all, base + m, p)).to_u64() }
-
-/// Three bits of a tree, with a one in front.
-@inline(always)
-@overflow(wrap)
-priv fn q_tree3(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u64) -> u64 {
-    let t = base.to_u32()
-    let (m, p) = (1u32, all.probs[base + 1 & 16383].to_u32())
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_last(src, mut range, mut code, mut at, mut all, t, m, p) - 8
+priv fn l_down(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut t: [u16], mut m: u64, mut p: u32, half: u64) {
+    let k = m & half - 1
+    let a = t[k * 2].to_u32()
+    let b = t[k * 2 + 1].to_u32()
+    let low = l_step(src, mut range, mut code, mut at, mut t, k, p)
+    p = if low { a } else { b }
+    let (n, _) = std.u64.borrowing_sub(k * 2 + 1, 0, low)
+    m = n
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn q_tree6(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u64) -> u64 {
-    let t = base.to_u32()
-    let (m, p) = (1u32, all.probs[base + 1 & 16383].to_u32())
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_last(src, mut range, mut code, mut at, mut all, t, m, p) - 64
+priv fn l_tree(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut t: [u16]) -> u64 {
+    if t.len() < 256 { return 0 }
+    let (m, p) = (1u64, t[1].to_u32())
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 128)
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 128)
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 128)
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 128)
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 128)
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 128)
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 128)
+    let k = m & 255
+    let (n, _) = std.u64.borrowing_sub(k * 2 + 1, 0, l_step(src, mut range, mut code, mut at, mut t, k, p))
+    n
+}
+
+/// A tree of three bits.
+@inline(always)
+@overflow(wrap)
+priv fn l_tree3(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut t: [u16]) -> u64 {
+    if t.len() < 8 { return 0 }
+    let (m, p) = (1u64, t[1].to_u32())
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 4)
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 4)
+    let k = m & 7
+    let (n, _) = std.u64.borrowing_sub(k * 2 + 1, 0, l_step(src, mut range, mut code, mut at, mut t, k, p))
+    n - 8
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn q_tree8(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u64) -> u64 {
-    let t = base.to_u32()
-    let (m, p) = (1u32, all.probs[base + 1 & 16383].to_u32())
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-    q_last(src, mut range, mut code, mut at, mut all, t, m, p) - 256
+priv fn l_tree4(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut t: [u16]) -> u64 {
+    if t.len() < 16 { return 0 }
+    let (m, p) = (1u64, t[1].to_u32())
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 8)
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 8)
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 8)
+    let k = m & 15
+    let (n, _) = std.u64.borrowing_sub(k * 2 + 1, 0, l_step(src, mut range, mut code, mut at, mut t, k, p))
+    n - 16
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn l_tree6(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut t: [u16]) -> u64 {
+    if t.len() < 64 { return 0 }
+    let (m, p) = (1u64, t[1].to_u32())
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 32)
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 32)
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 32)
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 32)
+    l_down(src, mut range, mut code, mut at, mut t, mut m, mut p, 32)
+    let k = m & 63
+    let (n, _) = std.u64.borrowing_sub(k * 2 + 1, 0, l_step(src, mut range, mut code, mut at, mut t, k, p))
+    n - 64
 }
 
 /// A step of a letter where a match has just ended. Chances depend on the letter `like` that
@@ -140,9 +175,56 @@ priv fn q_like(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: L
 @inline(always)
 @overflow(wrap)
 priv fn q_len(src: [u8], mut range: u32, mut code: u32, mut at: u64, mut all: Lzma2, base: u64, ps: u64) -> u64 {
-    if q_bit(src, mut range, mut code, mut at, mut all, base) == 0 { return 2 + q_tree3(src, mut range, mut code, mut at, mut all, base + 2 + ps * 8) }
-    if q_bit(src, mut range, mut code, mut at, mut all, base + 1) == 0 { return 10 + q_tree3(src, mut range, mut code, mut at, mut all, base + 130 + ps * 8) }
-    18 + q_tree8(src, mut range, mut code, mut at, mut all, base + 258)
+    if q_bit(src, mut range, mut code, mut at, mut all, base) == 0 { return 2 + l_tree3(src, mut range, mut code, mut at, mut all.probs[base + 2 + ps * 8..base + 10 + ps * 8]) }
+    if q_bit(src, mut range, mut code, mut at, mut all, base + 1) == 0 { return 10 + l_tree3(src, mut range, mut code, mut at, mut all.probs[base + 130 + ps * 8..base + 138 + ps * 8]) }
+    18 + l_tree(src, mut range, mut code, mut at, mut all.probs[base + 258..base + 514]) - 256
+}
+
+/// What a run of letters needs and leaves behind.
+priv struct Going {
+    priv range: u32
+    priv code: u32
+    priv at: u64
+    priv pos: u64
+    priv state: u64
+    priv enough: u64
+    priv stop: u64
+    priv start: u64
+    priv lc: u64
+    priv lp_mask: u64
+    priv pb_mask: u64
+}
+
+/// Plain letters up to the next match, of which the first bit is read already when it returns
+/// true. They're by themselves so that all they work with has a register: a third of the time
+/// goes here.
+@inline(never)
+@overflow(wrap)
+priv fn letters(src: [u8], mut all: Lzma2, mut dst: [u8], mut g: Going) -> bool {
+    let (range, code, at) = (g.range, g.code, g.at)
+    let pos = g.pos
+    let state = g.state
+    let more = false
+    while true {
+        let seen = pos - g.start
+        let prev: u64 = if seen == 0 { 0 } else { dst[pos - 1].to_u64() }
+        let base = OFF_LITERAL + (((seen & g.lp_mask) << g.lc) + (prev >> (8 - g.lc))) * 0x300
+        let s = l_tree(src, mut range, mut code, mut at, mut all.probs[base..base + 256])
+        dst[pos] = (s & 255).to_u8()
+        pos += 1
+        state = if state < 4 { 0 } else { state - 3 }
+        if pos >= g.stop || at >= g.enough { break }
+        if q_bit(src, mut range, mut code, mut at, mut all, OFF_IS_MATCH + state * 16 + (seen + 1 & g.pb_mask)) != 0 {
+            more = true
+            break
+        }
+    }
+    g.range = range
+    g.code = code
+    g.at = at
+    g.pos = pos
+    g.state = state
+    more
 }
 
 /// Stops at `stop`, or when the input gets short. The coder's state is the one between two steps
@@ -160,42 +242,57 @@ priv fn lzma_quick(src: [u8], mut rc: RangeDec, mut place: u64, stop: u64, goal:
     let lc = st.lc
     let dict = st.dict_size
     let bad = false
+    let g = Going { range: range, code: code, at: at, pos: pos, state: state, enough: enough, stop: stop, start: dict_start, lc: lc, lp_mask: lp_mask, pb_mask: pb_mask }
     while pos < stop && at < enough {
         let seen = pos - dict_start
         let ps = seen & pb_mask
         if q_bit(src, mut range, mut code, mut at, mut all, OFF_IS_MATCH + state * 16 + ps) == 0 {
-            let prev: u64 = if seen == 0 { 0 } else { dst[pos - 1].to_u64() }
-            let base = OFF_LITERAL + (((seen & lp_mask) << lc) + (prev >> (8 - lc))) * 0x300
-            let s: u64 = 1
             if state >= 7 {
                 if rep0 >= seen {
                     bad = true
                     break
                 }
-                s = q_like(src, mut range, mut code, mut at, mut all, base.to_u32(), dst[pos - rep0 - 1].to_u32())
-            } else { s = q_tree8(src, mut range, mut code, mut at, mut all, base) }
-            state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
-            dst[pos] = (s & 255).to_u8()
-            pos += 1
-            continue
+                let base = OFF_LITERAL + (((seen & lp_mask) << lc) + (dst[pos - 1].to_u64() >> (8 - lc))) * 0x300
+                let s = q_like(src, mut range, mut code, mut at, mut all, base.to_u32(), dst[pos - rep0 - 1].to_u32())
+                state = if state < 10 { state - 3 } else { state - 6 }
+                dst[pos] = (s & 255).to_u8()
+                pos += 1
+                continue
+            }
+            g.range = range
+            g.code = code
+            g.at = at
+            g.pos = pos
+            g.state = state
+            let more = letters(src, mut all, mut dst, mut g)
+            range = g.range
+            code = g.code
+            at = g.at
+            pos = g.pos
+            state = g.state
+            if !more { break }
+            seen = pos - dict_start
+            ps = seen & pb_mask
         }
         let len: u64 = 0
         if q_bit(src, mut range, mut code, mut at, mut all, OFF_IS_REP + state) == 0 {
             state = if state < 7 { 7 } else { 10 }
             len = q_len(src, mut range, mut code, mut at, mut all, OFF_LEN, ps)
             let base = OFF_POS_SLOT + (if len > 5 { 3 } else { len - 2 }) * 64
-            let slot = q_tree6(src, mut range, mut code, mut at, mut all, base)
+            let slot = l_tree6(src, mut range, mut code, mut at, mut all.probs[base..base + 64])
             let dist = slot
             if slot >= 4 {
                 let n = (slot >> 1) - 1
                 dist = (2 | slot & 1) << n
                 if slot < 14 {
                     let base = OFF_POS_DECODERS + dist - slot
-                    let m: u64 = 1
-                    for i in 0..n {
-                        let bit = q_bit(src, mut range, mut code, mut at, mut all, base + m)
-                        m = m << 1 | bit
-                        dist += bit << i
+                    let (m, i) = (1u32, 0u64)
+                    while i < n {
+                        let ix = base.to_u32() + m
+                        let one = q_step(src, mut range, mut code, mut at, mut all, ix, all.probs[(ix & 16383).to_u64()].to_u32()) + 1
+                        m = m << 1 | one
+                        dist += one.to_u64() << i
+                        i += 1
                     }
                 } else {
                     let v: u32 = 0
@@ -212,12 +309,7 @@ priv fn lzma_quick(src: [u8], mut rc: RangeDec, mut place: u64, stop: u64, goal:
                         v = (v << 1) + less + 1
                     }
                     dist += v.to_u64() << 4
-                    let t = OFF_ALIGN.to_u32()
-                    let (m, p) = (1u32, all.probs[OFF_ALIGN + 1].to_u32())
-                    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-                    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-                    q_down(src, mut range, mut code, mut at, mut all, t, mut m, mut p)
-                    let m = q_last(src, mut range, mut code, mut at, mut all, t, m, p)
+                    let m = l_tree4(src, mut range, mut code, mut at, mut all.probs[OFF_ALIGN..OFF_ALIGN + 16])
                     // The four bits came the other way round.
                     dist += (m & 1) << 3 | (m & 2) << 1 | m >> 1 & 2 | m >> 3 & 1
                 }
@@ -262,14 +354,21 @@ priv fn lzma_quick(src: [u8], mut rc: RangeDec, mut place: u64, stop: u64, goal:
             break
         }
         let from = pos - rep0 - 1
-        if rep0 >= 7 && len <= 64 && pos + 72 <= dst.len() {
+        if rep0 >= 15 && pos + len + 16 <= dst.len() {
+            std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(dst, from), mut dst, pos)
+            let i: u64 = 16
+            while i < len {
+                std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(dst, from + i), mut dst, pos + i)
+                i += 16
+            }
+        } else if rep0 >= 7 && pos + len + 8 <= dst.len() {
             // Eight bytes at a time; what's too many is written over by the next step.
             let i: u64 = 0
             while i < len {
                 std.bytes.store_u64_le_slice(mut dst, pos + i, std.bytes.load_u64_le(dst, from + i))
                 i += 8
             }
-        } else if rep0 + 1 >= len { std.slice.copy_within(mut dst, pos, from, len) } else {
+        } else {
             for i in 0..len { dst[pos + i] = dst[from + i] }
         }
         pos += len
