@@ -2,15 +2,15 @@
 /// the ringing around sharp lines, widening, and mending.
 namespace film
 
-/// The finished picture.
-fn Av.finish(mut s: Av, rough: bool) -> Frame {
+/// The finished picture. Rows are smoothed side by side, 64 at a time.
+fn Av.finish(mut s: Av, rough: bool) -> Frame needs { std.tasks.Tasks } {
     if !rough && (s.level[0] > 0 || s.level[1] > 0) { for p in 0..s.planes { if p == 0 || s.level[1 + p] > 0 { s.edges(p) } } }
     let mends = !rough && (s.mend[0] > 0 || s.mend[1] > 0 || s.mend[2] > 0)
     let rings = false
     if !rough { for i in 0..(1u64 << s.ring_bits) { for v in s.ring[i] { if v > 0 { rings = true } } } }
     let calm: Vec<u16> = []
     if rings {
-        calm = s.px.clone()
+        calm = std.Vec.filled(s.px.len(), 0u16)
         s.rings(mut calm)
     }
     if s.denom != 8 {
@@ -38,37 +38,54 @@ fn Av.finish(mut s: Av, rough: bool) -> Frame {
     Frame { w, h, y: std.mem.take(mut s.px), u: move u, v: move v, grey, bits: s.o.bits, bits_c: s.o.bits, crop: [0, w - s.shown, 0, h - s.h], full: s.o.full, matrix: s.o.matrix, sub: [sx, sy] }
 }
 
-/// Smooths a plane's edges: first those that go down, then those that go across.
-priv fn Av.edges(mut s: Av, p: u64) {
+/// Smooths a plane's edges: first those that go down, then those that go across. Edges of one kind
+/// never reach into each other, so 64 rows at a time go side by side; the edges between those come last.
+priv fn Av.edges(mut s: Av, p: u64) needs { std.tasks.Tasks } {
+    let (_, sy) = s.halves(p)
+    let px = std.mem.take(mut s.px)
+    let (wide, base) = (s.wide[p], s.base[p])
+    let rows = 64u64 >> sy
+    let end = base + (s.rows * 4 >> sy) * wide
+    std.tasks.par_for_chunks_mut(mut px[base..end], rows * wide, |n: u64, mut b: [u16]| -> () {
+        s.edges_in(p, mut b, n * rows, 0, 0, rows / 4)
+        s.edges_in(p, mut b, n * rows, 1, 1, rows / 4)
+    })
+    let half = rows / 2
+    if base + half * wide < end {
+        std.tasks.par_for_chunks_mut(mut px[(base + half * wide)..end], rows * wide, |n: u64, mut b: [u16]| -> () { s.edges_in(p, mut b, n * rows + half, 1, half / 4, half / 4 + 1) })
+    }
+    s.px = move px
+}
+
+/// The edges of one kind in the fours from `from` to `to` of `px`, which begins at the row `top`.
+priv fn Av.edges_in(s: Av, p: u64, mut px: [u16], top: u64, pass: u64, from: u64, to: u64) {
     let (sx, sy) = s.halves(p)
     // As far as the picture goes, in fours.
     let (nx, ny) = ((s.w + 3 >> 2) + sx >> sx, (s.h + 3 >> 2) + sy >> sy)
     let mw = s.mw >> sx
     let wide = s.wide[p]
-    for pass in 0..2u64 {
-        let which = (if p == 0 { pass } else { p + 1 }).to_u32() * 8
-        let (back, lback) = if pass == 0 { (1u64, 1u64 << sx) } else { (mw, s.mw << sy) }
-        let (step, next) = if pass == 0 { (1u64, wide) } else { (wide, 1u64) }
-        for y in (if pass == 1 { 1u64 } else { 0 })..ny { for x in (if pass == 0 { 1u64 } else { 0 })..nx {
-            let i = y * mw + x
-            let (t, u) = if p == 0 { (s.size_y[i], s.size_y[i - back]) } else { (s.size_c[i], s.size_c[i - back]) }
-            let (a, b) = if pass == 0 { (TX_W[t.to_u64()], TX_W[u.to_u64()]) } else { (TX_H[t.to_u64()], TX_H[u.to_u64()]) }
-            if (if pass == 0 { x } else { y }) & (1u64 << a.to_u64() - 2) - 1 != 0 { continue }
-            let j = ((y << sy) | sy) * s.mw + ((x << sx) | sx)
-            let l = s.levels[j] >> which & 63
-            if l == 0 { l = s.levels[j - lback] >> which & 63 }
-            if l == 0 { continue }
-            let n = std.num.min(std.num.min(a, b), if p == 0 { 4 } else { 3 })
-            even_out(mut s.px, s.base[p] + (y * wide + x) * 4, step, next, l.to_i32(), s.sharp, if n == 2 { 4 } else if p > 0 { 6 } else if n == 3 { 8 } else { 14 }, s.o.bits)
-        } }
-    }
+    let which = (if p == 0 { pass } else { p + 1 }).to_u32() * 8
+    let (back, lback) = if pass == 0 { (1u64, 1u64 << sx) } else { (mw, s.mw << sy) }
+    let (step, next) = if pass == 0 { (1u64, wide) } else { (wide, 1u64) }
+    for y in (top / 4 + from)..std.num.min(top / 4 + to, ny) { for x in (if pass == 0 { 1u64 } else { 0 })..nx {
+        let i = y * mw + x
+        let (t, u) = if p == 0 { (s.size_y[i], s.size_y[i - back]) } else { (s.size_c[i], s.size_c[i - back]) }
+        let (a, b) = if pass == 0 { (TX_W[t.to_u64()], TX_W[u.to_u64()]) } else { (TX_H[t.to_u64()], TX_H[u.to_u64()]) }
+        if (if pass == 0 { x } else { y }) & (1u64 << a.to_u64() - 2) - 1 != 0 { continue }
+        let j = ((y << sy) | sy) * s.mw + ((x << sx) | sx)
+        let l = s.levels[j] >> which & 63
+        if l == 0 { l = s.levels[j - lback] >> which & 63 }
+        if l == 0 { continue }
+        let n = std.num.min(std.num.min(a, b), if p == 0 { 4 } else { 3 })
+        even_out(mut px, ((y * 4 - top) * wide + x * 4), step, next, l.to_i32(), s.sharp, if n == 2 { 4 } else if p > 0 { 6 } else if n == 3 { 8 } else { 14 }, s.o.bits)
+    } }
 }
 
 @inline
 priv fn off(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
 
 /// Four points along an edge, `long` points across it at most.
-priv fn even_out(mut p: Vec<u16>, at: u64, step: u64, next: u64, l: i32, sharp: i32, long: u64, bits: u32) {
+priv fn even_out(mut p: [u16], at: u64, step: u64, next: u64, l: i32, sharp: i32, long: u64, bits: u32) {
     let k = (bits - 8).to_i32()
     let limit = std.num.max(l >> (if sharp > 4 { 2 } else if sharp > 0 { 1 } else { 0 }), 1)
     if sharp > 0 { limit = std.num.min(limit, 9 - sharp) }
@@ -137,34 +154,73 @@ priv const TOWARDS: [[(i32, i32); 2]; 8] = [[(-1, 1), (-2, 2)], [(0, 1), (-1, 2)
 /// Colours that are halved one way only lean differently.
 priv const LEANING: [[u8; 8]; 2] = [[1, 2, 2, 2, 3, 4, 6, 0], [7, 0, 2, 4, 5, 6, 6, 6]]
 /// Beyond the picture.
-priv const NOWHERE: i32 = 1 << 20
+priv const NOWHERE: i16 = 32767
 
-priv fn Av.rings(s: Av, mut out: Vec<u16>) {
+/// Whether the square of eight there is left alone, or how it's cleared.
+@inline
+priv fn Av.ring_of(s: Av, r2: u64, c2: u64) -> Option<[i32; 4]> {
+    let (r, c) = (r2 * 2, c2 * 2)
+    let set = s.ring_map[(r >> 4) * (s.mw >> 4) + (c >> 4)]
+    let i = r * s.mw + c
+    if set == 255 || s.flat[i] + s.flat[i + 1] + s.flat[i + s.mw] + s.flat[i + s.mw + 1] == 4 { return .None }
+    let by = s.ring[set.to_u64()]
+    if by[0] + by[1] + by[2] + by[3] == 0 { .None } else { .Some(by) }
+}
+
+priv fn Av.rings(s: Av, mut out: Vec<u16>) needs { std.tasks.Tasks } {
     let k = (s.o.bits - 8).to_i32()
-    let (sx, sy) = s.halves(1)
-    let box: [i32; 192] = [0; 192]
-    for r2 in 0..(s.rows >> 1) { for c2 in 0..(s.cols >> 1) {
-        let (r, c) = (r2 * 2, c2 * 2)
-        let set = s.ring_map[(r >> 4) * (s.mw >> 4) + (c >> 4)]
-        let i = r * s.mw + c
-        if set == 255 || s.flat[i] + s.flat[i + 1] + s.flat[i + s.mw] + s.flat[i + s.mw + 1] == 4 { continue }
-        let by = s.ring[set.to_u64()]
-        if by[0] + by[1] + by[2] + by[3] == 0 { continue }
-        let (way, sure) = if by[0] > 0 || by[2] > 0 { s.towards(r * 4, c * 4) } else { (0u64, 0i32) }
-        for p in 0..s.planes {
-            let (first, second) = if p == 0 { (by[0] << k, by[1] << k) } else { (by[2] << k, by[3] << k) }
-            let damp = s.damping + k - (if p == 0 { 0 } else { 1 })
-            let dir = if first == 0 { 0 } else if p == 0 || sx == sy { way } else { LEANING[sx][way].to_u64() }
-            if p == 0 {
-                let v = sure >> 6
-                let more = if v > 0 { std.num.min(31 - v.to_u32().leading_zeros().to_i32(), 12) } else { 0 }
-                first = if sure > 0 { first * (4 + more) + 8 >> 4 } else { 0 }
+    let (down, across) = (s.rows >> 1, s.cols >> 1)
+    // Which way each square goes, and how surely.
+    let ways: Vec<(u8, i32)> = std.Vec.filled(down * across, (0u8, 0i32))
+    std.tasks.par_for_chunks_mut(mut ways, 8 * across, |n: u64, mut b: [(u8, i32)]| -> () {
+        for at in 0..b.len() {
+            let (r2, c2) = (n * 8 + at / across, at % across)
+            let Some(by) = s.ring_of(r2, c2) else { continue }
+            if by[0] > 0 || by[2] > 0 {
+                let (way, sure) = s.towards(r2 * 8, c2 * 8)
+                b[at] = (way.to_u8(), sure)
             }
-            if first == 0 && second == 0 { continue }
-            let (x, y) = if p == 0 { (0u64, 0u64) } else { (sx, sy) }
-            s.unring(p, mut out, mut box, r * 4 >> y, c * 4 >> x, 8u64 >> x, 8u64 >> y, first, second, damp, dir)
         }
-    } }
+    })
+    for p in 0..s.planes {
+        let (sx, sy) = s.halves(p)
+        let (wide, base) = (s.wide[p], s.base[p])
+        let rows = 64u64 >> sy
+        let (w, h) = (8u64 >> sx, 8u64 >> sy)
+        let (pw, ph) = (s.cols * 4 >> sx, s.rows * 4 >> sy)
+        // Room for the rows and two points around them.
+        let line = pw + 20
+        let damp = s.damping + k - (if p == 0 { 0 } else { 1 })
+        std.tasks.par_for_chunks_mut(mut out[base..(base + ph * wide)], rows * wide, |n: u64, mut b: [u16]| -> () {
+            let top = n * rows
+            let _ = std.slice.copy_from(mut b, s.px[(base + top * wide)..(base + top * wide + b.len())])
+            let some = false
+            for r2 in (n * 8)..std.num.min(n * 8 + 8, down) { for c2 in 0..across { if !some && s.ring_of(r2, c2) is .Some(_) { some = true } } }
+            if !some { return }
+            let near: Vec<i16> = std.Vec.filled(line * (rows + 4), NOWHERE)
+            for j in 0..(rows + 4) {
+                let y = top + j
+                if y < 2 || y >= ph + 2 { continue }
+                let from = s.px[(base + (y - 2) * wide)..(base + (y - 2) * wide + pw)]
+                let at = j * line + 2
+                for i in 0..from.len() { near[at + i] = from[i].to_i16() }
+            }
+            for r2 in (n * 8)..std.num.min(n * 8 + 8, down) { for c2 in 0..across {
+                let Some(by) = s.ring_of(r2, c2) else { continue }
+                let (way, sure) = ways[r2 * across + c2]
+                let (first, second) = if p == 0 { (by[0] << k, by[1] << k) } else { (by[2] << k, by[3] << k) }
+                let dir = if first == 0 { 0 } else if p == 0 || sx == sy { way.to_u64() } else { LEANING[sx][way.to_u64()].to_u64() }
+                if p == 0 {
+                    let v = sure >> 6
+                    let more = if v > 0 { std.num.min(31 - v.to_u32().leading_zeros().to_i32(), 12) } else { 0 }
+                    first = if sure > 0 { first * (4 + more) + 8 >> 4 } else { 0 }
+                }
+                if first == 0 && second == 0 { continue }
+                let y = r2 * h - top
+                unring(near, (y + 2) * line + c2 * w + 2, line, mut b, y * wide + c2 * w, wide, w, h, first, second, damp, dir, first >> k & 1 == 1)
+            } }
+        })
+    }
 }
 
 /// The direction in a square of eight, and how clear it is.
@@ -213,52 +269,50 @@ priv fn Av.towards(s: Av, y0: u64, x0: u64) -> (u64, i32) {
 @inline
 priv fn eights(v: i32) -> simd<i32, 8> { std.simd.i32x8.splat(v) }
 
-/// How much a neighbour counts: the less, the further it's off.
 @inline
-priv fn held(d: simd<i32, 8>, most: simd<i32, 8>, by: simd<i32, 8>) -> simd<i32, 8> {
-    let far = std.simd.i32x8.max(d, eights(0) - d)
-    let v = std.simd.i32x8.min(far, std.simd.i32x8.max(most - (far >> by), eights(0)))
+priv fn shorts(v: i32) -> simd<i16, 8> { std.simd.i16x8.splat(v.to_i16()) }
+
+/// How much a neighbour counts: the less, the further it's off.
+@inline(always)
+priv fn held(d: simd<i16, 8>, most: simd<i16, 8>, by: simd<i16, 8>) -> simd<i16, 8> {
+    let far = std.simd.i16x8.max(d, shorts(0) - d)
+    let v = std.simd.i16x8.min(far, std.simd.i16x8.max(most - (far >> by), shorts(0)))
     // With the sign it had.
-    let sign = d >> eights(31)
+    let sign = d >> shorts(15)
     (v ^ sign) - sign
 }
 
-priv fn Av.unring(s: Av, p: u64, mut out: Vec<u16>, mut box: [i32; 192], y0: u64, x0: u64, w: u64, h: u64, first: i32, second: i32, damp: i32, dir: u64) {
-    let (sx, sy) = s.halves(p)
-    let (pw, ph) = (s.cols * 4 >> sx, s.rows * 4 >> sy)
-    let wide = s.wide[p]
-    let base = s.base[p]
-    // The square and two points around it.
-    for j in 0..(h + 4) {
-        let there = y0 + j >= 2 && y0 + j < ph + 2
-        if there && x0 >= 2 && x0 + w + 2 <= pw {
-            let row = base + (y0 + j - 2) * wide + x0 - 2
-            for i in 0..(w + 4) { box[j * 16 + i] = s.px[row + i].to_i32() }
-        } else { for i in 0..(w + 4) { box[j * 16 + i] = if there && x0 + i >= 2 && x0 + i < pw + 2 { s.px[base + (y0 + j - 2) * wide + x0 + i - 2].to_i32() } else { NOWHERE } } }
-    }
-    let odd = first >> (s.o.bits - 8).to_i32() & 1
-    let near: [i32; 2] = if odd == 1 { [3, 3] } else { [4, 2] }
-    let (d1, d2) = (eights(if first > 0 { std.num.max(damp - 31 + first.to_u32().leading_zeros().to_i32(), 0) } else { 0 }), eights(if second > 0 { std.num.max(damp - 31 + second.to_u32().leading_zeros().to_i32(), 0) } else { 0 }))
-    let (m1, m2) = (eights(first), eights(second))
+/// What's beyond the picture is larger than anything, and doesn't count as the largest.
+@inline(always)
+priv fn there_or_0(a: simd<i16, 8>) -> simd<i16, 8> { a & (a >> shorts(14)) - shorts(1) }
+
+/// Clears one square of `near` at `at`, into `out`.
+priv fn unring(near: [i16], at: u64, line: u64, mut out: [u16], to: u64, wide: u64, w: u64, h: u64, first: i32, second: i32, damp: i32, dir: u64, odd: bool) {
+    let (n0, n1) = if odd { (shorts(3), shorts(3)) } else { (shorts(4), shorts(2)) }
+    let (d1, d2) = (shorts(if first > 0 { std.num.max(damp - 31 + first.to_u32().leading_zeros().to_i32(), 0) } else { 0 }), shorts(if second > 0 { std.num.max(damp - 31 + second.to_u32().leading_zeros().to_i32(), 0) } else { 0 }))
+    let (m1, m2) = (shorts(first), shorts(second))
+    let by: [i64; 6] = [0; 6]
+    for t in 0..3u64 { for k in 0..2u64 {
+        let (dy, dx) = TOWARDS[match t { 0 => dir, 1 => dir + 2 & 7, _ => dir + 6 & 7 }][k]
+        by[t * 2 + k] = dy.to_i64() * line.to_i64() + dx.to_i64()
+    } }
     for j in 0..h {
-        let at = (j + 2) * 16 + 2
-        let x = std.simd.i32x8.load_slice(box, at)
-        let (sum, lo, hi) = (eights(0), x, x)
-        for k in 0..2u64 {
-            for t in 0..3u64 {
-                if t == 0 && first == 0 || t > 0 && second == 0 { continue }
-                let (dy, dx) = TOWARDS[match t { 0 => dir, 1 => dir + 2 & 7, _ => dir + 6 & 7 }][k]
-                let by = (dy * 16 + dx).to_i64()
-                let (a, b) = (std.simd.i32x8.load_slice(box, (at.to_i64() + by).to_u64()), std.simd.i32x8.load_slice(box, (at.to_i64() - by).to_u64()))
-                sum = sum + (if t == 0 { (held(a - x, m1, d1) + held(b - x, m1, d1)) * eights(near[k]) } else { (held(a - x, m2, d2) + held(b - x, m2, d2)) * eights(2 - k.to_i32()) })
-                lo = std.simd.i32x8.min(lo, std.simd.i32x8.min(a, b))
-                // What's beyond the picture is larger than anything, and doesn't count.
-                hi = std.simd.i32x8.max(hi, std.simd.i32x8.max(a & (a >> eights(20)) - eights(1), b & (b >> eights(20)) - eights(1)))
-            }
+        let here = at + j * line
+        let x = std.simd.i16x8.load_slice(near, here)
+        let (sum, lo, hi) = (shorts(0), x, x)
+        for q in 0..6u64 {
+            if q < 2 && first == 0 || q >= 2 && second == 0 { continue }
+            let (a, b) = (std.simd.i16x8.load_slice(near, (here.to_i64() + by[q]).to_u64()), std.simd.i16x8.load_slice(near, (here.to_i64() - by[q]).to_u64()))
+            sum = sum + (if q < 2 { (held(a - x, m1, d1) + held(b - x, m1, d1)) * (if q == 0 { n0 } else { n1 }) } else {
+                let v = held(a - x, m2, d2) + held(b - x, m2, d2)
+                if q & 1 == 0 { v + v } else { v }
+            })
+            lo = std.simd.i16x8.min(lo, std.simd.i16x8.min(a, b))
+            hi = std.simd.i16x8.max(hi, std.simd.i16x8.max(there_or_0(a), there_or_0(b)))
         }
-        let v = x + (eights(8) + sum + (sum >> eights(31)) >> eights(4))
-        let v = std.simd.i32x8.to_array(std.simd.i32x8.min(std.simd.i32x8.max(v, lo), hi))
-        let row = base + (y0 + j) * wide + x0
+        let v = x + (shorts(8) + sum + (sum >> shorts(15)) >> shorts(4))
+        let v = std.simd.i16x8.to_array(std.simd.i16x8.min(std.simd.i16x8.max(v, lo), hi))
+        let row = to + j * wide
         for i in 0..w { out[row + i] = v[i].to_u16() }
     }
 }
@@ -300,7 +354,16 @@ priv fn Av.widened(s: Av, px: Vec<u16>) -> Vec<u16> {
 priv const ROOM: u64 = 400
 
 /// Mends a plane, part by part and in stripes. `calm`: the picture without ringing.
-priv fn Av.mendings(s: Av, p: u64, calm: Vec<u16>, mut out: Vec<u16>) {
+priv fn Av.mendings(s: Av, p: u64, calm: Vec<u16>, mut out: Vec<u16>) needs { std.tasks.Tasks } {
+    let (_, sy) = s.halves(p)
+    let (wide, base) = (s.wide[p], s.base[p])
+    // The first stripe is eight rows shorter than the others.
+    let (short_one, end) = (base + (56u64 >> sy) * wide, base + (s.rows * 4 >> sy) * wide)
+    s.stripe(p, 0, calm, mut out[base..std.num.min(short_one, end)])
+    if short_one < end { std.tasks.par_for_chunks_mut(mut out[short_one..end], (64u64 >> sy) * wide, |n: u64, mut b: [u16]| -> () { s.stripe(p, n + 1, calm, mut b) }) }
+}
+
+priv fn Av.stripe(s: Av, p: u64, n: u64, calm: Vec<u16>, mut out: [u16]) {
     let (sx, sy) = s.halves(p)
     let (pw, ph) = (s.shown + sx >> sx, s.h + sy >> sy)
     let size = s.mend_size[p]
@@ -310,9 +373,9 @@ priv fn Av.mendings(s: Av, p: u64, calm: Vec<u16>, mut out: Vec<u16>) {
     let tmp = std.Vec.filled(ROOM * 72, 0i32)
     let sums: [Vec<i32>; 4] = [std.Vec.filled(ROOM * 72, 0i32), std.Vec.filled(ROOM * 72, 0i32), std.Vec.filled(ROOM * 72, 0i32), std.Vec.filled(ROOM * 72, 0i32)]
     let sums = move sums
-    for n in 0..(s.h + 8 + 63 >> 6) {
+    {
         let (first, end) = (if n == 0 { 0 } else { n * 64 - 8 >> sy }, std.num.min(n * 64 + 56 >> sy, ph))
-        if first >= end { continue }
+        if first >= end { return }
         let part_y = std.num.min(down - 1, (n * 64 >> sy) / size)
         for part_x in 0..across {
             let m = s.mended[p][part_y * across + part_x]
@@ -333,13 +396,13 @@ priv fn Av.mendings(s: Av, p: u64, calm: Vec<u16>, mut out: Vec<u16>) {
                     src[j * ROOM + i] = (if mine { calm[row + x] } else { s.px[row + x] }).to_i32()
                 }
             }
-            let to = base + first * wide + x0
+            let to = x0
             if m.how == 1 { wiener(src, mut tmp, mut out, to, wide, w, h, m, s.o.bits) } else { guided(src, mut tmp, mut sums, mut out, to, wide, w, h, m, s.o.bits) }
         }
     }
 }
 
-priv fn wiener(src: Vec<i32>, mut tmp: Vec<i32>, mut out: Vec<u16>, to: u64, wide: u64, w: u64, h: u64, m: Mended, bits: u32) {
+priv fn wiener(src: Vec<i32>, mut tmp: Vec<i32>, mut out: [u16], to: u64, wide: u64, w: u64, h: u64, m: Mended, bits: u32) {
     let (r0, r1): (i32, i32) = if bits == 12 { (5, 9) } else { (3, 11) }
     let top = (1i32 << bits.to_i32()) - 1
     let less = 1i32 << bits.to_i32() + 6 - r0
@@ -373,7 +436,7 @@ priv fn yielding() -> [i32; 256] {
 }
 
 /// Smooths by the means of boxes around each point: large ones, small ones, or both.
-priv fn guided(src: Vec<i32>, mut tmp: Vec<i32>, mut sums: [Vec<i32>; 4], mut out: Vec<u16>, to: u64, wide: u64, w: u64, h: u64, m: Mended, bits: u32) {
+priv fn guided(src: Vec<i32>, mut tmp: Vec<i32>, mut sums: [Vec<i32>; 4], mut out: [u16], to: u64, wide: u64, w: u64, h: u64, m: Mended, bits: u32) {
     let set = m.set.to_u64() * 4
     let (w0, w1) = (m.by[0], m.by[1])
     let w2 = 128 - w0 - w1
