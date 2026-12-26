@@ -96,12 +96,70 @@ priv fn build_crc64_tables() -> [u64; 2048] {
     out
 }
 
+/// How much each of three lanes takes at a time.
+priv const LANE: u64 = 4096
+
+/// Advances a sum through a lane of zero bytes, a table for each of its bytes.
+priv const CRC64_FAR: [u64; 2048] = build_crc64_far()
+
+@overflow(wrap)
+priv fn build_crc64_far() -> [u64; 2048] {
+    // Where each single bit goes in one byte; squared twelve times that's 4096 bytes.
+    let one: [u64; 64] = [0; 64]
+    for i in 0..64u64 {
+        let c = 1u64 << i
+        for _ in 0..8u64 { c = c >> 1 ^ (0 - (c & 1)) & 0xc96c_5795_d787_0f42 }
+        one[i] = c
+    }
+    for _ in 0..12u64 {
+        let two: [u64; 64] = [0; 64]
+        for i in 0..64u64 {
+            let v = one[i]
+            let sum: u64 = 0
+            for k in 0..64u64 { if v >> k & 1 != 0 { sum = sum ^ one[k] } }
+            two[i] = sum
+        }
+        one = two
+    }
+    let out: [u64; 2048] = [0; 2048]
+    for n in 0..8u64 { for k in 0..8u64 {
+        let bit = 1u64 << k
+        for low in 0..bit { out[n * 256 + bit + low] = out[n * 256 + low] ^ one[n * 8 + k] }
+    } }
+    out
+}
+
+@inline(always)
+priv fn crc64_far(x: u64) -> u64 {
+    CRC64_FAR[x & 255] ^ CRC64_FAR[256 + (x >> 8 & 255)] ^ CRC64_FAR[512 + (x >> 16 & 255)] ^ CRC64_FAR[768 + (x >> 24 & 255)]
+        ^ CRC64_FAR[1024 + (x >> 32 & 255)] ^ CRC64_FAR[1280 + (x >> 40 & 255)] ^ CRC64_FAR[1536 + (x >> 48 & 255)] ^ CRC64_FAR[1792 + (x >> 56)]
+}
+
+@inline(always)
+priv fn crc64_eight(x: u64) -> u64 {
+    CRC64_TABLES[1792 + (x & 255)] ^ CRC64_TABLES[1536 + (x >> 8 & 255)] ^ CRC64_TABLES[1280 + (x >> 16 & 255)] ^ CRC64_TABLES[1024 + (x >> 24 & 255)]
+        ^ CRC64_TABLES[768 + (x >> 32 & 255)] ^ CRC64_TABLES[512 + (x >> 40 & 255)] ^ CRC64_TABLES[256 + (x >> 48 & 255)] ^ CRC64_TABLES[x >> 56]
+}
+
 /// Continues a finalized CRC-64/XZ over `data` from `crc` (`crc64(d) == crc64_from(0u64, d)`).
 @overflow(wrap)
 pub fn crc64_from(crc: u64, data: [u8]) -> u64 {
     let c: u64 = crc ^ std.u64.MAX
     let n: u64 = data.len
     let at: u64 = 0u64
+    // Each step of one lane waits for the one before; three lanes don't wait for each other.
+    while n - at >= 3 * LANE {
+        let (d, e) = (0u64, 0u64)
+        let end = at + LANE
+        while at < end {
+            c = crc64_eight(c ^ std.bytes.load_u64_le(data, at))
+            d = crc64_eight(d ^ std.bytes.load_u64_le(data, at + LANE))
+            e = crc64_eight(e ^ std.bytes.load_u64_le(data, at + 2 * LANE))
+            at += 8
+        }
+        c = crc64_far(crc64_far(c) ^ d) ^ e
+        at += 2 * LANE
+    }
     while n - at >= 8u64 {
         let x: u64 = c ^ std.bytes.load_u64_le(data, at)
         c = CRC64_TABLES[7u64 * 256u64 + (x & 0xffu64)]
