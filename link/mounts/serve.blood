@@ -15,6 +15,8 @@ struct Server {
     jobs: std.sync.Channel<Job>
     /// Big buffers that were used before: new memory costs as much as what goes into it.
     spare: std.sync.Mutex<Vec<Vec<u8>>>
+    /// The same for questions that much is written with.
+    asks: std.sync.Mutex<Vec<Vec<u8>>>
 }
 
 /// So many of them are kept.
@@ -32,18 +34,19 @@ fn serve(fd: i32) needs { reach.Far, std.os.Libc, kernel.Calls, std.sys.Clock, s
     let me = kernel.Calls.geteuid()
     let s = Server {
         fd, uid: me, gid: me, tree: std.sync.Mutex.new(Tree.new()), files: std.sync.Mutex.new<Map<u64, File>>(Map.new()), folders: std.sync.Mutex.new<Map<u64, Vec<(Vec<u8>, reach.Look)>>>(Map.new())
-        next: std.sync.Atomic.new(1u64), credit: std.sync.Semaphore.new(PIECES), room: std.sync.Mutex.new<(u64, Option<reach.Room>)>((0, .None)), jobs: std.sync.Channel.unbounded<Job>(), spare: std.sync.Mutex.new<Vec<Vec<u8>>>([])
+        next: std.sync.Atomic.new(1u64), credit: std.sync.Semaphore.new(PIECES), room: std.sync.Mutex.new<(u64, Option<reach.Room>)>((0, .None)), jobs: std.sync.Channel.unbounded<Job>(), spare: std.sync.Mutex.new<Vec<Vec<u8>>>([]), asks: std.sync.Mutex.new<Vec<Vec<u8>>>([])
     }
     let _ = std.tasks.run_workers<u8>(HEARERS + HANDS, |k: u64| -> u8 {
         if k < HEARERS { s.hear(k) } else { s.toil(k) }
         0
     })
-    let Server { tree, files, folders, room, jobs, spare, .. } = move s
+    let Server { tree, files, folders, room, jobs, spare, asks, .. } = move s
     let _ = std.sync.Mutex.into_inner(move tree)
     let _ = std.sync.Mutex.into_inner(move files)
     let _ = std.sync.Mutex.into_inner(move folders)
     let _ = std.sync.Mutex.into_inner(move room)
     let _ = std.sync.Mutex.into_inner(move spare)
+    let _ = std.sync.Mutex.into_inner(move asks)
     std.sync.Channel.release(move jobs)
 }
 
@@ -57,6 +60,14 @@ priv fn Server.hear(s: Server, k: u64) needs { reach.Far, std.os.Libc, kernel.Ca
                 let m = b.view_of()[0..n.to_u64()]
                 if fuse.ask_of(m) is .Some(a) {
                     if a.what == fuse.DESTROY { break }
+                    if a.what == fuse.WRITE && m.len() > fuse.DATA + LARGE {
+                        // Much to write goes on as it is, and the next question into other room.
+                        let q = fuse.body(m)
+                        let (file, at, long) = (fuse.n64(q, 0), fuse.n64(q, 8), std.num.min(fuse.n32(q, 16).to_u64(), q.len() - 40))
+                        let went = try s.write(a, file, at, std.mem.replace(mut b, s.ask_room()), fuse.DATA, fuse.DATA + long)
+                        if went is .Err(e) { fuse.say(s.fd, a.id, e.code) }
+                        continue
+                    }
                     let went = try s.answer(k, a, fuse.body(m))
                     if went is .Err(e) { fuse.say(s.fd, a.id, e.code) }
                 }
@@ -66,6 +77,49 @@ priv fn Server.hear(s: Server, k: u64) needs { reach.Far, std.os.Libc, kernel.Ca
         }
     }
     std.sync.Channel.close(s.jobs)
+}
+
+/// From this size on, what's to be written isn't copied.
+const LARGE: u64 = 32 << 10
+
+/// Room for a question, from before if there's some.
+priv fn Server.ask_room(s: Server) -> Vec<u8> {
+    let had = s.asks.with(|mut all: Vec<Vec<u8>>| -> Option<Vec<u8>> { (try all.pop()).ok() })
+    match move had { .Some(v) => v, .None => std.Vec.zeroed_u8(fuse.REQUEST) }
+}
+
+/// Takes what's to be written into a file, from `from` to `to` in `data`; it goes to the server later.
+priv fn Server.write(s: Server, a: fuse.Ask, file: u64, at: u64, move data: Vec<u8>, from: u64, to: u64) needs { reach.Far, std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let long = to - from
+    s.credit.acquire(1)
+    let wrong: i32 = 0
+    s.clear(a.node, at, long)
+    let there = s.files.with(|mut f: Map<u64, File>| -> bool { with(mut f, file, |mut x: File| -> () {
+        if x.wrong != 0 {
+            wrong = x.wrong
+            x.wrong = 0
+        } else {
+            x.busy += 1
+            x.out.push((at, long))
+            x.size = std.num.max(x.size, at + long)
+        }
+    }) })
+    if !there || wrong != 0 {
+        s.credit.release(1)
+        fail no(if there { wrong } else { 9 })
+    }
+    s.tree.with(|mut t: Tree| -> () { t.with(a.node, |mut n: Node| -> () { n.wrote = std.num.max(n.wrote, at + long) }) })
+    let job: Job = .Store { file, at, data: move data, from, to }
+    if reach.Far.habit() == .Stream {
+        let jobs: Vec<Job> = [move job]
+        let start = false
+        s.files.with(|mut f: Map<u64, File>| -> () { let _ = with(mut f, file, |mut x: File| -> () { start = x.line_up(mut jobs) }) })
+        if start { let _ = std.sync.Channel.send(s.jobs, .Lane { file }) }
+    } else { let _ = std.sync.Channel.send(s.jobs, move job) }
+    let p = fuse.Pen.to(a.id)
+    p.n32(long.to_u32())
+    p.n32(0)
+    p.go(s.fd)
 }
 
 priv fn no(code: i32) -> std.os.Errno { std.os.Errno { code } }
@@ -315,39 +369,10 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             }
         }
         fuse.WRITE => {
-            let file = fuse.n64(b, 0)
-            let at = fuse.n64(b, 8)
             let long = std.num.min(fuse.n32(b, 16).to_u64(), b.len() - 40)
-            s.credit.acquire(1)
-            let wrong: i32 = 0
-            s.clear(a.node, at, long)
-            let there = s.files.with(|mut f: Map<u64, File>| -> bool { with(mut f, file, |mut x: File| -> () {
-                if x.wrong != 0 {
-                    wrong = x.wrong
-                    x.wrong = 0
-                } else {
-                    x.busy += 1
-                    x.out.push((at, long))
-                    x.size = std.num.max(x.size, at + long)
-                }
-            }) })
-            if !there || wrong != 0 {
-                s.credit.release(1)
-                fail no(if there { wrong } else { 9 })
-            }
-            s.tree.with(|mut t: Tree| -> () { t.with(a.node, |mut n: Node| -> () { n.wrote = std.num.max(n.wrote, at + long) }) })
             let data = std.Vec.with_capacity(long)
             data.push_bytes(b[40..(40 + long)])
-            if reach.Far.habit() == .Stream {
-                let jobs: Vec<Job> = [.Store { file, at, data: move data }]
-                let start = false
-                s.files.with(|mut f: Map<u64, File>| -> () { let _ = with(mut f, file, |mut x: File| -> () { start = x.line_up(mut jobs) }) })
-                if start { let _ = std.sync.Channel.send(s.jobs, .Lane { file }) }
-            } else { let _ = std.sync.Channel.send(s.jobs, .Store { file, at, data: move data }) }
-            let p = fuse.Pen.to(a.id)
-            p.n32(long.to_u32())
-            p.n32(0)
-            p.go(s.fd)
+            s.write(a, fuse.n64(b, 0), fuse.n64(b, 8), move data, 0, long)?
         }
         fuse.COPY => {
             let (from, at) = (fuse.n64(b, 0), fuse.n64(b, 8))
@@ -547,14 +572,16 @@ priv fn Server.work(s: Server, k: u64, move job: Job) needs { reach.Far, std.os.
             }
         }
         .Give { id, gift } => s.reply(id, move gift)
-        .Store { file, at, data } => {
+        .Store { file, at, data, from, to } => {
             let wrong: i32 = 9
             if s.far(file) is .Some(far) {
-                let went = try reach.Far.write(k, far, at, data)
+                let went = try reach.Far.write(k, far, at, data.view_of()[from..to])
                 wrong = if went is .Err(e) { e.code } else { 0 }
             }
             s.credit.release(1)
-            s.stored(file, at, data.len(), wrong)
+            s.stored(file, at, to - from, wrong)
+            let data = move data
+            if data.len() == fuse.REQUEST { s.asks.with(|mut all: Vec<Vec<u8>>| -> () { if all.len() < SPARE { all.push(std.mem.take(mut data)) } }) }
         }
         .Safe { file, id } => {
             let wrong: i32 = 0
