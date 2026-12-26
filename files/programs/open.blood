@@ -1,0 +1,81 @@
+/// Opening a file or an address with the program for it, as `xdg-open` would.
+namespace programs
+
+/// The words that run something in a terminal: the first of `xdg-terminals.list` that's there, or
+/// else any the computer has.
+pub fn in_terminal(s: Shelves, argv: [Vec<u8>]) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let ids: Vec<str> = []
+    for f in [disk.join(s.config, b"xdg-terminals.list"), std.bytes.of_str("/etc/xdg/xdg-terminals.list")] {
+        for l in text_of(f).lines() { if l.trim() != "" && !l.trim().starts_with("#") { ids.push(l.trim().clone()) } }
+    }
+    for id in ["foot", "Alacritty", "kitty", "com.mitchellh.ghostty", "org.wezfurlong.wezterm", "org.gnome.Ptyxis", "org.gnome.Console", "org.gnome.Terminal", "org.kde.konsole", "xfce4-terminal", "xterm"] { ids.push("$id.desktop") }
+    for id in ids {
+        // An action of the desktop file may follow a colon.
+        let Some(p) = find(s, id.split(":")[0]) else { continue }
+        let out = words(p, [])
+        if argv.len() > 0 {
+            if p.carries != "" { out.push(std.bytes.of_str(p.carries)) }
+            for w in argv { out.push(w.clone()) }
+        }
+        return out
+    }
+    argv.to_vec()
+}
+
+/// Starts it and lets it go. 0, or why it didn't start.
+pub fn start(s: Shelves, argv: [Vec<u8>], dir: [u8], terminal: bool) -> i32 needs { std.os.Libc, kernel.Calls } { if terminal { kernel.away(in_terminal(s, argv), dir) } else { kernel.away(argv, dir) } }
+
+/// What an address is for: `https` of `https://…`. None for a path.
+priv fn scheme(what: [u8]) -> Option<str> {
+    let n: u64 = 0
+    while n < what.len() && (what[n] >= 'a' && what[n] <= 'z' || what[n] >= 'A' && what[n] <= 'Z' || what[n] >= '0' && what[n] <= '9' || what[n] == '+' || what[n] == '-' || what[n] == '.') { n += 1 }
+    if n < 2 || n >= what.len() || what[n] != ':' { return .None }
+    .Some(std.text.from_utf8_lossy(what[0..n]).lower())
+}
+
+/// Opens a file, a folder or an address with its usual program. False if there's none, or it
+/// didn't start.
+pub fn open(s: Shelves, what: [u8]) -> bool needs { std.os.Libc, kernel.Calls } {
+    let (kinds, dir): (Vec<str>, Vec<u8>) = if scheme(what) is .Some(x) { (["x-scheme-handler/$x"], s.home.clone()) } else {
+        let all = kinds_of(disk.name_of(what), disk.is_dir(what))
+        // A name that says nothing: look inside.
+        if all.len() == 1 && !disk.is_dir(what) && reads_as_text(what) { all = ["text/plain"] }
+        (move all, disk.parent(what).to_vec())
+    }
+    for p in for_kinds(s, kinds) { if start(s, words(p, [what.to_vec()]), dir, p.terminal) == 0 { return true } }
+    false
+}
+
+priv fn reads_as_text(path: [u8]) -> bool needs { std.os.Libc, kernel.Calls } {
+    let Ok(fd) = try kernel.Calls.openat(kernel.HERE, kernel.z(path), 0o2004000, 0) else { return false }
+    let some: [u8; 4096] = [0; 4096]
+    let n = std.num.max((try kernel.Calls.read(fd, mut some)).ok() ?? 0, 0).to_u64()
+    let _ = kernel.Calls.close(fd)
+    n > 0 && std.bytes.find_byte(some, 0, n, 0) == n
+}
+
+test "an address, or a path" {
+    assert scheme(b"https://x.y") == .Some("https") && scheme(b"mailto:a@b") == .Some("mailto")
+    assert scheme(b"/a/b:c") is .None && scheme(b"a b:c") is .None && scheme(b"") is .None
+}
+
+test "the program for an address is the one that's written down" {
+    provide { std.os.Libc, std.sys.Clock.Live, kernel.Calls } {
+        let home = b"/tmp/blood_file_programs_test"
+        let apps = "/tmp/blood_file_programs_test/.local/share/applications"
+        let _ = try std.os.mkdir_all(apps)
+        let _ = try std.fs_ops.write_atomic("$apps/one.desktop", b"[Desktop Entry]\nName=One\nExec=sh -c \"printf %%s '%u' > /tmp/blood_file_programs_test/got\"\n")
+        let _ = try std.fs_ops.write_atomic("/tmp/blood_file_programs_test/mimeapps.list", b"[Default Applications]\nx-scheme-handler/bloodtest=gone.desktop;one.desktop\n")
+        let s = Shelves { home: home.to_vec(), config: home.to_vec() }
+        assert open(s, b"bloodtest:a/b c")
+        assert !open(s, b"bloodother:a")
+        let got: Vec<u8> = []
+        for _i in 0..100 {
+            got = disk.read(b"/tmp/blood_file_programs_test/got") ?? []
+            if got.len() > 0 { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert got.view_of() == b"bloodtest:a/b c"
+        let _ = try kernel.Calls.unlinkat(kernel.HERE, kernel.z(b"/tmp/blood_file_programs_test/got"), 0)
+    }
+}
