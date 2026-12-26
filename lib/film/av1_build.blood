@@ -121,15 +121,12 @@ linear struct Row {
     load: std.sync.Channel<Load>
     maps: std.sync.Channel<Maps1>
     above: std.sync.Channel<Vec<u16>>
-    /// How many strips still need it.
-    left: std.sync.Atomic<u32>
     first: bool
     last: bool
 }
 
 fn Row.release(move r: Row) {
-    let Row { load, maps, above, left, .. } = move r
-    let _ = std.sync.Atomic.into_inner(move left)
+    let Row { load, maps, above, .. } = move r
     std.sync.Channel.release(move load)
     std.sync.Channel.release(move maps)
     std.sync.Channel.release(move above)
@@ -147,12 +144,13 @@ priv fn Row.part(r: Row, p: u64, i: u64) -> (u64, u64) {
 }
 
 /// What's known of a row's fours: whether there's nothing, how strongly edges are smoothed, the
-/// squares' sizes; and by 64, how ringing is taken out.
+/// squares' sizes; and by 64, how ringing is taken out. They begin at the row `from`, and at the
+/// sixteenth of those of 64, `from16`.
 @derive(std.Default)
-struct Maps1 { flat: Vec<u8> = [], levels: Vec<u32> = [], size_y: Vec<u8> = [], size_c: Vec<u8> = [], ring: Vec<u8> = [] }
+struct Maps1 { flat: Vec<u8> = [], levels: Vec<u32> = [], size_y: Vec<u8> = [], size_c: Vec<u8> = [], ring: Vec<u8> = [], from: u64 = 0, from16: u64 = 0 }
 
 /// A row for the strips that lie on it, and where a strip waits for all of its rows.
-struct Part1 { row: u64, built: Built, maps: Maps1, whole: bool }
+struct Part1 { built: Built, maps: Maps1, whole: bool }
 linear struct Hole1 { many: u64, parts: std.sync.Channel<Part1> }
 
 fn Hole1.release(move h: Hole1) {
@@ -212,25 +210,62 @@ fn a_load(shop: Option<view Shop1>) -> Load {
 /// Whether strip `n` needs something of the row: its 64 lines, and sixteen more around them.
 fn Row.lies_on(r: Row, n: u64) -> bool { r.g.y < n * 16 + 20 && r.g.y + r.h + 4 > n * 16 }
 
-/// One strip less that needs it: whether that was the last.
-fn Row.let_go(r: Row) -> bool { std.sync.Atomic.fetch_sub<u32>(r.left, 1, .AcqRel) == 1 }
-
-/// Gives a row that's built to the strips.
-fn hand_on(r: Row, row: u64, move b: Built, holes: Vec<Hole1>) {
+/// Gives a row that's built to the strips: each gets the lines it needs, and one that needs all
+/// of them the row itself.
+fn Av.hand_on(s: Av, r: Row, move b: Built, holes: Vec<Hole1>, shop: Shop1) {
     let b = move b
     let got = try r.maps.recv()
     let (maps, whole) = match move got {
         .Ok(m) => (move m, true)
         .Err(_) => (Maps1 {}, false)
     }
-    let many: u32 = 0
-    for n in 0..holes.len() { if r.lies_on(n) { many += 1 } }
-    r.left.store(many, .Release)
+    let (y0, y1) = (b.g.y, b.g.y + b.h)
+    let all = holes.len()
     for n in 0..holes.len() { if r.lies_on(n) {
-        many -= 1
-        // The last one gets it as it is.
-        let _ = holes[n].parts.send(Part1 { row, built: if many == 0 { std.mem.take(mut b) } else { b.clone() }, maps: maps.clone(), whole })
+        let (a, e) = (std.num.max(if n == 0 { 0 } else { n * 16 - 4 }, y0), std.num.min(n * 16 + 20, y1))
+        if a == y0 && e == y1 { all = n } else { let _ = holes[n].parts.send(if whole { Part1 { built: s.lines(b, a, e), maps: s.known_of(maps, a, e, n), whole } } else { Part1 { built: Built {}, maps: Maps1 {}, whole } }) }
     } }
+    if all < holes.len() { let _ = holes[all].parts.send(Part1 { built: move b, maps: move maps, whole }) } else { shop.back(move b, move maps) }
+}
+
+/// Some lines of a row, from the fours `a` to `e`.
+priv fn Av.lines(s: Av, b: Built, a: u64, e: u64) -> Built {
+    let g = b.g
+    g.y = a
+    let size: u64 = 0
+    for p in 0..s.planes {
+        let (_, sy) = s.halves(p)
+        g.base[p] = size
+        size += g.wide[p] * (e - a) * 4 >> sy
+    }
+    let px = std.Vec.filled(size, 0u16)
+    for p in 0..s.planes {
+        let (_, sy) = s.halves(p)
+        let (from, n) = (b.g.base[p] + ((a - b.g.y) * 4 >> sy) * g.wide[p], g.wide[p] * (e - a) * 4 >> sy)
+        let _ = std.slice.copy_from(mut px[g.base[p]..(g.base[p] + n)], b.px[from..(from + n)])
+    }
+    Built { g, w: b.w, h: e - a, px: move px }
+}
+
+/// The same of what's known, for strip `n`.
+priv fn Av.known_of(s: Av, m: Maps1, a: u64, e: u64, n: u64) -> Maps1 {
+    let (sx, sy) = s.halves(1)
+    let (from, to) = ((a - m.from) * s.mw, (e - m.from) * s.mw)
+    let levels = std.Vec.filled(to - from, 0u32)
+    let _ = std.slice.copy_from(mut levels[0..(to - from)], m.levels[from..to])
+    let ring: Vec<u8> = []
+    if n >= m.from16 && (n - m.from16 + 1) * (s.mw >> 4) <= m.ring.len() { ring.push_bytes(m.ring[((n - m.from16) * (s.mw >> 4))..((n - m.from16 + 1) * (s.mw >> 4))]) }
+    Maps1 {
+        flat: m.flat[from..to].to_vec(), levels: move levels, size_y: m.size_y[from..to].to_vec()
+        size_c: if s.planes > 1 { m.size_c[(from >> sx + sy)..(to >> sx + sy)].to_vec() } else { [] }, ring: move ring, from: a, from16: n
+    }
+}
+
+/// Room that's free again.
+fn Shop1.back(s: Shop1, move b: Built, move m: Maps1) {
+    let b = move b
+    let _ = s.rooms.send(std.mem.take(mut b.px))
+    let _ = s.maps.send(move m)
 }
 
 /// Builds row `k`, as far as it's read.

@@ -204,8 +204,6 @@ struct Av {
     /// How many points that is, and room of the same size for later.
     many: u64 = 0
     rough: bool = false
-    /// The bytes that tiles are in.
-    parts: Vec<Vec<u8>> = []
     /// The first row that's known of, and the first of those of 64.
     off: u64 = 0
     off16: u64 = 0
@@ -335,7 +333,7 @@ pub fn av1(setup: [u8], data: [u8], most: u64) -> Frame needs { std.tasks.Tasks 
     let s = Av { tools: Tools.new() }
     let s = move s
     let at: u64 = 0
-    let tiles: Vec<Tile1> = []
+    let (tiles, bytes): (Vec<Tile1>, Vec<Vec<u8>>) = ([], [])
     let all: u64 = 1
     while at < whole.len() && tiles.len() < all {
         let head = whole[at]
@@ -364,14 +362,14 @@ pub fn av1(setup: [u8], data: [u8], most: u64) -> Frame needs { std.tasks.Tasks 
             all = (s.tile_c.len() - 1) * (s.tile_r.len() - 1)
             let from = b.at + 7 >> 3
             s.d = std.mem.take(mut b.d)
-            if kind == 6 { s.group(from, mut tiles)? }
+            if kind == 6 { s.group(from, mut tiles, mut bytes)? }
         } else if kind == 4 && begun {
             s.d = std.mem.take(mut b.d)
-            s.group(0, mut tiles)?
+            s.group(0, mut tiles, mut bytes)?
         }
     }
     if !begun || tiles.len() < all { fail Trouble.Broken }
-    s.decoded(tiles)?
+    s.decoded(tiles, bytes)?
 }
 
 /// The sequence header.
@@ -771,7 +769,7 @@ priv fn whole_matrix(level: u64, colour: u64) -> Vec<u8> {
 }
 
 /// The tiles in a group, from a byte on, one after another.
-priv fn Av.group(mut s: Av, from: u64, mut tiles: Vec<Tile1>) fails { Trouble } {
+priv fn Av.group(mut s: Av, from: u64, mut tiles: Vec<Tile1>, mut bytes: Vec<Vec<u8>>) fails { Trouble } {
     let across = s.tile_c.len() - 1
     let all = across * (s.tile_r.len() - 1)
     let (first, last) = (0u64, all - 1)
@@ -787,37 +785,31 @@ priv fn Av.group(mut s: Av, from: u64, mut tiles: Vec<Tile1>) fails { Trouble } 
         s.d = std.mem.take(mut b.d)
     }
     if last >= all || first > last || first != tiles.len() { fail Trouble.Broken }
-    tiles.append_move(s.places(first, last, at)?)
-    s.parts.push(std.mem.take(mut s.d))
+    tiles.append_move(s.places(first, last, at, bytes.len())?)
+    bytes.push(std.mem.take(mut s.d))
 }
 
 /// Everything there is to do with the tiles.
-priv fn Av.decoded(mut s: Av, places: Vec<Tile1>) -> Frame needs { std.tasks.Tasks } fails { Trouble } {
+priv fn Av.decoded(mut s: Av, places: Vec<Tile1>, bytes: Vec<Vec<u8>>) -> Frame needs { std.tasks.Tasks } fails { Trouble } {
     let tiles = places.clone()
     // A few large squares are done sooner than others can be called.
     if s.copies || s.cols * s.rows < 16384 {
         s.px = std.Vec.filled(s.many, 0u16)
         s.know(s.many / s.wide[0])
         let none: Vec<Row> = []
-        for x in tiles { if (try s.read_tile(x, none, .None)) is .Err(_) { s.lost = true } }
+        for x in tiles { if (try s.read_tile(x, bytes[x.part], none, .None)) is .Err(_) { s.lost = true } }
         if s.lost {
             for r in move none { r.release() }
             fail Trouble.Broken
         }
         let shop = Shop1.new()
-        let holes: Vec<Hole1> = []
         // All of it is one row that every strip lies on.
         let b = Built { g: s.ground(), w: s.mw, h: s.rows + 31 >> 5 << 5, px: std.mem.take(mut s.px) }
-        let maps = s.known()
-        for _ in 0..(s.rows + 15 >> 4) {
-            let h = Hole1 { many: 1, parts: std.sync.Channel.unbounded<Part1>() }
-            let _ = h.parts.send(Part1 { row: 1 << 40, built: b.clone(), maps: maps.clone(), whole: true })
-            holes.push(move h)
-        }
+        let all: Vec<Part1> = [Part1 { built: move b, maps: s.known(), whole: true }]
+        let many = s.rows + 15 >> 4
         let held: view Av = s
-        if s.cols * s.rows < 16384 { for n in 0..holes.len() { held.hole(n, holes[n], none, shop) } } else { std.tasks.for_n_unordered(holes.len(), 16, |n: u64| -> () { held.hole(n, holes[n], none, shop) }) }
+        if s.cols * s.rows < 16384 { for n in 0..many { held.strip_of(n, all, shop) } } else { std.tasks.for_n_unordered(many, 10, |n: u64| -> () { held.strip_of(n, all, shop) }) }
         for r in move none { r.release() }
-        for h in move holes { h.release() }
         return s.finish(shop.close())
     }
     let rows: Vec<Row> = []
@@ -832,7 +824,7 @@ priv fn Av.decoded(mut s: Av, places: Vec<Tile1>) -> Frame needs { std.tasks.Tas
             let g = s.ground()
             g.x = x.c0
             g.y = x.r0 + j * side
-            rows.push(Row { g, n: steps_to(x.c0, x.c1, side), side, w: (if x.c1 == s.cols { s.mw } else { x.c1 }) - x.c0, h: side, load: std.sync.Channel.unbounded<Load>(), maps: std.sync.Channel.unbounded<Maps1>(), above: std.sync.Channel.unbounded<Vec<u16>>(), left: std.sync.Atomic.new<u32>(0), first: j == 0, last: j + 1 == n })
+            rows.push(Row { g, n: steps_to(x.c0, x.c1, side), side, w: (if x.c1 == s.cols { s.mw } else { x.c1 }) - x.c0, h: side, load: std.sync.Channel.unbounded<Load>(), maps: std.sync.Channel.unbounded<Maps1>(), above: std.sync.Channel.unbounded<Vec<u16>>(), first: j == 0, last: j + 1 == n })
         }
     }
     // All tiles get on at the same time. A strip comes as soon as the rows it lies on are under way;
@@ -856,7 +848,7 @@ priv fn Av.decoded(mut s: Av, places: Vec<Tile1>) -> Frame needs { std.tasks.Tas
     let shop = Shop1.new()
     let held: view Av = s
     let mended: Vec<[Vec<Mended>; 3]> = []
-    for w in move std.tasks.run_workers<Vec<[Vec<Mended>; 3]>>(std.num.min(10u64, jobs.len() + 3), |_: u64| -> Vec<[Vec<Mended>; 3]> { work1(held, tiles, rows, holes, jobs, shop, reads, next, lost) }) { mended.append_move(move w) }
+    for w in move std.tasks.run_workers<Vec<[Vec<Mended>; 3]>>(std.num.min(10u64, jobs.len() + 3), |_: u64| -> Vec<[Vec<Mended>; 3]> { work1(held, tiles, bytes, rows, holes, jobs, shop, reads, next, lost) }) { mended.append_move(move w) }
     for r in move rows { r.release() }
     let planes = shop.close()
     let _ = (std.sync.Atomic.into_inner(move reads), std.sync.Atomic.into_inner(move next))
@@ -878,14 +870,14 @@ struct Job1 { strip: bool, n: u64 }
 
 /// First reads what still has to be read, each tile with what the frame says for itself; whoever
 /// comes after that gets the room for all of it, and then they build. Gives how tiles are mended.
-priv fn work1(s: Av, tiles: Vec<Tile1>, rows: Vec<Row>, holes: Vec<Hole1>, jobs: Vec<Job1>, shop: Shop1, reads: std.sync.Atomic<u64>, next: std.sync.Atomic<u64>, lost: std.sync.Atomic<u32>) -> Vec<[Vec<Mended>; 3]> {
+priv fn work1(s: Av, tiles: Vec<Tile1>, bytes: Vec<Vec<u8>>, rows: Vec<Row>, holes: Vec<Hole1>, jobs: Vec<Job1>, shop: Shop1, reads: std.sync.Atomic<u64>, next: std.sync.Atomic<u64>, lost: std.sync.Atomic<u32>) -> Vec<[Vec<Mended>; 3]> {
     let out: Vec<[Vec<Mended>; 3]> = []
     loop {
         let i = reads.fetch_add(1, .AcqRel)
         if i < tiles.len() {
             let t = s.clone()
             t.know(if s.o.big { 128 } else { 64 })
-            if (try t.read_tile(tiles[i], rows, .Some(shop))) is .Err(_) { lost.store(1, .Release) }
+            if (try t.read_tile(tiles[i], bytes[tiles[i].part], rows, .Some(shop))) is .Err(_) { lost.store(1, .Release) }
             let end = if i + 1 < tiles.len() { tiles[i + 1].row } else { rows.len() }
             for j in tiles[i].row..end {
                 rows[j].load.close()
@@ -903,9 +895,9 @@ priv fn work1(s: Av, tiles: Vec<Tile1>, rows: Vec<Row>, holes: Vec<Hole1>, jobs:
         let turn = next.fetch_add(1, .Relaxed)
         if turn >= jobs.len() { break }
         let j = jobs[turn]
-        if j.strip { s.hole(j.n, holes[j.n], rows, shop) } else {
+        if j.strip { s.hole(j.n, holes[j.n], shop) } else {
             let b = build(rows, j.n, mut t, shop)
-            hand_on(rows[j.n], j.n, move b, holes)
+            s.hand_on(rows[j.n], move b, holes, shop)
         }
     }
     move out
@@ -923,7 +915,7 @@ fn Av.know(mut s: Av, high: u64) {
 }
 
 /// What's known, given away.
-fn Av.known(mut s: Av) -> Maps1 { Maps1 { flat: std.mem.take(mut s.flat), levels: std.mem.take(mut s.levels), size_y: std.mem.take(mut s.size_y), size_c: std.mem.take(mut s.size_c), ring: std.mem.take(mut s.ring_map) } }
+fn Av.known(mut s: Av) -> Maps1 { Maps1 { flat: std.mem.take(mut s.flat), levels: std.mem.take(mut s.levels), size_y: std.mem.take(mut s.size_y), size_c: std.mem.take(mut s.size_c), ring: std.mem.take(mut s.ring_map), from: s.off, from16: s.off16 } }
 
 /// How many points a plane has.
 fn Av.plane(s: Av, p: u64) -> u64 { (if p + 1 < s.planes { s.base[p + 1] } else { s.many }) - s.base[p] }
@@ -939,7 +931,7 @@ fn Av.at_once(mut s: Av) {
 }
 
 /// Where the tiles of a group are.
-priv fn Av.places(s: Av, first: u64, last: u64, from: u64) -> Vec<Tile1> fails { Trouble } {
+priv fn Av.places(s: Av, first: u64, last: u64, from: u64, part: u64) -> Vec<Tile1> fails { Trouble } {
     let across = s.tile_c.len() - 1
     let out: Vec<Tile1> = []
     let at = from
@@ -952,20 +944,20 @@ priv fn Av.places(s: Av, first: u64, last: u64, from: u64) -> Vec<Tile1> fails {
             at += s.tile_size
         }
         if size == 0 || at + size > s.d.len() { fail Trouble.Broken }
-        out.push(Tile1 { part: s.parts.len(), from: at, to: at + size, r0: s.tile_r[i / across], r1: s.tile_r[i / across + 1], c0: s.tile_c[i % across], c1: s.tile_c[i % across + 1] })
+        out.push(Tile1 { part, from: at, to: at + size, r0: s.tile_r[i / across], r1: s.tile_r[i / across + 1], c0: s.tile_c[i % across], c1: s.tile_c[i % across + 1] })
         at += size
     }
     move out
 }
 
 /// Reads a tile. With `rows` each large square goes there, in order.
-priv fn Av.read_tile(mut s: Av, x: Tile1, rows: Vec<Row>, shop: Option<view Shop1>) fails { Trouble } {
-    s.d = s.parts[x.part].clone()
+priv fn Av.read_tile(mut s: Av, x: Tile1, bytes: Vec<u8>, rows: Vec<Row>, shop: Option<view Shop1>) fails { Trouble } {
+    s.d = bytes[x.from..x.to].to_vec()
     s.r0 = x.r0
     s.r1 = x.r1
     s.c0 = x.c0
     s.c1 = x.c1
-    s.b.start(s.d, x.from, x.to)
+    s.b.start(s.d, 0, s.d.len())
     s.b.fixed = s.fixed
     let _ = std.slice.copy_from(mut s.cdf[0..s.first.len()], s.first)
     s.tile(rows, x.row, shop)?
