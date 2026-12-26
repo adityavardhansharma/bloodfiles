@@ -67,7 +67,7 @@ changes, so rows compare within themselves and not with each other. Bold: behind
 | map | 6.3 | 13.6 | |
 | why | 2.9 | 3.8 | |
 | Summary | 25 | 47 | |
-| Duplicates, 811 lines | **9.7** | 8.9 | |
+| Duplicates, 811 lines | **8.0** | 13.4 | the running helper answers when there is little to read |
 | 1,000,000 files: best 50 of 500,000 | 16 (12 with keeper) | 34 (recorded: **10.9**) | |
 | 1,000,000 files: make the index | 119 | 196 (recorded: 132 and 185) | |
 
