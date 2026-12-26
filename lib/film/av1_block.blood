@@ -125,7 +125,7 @@ fn Av.halves(s: Av, p: u64) -> (u64, u64) { if p == 0 { (0, 0) } else { (s.o.sub
 
 /// Yes, as likely as `sum` of 32768 says, without learning from it.
 priv fn Symbols.sum(mut b: Symbols, d: [u8], sum: u32) -> bool {
-    let v = (b.value >> b.ahead.to_u64()).to_u32()
+    let v = (b.value >> 48).to_u32()
     let cut = ((b.range >> 8) * (sum >> 6) >> 1) + 4
     if v >= cut {
         b.took(d, b.range, cut)
@@ -731,31 +731,46 @@ priv fn Symbols.beyond(mut b: Symbols, d: [u8], mut c: [u16; 8200], at: u64) -> 
     v
 }
 
+/// How much there is around one, up to four.
+@inline(always)
+@overflow(wrap)
+priv fn about(lv: [u8; 2304], l: u64, a3: u64, a4: u64, a5: u64) -> u32 { std.num.min(lv[l + 1].to_u32() + lv[l + 36].to_u32() + lv[l + a3].to_u32() + lv[l + a4].to_u32() + lv[l + a5].to_u32() + 64 >> 7, 4) }
+
 /// All but the last and the first, from the last on: gives how many aren't zero. In `lv` each has
 /// its size, up to fifteen, and in the two highest bits that again up to three: this way both sums
 /// are had at once. The next ones down and across are at `a3` to `a5`: rows are one apart, columns 36.
 @inline(always)
 @overflow(wrap)
 priv fn Levels.middle(g: Levels, mut from: Symbols, d: [u8], mut cdf: [u16; 8200], mut lv: [u8; 2304], order: [u32], mut some: [u32; 1024], a3: u64, a4: u64, a5: u64) -> u64 {
-    let b = from
+    let b = Symbols { at: from.at, end: from.end, value: from.value, ahead: from.ahead, range: from.range, fixed: from.fixed }
     let (levels, more) = (g.levels, g.more)
     let (n, i) = (1u64, g.end - 1)
-    if i >= order.len() { return n }
-    while i > 1 {
+    if i >= order.len() || i < 2 { return n }
+    i -= 1
+    let o = order[i]
+    let l = (o >> 10).to_u64() & 2047
+    let at = levels + ((o >> 21 & 63) + about(lv, l, a3, a4, a5)).to_u64() * 5
+    loop {
+        let v = b.four(d, mut cdf, at).to_u32()
+        lv[l] = (v << 6 | v).to_u8()
+        // Where the next one's likelihoods are doesn't depend on how much more this one is. It's
+        // known before anybody has to guess whether it's more.
         i -= 1
-        let o = order[i]
-        let l = (o >> 10).to_u64() & 2047
-        let near = lv[l + 1].to_u32() + lv[l + 36].to_u32() + lv[l + a3].to_u32()
-        let sum = near + lv[l + a4].to_u32() + lv[l + a5].to_u32()
-        let m = std.num.min(sum + 64 >> 7, 4)
-        let v = b.four(d, mut cdf, levels + ((o >> 21 & 63) + m).to_u64() * 5).to_u32()
-        if v > 2 { v = b.beyond(d, mut cdf, more + (std.num.min((near & 63) + 1 >> 1, 6) + (o >> 27)).to_u64() * 5) }
-        lv[l] = (v | std.num.min(v, 3) << 6).to_u8()
+        let (now, here) = (o, l)
+        o = order[i]
+        l = (o >> 10).to_u64() & 2047
+        at = levels + ((o >> 21 & 63) + about(lv, l, a3, a4, a5)).to_u64() * 5
+        if v > 2 {
+            let near = (lv[here + 1] & 63).to_u32() + (lv[here + 36] & 63).to_u32() + (lv[here + a3] & 63).to_u32()
+            v = b.beyond(d, mut cdf, more + (std.num.min(near + 1 >> 1, 6) + (now >> 27)).to_u64() * 5)
+            lv[here] = (v | 192).to_u8()
+        }
         // Zeros are written over.
-        some[n & 1023] = o & 1023 | v << 10
+        some[n & 1023] = now & 1023 | v << 10
         if v > 0 { n += 1 }
+        if i < 1 { break }
     }
-    from = b
+    from.becomes(b)
     n
 }
 
@@ -769,27 +784,27 @@ priv fn Levels.middle2(g: Levels, mut b: Symbols, d: [u8], mut cdf: [u16; 8200],
 /// The numbers themselves.
 @overflow(wrap)
 priv fn Levels.read(g: Levels, mut from: Symbols, d: [u8], mut cdf: [u16; 8200], mut lv: [u8; 2304], orders: [u32], mut some: [u32; 1024], by: [u8], high: u32, mut out: Vec<i32>) -> Told {
-    let b = from
+    let b = Symbols { at: from.at, end: from.end, value: from.value, ahead: from.ahead, range: from.range, fixed: from.fixed }
     let order = orders[g.order..(g.order + g.all)]
     let (n, far_r, far_c) = (1u64, 0u32, 0u32)
     let (a3, a4, a5): (u64, u64, u64) = match g.class { 0 => (37, 2, 72), 1 => (2, 3, 4), _ => (72, 108, 144) }
     // The last one is something for sure.
     let i = g.end - 1
     let o = order[i]
-    let (x, v) = one_of(b, d, mut cdf, g.last + (if i == 0 { 0u64 } else if i <= g.all / 8 { 1 } else if i <= g.all / 4 { 2 } else { 3 }) * 4, 3)
-    b = x
+    let (x, v) = one_of(Symbols { at: b.at, end: b.end, value: b.value, ahead: b.ahead, range: b.range, fixed: b.fixed }, d, mut cdf, g.last + (if i == 0 { 0u64 } else if i <= g.all / 8 { 1 } else if i <= g.all / 4 { 2 } else { 3 }) * 4, 3)
+    b.becomes(x)
     let v = v.to_u32() + 1
     if v > 2 { v = b.beyond(d, mut cdf, g.more + (if i == 0 { 0 } else { (o >> 27).to_u64() }) * 5) }
     lv[(o >> 10).to_u64() & 2047] = (v | std.num.min(v, 3) << 6).to_u8()
     some[0] = o & 1023 | v << 10
     if g.end > 2 {
-        let q = b
+        let q = Symbols { at: b.at, end: b.end, value: b.value, ahead: b.ahead, range: b.range, fixed: b.fixed }
         n = match g.class {
             0 => g.middle0(mut q, d, mut cdf, mut lv, order, mut some)
             1 => g.middle1(mut q, d, mut cdf, mut lv, order, mut some)
             _ => g.middle2(mut q, d, mut cdf, mut lv, order, mut some)
         }
-        b = q
+        b.becomes(q)
     }
     if g.end > 1 {
         let near = lv[1].to_u32() + lv[36].to_u32() + lv[a3].to_u32()
@@ -809,8 +824,8 @@ priv fn Levels.read(g: Levels, mut from: Symbols, d: [u8], mut cdf: [u16; 8200],
         far_c = std.num.max(far_c, pos >> 5)
         let minus: u32 = 0
         if pos == 0 {
-            let (x, k) = one_of(b, d, mut cdf, g.sign, 2)
-            b = x
+            let (x, k) = one_of(Symbols { at: b.at, end: b.end, value: b.value, ahead: b.ahead, range: b.range, fixed: b.fixed }, d, mut cdf, g.sign, 2)
+            b.becomes(x)
             minus = k.to_u32()
         } else { minus = b.bit(d) }
         if v > 14 {
@@ -829,7 +844,7 @@ priv fn Levels.read(g: Levels, mut from: Symbols, d: [u8], mut cdf: [u16; 8200],
         // Its place with it, ten bits.
         out.push((((x ^ 0 - minus) + minus) << 10 | pos).to_i32())
     }
-    from = b
+    from.becomes(b)
     Told { mark: mark | std.num.min(total, 63).to_u8(), many: n, rows: far_r + 1, cols: far_c + 1 }
 }
 
