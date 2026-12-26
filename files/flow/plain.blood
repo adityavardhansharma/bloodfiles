@@ -9,9 +9,15 @@ pub struct Plain {
     data: Vec<u8>
     /// Where each line starts.
     starts: Vec<u64>
-    painter: Painter
+    painter: code.Painter
+    outline: code.Outline
+    /// What's put away: the line it hangs on, and the last one.
+    closed: Map<u32, u32>
+    crlf: bool
+    /// Without numbers.
+    alone: bool
     /// How it was before lines 0, 64, 128 and so on.
-    kept: Vec<(syntax.Lexer, bool)>
+    kept: Vec<code.Mood>
     /// Before each line, how many rows there are at the current width; one more at the end.
     rows: Vec<u32>
     across: u64
@@ -31,21 +37,23 @@ pub fn plain(move data: Vec<u8>, name: [u8], move inks: Inks) -> Plain {
         if at + 1 < n { starts.push(at + 1) }
         at = data.view_of().find_byte(at + 1, n, 10)
     }
-    let dot = name.len()
-    while dot > 0 && name[dot - 1] != '.' { dot -= 1 }
-    let p = Painter.of(name[dot..name.len()])
+    let p = code.Painter.for_file(name, data.view_range(0, std.num.min(n, 4096)))
     // Colours are for what people write; what programs write by the megabyte does without.
-    if n > 24 << 20 { p = Painter.of("") }
-    let kept: Vec<(syntax.Lexer, bool)> = []
+    if n > 24 << 20 { p = code.Painter.of("") }
+    let kept: Vec<code.Mood> = []
+    let shape = code.Shape.of(p)
     if p.knows() {
         let spans: Vec<(u32, u32)> = []
         for i in 0..starts.len() {
-            if i % EVERY == 0 { kept.push((p.theirs, p.inside)) }
+            if i % EVERY == 0 { kept.push(p.mood) }
             let end = if i + 1 < starts.len() { starts[i + 1] } else { n }
-            p.line(data.view_range(starts[i], bare_end(data, starts[i], end)), mut spans)
+            let line = data.view_range(starts[i], bare_end(data, starts[i], end))
+            p.line(line, mut spans)
+            shape.line(line, spans)
         }
     }
-    Plain { data: move data, starts: move starts, painter: move p, kept: move kept, rows: [], across: 0, k: 1.0, w: 0.0, inks: move inks, step: 8.0, gutter: 0.0 }
+    let crlf = starts.len() > 1 && starts[1] > 1 && data[starts[1] - 2] == 13
+    Plain { data: move data, outline: shape.done(), closed: Map.new(), crlf, alone: false, starts: move starts, painter: move p, kept: move kept, rows: [], across: 0, k: 1.0, w: 0.0, inks: move inks, step: 8.0, gutter: 0.0 }
 }
 
 /// Without what ends the line.
@@ -70,14 +78,17 @@ pub fn Plain.fit(mut p: Plain, mut faces: Faces, w: f32, k: f32) needs { std.os.
         n /= 10
         digits += 1
     }
-    p.gutter = if p.painter.knows() || p.starts.len() > 1 { digits.to_f32() * p.step + 26.0 * k } else { 0.0 }
+    p.gutter = if p.alone { 0.0 } else if p.painter.knows() || p.starts.len() > 1 { digits.to_f32() * p.step + (if p.outline.folds.len() > 0 { 36.0 } else { 26.0 }) * k } else { 0.0 }
     p.w = w
     p.k = k
     p.across = std.num.max((w - p.gutter) / p.step, 8.0).to_u64()
     p.rows.clear()
     let row: u32 = 0
+    let hidden: u64 = 0
     for i in 0..p.starts.len() {
         p.rows.push(row)
+        if i < hidden { continue }
+        if p.closed.len() > 0 { if p.closed.lookup(i.to_u32()) is .Some(z) { hidden = z.to_u64() + 1 } }
         let from = p.starts[i]
         let end = if i + 1 < p.starts.len() { p.starts[i + 1] } else { p.data.len() }
         let len = end - from
@@ -145,18 +156,18 @@ fn Plain.piece(p: Plain, mut faces: Faces, top: f32, w: u64, h: u64, dx: f32, ba
     let brush = p.painter.clone()
     let spans: Vec<(u32, u32)> = []
     if p.kept.len() > 0 {
-        let from = i / EVERY
-        brush.theirs = p.kept[from].0
-        brush.inside = p.kept[from].1
-        for j in from * EVERY..i { brush.line(p.data.view_range(p.starts[j], bare_end(p.data, p.starts[j], if j + 1 < p.starts.len() { p.starts[j + 1] } else { p.data.len() })), mut spans) }
+        p.wind(mut brush, i)
     }
+    let folds: view Vec<(u32, u32)> = p.outline.folds
+    let next = p.fold_from(i)
+    let step = std.num.max(p.outline.step, 2)
     while i < p.starts.len() && p.rows[i] < last {
         let from = p.starts[i]
         let end = bare_end(p.data, from, if i + 1 < p.starts.len() { p.starts[i + 1] } else { p.data.len() })
         let line = p.data.view_range(from, end)
         let y = p.rows[i].to_f32() * pitch + base - top
         if p.gutter > 0.0 {
-            let x = p.gutter - 22.0 * k
+            let x = p.gutter - (if folds.len() > 0 { 32.0 } else { 22.0 }) * k
             let number = std.bytes.of_str("${i + 1}")
             for q in 0..number.len() {
                 let c = number[number.len() - 1 - q]
@@ -165,12 +176,31 @@ fn Plain.piece(p: Plain, mut faces: Faces, top: f32, w: u64, h: u64, dx: f32, ba
                 l.marks.push(Mark { what: .Glyph, face: f, alpha: 255, id: g, c: 0, ink: p.inks.faint, x, y, w: p.step, h: size, round: 0.0 })
             }
         }
+        // Lines that lead the eye down from where something began.
+        let deep = p.deep(i)
+        if deep > 0 && p.outline.step > 0 {
+            let col: u32 = 0
+            while col < deep && (col.to_u64() + 1) < p.across {
+                l.marks.push(Mark { what: .Box, face: 0, alpha: 20, id: 0, c: 0, ink: p.inks.line, x: (p.gutter + col.to_f32() * p.step).round(), y: p.rows[i].to_f32() * pitch - top, w: std.num.max(k.floor(), 1.0), h: (p.rows[i + 1] - p.rows[i]).to_f32() * pitch, round: 0.0 })
+                col += step
+            }
+        }
+        while next < folds.len() && folds[next].0.to_u64() < i { next += 1 }
+        let shut = p.closed.lookup(i.to_u32())
+        if next < folds.len() && folds[next].0.to_u64() == i && p.gutter > 0.0 {
+            let (f, g, _) = faces.letter(MONO, if shut is .Some(_) { 0x25B8 } else { 0x25BE })
+            if g != 0 { l.marks.push(Mark { what: .Glyph, face: f, alpha: 255, id: g, c: 0, ink: if shut is .Some(_) { p.inks.link } else { 0x4a4a4a }, x: p.gutter - 18.0 * k, y, w: p.step, h: size, round: 0.0 }) }
+        }
         if p.kept.len() > 0 { brush.line(line, mut spans) } else { spans.clear() }
         let (at, s, col, row) = (0u64, 0u64, 0u64, p.rows[i])
         while at < line.len() {
             let (c, m) = decode(line, at)
             while s < spans.len() && spans[s].0.to_u64() <= at { s += 1 }
             let ink = if s < spans.len() { p.inks.tones[spans[s].1.to_u64()] } else { p.inks.text }
+            if c == '#' && row >= first { if swatch(line, at) is .Some((ink, long)) { if col + long <= p.across {
+                // A colour is shown as itself.
+                l.marks.push(Mark { what: .Box, face: 0, alpha: 255, id: 0, c: 0, ink, x: p.gutter + col.to_f32() * p.step, y: row.to_f32() * pitch + base - top + 2.5 * k, w: p.step * long.to_f32(), h: 2.0 * k, round: k })
+            } } }
             at += m
             let wide = places(c, col)
             if col + wide > p.across {
@@ -188,8 +218,18 @@ fn Plain.piece(p: Plain, mut faces: Faces, top: f32, w: u64, h: u64, dx: f32, ba
             }
             col += wide
         }
+        if shut is .Some(z) {
+            let x = p.gutter + (col.to_f32() + 1.0) * p.step
+            let y = row.to_f32() * pitch - top
+            l.marks.push(Mark { what: .Box, face: 0, alpha: 26, id: 0, c: 0, ink: p.inks.line, x, y: y + 3.0 * k, w: p.step * 3.0, h: pitch - 6.0 * k, round: 4.0 * k })
+            for q in 0..3u64 { l.marks.push(Mark { what: .Box, face: 0, alpha: 255, id: 0, c: 0, ink: p.inks.link, x: x + p.step * 1.5 + (q.to_f32() - 1.0) * 5.0 * k - k, y: y + pitch / 2.0 - k, w: 2.0 * k, h: 2.0 * k, round: k }) }
+        }
         l.marks.push(Mark { what: .Space, face: 0, alpha: 0, id: 0, c: 10, ink: 0, x: p.gutter + col.to_f32() * p.step, y: row.to_f32() * pitch + base - top, w: 0.0, h: size, round: 0.0 })
         i += 1
+        if shut is .Some(z) {
+            i = z.to_u64() + 1
+            if p.kept.len() > 0 && i < p.starts.len() { p.wind(mut brush, i) }
+        }
     }
     let marks: Vec<u32> = []
     for j in 0..l.marks.len() { marks.push(j.to_u32()) }
@@ -200,6 +240,191 @@ fn Plain.piece(p: Plain, mut faces: Faces, top: f32, w: u64, h: u64, dx: f32, ba
     for x in d.letters { if x.c != 0 { letters.push(x) } }
     d.letters = move letters
     move d
+}
+
+/// Makes the brush ready for line `i`.
+priv fn Plain.wind(p: Plain, mut brush: code.Painter, i: u64) {
+    let spans: Vec<(u32, u32)> = []
+    let from = i / EVERY
+    brush.mood = p.kept[from]
+    for j in from * EVERY..i { brush.line(p.data.view_range(p.starts[j], bare_end(p.data, p.starts[j], if j + 1 < p.starts.len() { p.starts[j + 1] } else { p.data.len() })), mut spans) }
+}
+
+/// The first of what can be put away that hangs on line `i` or a later one.
+priv fn Plain.fold_from(p: Plain, i: u64) -> u64 {
+    let (lo, hi) = (0u64, p.outline.folds.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.outline.folds[mid].0.to_u64() < i { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// How far in a line is; an empty one as far as its neighbours are.
+priv fn Plain.deep(p: Plain, i: u64) -> u32 {
+    let d: view Vec<u8> = p.outline.depths
+    if i >= d.len() { return 0 }
+    if d[i] != 255 { return d[i].to_u32() }
+    let (a, z) = (i, i)
+    while a > 0 && i - a < 50 && d[a] == 255 { a -= 1 }
+    while z + 1 < d.len() && z - i < 50 && d[z] == 255 { z += 1 }
+    if d[a] == 255 || d[z] == 255 { return 0 }
+    std.num.min(d[a], d[z]).to_u32()
+}
+
+/// `#rgb` and `#rrggbb` at `at`: the colour, and how many letters it takes.
+priv fn swatch(d: [u8], at: u64) -> Option<(u32, u64)> {
+    let k = at + 1
+    let v: u32 = 0
+    while k < d.len() && k < at + 8 {
+        let c = d[k]
+        let x = if c >= '0' && c <= '9' { c - 48 } else if c >= 'a' && c <= 'f' { c - 87 } else if c >= 'A' && c <= 'F' { c - 55 } else { break }
+        v = v << 4 | x.to_u32()
+        k += 1
+    }
+    if k < d.len() && (d[k] >= '0' && d[k] <= '9' || d[k] >= 'a' && d[k] <= 'z' || d[k] >= 'A' && d[k] <= 'Z' || d[k] == '_') || at > 0 && (d[at - 1] == '&' || d[at - 1] >= '0' && d[at - 1] <= 'z') { return .None }
+    if k - at == 7 { return .Some((v, 7)) }
+    // Three signs can be a number; only with a letter among them is it surely a colour.
+    if k - at == 4 && !(d[at + 1] <= '9' && d[at + 2] <= '9' && d[at + 3] <= '9') { return .Some(((v >> 8 & 15) * 0x110000 | (v >> 4 & 15) * 0x1100 | (v & 15) * 0x11, 4)) }
+    .None
+}
+
+/// What it is, in a few words: Rust, 812 lines, 4 spaces.
+pub fn Plain.says(p: Plain) -> str {
+    let n = p.starts.len()
+    if n > 1 && p.starts[n - 1] >= p.data.len() { n -= 1 }
+    let lines = "${kinds.count(n)} ${if n == 1 { "line" } else { "lines" }}"
+    let name = p.painter.name()
+    let out = if name == "" { lines } else { "$name, $lines" }
+    if p.outline.step > 0 { out = if p.outline.tabs { "$out, tabs" } else { "$out, ${p.outline.step} spaces" } }
+    if p.crlf { out = "$out, Windows line ends" }
+    out
+}
+
+/// What's defined in it: name, how deep, how far down.
+pub fn Plain.parts(p: Plain) -> Vec<Place> {
+    let out: Vec<Place> = []
+    if p.rows.len() == 0 { return out }
+    for x in p.outline.parts { out.push(Place { name: x.name.clone(), level: x.level + 1, y: p.down(x.line.to_u64()) }) }
+    out
+}
+
+/// Puts away what hangs on a line, or brings it back.
+pub fn Plain.toggle(mut p: Plain, line: u64) {
+    let n = line.to_u32()
+    p.w = 0.0
+    if p.closed.lookup(n) is .Some(_) {
+        let _ = p.closed.remove(n)
+        return
+    }
+    let i = p.fold_from(line)
+    if i < p.outline.folds.len() && p.outline.folds[i].0 == n { let _ = p.closed.insert(n, p.outline.folds[i].1) }
+}
+
+/// Everything but the outlines of it: what's in functions, or in the largest parts.
+pub fn Plain.toggle_all(mut p: Plain) {
+    p.w = 0.0
+    if p.closed.len() > 0 {
+        p.closed = Map.new()
+        return
+    }
+    let parts: Map<u32, u32> = Map.new()
+    for x in p.outline.parts { let _ = parts.insert(x.line, x.level) }
+    for i in 0..p.outline.folds.len() {
+        let (at, last) = p.outline.folds[i]
+        // What only holds other parts stays open.
+        if parts.lookup(at) is .Some(_) {
+            let holds = false
+            for k in (at + 1)..std.num.min(last, at + 2000) { if parts.contains(k) { holds = true } }
+            if !holds { let _ = p.closed.insert(at, last) }
+        } else if parts.len() == 0 && p.outline.depths[at.to_u64()] == 0 { let _ = p.closed.insert(at, last) }
+    }
+}
+
+/// Opens whatever hides a line.
+pub fn Plain.bare(mut p: Plain, line: u64) -> bool {
+    let gone: Vec<u32> = []
+    for x in p.outline.folds { if x.0.to_u64() < line && x.1.to_u64() >= line && p.closed.contains(x.0) { gone.push(x.0) } }
+    for g in gone { let _ = p.closed.remove(g) }
+    if gone.len() > 0 { p.w = 0.0 }
+    gone.len() > 0
+}
+
+/// Where a click puts something away, on strip `n`: left, top, width, height, the line.
+pub fn Plain.handles(p: Plain, n: u64) -> Vec<(f32, f32, f32, f32, u64)> {
+    let out: Vec<(f32, f32, f32, f32, u64)> = []
+    if p.rows.len() == 0 || p.gutter <= 0.0 { return out }
+    let pitch = CODE_PITCH * p.k
+    let top = (n * STRIP.to_u64()).to_f32()
+    let i = p.fold_from(p.line_at((top / pitch).to_u32()))
+    while i < p.outline.folds.len() {
+        let line = p.outline.folds[i].0.to_u64()
+        let y = p.rows[line].to_f32() * pitch - top
+        if y > STRIP.to_f32() { break }
+        if p.rows[line] != p.rows[line + 1] { out.push((p.gutter - 28.0 * p.k, y, 26.0 * p.k, pitch, line)) }
+        i += 1
+    }
+    out
+}
+
+/// All of it at once, tiny: a picture `w` by at most `h`, and as high as it needs to be.
+pub fn Plain.map(p: Plain, w: u64, h: u64) -> Drawn {
+    let all = std.num.max(if p.rows.len() == 0 { 1 } else { p.rows[p.rows.len() - 1] }, 1).to_f32()
+    let each = std.num.min(h.to_f32() / all, 3.0 * std.num.max(p.k, 1.0).floor())
+    let high = std.num.max((all * each).ceil().to_u64(), 1)
+    let px = std.Vec.zeroed_u8(w * high * 4)
+    let tall = std.num.max((each * 0.7).round(), 1.0).to_u64()
+    let brush = p.painter.clone()
+    let colours = p.kept.len() > 0 && p.data.len() < 6 << 20
+    if colours { brush.mood = p.kept[0] }
+    let spans: Vec<(u32, u32)> = []
+    let done: u64 = 0
+    let wide = std.num.max((p.k * 0.75).round(), 1.0).to_u64()
+    for i in 0..p.starts.len() {
+        if p.rows.len() <= i + 1 { break }
+        let from = p.starts[i]
+        let line = p.data.view_range(from, bare_end(p.data, from, if i + 1 < p.starts.len() { p.starts[i + 1] } else { p.data.len() }))
+        if colours { brush.line(line, mut spans) }
+        if p.rows[i] == p.rows[i + 1] { continue }
+        let y = (p.rows[i].to_f32() * each).to_u64()
+        // Several lines share a row; the first is seen.
+        if y < done || y >= high { continue }
+        done = y + tall
+        let (col, s): (u64, u64) = (0, 0)
+        for at in 0..std.num.min(line.len(), 400) {
+            let c = line[at]
+            if c == 9 {
+                col += 4
+                continue
+            }
+            if c > 32 && c & 0xC0 != 0x80 && (col + 1) * wide <= w {
+                while s < spans.len() && spans[s].0.to_u64() <= at { s += 1 }
+                let ink = if colours && s < spans.len() { p.inks.tones[spans[s].1.to_u64()] } else { p.inks.soft }
+                for yy in y..std.num.min(y + tall, high) { for x in (col * wide)..((col + 1) * wide) {
+                    let q = (yy * w + x) * 4
+                    px[q] = (ink >> 16).to_u8()
+                    px[q + 1] = (ink >> 8 & 255).to_u8()
+                    px[q + 2] = (ink & 255).to_u8()
+                    px[q + 3] = 130
+                } }
+            }
+            if c & 0xC0 != 0x80 { col += 1 }
+        }
+    }
+    Drawn { w: w.to_u32(), h: high.to_u32(), px, letters: [] }
+}
+
+/// How a program begins, on nothing, for beside a list.
+pub fn code_cover(move data: Vec<u8>, name: [u8], w: u32, h: u32) -> Option<Drawn> needs { std.os.Libc } {
+    let k = w.to_f32() / 330.0
+    let edge = 16.0 * k
+    let p = plain(move data, name, Inks.dark())
+    if !p.painter.knows() { return .None }
+    p.alone = true
+    let faces = Faces.new()
+    p.fit(mut faces, w.to_f32() - edge * 2.0, k * 0.86)
+    let most = std.num.min(h.to_f32(), p.high() + edge * 2.0).to_u64()
+    .Some(p.piece(mut faces, -edge, w.to_u64(), most, edge, .None))
 }
 
 /// The first page of a text as it would be on paper.
