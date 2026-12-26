@@ -4,10 +4,16 @@ namespace blood_file
 
 enum Ask {
     /// Opens a file.
-    Read { ticket: u64, path: Vec<u8>, secret: Vec<u8> }
+    /// `raw`: as it's written, not as it would look.
+    Read { ticket: u64, path: Vec<u8>, secret: Vec<u8>, raw: bool }
     /// Lays it out `w` pixels wide, with `k` pixels to a point.
     Lay { lay: u64, w: f32, k: f32 }
     Sheet { lay: u64, n: u64 }
+    /// All of a program at once, tiny.
+    Map { lay: u64, w: u64, h: u64 }
+    /// Puts away what hangs on a line, or everything; or brings it back.
+    Fold { line: Option<u64> }
+    /// `:120` goes to that line.
     Find { what: str }
     /// The text from one letter to another, for the clipboard.
     Copy { from: (u64, u64), to: (u64, u64) }
@@ -16,10 +22,11 @@ enum Ask {
 
 /// What the thread says back.
 enum Told {
-    Open { ticket: u64, is: book.Is, title: str, broad: bool, size: (u32, u32) }
+    Open { ticket: u64, is: book.Is, title: str, broad: bool, size: (u32, u32), woven: bool, lines: u64 }
     Refused { ticket: u64, no: book.No }
-    Laid { lay: u64, w: f32, sheets: Vec<(f32, f32)>, gap: f32, places: Vec<book.Place> }
+    Laid { lay: u64, w: f32, sheets: Vec<(f32, f32)>, gap: f32, places: Vec<book.Place>, moved: bool }
     Sheet { lay: u64, n: u64, leaf: book.Leaf, links: Vec<book.Link> }
+    Map { lay: u64, leaf: book.Leaf }
     /// Found on the sheets before `seen`.
     Found { what: str, hits: Vec<book.Hit>, seen: u64 }
     Text { text: Vec<u8> }
@@ -32,6 +39,7 @@ fn Desk.read(d: Desk, asks: std.sync.Channel<Ask>) needs { kernel.Calls, std.os.
     let open: Vec<book.Book> = []
     let what = ""
     let at: u64 = 0
+    let now: (u64, f32, f32) = (0, 0.0, 1.0)
     loop {
         let searching = what.len() > 0 && open.len() > 0 && at < open[0].sheets.len()
         let next = if searching { asks.try_recv().ok() } else {
@@ -54,24 +62,23 @@ fn Desk.read(d: Desk, asks: std.sync.Channel<Ask>) needs { kernel.Calls, std.os.
                 open.clear()
                 what = ""
             }
-            .Read { ticket, path, secret } => {
+            .Read { ticket, path, secret, raw } => {
                 open.clear()
                 what = ""
-                let got = try book.open(path, secret)
+                let got = if raw { try book.source(path) } else { try book.open(path, secret) }
                 match move got {
                     .Err(e) => d.tell(.Told { told: .Refused { ticket, no: e } })
                     .Ok(b) => {
-                        d.tell(.Told { told: .Open { ticket, is: b.is, title: b.title.clone(), broad: b.broad(), size: b.size() } })
+                        d.tell(.Told { told: .Open { ticket, is: b.is, title: b.title.clone(), broad: b.broad(), size: b.size(), woven: raw || b.woven(disk.name_of(path)), lines: b.lines() } })
                         open.push(move b)
                     }
                 }
             }
             .Lay { lay, w, k } => {
                 if open.len() == 0 { continue }
-                open[0].fit(w, k)
                 at = 0
-                let places = open[0].places()
-                d.tell(.Told { told: .Laid { lay, w, sheets: open[0].sheets.clone(), gap: open[0].gap, places: move places } })
+                now = (lay, w, k)
+                d.laid(mut open[0], now, false)
             }
             .Sheet { lay, n } => {
                 if open.len() == 0 { continue }
@@ -79,9 +86,34 @@ fn Desk.read(d: Desk, asks: std.sync.Channel<Ask>) needs { kernel.Calls, std.os.
                 let links = open[0].links(n)
                 d.tell(.Told { told: .Sheet { lay, n, leaf: move leaf, links: move links } })
             }
+            .Map { lay, w, h } => {
+                if open.len() == 0 { continue }
+                if open[0].map(w, h) is .Some(leaf) { d.tell(.Told { told: .Map { lay, leaf: move leaf } }) }
+            }
+            .Fold { line } => {
+                if open.len() == 0 { continue }
+                open[0].fold(line)
+                at = 0
+                d.laid(mut open[0], now, true)
+            }
             .Find { what: w } => {
                 what = move w
                 at = 0
+                let b = std.bytes.of_str(what)
+                if open.len() == 0 || open[0].is != .Lines || b.len() == 0 || b[0] != ':' { continue }
+                let n = (try std.num.parse_u64(std.text.from_utf8_lossy(b[1..b.len()]).trim())).ok() ?? 0
+                // `:root` is a word like any other.
+                if n == 0 { continue }
+                let typed = std.mem.replace(mut what, "")
+                let n = std.num.min(n, open[0].lines()) - 1
+                // The window asks again when lines moved.
+                if open[0].uncover(n) {
+                    d.laid(mut open[0], now, true)
+                    continue
+                }
+                let hits: Vec<book.Hit> = []
+                if open[0].line(n) is .Some(h) { hits.push(h) }
+                d.tell(.Told { told: .Found { what: move typed, hits: move hits, seen: open[0].sheets.len() } })
             }
             .Copy { from, to } => {
                 if open.len() == 0 { continue }
@@ -92,4 +124,11 @@ fn Desk.read(d: Desk, asks: std.sync.Channel<Ask>) needs { kernel.Calls, std.os.
             }
         }
     }
+}
+
+/// Lays it out and says where everything is now. `moved`: some lines came or went.
+priv fn Desk.laid(d: Desk, mut b: book.Book, now: (u64, f32, f32), moved: bool) needs { std.os.Libc } {
+    b.fit(now.1, now.2)
+    let places = b.places()
+    d.tell(.Told { told: .Laid { lay: now.0, w: now.1, sheets: b.sheets.clone(), gap: b.gap, places: move places, moved } })
 }
