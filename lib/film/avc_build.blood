@@ -1,0 +1,323 @@
+/// Building an H.264 picture from what was read of it, row by row behind the reading, like H.265.
+/// Here smoothing goes on with what was smoothed before, to the left and above: so a row follows
+/// the one above with that as well.
+namespace film
+
+/// One thing to do in a row of blocks: `x` and `y` say where in the plane `c`, `y` within the row.
+/// `has` says what beside it may be used; `n` numbers are added to the guess.
+@derive(Copy)
+struct Deed4 { x: u16, y: u8, c: u8, what: u8, mode: u8, has: u8, n: u8 }
+
+/// What there is to guess: nothing, a square of four or eight, a whole block, colour's middle, or
+/// the points are given.
+const ADD: u8 = 0
+const SMALL4: u8 = 1
+const SMALL8: u8 = 2
+const WHOLE16: u8 = 3
+const MIDDLE: u8 = 4
+const POINTS: u8 = 5
+
+const LEFT: u8 = 1
+const ABOVE: u8 = 2
+const BEHIND: u8 = 4
+const AHEAD: u8 = 8
+
+/// How a block's edges are smoothed: how finely it and its neighbours are stored, and whether the
+/// edges to them count at all.
+@derive(Copy)
+struct Seam4 { on: bool = false, left: bool = false, up: bool = false, t8: bool = false, alpha: i32 = 0, beta: i32 = 0, own: i32 = 0, qp_left: i32 = 0, qp_up: i32 = 0 }
+
+/// Where a block's deeds are, and its numbers. A number is its place, times two to the 26th, and
+/// its value.
+@derive(std.Default)
+struct Sheaf4 { deeds: Vec<Deed4> = [], numbers: Vec<u32> = [], parts: Vec<(u32, u32, u32)> = [], seams: Vec<Seam4> = [], made: u64 = 0 }
+
+@derive(Copy)
+struct Plan4 { w: u64, h: u64, cw: u64, mw: u64, bd: u32, bdc: u32, grey: bool, smooth: bool, cb: i32, cr: i32 }
+
+linear struct Lane4 { sheaf: std.sync.Channel<Sheaf4>, above: std.sync.Channel<Vec<u16>>, seam: std.sync.Channel<Vec<u16>> }
+
+fn Lane4.new() -> Lane4 { Lane4 { sheaf: std.sync.Channel.unbounded<Sheaf4>(), above: std.sync.Channel.unbounded<Vec<u16>>(), seam: std.sync.Channel.unbounded<Vec<u16>>() } }
+
+fn Lane4.release(move l: Lane4) {
+    let Lane4 { sheaf, above, seam } = move l
+    std.sync.Channel.release(move sheaf)
+    std.sync.Channel.release(move above)
+    std.sync.Channel.release(move seam)
+}
+
+fn pass4(lanes: Vec<Lane4>, r: u64, move s: Sheaf4) { let _ = lanes[r].sheaf.send(move s) }
+
+/// So many blocks go in one message.
+const GROUP4: u64 = 8
+
+/// Where smooth stretch `k` begins. A block may change the last points of the one before it, so
+/// they all end four early.
+@inline
+priv fn Plan4.cut(g: Plan4, k: u64) -> u64 { if k == 0 { 0 } else if k * GROUP4 >= g.mw { g.w } else { k * GROUP4 * 16 - 4 } }
+
+/// A stretch of lines across all planes: from `x` to `end` in brightness, `many` lines from `y` and
+/// from `yc` on.
+priv fn lifted(px: [Vec<u16>; 3], g: Plan4, x: u64, end: u64, y: u64, yc: u64, many: u64) -> Vec<u16> {
+    let n = end - x
+    let l = std.Vec.filled(many * (if g.grey { n } else { 2 * n }), 0u16)
+    let at: u64 = 0
+    for c in 0..(if g.grey { 1u64 } else { 3 }) {
+        let (w, x, n, y) = if c == 0 { (g.w, x, n, y) } else { (g.cw, x / 2, n / 2, yc) }
+        for j in 0..many {
+            let _ = std.slice.copy_from(mut l[at..(at + n)], px[c][((y + j) * w + x)..((y + j) * w + x + n)])
+            at += n
+        }
+    }
+    move l
+}
+
+/// Lays it down over a row, ending right above it.
+priv fn laid(mut px: [Vec<u16>; 3], l: Vec<u16>, g: Plan4, x: u64, end: u64, many: u64) {
+    let n = end - x
+    if l.len() != many * (if g.grey { n } else { 2 * n }) { return }
+    let at: u64 = 0
+    for c in 0..(if g.grey { 1u64 } else { 3 }) {
+        let (w, x, n) = if c == 0 { (g.w, x, n) } else { (g.cw, x / 2, n / 2) }
+        for j in (TOP - many)..TOP {
+            let _ = std.slice.copy_from(mut px[c][(j * w + x)..(j * w + x + n)], l[at..(at + n)])
+            at += n
+        }
+    }
+}
+
+@overflow(wrap)
+fn lay4(lanes: Vec<Lane4>, g: Plan4, next: std.sync.Atomic<u64>) -> Vec<Strip> {
+    let out: Vec<Strip> = []
+    let sq = std.Vec.filled(64, 0i32)
+    let groups = (g.mw + GROUP4 - 1) / GROUP4
+    let wide = GROUP4 * 16
+    loop {
+        let r = next.fetch_add(1, .Relaxed)
+        if r >= lanes.len() { break }
+        let s = (try lanes[r].sheaf.recv()).ok() ?? Sheaf4 {}
+        let half: u64 = if g.grey { 0 } else { (8 + TOP) * g.cw }
+        let px: [Vec<u16>; 3] = [std.Vec.filled((16 + TOP) * g.w, 0u16), std.Vec.filled(half, 0u16), std.Vec.filled(half, 0u16)]
+        let told: u64 = if r == 0 { groups } else { 0 }
+        for k in 0..groups {
+            while told < std.num.min(k + 2, groups) {
+                if (try lanes[r].above.recv()) is .Ok(l) { laid(mut px, l, g, told * wide, std.num.min((told + 1) * wide, g.w), 1) }
+                told += 1
+            }
+            for i in (k * GROUP4)..std.num.min((k + 1) * GROUP4, s.parts.len()) {
+                let (from, end, at) = s.parts[i]
+                let at = at.to_u64()
+                for j in from.to_u64()..end.to_u64() { deed(mut px, s.deeds[j], s.numbers, mut at, mut sq, g) }
+            }
+            if r + 1 < lanes.len() { let _ = lanes[r + 1].above.send(lifted(px, g, k * wide, std.num.min((k + 1) * wide, g.w), TOP + 15, TOP + 7, 1)) }
+        }
+        if g.smooth {
+            told = if r == 0 { groups } else { 0 }
+            for k in 0..groups {
+                while told < std.num.min(k + 2, groups) {
+                    if (try lanes[r].seam.recv()) is .Ok(l) { laid(mut px, l, g, g.cut(told), g.cut(told + 1), TOP) }
+                    told += 1
+                }
+                for i in (k * GROUP4)..std.num.min((k + 1) * GROUP4, s.seams.len()) { if s.seams[i].on { s.seams[i].iron(mut px, i, g) } }
+                if r + 1 < lanes.len() { let _ = lanes[r + 1].seam.send(lifted(px, g, g.cut(k), g.cut(k + 1), 16, 8, TOP)) }
+            }
+        }
+        out.push(Strip { r, px: move px })
+    }
+    move out
+}
+
+@overflow(wrap)
+priv fn deed(mut px: [Vec<u16>; 3], d: Deed4, numbers: Vec<u32>, mut from: u64, mut sq: Vec<i32>, g: Plan4) {
+    let c = d.c.to_u64()
+    let (w, bd) = if c == 0 { (g.w, g.bd) } else { (g.cw, g.bdc) }
+    let at = (d.y.to_u64() + TOP) * w + d.x.to_u64()
+    let top = (1i32 << bd.to_i32()) - 1
+    let (l, a, corner, right) = (d.has & LEFT != 0, d.has & ABOVE != 0, d.has & BEHIND != 0, d.has & AHEAD != 0)
+    match d.what {
+        SMALL4 => guess_small(mut px[c], at, w, 4, d.mode, l, a, corner, right, top)
+        SMALL8 => guess_small(mut px[c], at, w, 8, d.mode, l, a, corner, right, top)
+        WHOLE16 => guess16(mut px[c], at, w, if c == 0 { 16 } else { 8 }, d.mode.to_u32(), l, a, corner, top)
+        MIDDLE => guess_middle(mut px[c], at, w, l, a, top)
+        POINTS => {
+            let n: u64 = if c == 0 { 16 } else { 8 }
+            for j in 0..n { for i in 0..n { px[c][at + j * w + i] = numbers[from + j * n + i].to_u16() } }
+            from += n * n
+            return
+        }
+        _ => {}
+    }
+    if d.n == 0 { return }
+    let end = from + d.n.to_u64()
+    for v in numbers[from..end] { sq[(v >> 26).to_u64() & 63] = (v << 6).to_i32() >> 6 }
+    from = end
+    if d.what == SMALL8 { add8(mut px[c], at, w, mut sq, top) } else { add4(mut px[c], at, w, sq, top) }
+    for i in 0..(if d.what == SMALL8 { 64u64 } else { 16 }) { sq[i] = 0 }
+}
+
+/// Smooths over the edges of the block `mx` in a row.
+@overflow(wrap)
+priv fn Seam4.iron(s: Seam4, mut px: [Vec<u16>; 3], mx: u64, g: Plan4) {
+    let least = 0 - 6 * (g.bdc.to_i32() - 8)
+    for way in 0..2u64 {
+        let (first, near) = if way == 0 { (s.left, s.qp_left) } else { (s.up, s.qp_up) }
+        for e in 0..4u64 {
+            if (e == 0 && !first) || (e & 1 == 1 && s.t8) { continue }
+            let before = if e == 0 { near } else { s.own }
+            let (a, d) = if way == 0 { (1u64, g.w) } else { (g.w, 1u64) }
+            line(mut px[0], TOP * g.w + mx * 16 + e * 4 * a, a, d, 16, before + s.own + 1 >> 1, s.alpha, s.beta, e == 0, true, g.bd)
+            if g.grey || e & 1 == 1 { continue }
+            let (a, d) = if way == 0 { (1u64, g.cw) } else { (g.cw, 1u64) }
+            for c in 1..3u64 {
+                let off = if c == 1 { g.cb } else { g.cr }
+                line(mut px[c], TOP * g.cw + mx * 8 + e * 2 * a, a, d, 8, colour_qp(before, off, least) + colour_qp(s.own, off, least) + 1 >> 1, s.alpha, s.beta, e == 0, false, g.bdc)
+            }
+        }
+    }
+}
+
+/// Puts the rows into the picture. The last lines of one are finished over the next.
+priv fn Avc.join(mut h: Avc, all: Vec<Strip>, g: Plan4, move room: [Vec<u16>; 3]) needs { std.tasks.Tasks } {
+    let place: Vec<u64> = std.Vec.filled(h.s.mh, all.len())
+    for i in 0..all.len() { place[all[i].r] = i }
+    let room = move room
+    for c in 0..(if g.grey { 1u64 } else { 3 }) {
+        let (w, tall, high) = if c == 0 { (g.w, g.h, 16u64) } else { (g.cw, g.h / 2, 8u64) }
+        let px = std.mem.take(mut room[c])
+        if px.len() != w * tall { px = std.Vec.filled(w * tall, 0u16) }
+        // Four rows at a time: one is little.
+        std.tasks.par_for_chunks_mut(mut px, 4 * high * w, |n: u64, mut b: [u16]| -> () {
+            for k in 0..(b.len() / (high * w)) {
+                let r = n * 4 + k
+                let to = k * high * w
+                let _ = std.slice.copy_from(mut b[to..(to + high * w)], all[place[r]].px[c][(TOP * w)..((TOP + high) * w)])
+                if g.smooth && r + 1 < place.len() { let _ = std.slice.copy_from(mut b[(to + (high - TOP) * w)..(to + high * w)], all[place[r + 1]].px[c][0..(TOP * w)]) }
+            }
+        })
+        match c { 0 => h.y = move px, 1 => h.u = move px, _ => h.v = move px }
+    }
+}
+
+struct Haul4 { strips: Vec<Strip>, room: Option<[Vec<u16>; 3]> }
+
+priv fn haul4(n: u64, held: std.sync.Mutex<Avc>, units: [Vec<u8>], lanes: Vec<Lane4>, g: Plan4, next: std.sync.Atomic<u64>) -> Haul4 {
+    if n == 0 { held.with(|mut x: Avc| -> () { x.read(units, lanes) }) }
+    let room: Option<[Vec<u16>; 3]> = .None
+    if n == 1 { room = .Some(empty(g.w * g.h, if g.grey { 0 } else { g.cw * (g.h / 2) })) }
+    Haul4 { strips: lay4(lanes, g, next), room: move room }
+}
+
+/// The picture whose first part is the first of `units`.
+fn picture4(move h: Avc, units: [Vec<u8>], most: u64) -> Frame needs { std.tasks.Tasks } fails { Trouble } {
+    let g = Plan4 { w: h.w, h: h.h, cw: h.cw, mw: h.s.mw, bd: h.s.bd, bdc: h.s.bdc, grey: h.s.grey, smooth: !rough(h.w, h.h, most), cb: h.p.cb, cr: h.p.cr }
+    let lanes: Vec<Lane4> = []
+    for _ in 0..h.s.mh { lanes.push(Lane4.new()) }
+    let next = std.sync.Atomic.new<u64>(0)
+    let all: Vec<Strip> = []
+    let room: [Vec<u16>; 3] = [[], [], []]
+    let x = move h
+    if x.w * x.h < FEW {
+        x.read(units, lanes)
+        if !x.lost { all = lay4(lanes, g, next) }
+    } else {
+        let held = std.sync.Mutex.new(move x)
+        for w in move std.tasks.run_workers<Haul4>(9, |n: u64| -> Haul4 { haul4(n, held, units, lanes, g, next) }) {
+            let w = move w
+            all.append_move(std.mem.take(mut w.strips))
+            let r = std.mem.replace(mut w.room, .None)
+            if move r is .Some(p) { room = move p }
+        }
+        x = std.sync.Mutex.into_inner(move held)
+    }
+    for l in move lanes { l.release() }
+    let _ = std.sync.Atomic.into_inner(move next)
+    if x.lost || x.made * 2 < x.s.mw * x.s.mh { fail Trouble.Broken }
+    x.join(all, g, move room)
+    Frame { w: x.w, h: x.h, y: std.mem.take(mut x.y), u: std.mem.take(mut x.u), v: std.mem.take(mut x.v), grey: x.s.grey, bits: x.s.bd, bits_c: x.s.bdc, crop: x.s.crop, full: x.s.full, matrix: x.s.matrix }
+}
+
+/// All parts of the picture. Every row is sent in the end.
+priv fn Avc.read(mut h: Avc, units: [Vec<u8>], lanes: Vec<Lane4>) {
+    let i: u64 = 0
+    let more = true
+    while more && i < units.len() {
+        let went = try h.part(units[i], i == 0, lanes)
+        match went {
+            .Ok(m) => more = m
+            .Err(_) => {
+                h.lost = true
+                more = false
+            }
+        }
+        i += 1
+    }
+    h.sheaves[h.row] = std.mem.take(mut h.sheaf)
+    for r in 0..h.s.mh { if !h.sent[r] {
+        let s = std.mem.take(mut h.sheaves[r])
+        s.seams = h.seams(r)
+        pass4(lanes, r, move s)
+    } }
+}
+
+/// One unit; whether the picture may go on after it.
+priv fn Avc.part(mut h: Avc, u: [u8], begins: bool, lanes: Vec<Lane4>) -> bool fails { Trouble } {
+    if u.len() < 2 || (u[0] & 31 != 1 && u[0] & 31 != 5) { return true }
+    let b = Bits { d: plain(u), at: 8 }
+    let first = b.ue()
+    if first == 0 && !begins { return false }
+    if b.ue() % 5 != 2 { return false }
+    let _ = b.ue()
+    h.slice(move b, first.to_u64(), u[0], lanes)?
+    true
+}
+
+/// The block that comes next is `at`: its row is the one at hand from now on.
+@inline
+@overflow(wrap)
+fn Avc.open(mut h: Avc, at: u64) {
+    let my = at / h.s.mw
+    if my != h.row {
+        h.sheaves[h.row] = std.mem.replace(mut h.sheaf, std.mem.take(mut h.sheaves[my]))
+        h.row = my
+    }
+    if h.sheaf.parts.len() == 0 { h.sheaf.parts = std.Vec.filled(h.s.mw, (0u32, 0u32, 0u32)) }
+    h.sheaf.parts[at % h.s.mw] = (h.sheaf.deeds.len().to_u32(), 0, h.sheaf.numbers.len().to_u32())
+}
+
+/// It was read; so may be its whole row.
+@inline
+@overflow(wrap)
+fn Avc.close(mut h: Avc, at: u64, lanes: Vec<Lane4>) {
+    let mx = at % h.s.mw
+    let p = h.sheaf.parts[mx]
+    p.1 = h.sheaf.deeds.len().to_u32()
+    h.sheaf.parts[mx] = p
+    h.sheaf.made += 1
+    if h.sheaf.made == h.s.mw {
+        h.sheaf.seams = h.seams(h.row)
+        // The next row will have about as much in it.
+        let (a, b) = (h.sheaf.deeds.len(), h.sheaf.numbers.len())
+        pass4(lanes, h.row, std.mem.replace(mut h.sheaf, Sheaf4 { deeds: Vec.with_capacity(a + a / 4), numbers: Vec.with_capacity(b + b / 4) }))
+        h.sent[h.row] = true
+    }
+}
+
+/// What smoothing has to know of a row.
+@overflow(wrap)
+priv fn Avc.seams(h: Avc, my: u64) -> Vec<Seam4> {
+    let out: Vec<Seam4> = Vec.with_capacity(h.s.mw)
+    for mx in 0..h.s.mw {
+        let at = my * h.s.mw + mx
+        if h.of[at] == 0 || h.slices[h.of[at].to_u64() - 1].off == 1 {
+            out.push(Seam4 {})
+            continue
+        }
+        let s = h.slices[h.of[at].to_u64() - 1]
+        let (l, u) = (if mx > 0 { at - 1 } else { at }, if my > 0 { at - h.s.mw } else { at })
+        out.push(Seam4 {
+            on: true, t8: h.t8[at], alpha: s.alpha, beta: s.beta, own: h.qp[at].to_i32(), qp_left: h.qp[l].to_i32(), qp_up: h.qp[u].to_i32()
+            left: mx > 0 && h.of[l] != 0 && (s.off != 2 || h.of[l] == h.of[at]), up: my > 0 && h.of[u] != 0 && (s.off != 2 || h.of[u] == h.of[at])
+        })
+    }
+    move out
+}

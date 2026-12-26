@@ -145,7 +145,10 @@ struct Avc {
     /// For four by four points each: how many numbers, and which way it's guessed.
     count: Vec<u8>, count_u: Vec<u8>, count_v: Vec<u8>, mode: Vec<u8>
     slices: Vec<Slice4>, made: u64, now: u32, last_qp: i32, moved: bool
-    level: Vec<i32>, sq: Vec<i32>
+    /// The numbers of a square: which in their order, and how much.
+    spots: [u8; 64], level: [i32; 64]
+    /// What was read of the row of blocks `row`, and of the others that aren't whole yet.
+    sheaf: Sheaf4, row: u64, sheaves: Vec<Sheaf4>, sent: Vec<bool>, lost: bool
     /// What numbers are multiplied by, for each of six steps: brightness, two colours, and squares of eight.
     m4: Vec<Vec<i32>>, m8: Vec<Vec<i32>>
 }
@@ -153,13 +156,14 @@ struct Avc {
 priv fn Avc.new(s: Seq4, p: Pic4) -> Avc {
     let n = s.mw * s.mh
     let (w, h) = (s.mw * 16, s.mh * 16)
-    let c = if s.grey { 0u64 } else { n * 64 }
+    let sheaves: Vec<Sheaf4> = []
+    for _ in 0..s.mh { sheaves.push(Sheaf4 {}) }
     let a = Avc {
         s: s.clone(), p: p.clone(), a: Arith { d: [] }, b: Bits { d: [] }, arith: p.arith
-        y: std.Vec.filled(w * h, 0u16), u: std.Vec.filled(c, 0u16), v: std.Vec.filled(c, 0u16), w, h, cw: w / 2
+        y: [], u: [], v: [], w, h, cw: w / 2
         of: std.Vec.filled(n, 0u32), kind: std.Vec.filled(n, NONE), qp: std.Vec.filled(n, 0i8), parts: std.Vec.filled(n, 0u8), cmode: std.Vec.filled(n, 0u8), dc: std.Vec.filled(n, 0u8), t8: std.Vec.filled(n, false)
         count: std.Vec.filled(n * 16, 0u8), count_u: std.Vec.filled(n * 4, 0u8), count_v: std.Vec.filled(n * 4, 0u8), mode: std.Vec.filled(n * 16, 2u8)
-        slices: [], made: 0, now: 0, last_qp: 0, moved: false, level: std.Vec.filled(64, 0i32), sq: std.Vec.filled(64, 0i32), m4: [], m8: []
+        slices: [], made: 0, now: 0, last_qp: 0, moved: false, spots: [0; 64], level: [0; 64], sheaf: Sheaf4 {}, row: 0, sheaves: move sheaves, sent: std.Vec.filled(s.mh, false), lost: false, m4: [], m8: []
     }
     let flat = p.lists.len() < 4
     for c in 0..3u64 { for q in 0..6u64 {
@@ -186,49 +190,42 @@ priv fn Avc.new(s: Seq4, p: Pic4) -> Avc {
 }
 
 /// The first whole picture out of the units of a stream.
-pub fn avc(units: [Vec<u8>], most: u64) -> Frame fails { Trouble } {
-    let seqs: Map<u32, Seq4> = Map.new()
-    let pics: Map<u32, Pic4> = Map.new()
-    let pic: Option<Avc> = .None
-    for u in units {
-        if u.len() < 2 { continue }
-        match u[0] & 31 {
-            7 => if pic is .None {
-                let (id, s) = Seq4.read(u)?
-                seqs.insert(id, s)
-            }
-            8 => if pic is .None {
-                let (id, p) = Pic4.read(u, seqs)?
-                pics.insert(id, p)
-            }
-            1 | 5 => {
-                let b = Bits { d: plain(u), at: 8 }
-                let first = b.ue()
-                if first == 0 && pic is .Some(_) { break }
-                let kind = b.ue()
-                if kind % 5 != 2 { if pic is .None { continue } else { break } }
-                if pic is .None {
-                    let Some(p) = pics.get_cloned(b.ue()) else { fail Trouble.Broken }
-                    let Some(s) = seqs.get_cloned(p.seq) else { fail Trouble.Broken }
-                    pic = .Some(Avc.new(s, p))
-                } else { let _ = b.ue() }
-                let Some(x) = std.mem.replace(mut pic, .None) else { break }
-                let x = move x
-                x.slice(move b, first.to_u64(), u[0])?
-                pic = .Some(move x)
-            }
-            _ => {}
-        }
+pub fn avc(units: [Vec<u8>], most: u64) -> Frame needs { std.tasks.Tasks } fails { Trouble } {
+    let k = Known4 { seqs: Map.new(), pics: Map.new() }
+    let i: u64 = 0
+    while i < units.len() {
+        let made = k.look(units[i])?
+        if move made is .Some(h) { return picture4(move h, units[i..units.len()], most)? }
+        i += 1
     }
-    let Some(x) = move pic else { fail Trouble.Broken }
-    let x = move x
-    if x.made * 2 < x.s.mw * x.s.mh { fail Trouble.Broken }
-    if !rough(x.w, x.h, most) { x.unblock() }
-    Frame { w: x.w, h: x.h, y: std.mem.take(mut x.y), u: std.mem.take(mut x.u), v: std.mem.take(mut x.v), grey: x.s.grey, bits: x.s.bd, bits_c: x.s.bdc, crop: x.s.crop, full: x.s.full, matrix: x.s.matrix }
+    fail Trouble.Broken
+}
+
+priv struct Known4 { seqs: Map<u32, Seq4>, pics: Map<u32, Pic4> }
+
+/// Learns from a unit; an empty picture if it's the start of one.
+priv fn Known4.look(mut k: Known4, u: [u8]) -> Option<Avc> fails { Trouble } {
+    if u.len() < 2 { return .None }
+    let kind = u[0] & 31
+    if kind == 7 {
+        let (id, s) = Seq4.read(u)?
+        k.seqs.insert(id, s)
+    } else if kind == 8 {
+        let (id, p) = Pic4.read(u, k.seqs)?
+        k.pics.insert(id, p)
+    } else if kind == 1 || kind == 5 {
+        let b = Bits { d: plain(u), at: 8 }
+        let _ = b.ue()
+        if b.ue() % 5 != 2 { return .None }
+        let Some(p) = k.pics.get_cloned(b.ue()) else { fail Trouble.Broken }
+        let Some(s) = k.seqs.get_cloned(p.seq) else { fail Trouble.Broken }
+        return .Some(Avc.new(s, p))
+    }
+    .None
 }
 
 /// `b` stands behind the number of the setup.
-priv fn Avc.slice(mut h: Avc, move b: Bits, first: u64, head: u8) fails { Trouble } {
+fn Avc.slice(mut h: Avc, move b: Bits, first: u64, head: u8, lanes: Vec<Lane4>) fails { Trouble } {
     let b = move b
     let whole = head & 31 == 5
     b.skip(h.s.num_bits)
@@ -283,7 +280,9 @@ priv fn Avc.slice(mut h: Avc, move b: Bits, first: u64, head: u8) fails { Troubl
         if h.of[at] != 0 { fail Trouble.Broken }
         h.of[at] = h.now
         h.made += 1
+        h.open(at)
         h.block(at)?
+        h.close(at, lanes)
         at += 1
         if h.arith {
             if h.a.over() { fail Trouble.Broken }
