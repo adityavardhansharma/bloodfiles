@@ -5,54 +5,84 @@ namespace film
 /// Whether nothing needs the whole picture: then it's finished strip by strip.
 fn Av.in_strips(s: Av) -> bool { s.denom == 8 && (s.rough || s.mend[0] == 0 && s.mend[1] == 0 && s.mend[2] == 0) }
 
-/// Everything at once, in strips of 64 rows that know nothing of each other: put together from what
-/// was built, with eight more rows on both sides, smoothed, and cleared into its place.
-priv fn Av.stripped(mut s: Av) -> Frame needs { std.tasks.Tasks } {
-    let kits = std.sync.Channel.unbounded<Kit>()
-    let rings = !s.rough && s.rung()
-    let (down, across) = (s.rows + 1 >> 1, s.cols >> 1)
-    let ways = std.sync.Channel.unbounded<(u64, Vec<(u8, i32)>)>()
-    // By squares of eight: whether they're cleared, which way, and how surely.
-    let all: Vec<(u8, i32)> = []
-    let out: [Vec<u16>; 3] = [[], [], []]
-    for p in 0..s.planes {
-        let px = std.mem.take(mut s.room[p])
-        if px.len() != s.plane(p) { px = std.Vec.filled(s.plane(p), 0u16) }
-        let (sx, sy) = s.halves(p)
-        let rows = 64u64 >> sy
-        std.tasks.par_for_chunks_mut(mut px, rows * s.wide[p], |n: u64, mut b: [u16]| -> () { s.strip(p, n, all, ways, kits, rings, mut b) })
-        out[p] = move px
-        if p == 0 && rings {
-            all = std.Vec.filled(steps_to(0, down, 8) * 8 * across, (0u8, 0i32))
-            loop {
-                let got = ways.try_recv()
-                let Ok(w) = move got else { break }
-                let _ = std.slice.copy_from(mut all[(w.0 * 8 * across)..(w.0 * 8 * across + w.1.len())], w.1)
+/// The planes, finished.
+fn Av.framed(s: Av, move px: [Vec<u16>; 3]) -> Frame {
+    let px = move px
+    let (sx, sy) = s.halves(1)
+    let w = s.wide[0]
+    let v = std.mem.take(mut px[2])
+    let u = std.mem.take(mut px[1])
+    let h = px[0].len() / w
+    Frame { w, h, y: std.mem.take(mut px[0]), u: move u, v: move v, grey: s.planes == 1, bits: s.o.bits, bits_c: s.o.bits, crop: [0, w - s.shown, 0, h - s.h], full: s.o.full, matrix: s.o.matrix, sub: [sx, sy] }
+}
+
+/// A strip of 64 rows, which knows nothing of the others: put together from what was built, with
+/// eight more rows on both sides, smoothed, and cleared.
+fn Av.hole(s: Av, n: u64, h: Hole1, rows: Vec<Row>, shop: Shop1) {
+    let parts: Vec<Part1> = []
+    let whole = true
+    for _ in 0..h.many {
+        let got = try h.parts.recv()
+        let Ok(p) = move got else { return }
+        if !p.whole { whole = false }
+        parts.push(move p)
+    }
+    if !whole { return }
+    let kit = a_kit(shop.kits)
+    let s = s.clone()
+    let (sx, sy) = s.halves(1)
+    // What's known of these rows, and of four on both sides.
+    s.off = if n == 0 { 0 } else { n * 16 - 4 }
+    s.off16 = n
+    let (mw, end) = (s.mw, std.num.min(n * 16 + 20, s.size_y.len() / s.mw))
+    let many = end - s.off
+    s.flat = std.Vec.zeroed_u8(mw * many)
+    s.size_y = std.Vec.zeroed_u8(mw * many)
+    s.size_c = std.Vec.zeroed_u8(if s.planes > 1 { (mw >> sx) * (many >> sy) } else { 0 })
+    s.levels = std.Vec.filled(mw * many, 0u32)
+    s.ring_map = std.Vec.filled(mw >> 4, 255u8)
+    for q in parts {
+        let (x, w, y0) = (q.built.g.x, q.built.w, q.built.g.y)
+        for y in std.num.max(y0, s.off)..std.num.max(std.num.min(y0 + q.built.h, end), std.num.max(y0, s.off)) {
+            let (to, at) = ((y - s.off) * mw + x, (y - y0) * w)
+            let _ = std.slice.copy_from(mut s.flat[to..(to + w)], q.maps.flat[at..(at + w)])
+            let _ = std.slice.copy_from(mut s.size_y[to..(to + w)], q.maps.size_y[at..(at + w)])
+            let _ = std.slice.copy_from(mut s.levels[to..(to + w)], q.maps.levels[at..(at + w)])
+            if s.planes > 1 && y & sy == 0 {
+                let (to, at, w) = ((y - s.off >> sy) * (mw >> sx) + (x >> sx), (y - y0 >> sy) * (w >> sx), w >> sx)
+                let _ = std.slice.copy_from(mut s.size_c[to..(to + w)], q.maps.size_c[at..(at + w)])
+            }
+            if y == n * 16 {
+                let (to, at, w) = (x >> 4, (y - y0 >> 4) * (w >> 4), w >> 4)
+                let _ = std.slice.copy_from(mut s.ring_map[to..(to + w)], q.maps.ring[at..(at + w)])
             }
         }
     }
-    std.sync.Channel.release(move kits)
-    std.sync.Channel.release(move ways)
-    let w = s.wide[0]
-    let (sx, sy) = s.halves(1)
-    let v = std.mem.take(mut out[2])
-    let u = std.mem.take(mut out[1])
-    let h = out[0].len() / w
-    Frame { w, h, y: std.mem.take(mut out[0]), u: move u, v: move v, grey: s.planes == 1, bits: s.o.bits, bits_c: s.o.bits, crop: [0, w - s.shown, 0, h - s.h], full: s.o.full, matrix: s.o.matrix, sub: [sx, sy] }
+    let rings = !s.rough && s.rung()
+    // By squares of eight: which way they go, and how surely. Colour goes the same way.
+    let ways: Vec<(u8, i32)> = []
+    if rings { ways = std.Vec.filled(8 * (s.cols >> 1), (0u8, 0i32)) }
+    for p in 0..s.planes { s.gather(p, n, parts, mut kit.raws[p]) }
+    // Whoever was the last to need a row gives its room to others.
+    for q in move parts {
+        let q = move q
+        let px = std.mem.take(mut q.built.px)
+        if rows[q.row].let_go() { let _ = shop.rooms.send(move px) }
+    }
+    for p in 0..s.planes { s.strip(p, n, mut ways, mut kit, rings, shop) }
+    kit_back(shop.kits, move kit)
 }
 
-priv fn Av.strip(s: Av, p: u64, n: u64, ways: Vec<(u8, i32)>, told: std.sync.Channel<(u64, Vec<(u8, i32)>)>, kits: std.sync.Channel<Kit>, rings: bool, mut b: [u16]) {
+/// The lines of a strip, and those around it.
+priv fn Av.gather(s: Av, p: u64, n: u64, parts: Vec<Part1>, mut raw: Vec<u16>) {
     let (sx, sy) = s.halves(p)
     let (wide, rows) = (s.wide[p], 64u64 >> sy)
     let top = n * rows
-    let (pw, ph) = (s.cols * 4 >> sx, s.rows * 4 >> sy)
-    if top >= ph { return }
-    let kit = a_kit(kits)
-    let raw = std.mem.take(mut kit.raw)
-    if raw.len() < s.wide[0] * 80 { raw = std.Vec.filled(s.wide[0] * 80, 0u16) }
+    if raw.len() != wide * (rows + 16) { raw = std.Vec.filled(wide * (rows + 16), 0u16) }
     let first = if n == 0 { 0 } else { top - 8 }
-    let end = std.num.min(top + rows + 8, ph)
-    for t in s.built {
+    let end = std.num.min(top + rows + 8, s.rows * 4 >> sy)
+    for q in parts {
+        let t: view Built = q.built
         let (y, w) = (t.g.y * 4 >> sy, t.g.wide[p])
         let x = t.g.x * 4 >> sx
         for j in std.num.max(first, y)..std.num.max(std.num.min(end, y + (t.h * 4 >> sy)), std.num.max(first, y)) {
@@ -60,21 +90,36 @@ priv fn Av.strip(s: Av, p: u64, n: u64, ways: Vec<(u8, i32)>, told: std.sync.Cha
             let _ = std.slice.copy_from(mut raw[to..(to + w)], t.px[from..(from + w)])
         }
     }
+}
+
+priv fn Av.strip(s: Av, p: u64, n: u64, mut ways: Vec<(u8, i32)>, mut kit: Kit, rings: bool, shop: Shop1) {
+    let (_, sy) = s.halves(p)
+    let (wide, rows) = (s.wide[p], 64u64 >> sy)
+    let top = n * rows
+    let first = if n == 0 { 0 } else { top - 8 }
+    let ph = s.rows * 4 >> sy
+    let end = std.num.min(top + rows + 8, ph)
+    let raw = std.mem.take(mut kit.raws[p])
     if !s.rough && (s.level[0] > 0 || s.level[1] > 0) && (p == 0 || s.level[1 + p] > 0) {
         let r = raw.slice_mut(0, (end - first) * wide)
         s.edges_in(p, mut r, first, 0, 0, (end - first + 3) / 4)
         s.edges_in(p, mut r, first, 1, if n == 0 { 1 } else { 2 }, (top - first + rows) / 4 + (if end > top + rows { 1u64 } else { 0 }))
     }
     let here = (top - first) * wide
-    let many = std.num.min(rows, ph - top)
-    let _ = std.slice.copy_from(mut b[0..(many * wide)], raw[here..(here + many * wide)])
-    if rings { s.cleared(p, n, raw, first, ways, told, mut kit, mut b) }
-    kit.raw = move raw
-    kit_back(kits, move kit)
+    let many = std.num.min(rows, ph - top) * wide
+    if rings {
+        let b = std.mem.take(mut kit.out)
+        if b.len() < s.wide[0] * 64 { b = std.Vec.filled(s.wide[0] * 64, 0u16) }
+        let _ = std.slice.copy_from(mut b[0..many], raw[here..(here + many)])
+        s.cleared(p, n, raw, first, mut ways, mut kit, mut b[0..many])
+        shop.paste(p, s.plane(p), top * wide, b[0..many])
+        kit.out = move b
+    } else { shop.paste(p, s.plane(p), top * wide, raw[here..(here + many)]) }
+    kit.raws[p] = move raw
 }
 
 /// Takes the ringing out of a strip. `raw` begins at the row `first`.
-priv fn Av.cleared(s: Av, p: u64, n: u64, raw: Vec<u16>, first: u64, ways: Vec<(u8, i32)>, told: std.sync.Channel<(u64, Vec<(u8, i32)>)>, mut kit: Kit, mut b: [u16]) {
+priv fn Av.cleared(s: Av, p: u64, n: u64, raw: Vec<u16>, first: u64, mut ways: Vec<(u8, i32)>, mut kit: Kit, mut b: [u16]) {
     let k = (s.o.bits - 8).to_i32()
     let (down, across) = (s.rows >> 1, s.cols >> 1)
     let (sx, sy) = s.halves(p)
@@ -85,8 +130,6 @@ priv fn Av.cleared(s: Av, p: u64, n: u64, raw: Vec<u16>, first: u64, ways: Vec<(
     let top = n * rows
     let damp = s.damping + k - (if p == 0 { 0 } else { 1 })
     let last = std.num.min(n * 8 + 8, down)
-    let own: Vec<(u8, i32)> = []
-    if p == 0 { own = std.Vec.filled(8 * across, (0u8, 0i32)) }
     let some = false
     if p == 0 {
         for r2 in (n * 8)..last { for c2 in 0..across {
@@ -94,7 +137,7 @@ priv fn Av.cleared(s: Av, p: u64, n: u64, raw: Vec<u16>, first: u64, ways: Vec<(
             some = true
             if by[0] > 0 || by[2] > 0 {
                 let (way, sure) = s.towards(raw, (r2 * 8 - first) * wide + c2 * 8)
-                own[(r2 - n * 8) * across + c2] = (way.to_u8(), sure)
+                ways[(r2 - n * 8) * across + c2] = (way.to_u8(), sure)
             }
         } }
     } else { for r2 in (n * 8)..last { for c2 in 0..across { if !some && s.ring_of(r2, c2) is .Some(_) { some = true } } } }
@@ -112,11 +155,9 @@ priv fn Av.cleared(s: Av, p: u64, n: u64, raw: Vec<u16>, first: u64, ways: Vec<(
             let at = (y - 2 - first) * wide
             minused(raw[at..(at + pw)], mut near[(j * line + 2)..(j * line + 2 + pw)])
         }
-        let from: view Vec<(u8, i32)> = if p == 0 { own } else { ways }
-        let base = if p == 0 { n * 8 * across } else { 0 }
         for r2 in (n * 8)..last { for c2 in 0..across {
             let Some(by) = s.ring_of(r2, c2) else { continue }
-            let (way, sure) = from[r2 * across + c2 - base]
+            let (way, sure) = ways[(r2 - n * 8) * across + c2]
             let (first, second) = if p == 0 { (by[0] << k, by[1] << k) } else { (by[2] << k, by[3] << k) }
             let dir = if first == 0 { 0 } else if p == 0 || sx == sy { way.to_u64() } else { LEANING[sx][way.to_u64()].to_u64() }
             if p == 0 {
@@ -130,7 +171,6 @@ priv fn Av.cleared(s: Av, p: u64, n: u64, raw: Vec<u16>, first: u64, ways: Vec<(
         } }
         kit.near = move near
     }
-    if p == 0 { let _ = told.send((n, move own)) }
 }
 
 @overflow(wrap)
@@ -138,7 +178,6 @@ priv fn minused(from: [u16], mut to: [i16]) { for i in 0..std.num.min(from.len()
 
 /// The finished picture. Rows are smoothed side by side, 64 at a time.
 fn Av.finish(mut s: Av) -> Frame needs { std.tasks.Tasks } {
-    if s.built.len() > 0 { return s.stripped() }
     let rough = s.rough
     if !rough && (s.level[0] > 0 || s.level[1] > 0) { for p in 0..s.planes { if p == 0 || s.level[1 + p] > 0 { s.edges(p) } } }
     let mends = !rough && (s.mend[0] > 0 || s.mend[1] > 0 || s.mend[2] > 0)
@@ -225,11 +264,11 @@ priv fn Av.edges_in(s: Av, p: u64, mut px: [u16], top: u64, pass: u64, from: u64
     let (back, lback) = if pass == 0 { (1u64, 1u64 << sx) } else { (mw, s.mw << sy) }
     let (step, next) = if pass == 0 { (1u64, wide) } else { (wide, 1u64) }
     for y in (top / 4 + from)..std.num.min(top / 4 + to, ny) { for x in (if pass == 0 { 1u64 } else { 0 })..nx {
-        let i = y * mw + x
+        let i = (y - (s.off >> sy)) * mw + x
         let (t, u) = if p == 0 { (s.size_y[i], s.size_y[i - back]) } else { (s.size_c[i], s.size_c[i - back]) }
         let (a, b) = if pass == 0 { (TX_W[t.to_u64()], TX_W[u.to_u64()]) } else { (TX_H[t.to_u64()], TX_H[u.to_u64()]) }
         if (if pass == 0 { x } else { y }) & (1u64 << a.to_u64() - 2) - 1 != 0 { continue }
-        let j = ((y << sy) | sy) * s.mw + ((x << sx) | sx)
+        let j = (((y << sy) | sy) - s.off) * s.mw + ((x << sx) | sx)
         let l = s.levels[j] >> which & 63
         if l == 0 { l = s.levels[j - lback] >> which & 63 }
         if l == 0 { continue }
@@ -317,8 +356,8 @@ priv const NOWHERE: i16 = 32767
 @inline
 priv fn Av.ring_of(s: Av, r2: u64, c2: u64) -> Option<[i32; 4]> {
     let (r, c) = (r2 * 2, c2 * 2)
-    let set = s.ring_map[(r >> 4) * (s.mw >> 4) + (c >> 4)]
-    let i = r * s.mw + c
+    let set = s.ring_map[((r >> 4) - s.off16) * (s.mw >> 4) + (c >> 4)]
+    let i = (r - s.off) * s.mw + c
     if set == 255 || s.flat[i] + s.flat[i + 1] + s.flat[i + s.mw] + s.flat[i + s.mw + 1] == 4 { return .None }
     let by = s.ring[set.to_u64()]
     if by[0] + by[1] + by[2] + by[3] == 0 { .None } else { .Some(by) }
@@ -534,7 +573,7 @@ priv const ROOM: u64 = 400
 
 /// Room to work in. It's kept and used again: given back each time, the system would have to clear
 /// it anew.
-struct Kit { raw: Vec<u16> = [], src: Vec<i32>, tmp: Vec<i32>, sums: [Vec<i32>; 4], near: Vec<i16> }
+struct Kit { raws: [Vec<u16>; 3] = [[], [], []], out: Vec<u16> = [], src: Vec<i32>, tmp: Vec<i32>, sums: [Vec<i32>; 4], near: Vec<i16> }
 
 priv fn a_kit(kits: std.sync.Channel<Kit>) -> Kit {
     let had = kits.try_recv()

@@ -119,19 +119,25 @@ linear struct Row {
     w: u64
     h: u64
     load: std.sync.Channel<Load>
+    maps: std.sync.Channel<Maps1>
     above: std.sync.Channel<Vec<u16>>
+    /// How many strips still need it.
+    left: std.sync.Atomic<u32>
     first: bool
     last: bool
 }
 
 fn Row.release(move r: Row) {
-    let Row { load, above, .. } = move r
+    let Row { load, maps, above, left, .. } = move r
+    let _ = std.sync.Atomic.into_inner(move left)
     std.sync.Channel.release(move load)
+    std.sync.Channel.release(move maps)
     std.sync.Channel.release(move above)
 }
 
 /// One row, built.
-struct Built { g: Ground, w: u64, h: u64, px: Vec<u16> }
+@derive(std.Default)
+struct Built { g: Ground = Ground {}, w: u64 = 0, h: u64 = 0, px: Vec<u16> = [] }
 
 /// Where large square `i` lies across a plane, and how wide it is.
 priv fn Row.part(r: Row, p: u64, i: u64) -> (u64, u64) {
@@ -140,65 +146,147 @@ priv fn Row.part(r: Row, p: u64, i: u64) -> (u64, u64) {
     (a * 4 >> sx, (b - a) * 4 >> sx)
 }
 
-/// Builds rows until none are left, or nothing more is read.
-fn builder(rows: Vec<Row>, order: Vec<u64>, next: std.sync.Atomic<u64>) -> Vec<Built> {
-    let out: Vec<Built> = []
-    let t = Tools.new()
-    loop {
-        let turn = next.fetch_add(1, .Relaxed)
-        if turn >= order.len() { break }
-        let k = order[turn]
-        let r: view Row = rows[k]
-        let size: u64 = 0
-        let g = r.g
-        for p in 0..g.planes {
-            let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (g.sub[0], g.sub[1]) }
-            g.wide[p] = r.w * 4 >> sx
-            // A line more, for what's above.
-            g.base[p] = size + g.wide[p]
-            size += g.wide[p] * ((r.h * 4 >> sy) + 1)
-        }
-        let px = std.Vec.filled(size, 0u16)
-        let heard: u64 = 0
-        let whole = true
-        for i in 0..r.n {
-            let got = try r.load.recv()
-            let Ok(l) = move got else {
-                whole = false
-                break
-            }
-            // The one above to the right has to be done as well.
-            while !r.first && heard < std.num.min(i + 2, r.n) {
-                let line = try r.above.recv()
-                let Ok(line) = move line else { break }
-                let from: u64 = 0
-                for p in 0..g.planes {
-                    let (x, n) = r.part(p, heard)
-                    let to = g.base[p] - g.wide[p] + x
-                    let _ = std.slice.copy_from(mut px[to..(to + n)], line[from..(from + n)])
-                    from += n
-                }
-                heard += 1
-            }
-            if !r.first && heard < std.num.min(i + 2, r.n) {
-                whole = false
-                break
-            }
-            l.build(g, mut px, mut t)
-            if !r.last {
-                let line: Vec<u16> = Vec.with_capacity(r.side * 12)
-                for p in 0..g.planes {
-                    let (x, n) = r.part(p, i)
-                    let sy = if p == 0 { 0 } else { g.sub[1] }
-                    let from = g.base[p] + ((r.h * 4 >> sy) - 1) * g.wide[p] + x
-                    for v in px[from..(from + n)] { line.push(v) }
-                }
-                let _ = rows[k + 1].above.send(move line)
-            }
-        }
-        // Nobody shall wait for what doesn't come.
-        if !whole && !r.last { rows[k + 1].above.close() }
-        out.push(Built { g, w: r.w, h: r.h, px: move px })
+/// What's known of a row's fours: whether there's nothing, how strongly edges are smoothed, the
+/// squares' sizes; and by 64, how ringing is taken out.
+@derive(std.Default)
+struct Maps1 { flat: Vec<u8> = [], levels: Vec<u32> = [], size_y: Vec<u8> = [], size_c: Vec<u8> = [], ring: Vec<u8> = [] }
+
+/// A row for the strips that lie on it, and where a strip waits for all of its rows.
+struct Part1 { row: u64, built: Built, maps: Maps1, whole: bool }
+linear struct Hole1 { many: u64, parts: std.sync.Channel<Part1> }
+
+fn Hole1.release(move h: Hole1) {
+    let Hole1 { parts, .. } = move h
+    std.sync.Channel.release(move parts)
+}
+
+/// What's used again and again, as new memory costs more than what's done in it; and the planes,
+/// once there are strips.
+linear struct Shop1 {
+    kits: std.sync.Channel<Kit>
+    loads: std.sync.Channel<Load>
+    rooms: std.sync.Channel<Vec<u16>>
+    y: std.sync.Mutex<Vec<u16>>
+    u: std.sync.Mutex<Vec<u16>>
+    v: std.sync.Mutex<Vec<u16>>
+}
+
+fn Shop1.new() -> Shop1 {
+    Shop1 {
+        kits: std.sync.Channel.unbounded<Kit>(), loads: std.sync.Channel.unbounded<Load>(), rooms: std.sync.Channel.unbounded<Vec<u16>>()
+        y: std.sync.Mutex.new<Vec<u16>>([]), u: std.sync.Mutex.new<Vec<u16>>([]), v: std.sync.Mutex.new<Vec<u16>>([])
     }
-    out
+}
+
+fn Shop1.close(move s: Shop1) -> [Vec<u16>; 3] {
+    let Shop1 { kits, loads, rooms, y, u, v } = move s
+    std.sync.Channel.release(move kits)
+    std.sync.Channel.release(move loads)
+    std.sync.Channel.release(move rooms)
+    [std.sync.Mutex.into_inner(move y), std.sync.Mutex.into_inner(move u), std.sync.Mutex.into_inner(move v)]
+}
+
+/// Room for a plane, if there's none yet.
+fn Shop1.ready(s: Shop1, p: u64, n: u64) {
+    let m: view std.sync.Mutex<Vec<u16>> = if p == 0 { s.y } else if p == 1 { s.u } else { s.v }
+    std.sync.Mutex.with<Vec<u16>, ()>(m, |mut px: Vec<u16>| { if px.len() == 0 { px = std.Vec.filled(n, 0u16) } })
+}
+
+/// Puts a strip where it belongs in a plane of `n` points.
+fn Shop1.paste(s: Shop1, p: u64, n: u64, at: u64, from: [u16]) {
+    let m: view std.sync.Mutex<Vec<u16>> = if p == 0 { s.y } else if p == 1 { s.u } else { s.v }
+    std.sync.Mutex.with<Vec<u16>, ()>(m, |mut px: Vec<u16>| {
+        if px.len() == 0 { px = std.Vec.filled(n, 0u16) }
+        let _ = std.slice.copy_from(mut px[at..(at + from.len())], from)
+    })
+}
+
+fn a_load(shop: Option<view Shop1>) -> Load {
+    let Some(s) = shop else { return Load {} }
+    let had = s.loads.try_recv()
+    match move had { .Ok(l) => move l, .Err(_) => Load {} }
+}
+
+/// Whether strip `n` needs something of the row: its 64 lines, and sixteen more around them.
+fn Row.lies_on(r: Row, n: u64) -> bool { r.g.y < n * 16 + 20 && r.g.y + r.h + 4 > n * 16 }
+
+/// One strip less that needs it: whether that was the last.
+fn Row.let_go(r: Row) -> bool { std.sync.Atomic.fetch_sub<u32>(r.left, 1, .AcqRel) == 1 }
+
+/// Gives a row that's built to the strips.
+fn hand_on(r: Row, row: u64, move b: Built, holes: Vec<Hole1>) {
+    let b = move b
+    let got = try r.maps.recv()
+    let (maps, whole) = match move got {
+        .Ok(m) => (move m, true)
+        .Err(_) => (Maps1 {}, false)
+    }
+    let many: u32 = 0
+    for n in 0..holes.len() { if r.lies_on(n) { many += 1 } }
+    r.left.store(many, .Release)
+    for n in 0..holes.len() { if r.lies_on(n) {
+        many -= 1
+        // The last one gets it as it is.
+        let _ = holes[n].parts.send(Part1 { row, built: if many == 0 { std.mem.take(mut b) } else { b.clone() }, maps: maps.clone(), whole })
+    } }
+}
+
+/// Builds row `k`, as far as it's read.
+fn build(rows: Vec<Row>, k: u64, mut t: Tools, shop: Shop1) -> Built {
+    let r: view Row = rows[k]
+    let size: u64 = 0
+    let g = r.g
+    for p in 0..g.planes {
+        let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (g.sub[0], g.sub[1]) }
+        g.wide[p] = r.w * 4 >> sx
+        // A line more, for what's above.
+        g.base[p] = size + g.wide[p]
+        size += g.wide[p] * ((r.h * 4 >> sy) + 1)
+    }
+    let had = shop.rooms.try_recv()
+    let px: Vec<u16> = match move had { .Ok(v) => move v, .Err(_) => [] }
+    if px.len() != size { px = std.Vec.filled(size, 0u16) }
+    let heard: u64 = 0
+    let whole = true
+    for i in 0..r.n {
+        let got = try r.load.recv()
+        let Ok(l) = move got else {
+            whole = false
+            break
+        }
+        // The one above to the right has to be done as well.
+        while !r.first && heard < std.num.min(i + 2, r.n) {
+            let line = try r.above.recv()
+            let Ok(line) = move line else { break }
+            let from: u64 = 0
+            for p in 0..g.planes {
+                let (x, n) = r.part(p, heard)
+                let to = g.base[p] - g.wide[p] + x
+                let _ = std.slice.copy_from(mut px[to..(to + n)], line[from..(from + n)])
+                from += n
+            }
+            heard += 1
+        }
+        if !r.first && heard < std.num.min(i + 2, r.n) {
+            whole = false
+            break
+        }
+        l.build(g, mut px, mut t)
+        let l = move l
+        l.clear()
+        let _ = shop.loads.send(move l)
+        if !r.last {
+            let line: Vec<u16> = Vec.with_capacity(r.side * 12)
+            for p in 0..g.planes {
+                let (x, n) = r.part(p, i)
+                let sy = if p == 0 { 0 } else { g.sub[1] }
+                let from = g.base[p] + ((r.h * 4 >> sy) - 1) * g.wide[p] + x
+                for v in px[from..(from + n)] { line.push(v) }
+            }
+            let _ = rows[k + 1].above.send(move line)
+        }
+    }
+    // Nobody shall wait for what doesn't come.
+    if !whole && !r.last { rows[k + 1].above.close() }
+    Built { g, w: r.w, h: r.h, px: move px }
 }
