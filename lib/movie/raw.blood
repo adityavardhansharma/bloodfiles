@@ -1,0 +1,331 @@
+/// Memory that many tasks read while one writes it: pictures, and how far each is done.
+namespace movie
+
+pub shareable extern service Own {
+    fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn munmap(at: u64, len: u64) -> i32 = "munmap";
+    fn futex(number: i64, at: u64, op: i64, value: u64, time: u64, other: u64, third: u64) -> i64 = "syscall";
+    /// To a place in memory, and from one.
+    fn put(to: u64, from: [u8]) -> u64 = "memcpy";
+    fn get(from: u64, mut to: [u8]) = "bcopy";
+    fn pthread_mutex_lock(at: u64) -> i32 = "pthread_mutex_lock";
+    fn pthread_mutex_unlock(at: u64) -> i32 = "pthread_mutex_unlock";
+    fn pthread_cond_wait(at: u64, lock: u64) -> i32 = "pthread_cond_wait";
+    fn pthread_cond_broadcast(at: u64) -> i32 = "pthread_cond_broadcast";
+    fn pthread_mutexattr_init(at: u64) -> i32 = "pthread_mutexattr_init";
+    fn pthread_mutexattr_setpshared(at: u64, shared: i32) -> i32 = "pthread_mutexattr_setpshared";
+    fn pthread_mutex_init(at: u64, how: u64) -> i32 = "pthread_mutex_init";
+    fn pthread_condattr_init(at: u64) -> i32 = "pthread_condattr_init";
+    fn pthread_condattr_setpshared(at: u64, shared: i32) -> i32 = "pthread_condattr_setpshared";
+    fn pthread_cond_init(at: u64, how: u64) -> i32 = "pthread_cond_init";
+    fn ftruncate(fd: i32, n: i64) -> i32 = "ftruncate";
+    fn madvise(at: u64, n: u64, how: i32) -> i32 = "madvise";
+    fn close(fd: i32) -> i32 = "close";
+    fn getpid() -> i32 = "getpid";
+    fn waitpid(pid: i32, how: u64, options: i32) -> i32 = "waitpid";
+    fn prctl(what: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
+}
+
+/// A number somewhere in memory, for those who may not look for themselves.
+fn number(at: u64) -> u64 needs { Own } {
+    let b: [u8; 8] = [0; 8]
+    Own.get(at, mut b)
+    std.bytes.load_u64_le(b, 0)
+}
+fn set_number(at: u64, v: u64) needs { Own } {
+    let b: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut b, 0, v)
+    let _ = Own.put(at, b)
+}
+
+/// Memory that programs have in common: ours and the makers'. It lies at the same place in all of
+/// them. First a page for who holds what, then the line of jobs, what each maker is at, the jobs
+/// themselves, and pictures.
+@derive(Copy)
+pub struct Ground { pub at: u64, fd: i32 }
+
+const POOL_AT: u64 = 4096
+const QUEUE_AT: u64 = 8192
+const HANDS_AT: u64 = 16384
+const JOBS_AT: u64 = 1 << 20
+const JOB_ROOM: u64 = 1 << 26
+const PICS_AT: u64 = 1 << 30
+const GROUND: u64 = 1 << 36
+/// Where nothing else is put by itself.
+const FIRST_GROUND: u64 = 1 << 44
+
+/// Common ground, new.
+fn Ground.new(fd: i32) -> Option<Ground> needs { Own } {
+    if fd < 0 || Own.ftruncate(fd, GROUND.to_i64()) != 0 { return .None }
+    for k in 0..256u64 {
+        let want = FIRST_GROUND + k * GROUND
+        // Shared, exactly there, unless something's there already, and nothing set aside for it.
+        let at = Own.mmap(want, GROUND, 3, 0x104001, fd, 0)
+        if at == want {
+            for (lock, bells) in [(at + POOL_AT, 1u64), (at + QUEUE_AT, 2)] {
+                let _ = Own.pthread_mutexattr_init(at)
+                let _ = Own.pthread_mutexattr_setpshared(at, 1)
+                let _ = Own.pthread_mutex_init(lock, at)
+                let _ = Own.pthread_condattr_init(at)
+                let _ = Own.pthread_condattr_setpshared(at, 1)
+                for b in 0..bells { let _ = Own.pthread_cond_init(lock + 64 * (b + 1), at) }
+            }
+            return .Some(Ground { at, fd })
+        }
+        if at < 0xFFFF_FFFF_FFFF_0000 && at != 0 { let _ = Own.munmap(at, GROUND) }
+    }
+    .None
+}
+
+/// The ground another program made.
+fn Ground.join(at: u64, pid: str, fd: str) -> Option<Ground> needs { Own, std.os.Libc } {
+    let f = (try std.os.Libc.open("/proc/$pid/fd/$fd", 2, 0)).ok() ?? -1
+    if f < 0 { return .None }
+    let got = Own.mmap(at, GROUND, 3, 0x104001, f, 0)
+    let _ = Own.close(f)
+    if got != at { return .None }
+    .Some(Ground { at, fd: -1 })
+}
+
+fn Ground.free(g: Ground) needs { Own } {
+    let _ = Own.munmap(g.at, GROUND)
+    if g.fd >= 0 { let _ = Own.close(g.fd) }
+}
+
+/// A line of jobs that waits when it's empty or full. At its place: a lock, two bells, then how
+/// many were put in and taken out, whether it's over, and how long each is.
+@derive(Copy)
+pub struct Queue { at: u64 }
+
+const QUEUE: u64 = 8
+
+fn Queue.room(q: Queue, n: u64) -> u64 { q.at - QUEUE_AT + JOBS_AT + n % QUEUE * JOB_ROOM }
+
+pub fn Queue.push(q: Queue, d: [u8]) needs { Own } {
+    let _ = Own.pthread_mutex_lock(q.at)
+    while number(q.at + 256) - number(q.at + 264) >= QUEUE && number(q.at + 272) == 0 { let _ = Own.pthread_cond_wait(q.at + 128, q.at) }
+    let n = number(q.at + 256)
+    if number(q.at + 272) == 0 && d.len() <= JOB_ROOM {
+        let _ = Own.put(q.room(n), d)
+        set_number(q.at + 512 + n % QUEUE * 8, d.len())
+        set_number(q.at + 256, n + 1)
+    }
+    let _ = Own.pthread_cond_broadcast(q.at + 64)
+    let _ = Own.pthread_mutex_unlock(q.at)
+}
+
+/// The next job, into `to`; whether there is one. None at the end.
+fn Queue.take(q: Queue, mut to: Vec<u8>) -> bool needs { Own } {
+    let _ = Own.pthread_mutex_lock(q.at)
+    while number(q.at + 256) == number(q.at + 264) && number(q.at + 272) == 0 { let _ = Own.pthread_cond_wait(q.at + 64, q.at) }
+    let n = number(q.at + 264)
+    let some = number(q.at + 256) != n
+    if some {
+        let len = number(q.at + 512 + n % QUEUE * 8)
+        to = std.Vec.zeroed_u8(len)
+        Own.get(q.room(n), mut to)
+        set_number(q.at + 264, n + 1)
+        let _ = Own.pthread_cond_broadcast(q.at + 128)
+    }
+    let _ = Own.pthread_mutex_unlock(q.at)
+    some
+}
+
+/// Nothing more comes: what's in it is still taken out.
+pub fn Queue.end(q: Queue) needs { Own } {
+    let _ = Own.pthread_mutex_lock(q.at)
+    set_number(q.at + 272, 1)
+    let _ = Own.pthread_cond_broadcast(q.at + 64)
+    let _ = Own.pthread_cond_broadcast(q.at + 128)
+    let _ = Own.pthread_mutex_unlock(q.at)
+}
+
+@inline(always)
+fn g8(p: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p).read() }
+@inline(always)
+fn g16(p: u64) -> i16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i16>(p).read() }
+@inline(always)
+fn g32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+@inline(always)
+fn p8(p: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(p).write(v) }
+@inline(always)
+fn p16(p: u64, v: i16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i16>(p).write(v) }
+@inline(always)
+fn p32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+
+/// Eight and sixteen points, four and eight wide numbers; none need to lie even.
+@inline(always)
+fn ga(p: u64) -> simd<i16, 8> needs { std.Unsafe } { std.simd.i16x8.from_array(std.ffi.Ptr.from_raw<[i16; 8]>(p).read()) }
+@inline(always)
+fn pa(p: u64, v: simd<i16, 8>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[i16; 8]>(p).write(v.to_array()) }
+@inline(always)
+fn gb(p: u64) -> simd<i16, 16> needs { std.Unsafe } { std.simd.i16x16.from_array(std.ffi.Ptr.from_raw<[i16; 16]>(p).read()) }
+@inline(always)
+fn pb(p: u64, v: simd<i16, 16>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[i16; 16]>(p).write(v.to_array()) }
+@inline(always)
+fn gu(p: u64) -> simd<u16, 16> needs { std.Unsafe } { std.simd.u16x16.from_array(std.ffi.Ptr.from_raw<[u16; 16]>(p).read()) }
+@inline(always)
+fn pu(p: u64, v: simd<u16, 16>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[u16; 16]>(p).write(v.to_array()) }
+@inline(always)
+fn gc(p: u64) -> simd<u32, 4> needs { std.Unsafe } { std.simd.u32x4.from_array(std.ffi.Ptr.from_raw<[u32; 4]>(p).read()) }
+@inline(always)
+fn pc(p: u64, v: simd<u32, 4>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[u32; 4]>(p).write(v.to_array()) }
+@inline(always)
+fn gd(p: u64) -> simd<i32, 8> needs { std.Unsafe } { std.simd.i32x8.from_array(std.ffi.Ptr.from_raw<[i32; 8]>(p).read()) }
+@inline(always)
+fn pd(p: u64, v: simd<i32, 8>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[i32; 8]>(p).write(v.to_array()) }
+@inline(always)
+fn ge(p: u64) -> simd<i32, 4> needs { std.Unsafe } { std.simd.i32x4.from_array(std.ffi.Ptr.from_raw<[i32; 4]>(p).read()) }
+@inline(always)
+fn pe(p: u64, v: simd<i32, 4>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[i32; 4]>(p).write(v.to_array()) }
+
+/// Points beyond the edges, so that copying never has to ask where they are.
+pub const EDGE: u64 = 96
+
+/// A picture that is made or was made: where its three planes begin (every point two bytes), how
+/// far one line is from the next, and what was found out on the way that later pictures ask for.
+@derive(Copy)
+pub struct Pic {
+    pub y: u64 = 0, pub u: u64 = 0, pub v: u64 = 0
+    /// Bytes from line to line, in brightness and in colour.
+    pub ys: u64 = 0, pub cs: u64 = 0
+    pub w: u64 = 0, pub h: u64 = 0, pub cw: u64 = 0, pub ch: u64 = 0
+    /// Movements, what they point at, and which picture that is.
+    mv: u64 = 0, refs: u64 = 0, ids: u64 = 0, extra: u64 = 0
+    /// Two counters: lines that are finished, and rows whose movements are known.
+    done: u64 = 0
+    base: u64 = 0, size: u64 = 0, pub slot: u32 = 0
+}
+
+const ALL_DONE: u32 = 0x7FFF_FFFF
+
+/// Room for a picture. `motion`: bytes for movements, for each of two directions; `marks` for what
+/// they point at; `extra` for what a codec keeps besides.
+fn Pic.new(w: u64, h: u64, sub: [u64; 2], grey: bool, motion: u64, marks: u64, extra: u64, slot: u32, base: u64) -> Pic {
+    let (cw, ch) = if grey { (0u64, 0u64) } else { (w + sub[0] >> sub[0], h + sub[1] >> sub[1]) }
+    let ys = (w + 2 * EDGE) * 2 + 63 & ~63u64
+    let cs = if grey { 0 } else { (cw + 2 * EDGE) * 2 + 63 & ~63u64 }
+    let (yn, cn) = (ys * (h + 2 * EDGE), cs * (ch + 2 * EDGE))
+    let size = 4096 + yn + 2 * cn + 2 * motion + 4 * marks + extra + 4096
+    // The beginning holds the counters, apart from everything else.
+    let y = base + 4096 + EDGE * ys + EDGE * 2
+    let first = base + 4096 + yn
+    let u = first + EDGE * cs + EDGE * 2
+    let mv = first + 2 * cn
+    Pic { y, u, v: u + cn, ys, cs, w, h, cw, ch, mv, refs: mv + 2 * motion, ids: mv + 2 * motion + 2 * marks, extra: mv + 2 * motion + 4 * marks, done: base, base, size, slot }
+}
+
+fn Pic.begin(p: Pic) needs { Own } {
+    set_number(p.done, 0)
+    set_number(p.done + 8, 0)
+    set_number(p.done + 64, 0)
+    set_number(p.done + 72, 0)
+}
+
+/// Waits until a picture is ready to be shown, but not for ever: whether it is.
+pub fn Pic.finished(p: Pic) -> bool needs { Own } {
+    for _ in 0..8u64 {
+        let v = number(p.done) & 0xFFFF_FFFF
+        if v >= ALL_DONE.to_u64() { return true }
+        set_number(p.done + 8, 1)
+        std.sync.fence(.SeqCst)
+        // 50 ms: `p.done + 16` holds how long.
+        set_number(p.done + 16, 0)
+        set_number(p.done + 24, 50_000_000)
+        let _ = Own.futex(202, p.done, 0, v, p.done + 16, 0, 0)
+    }
+    false
+}
+
+/// Whoever was at it is gone: it stays as it is.
+fn give_up(done: u64) needs { Own } {
+    for at in [done, done + 64] {
+        set_number(at, ALL_DONE.to_u64())
+        std.sync.fence(.SeqCst)
+        let _ = Own.futex(202, at, 1, 0x7FFF_FFFF, 0, 0, 0)
+    }
+}
+
+/// Says that so many lines (or rows, with `which` 1) are finished.
+fn Pic.tell(p: Pic, which: u64, n: u32) needs { std.Unsafe, Own } {
+    let at = p.done + which * 64
+    std.sync.fence(.SeqCst)
+    p32(at, n)
+    std.sync.fence(.SeqCst)
+    // Wakes everyone who waits for it, if there's anyone.
+    if g32(at + 8) != 0 { let _ = Own.futex(202, at, 1, 0x7FFF_FFFF, 0, 0, 0) }
+}
+
+/// Waits until so many are; how many really are.
+fn Pic.wait(p: Pic, which: u64, n: u32) -> u32 needs { std.Unsafe, Own } {
+    let at = p.done + which * 64
+    let tries: u32 = 0
+    loop {
+        let v = g32(at)
+        std.sync.fence(.SeqCst)
+        if v >= n { return v }
+        tries += 1
+        if tries < 300 { continue }
+        p32(at + 8, 1)
+        std.sync.fence(.SeqCst)
+        if g32(at) == v { let _ = Own.futex(202, at, 0, v.to_u64(), 0, 0, 0) }
+    }
+}
+
+/// Copies `n` bytes, 32 at a time: both ends have room for more.
+@inline
+@overflow(wrap)
+fn copied(to: u64, from: u64, n: u64) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < n {
+        pb(to + i, gb(from + i))
+        i += 32
+    }
+}
+
+/// Spreads the outermost points of the lines `from` to `to` into the edges, and the first and
+/// last lines above and below.
+@overflow(wrap)
+fn spread(at: u64, step: u64, w: u64, h: u64, from: u64, to: u64) needs { std.Unsafe } {
+    for y in from..to {
+        let l = at + y * step
+        let (a, b) = (std.simd.i16x16.splat(g16(l)), std.simd.i16x16.splat(g16(l + w * 2 - 2)))
+        for i in 0..(EDGE / 16) {
+            pb(l - EDGE * 2 + i * 32, a)
+            pb(l + w * 2 + i * 32, b)
+        }
+    }
+    let all = (w + 2 * EDGE) * 2
+    if from == 0 && to > 0 { for y in 1..(EDGE + 1) { copied(at - EDGE * 2 - y * step, at - EDGE * 2, all) } }
+    if to == h && to > from { for y in 0..EDGE { copied(at - EDGE * 2 + (h + y) * step, at - EDGE * 2 + (h - 1) * step, all) } }
+}
+
+/// Writes numbers and bytes one after another, and reads them back.
+struct Words { d: Vec<u8> }
+
+fn Words.n(mut w: Words, v: u64) {
+    let b: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut b, 0, v)
+    w.d.push_bytes(b)
+}
+fn Words.bytes(mut w: Words, b: [u8]) {
+    w.n(b.len())
+    w.d.push_bytes(b)
+}
+fn Words.pic(mut w: Words, p: Pic) { for v in [p.y, p.u, p.v, p.ys, p.cs, p.w, p.h, p.cw, p.ch, p.mv, p.refs, p.ids, p.extra, p.done, p.base, p.size, p.slot.to_u64()] { w.n(v) } }
+
+struct Reader { at: u64 = 0 }
+
+fn Reader.n(mut r: Reader, d: [u8]) -> u64 {
+    if r.at + 8 > d.len() { return 0 }
+    r.at += 8
+    std.bytes.load_u64_le(d, r.at - 8)
+}
+/// Where bytes of some length lie.
+fn Reader.span(mut r: Reader, d: [u8]) -> (u64, u64) {
+    let n = r.n(d)
+    let from = std.num.min(r.at, d.len())
+    r.at = std.num.min(d.len(), from + std.num.min(n, d.len()))
+    (from, r.at)
+}
+fn Reader.pic(mut r: Reader, d: [u8]) -> Pic { Pic { y: r.n(d), u: r.n(d), v: r.n(d), ys: r.n(d), cs: r.n(d), w: r.n(d), h: r.n(d), cw: r.n(d), ch: r.n(d), mv: r.n(d), refs: r.n(d), ids: r.n(d), extra: r.n(d), done: r.n(d), base: r.n(d), size: r.n(d), slot: r.n(d).to_u32() } }
