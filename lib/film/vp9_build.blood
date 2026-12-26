@@ -1,0 +1,209 @@
+/// Building a VP9 picture from what was read of it. Each column of tiles is read on its own; the
+/// rows of large squares go right across, and follow the one above with guessing and smoothing.
+namespace film
+
+/// One square to guess: `x` across the plane `p`, `y` within the row. `has` is what beside it may
+/// be used and which waves its numbers are; `many` is how many places were gone through, `n` how
+/// many numbers there are.
+@derive(Copy)
+struct Step9 { x: u16, y: u8, p: u8, t: u8, way: u8, has: u8, many: u16, n: u16 }
+
+const KIND9: u8 = 3
+const LEFT9: u8 = 4
+const ABOVE9: u8 = 8
+const RIGHT9: u8 = 16
+
+/// What was read of one row in one column. A number is its place, times two to the 22nd, and its
+/// value. `level` and `size` are for smoothing, by eights.
+@derive(std.Default)
+struct Sheaf9 { steps: Vec<Step9> = [], numbers: Vec<u32> = [], ends: Vec<u32> = [], level: Vec<u8> = [], size: Vec<u8> = [] }
+
+@derive(Copy)
+struct Plan9 { w: u64, rows: u64, cols: u64, supers: u64, across: u64, bits: u32, sharp: u32, smooth: bool, lossless: bool }
+
+linear struct Lane9 { above: std.sync.Channel<Vec<u16>>, seam: std.sync.Channel<Vec<u16>> }
+linear struct Gate9 { load: std.sync.Channel<Sheaf9> }
+
+fn Lane9.new() -> Lane9 { Lane9 { above: std.sync.Channel.unbounded<Vec<u16>>(), seam: std.sync.Channel.unbounded<Vec<u16>>() } }
+fn Gate9.new() -> Gate9 { Gate9 { load: std.sync.Channel.unbounded<Sheaf9>() } }
+fn Lane9.release(move l: Lane9) {
+    let Lane9 { above, seam } = move l
+    std.sync.Channel.release(move above)
+    std.sync.Channel.release(move seam)
+}
+fn Gate9.release(move g: Gate9) {
+    let Gate9 { load } = move g
+    std.sync.Channel.release(move load)
+}
+fn pass9(gates: Vec<Gate9>, i: u64, move s: Sheaf9) { let _ = gates[i].load.send(move s) }
+
+/// Smoothing changes seven points on each side, and looks at eight.
+const TOP9: u64 = 8
+
+/// Where smooth stretch `k` begins, in brightness: early enough for colour, too.
+@inline
+priv fn Plan9.cut(g: Plan9, k: u64) -> u64 { if k == 0 { 0 } else if k >= g.supers { g.w } else { k * 64 - 16 } }
+
+priv fn lifted9(px: [Vec<u16>; 3], w: u64, x: u64, end: u64, many: u64) -> Vec<u16> {
+    let l = std.Vec.filled(many * 2 * (end - x), 0u16)
+    let at: u64 = 0
+    for p in 0..3u64 {
+        let h: u64 = if p == 0 { 0 } else { 1 }
+        let (w, x, n, y) = (w >> h, x >> h, end - x >> h, TOP9 + (64 >> h) - many)
+        for j in y..(y + many) {
+            let _ = std.slice.copy_from(mut l[at..(at + n)], px[p][(j * w + x)..(j * w + x + n)])
+            at += n
+        }
+    }
+    move l
+}
+
+priv fn laid9(mut px: [Vec<u16>; 3], l: Vec<u16>, w: u64, x: u64, end: u64, many: u64) {
+    if l.len() != many * 2 * (end - x) { return }
+    let at: u64 = 0
+    for p in 0..3u64 {
+        let h: u64 = if p == 0 { 0 } else { 1 }
+        let (w, x, n) = (w >> h, x >> h, end - x >> h)
+        for j in (TOP9 - many)..TOP9 {
+            let _ = std.slice.copy_from(mut px[p][(j * w + x)..(j * w + x + n)], l[at..(at + n)])
+            at += n
+        }
+    }
+}
+
+@overflow(wrap)
+fn lay9(lanes: Vec<Lane9>, gates: Vec<Gate9>, g: Plan9, next: std.sync.Atomic<u64>) -> Vec<Strip> {
+    let out: Vec<Strip> = []
+    let co = std.Vec.filled(1024, 0i32)
+    loop {
+        let r = next.fetch_add(1, .Relaxed)
+        if r >= lanes.len() { break }
+        let px: [Vec<u16>; 3] = [std.Vec.filled((64 + TOP9) * g.w, 0u16), std.Vec.filled((32 + TOP9) * g.w / 2, 0u16), std.Vec.filled((32 + TOP9) * g.w / 2, 0u16)]
+        let (level, size) = (std.Vec.zeroed_u8(g.supers * 64), std.Vec.zeroed_u8(g.supers * 64))
+        for c in 0..g.across {
+            let s = (try gates[r * g.across + c].load.recv()).ok() ?? Sheaf9 {}
+            let (k0, k1) = (c * g.supers / g.across, (c + 1) * g.supers / g.across)
+            let (here, at): (u64, u64) = (0, 0)
+            for k in k0..k1 {
+                let end = std.num.min((k + 1) * 64, g.w)
+                if r > 0 { if (try lanes[r].above.recv()) is .Ok(l) { laid9(mut px, l, g.w, k * 64, end, 1) } }
+                if k - k0 < s.ends.len() {
+                    let to = s.ends[k - k0].to_u64()
+                    for i in here..to { step9(mut px, s.steps[i], s.numbers, mut at, mut co, r, g) }
+                    here = to
+                }
+                if r + 1 < lanes.len() { let _ = lanes[r + 1].above.send(lifted9(px, g.w, k * 64, end, 1)) }
+            }
+            // What's known for smoothing goes together again.
+            let n = (k1 - k0) * 8
+            if s.level.len() == n * 8 { for j in 0..8u64 {
+                let to = j * g.supers * 8 + k0 * 8
+                let _ = std.slice.copy_from(mut level[to..(to + n)], s.level[(j * n)..((j + 1) * n)])
+                let _ = std.slice.copy_from(mut size[to..(to + n)], s.size[(j * n)..((j + 1) * n)])
+            } }
+        }
+        if g.smooth {
+            let told: u64 = if r == 0 { g.supers } else { 0 }
+            for k in 0..g.supers {
+                while told < std.num.min(k + 2, g.supers) {
+                    if (try lanes[r].seam.recv()) is .Ok(l) { laid9(mut px, l, g.w, g.cut(told), g.cut(told + 1), TOP9) }
+                    told += 1
+                }
+                g.iron(mut px, r, k, level, size)
+                if r + 1 < lanes.len() { let _ = lanes[r + 1].seam.send(lifted9(px, g.w, g.cut(k), g.cut(k + 1), TOP9)) }
+            }
+        }
+        out.push(Strip { r, px: move px })
+    }
+    move out
+}
+
+@overflow(wrap)
+priv fn step9(mut px: [Vec<u16>; 3], d: Step9, numbers: Vec<u32>, mut from: u64, mut co: Vec<i32>, r: u64, g: Plan9) {
+    let (p, t, x, y) = (d.p.to_u64(), d.t.to_u64(), d.x.to_u64(), d.y.to_u64())
+    let h: u64 = if p == 0 { 0 } else { 1 }
+    let w = g.w >> h
+    let at = (y + TOP9) * w + x
+    guess9(mut px[p], at, w, t, d.way, d.has & LEFT9 != 0, d.has & ABOVE9 != 0, d.has & RIGHT9 != 0, (g.cols * 8 >> h) - x, (g.rows * 8 >> h) - (r * 64 >> h) - y, g.bits)
+    if d.many == 0 { return }
+    let end = from + d.n.to_u64()
+    for v in numbers[from..end] { co[(v >> 22).to_u64() & 1023] = (v << 10).to_i32() >> 10 }
+    from = end
+    add9(mut px[p], at, w, mut co, t, (d.has & KIND9).to_u64(), d.many.to_u64(), g.lossless, (1i32 << g.bits.to_i32()) - 1)
+}
+
+/// The edges in one large square: first the upright ones, then those that lie.
+@overflow(wrap)
+priv fn Plan9.iron(g: Plan9, mut px: [Vec<u16>; 3], r: u64, k: u64, level: Vec<u8>, size: Vec<u8>) {
+    let (rows, cols) = (std.num.min(g.rows - r * 8, 8), std.num.min(g.cols, k * 8 + 8))
+    for p in 0..3u64 {
+        let half: u64 = if p == 0 { 0 } else { 1 }
+        let w = g.w >> half
+        for lying in 0..2u64 {
+            for ys in 0..steps_to(0, rows, 1 << half) { let y = ys << half
+            for xs in 0..steps_to(k * 8, cols, 1 << half) { let x = k * 8 + (xs << half)
+                let i = y * g.supers * 8 + x
+                let level = level[i].to_i32()
+                if level == 0 { continue }
+                let t = (if p == 0 { size[i] & 3 } else { size[i] >> 2 }).to_u64()
+                let along = (if lying == 1 { r * 8 + y } else { x }) >> half
+                // At the last row or column of an odd number, there are only four points.
+                let edge = p > 0 && (if lying == 1 { r * 8 + y + 1 == g.rows } else { x + 1 == g.cols })
+                let limit = level >> (if g.sharp > 4 { 2i32 } else if g.sharp > 0 { 1 } else { 0 })
+                if g.sharp > 0 { limit = std.num.min(limit, 9 - g.sharp.to_i32()) }
+                limit = std.num.max(limit, 1)
+                let at = ((y >> half) * 8 + TOP9) * w + (x >> half) * 8
+                let (step, next) = if lying == 1 { (w, 1u64) } else { (1u64, w) }
+                let f = Edge { step, next, limit, sum: 2 * (level + 2) + limit, sharp: level >> 4, up: (g.bits - 8).to_i32() }
+                if along > 0 && (t < 2 || along & ((1u64 << (t - 1)) - 1) == 0) {
+                    let wide: u64 = if t >= 2 { if edge { 8 } else { 16 } } else if t == 1 || along & 3 == 0 { 8 } else { 4 }
+                    f.eight(mut px[p], at, wide)
+                }
+                // Fours have an edge in between.
+                if t == 0 && !(p > 0 && (x + 1 == g.cols || lying == 1 && r * 8 + y + 1 == g.rows)) { f.eight(mut px[p], at + 4 * step, 4) }
+            } }
+        }
+    }
+}
+
+/// Puts the rows together. The last lines of one are finished over the next.
+fn joined9(all: Vec<Strip>, g: Plan9, tall: u64, move room: [Vec<u16>; 3]) -> [Vec<u16>; 3] needs { std.tasks.Tasks } {
+    let place: Vec<u64> = std.Vec.filled(tall / 64, all.len())
+    for i in 0..all.len() { place[all[i].r] = i }
+    let room = move room
+    let out: [Vec<u16>; 3] = [[], [], []]
+    for p in 0..3u64 {
+        let h: u64 = if p == 0 { 0 } else { 1 }
+        let (w, high) = (g.w >> h, 64u64 >> h)
+        let px = std.mem.take(mut room[p])
+        if px.len() != w * (tall >> h) { px = std.Vec.filled(w * (tall >> h), 0u16) }
+        std.tasks.par_for_chunks_mut(mut px, high * w, |r: u64, mut b: [u16]| -> () {
+            let _ = std.slice.copy_from(mut b, all[place[r]].px[p][(TOP9 * w)..((TOP9 + high) * w)])
+            if g.smooth && r + 1 < place.len() { let _ = std.slice.copy_from(mut b[((high - TOP9) * w)..(high * w)], all[place[r + 1]].px[p][0..(TOP9 * w)]) }
+        })
+        out[p] = move px
+    }
+    move out
+}
+
+/// A tile: where it is among the bytes, and what it covers, by eights.
+@derive(Copy)
+struct Tile9 { from: u64, to: u64, r0: u64, r1: u64, c0: u64, c1: u64 }
+
+/// Works on what there is: first whatever still has to be read, then building. Everything has a
+/// reader before anyone waits for it.
+fn work9(s: Vp, tiles: Vec<Tile9>, lanes: Vec<Lane9>, gates: Vec<Gate9>, g: Plan9, reads: std.sync.Atomic<u64>, next: std.sync.Atomic<u64>, lost: std.sync.Atomic<u32>, tall: u64) -> Haul4 {
+    let room: Option<[Vec<u16>; 3]> = .None
+    loop {
+        let c = reads.fetch_add(1, .AcqRel)
+        if c < g.across {
+            let s = s.clone()
+            if (try s.column(c, tiles, gates, g)) is .Err(_) { lost.store(1, .Release) }
+            for r in 0..lanes.len() { pass9(gates, r * g.across + c, Sheaf9 {}) }
+        } else {
+            if c == g.across { room = .Some(empty(g.w * tall, g.w * tall / 4)) }
+            break
+        }
+    }
+    Haul4 { strips: lay9(lanes, gates, g, next), room: move room }
+}

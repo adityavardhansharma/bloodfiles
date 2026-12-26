@@ -20,12 +20,6 @@ struct Vp {
     cols: u64
     rows: u64
     bits: u32
-    top: i32
-    px: Vec<u16>
-    base: [u64; 3]
-    wide: [u64; 3]
-    fw: [u64; 3]
-    fh: [u64; 3]
     lossless: bool = false
     /// The largest square, or that it's said for each block.
     tx: u32 = 0
@@ -49,10 +43,11 @@ struct Vp {
     le_tx: [u8; 8] = [0; 8]
     le_mode: [u8; 16] = [0; 16]
     le_some: [[u8; 16]; 3] = [[0; 16]; 3]
-    /// For smoothing: how strongly, and the squares' sizes, by eights.
-    level: Vec<u8>
-    size: Vec<u8>
-    co: Vec<i32>
+    /// What was read of the row at hand; `c0` is where the tile begins, `span` how many eights across
+    /// it has room for.
+    sheaf: Sheaf9 = Sheaf9 {}
+    c0: u64 = 0
+    span: u64 = 0
     seen: Vec<u8>
 }
 
@@ -158,7 +153,7 @@ priv fn first(d: [u8]) -> [u8] {
 }
 
 @overflow(wrap)
-pub fn vp9(whole: [u8], most: u64) -> Frame fails { Trouble } {
+pub fn vp9(whole: [u8], most: u64) -> Frame needs { std.tasks.Tasks } fails { Trouble } {
     let d = first(whole)
     let h = Bits { d: copy9(d) }
     let h = move h
@@ -184,14 +179,11 @@ pub fn vp9(whole: [u8], most: u64) -> Frame fails { Trouble } {
     let (cols, rows) = ((w + 7) / 8, (high + 7) / 8)
     let (sw, sh) = ((cols + 7) / 8 * 64, (rows + 7) / 8 * 64)
     let s = Vp {
-        d: copy9(d), w, h: high, cols, rows, bits, top: (1i32 << bits.to_i32()) - 1
-        px: std.Vec.filled(sw * sh * 3 / 2, 0u16), base: [0, sw * sh, sw * sh + sw * sh / 4], wide: [sw, sw / 2, sw / 2]
-        fw: [cols * 8, cols * 4, cols * 4], fh: [rows * 8, rows * 4, rows * 4]
+        d: copy9(d), w, h: high, cols, rows, bits
         likely: std.slice.to_vec(COEFS)
         up_split: std.Vec.zeroed_u8(sw / 8), up_skip: std.Vec.zeroed_u8(sw / 8), up_tx: std.Vec.zeroed_u8(sw / 8), up_mode: std.Vec.zeroed_u8(sw / 4)
         up_some: [std.Vec.zeroed_u8(sw / 4), std.Vec.zeroed_u8(sw / 8), std.Vec.zeroed_u8(sw / 8)]
-        level: std.Vec.zeroed_u8(cols * rows), size: std.Vec.zeroed_u8(cols * rows)
-        co: std.Vec.filled(1024, 0i32), seen: std.Vec.zeroed_u8(1024)
+        seen: std.Vec.zeroed_u8(1024)
     }
     let s = move s
     let strength = h.n(6).to_i32()
@@ -254,25 +246,47 @@ pub fn vp9(whole: [u8], most: u64) -> Frame fails { Trouble } {
     if at + size > s.d.len() { fail Trouble.Broken }
     s.head(at, at + size)?
     at += size
-    let tiles = 1u64 << across + down
+    let many = 1u64 << across + down
+    let tiles: Vec<Tile9> = []
     let sr = (rows + 7) / 8
-    for n in 0..tiles {
+    for n in 0..many {
         let len = s.d.len() - at
-        if n + 1 < tiles {
+        if n + 1 < many {
             if len < 4 { fail Trouble.Broken }
             len = be(s.d, at, 4)
             at += 4
         }
         if len == 0 || at + len > s.d.len() { fail Trouble.Broken }
         let (r, c) = (n >> across, n & (1u64 << across) - 1)
-        s.tile(at, at + len, (r * sr >> down) * 8, ((r + 1) * sr >> down) * 8, (c * supers >> across) * 8, ((c + 1) * supers >> across) * 8)?
+        tiles.push(Tile9 { from: at, to: at + len, r0: (r * sr >> down) * 8, r1: ((r + 1) * sr >> down) * 8, c0: (c * supers >> across) * 8, c1: ((c + 1) * supers >> across) * 8 })
         at += len
     }
-    if strength > 0 && !rough(w, high, most) { s.smooth(sharp) }
-    let u = std.slice.to_vec(s.px[s.base[1]..s.base[2]])
-    let v = std.slice.to_vec(s.px[s.base[2]..s.px.len()])
-    s.px.truncate(s.base[1])
-    Frame { w: sw, h: sh, y: std.mem.take(mut s.px), u: move u, v: move v, grey: false, bits, bits_c: bits, crop: [0, sw - w, 0, sh - high], full, matrix: match space { 1 | 3 => 6, 2 => 1, 5 => 9, _ => 2 } }
+    let g = Plan9 { w: sw, rows, cols, supers, across: 1u64 << across, bits, sharp, smooth: strength > 0 && !rough(w, high, most), lossless: s.lossless }
+    let (lanes, gates): (Vec<Lane9>, Vec<Gate9>) = ([], [])
+    for _ in 0..sr {
+        lanes.push(Lane9.new())
+        for _ in 0..g.across { gates.push(Gate9.new()) }
+    }
+    let (reads, next, lost) = (std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u32>(0))
+    let all: Vec<Strip> = []
+    let room: [Vec<u16>; 3] = [[], [], []]
+    if w * high < FEW {
+        let h = work9(s, tiles, lanes, gates, g, reads, next, lost, sh)
+        all = std.mem.take(mut h.strips)
+    } else { for h in move std.tasks.run_workers<Haul4>(9, |_: u64| -> Haul4 { work9(s, tiles, lanes, gates, g, reads, next, lost, sh) }) {
+        let h = move h
+        all.append_move(std.mem.take(mut h.strips))
+        let r = std.mem.replace(mut h.room, .None)
+        if move r is .Some(p) { room = move p }
+    } }
+    for l in move lanes { l.release() }
+    for l in move gates { l.release() }
+    let _ = (std.sync.Atomic.into_inner(move reads), std.sync.Atomic.into_inner(move next))
+    if std.sync.Atomic.into_inner(move lost) != 0 { fail Trouble.Broken }
+    let px = joined9(all, g, sh, move room)
+    let v = std.mem.take(mut px[2])
+    let u = std.mem.take(mut px[1])
+    Frame { w: sw, h: sh, y: std.mem.take(mut px[0]), u: move u, v: move v, grey: false, bits, bits_c: bits, crop: [0, sw - w, 0, sh - high], full, matrix: match space { 1 | 3 => 6, 2 => 1, 5 => 9, _ => 2 } }
 }
 
 @overflow(wrap)
@@ -302,19 +316,38 @@ priv fn Vp.head(mut s: Vp, from: u64, to: u64) fails { Trouble } {
     if s.b.at > to + 16 { fail Trouble.Broken }
 }
 
+/// All tiles of a column, one below the other.
+fn Vp.column(mut s: Vp, c: u64, tiles: Vec<Tile9>, gates: Vec<Gate9>, g: Plan9) fails { Trouble } {
+    let i = c
+    while i < tiles.len() {
+        s.tile(tiles[i], c, gates, g)?
+        i += g.across
+    }
+}
+
 @overflow(wrap)
-priv fn Vp.tile(mut s: Vp, from: u64, to: u64, r0: u64, r1: u64, c0: u64, c1: u64) fails { Trouble } {
-    if !s.b.start(s.d, from, to) { fail Trouble.Broken }
-    for rs in 0..steps_to(std.num.min(r0, s.rows), std.num.min(r1, s.rows), 8) { let r = std.num.min(r0, s.rows) + rs * 8
+priv fn Vp.tile(mut s: Vp, t: Tile9, column: u64, gates: Vec<Gate9>, g: Plan9) fails { Trouble } {
+    if !s.b.start(s.d, t.from, t.to) { fail Trouble.Broken }
+    let c0 = t.c0
+    s.c0 = c0
+    s.span = t.c1 - c0
+    let (a, b): (u64, u64) = (0, 0)
+    for rs in 0..steps_to(std.num.min(t.r0, s.rows), std.num.min(t.r1, s.rows), 8) { let r = std.num.min(t.r0, s.rows) + rs * 8
         s.le_split = [0; 8]
         s.le_skip = [0; 8]
         s.le_tx = [0; 8]
         s.le_mode = [0; 16]
         s.le_some = [[0; 16]; 3]
-        for cs in 0..steps_to(c0, std.num.min(c1, s.cols), 8) { let c = c0 + cs * 8
+        // It will have about as much in it as the one before.
+        s.sheaf = Sheaf9 { steps: Vec.with_capacity(a + a / 4), numbers: Vec.with_capacity(b + b / 4), level: std.Vec.zeroed_u8(s.span * 8), size: std.Vec.zeroed_u8(s.span * 8) }
+        for cs in 0..steps_to(c0, std.num.min(t.c1, s.cols), 8) { let c = c0 + cs * 8
             s.split(r, c, 3, c0)
-            if s.b.at > to + 16 { fail Trouble.Broken }
+            s.sheaf.ends.push(s.sheaf.steps.len().to_u32())
+            if s.b.at > t.to + 16 { fail Trouble.Broken }
         }
+        a = s.sheaf.steps.len()
+        b = s.sheaf.numbers.len()
+        pass9(gates, r / 8 * g.across + column, std.mem.take(mut s.sheaf))
     }
 }
 
@@ -414,8 +447,9 @@ priv fn Vp.block(mut s: Vp, r: u64, c: u64, wl: u64, hl: u64, left: u64) {
     }
     let txc = if small { 0 } else { std.num.min(tx, std.num.min(wl, hl) - 1) }
     for j in r..std.num.min(r + bh, s.rows) { for i in c..std.num.min(c + bw, s.cols) {
-        s.level[j * s.cols + i] = s.zones[zone].level
-        s.size[j * s.cols + i] = (tx | txc << 2).to_u8()
+        let k = (j & 7) * s.span + i - s.c0
+        s.sheaf.level[k] = s.zones[zone].level
+        s.sheaf.size[k] = (tx | txc << 2).to_u8()
     } }
     for p in 0..3u64 {
         let half: u64 = if p == 0 { 0 } else { 1 }
@@ -433,9 +467,12 @@ priv fn Vp.block(mut s: Vp, r: u64, c: u64, wl: u64, hl: u64, left: u64) {
         for ys in 0..steps_to(0, ih, n) { let y = ys * n
     for xs in 0..steps_to(0, iw, n) { let x = xs * n
             let way = if p > 0 { uv } else if small { ways[y * 2 + x] } else { ways[0] }
-            let at = s.base[p] + (y0 + y) * 4 * s.wide[p] + (x0 + x) * 4
-            guess9(mut s.px, at, s.wide[p], t, way, x > 0 || le, y > 0 || up, x + n < nw, s.fw[p] - (x0 + x) * 4, s.fh[p] - (y0 + y) * 4, s.bits)
-            if skip { continue }
+            let has = (if x > 0 || le { LEFT9 } else { 0 }) | (if y > 0 || up { ABOVE9 } else { 0 }) | (if x + n < nw { RIGHT9 } else { 0 })
+            let step = Step9 { x: ((x0 + x) * 4).to_u16(), y: ((ly4 + y) * 4).to_u8(), p: p.to_u8(), t: t.to_u8(), way, has, many: 0, n: 0 }
+            if skip {
+                s.sheaf.steps.push(step)
+                continue
+            }
             // What's beside says how many numbers to expect.
             let (a, b): (u8, u8) = (0, 0)
             for i in 0..n {
@@ -443,20 +480,24 @@ priv fn Vp.block(mut s: Vp, r: u64, c: u64, wl: u64, hl: u64, left: u64) {
                 b |= s.le_some[p][ly4 + y + i]
             }
             let kind: u64 = if p > 0 || s.lossless { 0 } else { match way { 1 | 5 | 8 => 1, 2 | 6 | 7 => 2, 4 | 9 => 3, _ => 0 } }
+            let before = s.sheaf.numbers.len()
             let many = s.numbers(t, if p == 0 { 0 } else { 1 }, zone, (a + b).to_u64(), if kind == 3 || t == 3 { 0 } else { kind })
             let some: u8 = if many > 0 { 1 } else { 0 }
             for i in 0..n {
                 s.up_some[p][x0 + x + i] = if x + i < iw { some } else { 0 }
                 s.le_some[p][ly4 + y + i] = if y + i < ih { some } else { 0 }
             }
-            if many > 0 { add9(mut s.px, at, s.wide[p], mut s.co, t, if t == 3 { 0 } else { kind }, many, s.lossless, s.top) }
+            step.many = many.to_u16()
+            step.n = (s.sheaf.numbers.len() - before).to_u16()
+            step.has |= if t == 3 { 0 } else { kind.to_u8() }
+            s.sheaf.steps.push(step)
         } }
     }
 }
 
 const MANY: [u8; 14] = [254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129]
 
-/// The numbers of a square into `co`, and how many places were gone through.
+/// The numbers of a square into the row's, and how many places were gone through.
 @overflow(wrap)
 priv fn Vp.numbers(mut s: Vp, t: u64, colour: u64, zone: u64, beside: u64, order: u64) -> u64 {
     let all = 16u64 << (t * 2)
@@ -512,7 +553,7 @@ priv fn Vp.numbers(mut s: Vp, t: u64, colour: u64, zone: u64, beside: u64, order
             }
             s.seen[place] = class
             v = std.num.min(v * (if i == 0 { dc } else { ac }) >> (if t == 3 { 1i64 } else { 0 }), far)
-            s.co[place] = (if b.yes(s.d, 128) { -v } else { v }).to_i32()
+            s.sheaf.numbers.push(place.to_u32() << 22 | (if b.yes(s.d, 128) { -v } else { v }).to_u32() & 0x3FFFFF)
         }
         i += 1
         if i < all {
