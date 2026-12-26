@@ -203,11 +203,10 @@ struct Av {
     px: Vec<u16> = []
     /// How many points that is, and room of the same size for later.
     many: u64 = 0
-    spare: Vec<u16> = []
     rough: bool = false
     /// The bytes that tiles are in.
     parts: Vec<Vec<u8>> = []
-    /// If only some rows are known: the first of them, and the first of those of 64.
+    /// The first row that's known of, and the first of those of 64.
     off: u64 = 0
     off16: u64 = 0
     base: [u64; 3] = [0; 3]
@@ -727,17 +726,12 @@ priv fn Av.ready(mut s: Av) {
         s.le_paint[p] = std.Vec.filled(256, 0u16)
         s.map[p] = std.Vec.zeroed_u8(if s.screen { 4096 } else { 0 })
     }
-    s.flat = std.Vec.zeroed_u8(mw * mh)
-    s.levels = std.Vec.filled(mw * mh, 0u32)
-    s.size_y = std.Vec.zeroed_u8(mw * mh)
-    s.size_c = std.Vec.zeroed_u8(if s.planes > 1 { (mw >> s.o.sub[0]) * (mh >> s.o.sub[1]) } else { 0 })
     if s.zoned { s.zone_map = std.Vec.zeroed_u8(mw * mh) }
     if s.copies {
         s.kinds = std.Vec.zeroed_u8(mw * mh)
         s.moved = std.Vec.filled(mw * mh, Moved {})
         s.sizes = std.Vec.zeroed_u8(1024)
     }
-    s.ring_map = std.Vec.filled((mw / 16) * (mh / 16), 255u8)
     s.order = orders()
     for p in 0..s.planes {
         if s.mend[p] > 0 {
@@ -749,8 +743,6 @@ priv fn Av.ready(mut s: Av) {
         }
         if s.weigh && s.weights[p] < 15 { s.matrix[p] = whole_matrix(s.weights[p], if p > 0 { 1 } else { 0 }) }
     }
-    // Mostly the same everywhere.
-    if !(s.leveled || s.zoned) { s.strengths(0, 0, 0, 0, 0) }
 }
 
 /// Where a size's numbers lie among all those of the same kind, for scans and matrices.
@@ -805,11 +797,28 @@ priv fn Av.decoded(mut s: Av, places: Vec<Tile1>) -> Frame needs { std.tasks.Tas
     // A few large squares are done sooner than others can be called.
     if s.copies || s.cols * s.rows < 16384 {
         s.px = std.Vec.filled(s.many, 0u16)
+        s.know(s.many / s.wide[0])
         let none: Vec<Row> = []
         for x in tiles { if (try s.read_tile(x, none, .None)) is .Err(_) { s.lost = true } }
+        if s.lost {
+            for r in move none { r.release() }
+            fail Trouble.Broken
+        }
+        let shop = Shop1.new()
+        let holes: Vec<Hole1> = []
+        // All of it is one row that every strip lies on.
+        let b = Built { g: s.ground(), w: s.mw, h: s.rows + 31 >> 5 << 5, px: std.mem.take(mut s.px) }
+        let maps = s.known()
+        for _ in 0..(s.rows + 15 >> 4) {
+            let h = Hole1 { many: 1, parts: std.sync.Channel.unbounded<Part1>() }
+            let _ = h.parts.send(Part1 { row: 1 << 40, built: b.clone(), maps: maps.clone(), whole: true })
+            holes.push(move h)
+        }
+        let held: view Av = s
+        if s.cols * s.rows < 16384 { for n in 0..holes.len() { held.hole(n, holes[n], none, shop) } } else { std.tasks.for_n_unordered(holes.len(), 16, |n: u64| -> () { held.hole(n, holes[n], none, shop) }) }
         for r in move none { r.release() }
-        if s.lost { fail Trouble.Broken }
-        return s.finish()
+        for h in move holes { h.release() }
+        return s.finish(shop.close())
     }
     let rows: Vec<Row> = []
     let side: u64 = if s.o.big { 32 } else { 16 }
@@ -829,11 +838,11 @@ priv fn Av.decoded(mut s: Av, places: Vec<Tile1>) -> Frame needs { std.tasks.Tas
     // All tiles get on at the same time. A strip comes as soon as the rows it lies on are under way;
     // so nobody ever waits for something that nobody does.
     let (jobs, holes): (Vec<Job1>, Vec<Hole1>) = ([], [])
-    if s.in_strips() { for n in 0..(s.rows + 15 >> 4) {
+    for n in 0..(s.rows + 15 >> 4) {
         let many: u64 = 0
         for i in 0..rows.len() { if rows[i].lies_on(n) { many += 1 } }
         holes.push(Hole1 { many, parts: std.sync.Channel.unbounded<Part1>() })
-    } }
+    }
     let left: Vec<u64> = []
     for h in holes { left.push(h.many) }
     for j in 0..deepest { for x in tiles { if j < steps_to(x.r0, x.r1, side) {
@@ -846,33 +855,17 @@ priv fn Av.decoded(mut s: Av, places: Vec<Tile1>) -> Frame needs { std.tasks.Tas
     let (reads, next, lost) = (std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u32>(0))
     let shop = Shop1.new()
     let held: view Av = s
-    let all: Vec<Built> = []
-    let read: Vec<(Tile1, Av)> = []
-    let got: [Vec<u16>; 3] = [[], [], []]
-    for w in move std.tasks.run_workers<Work1>(std.num.min(16u64, jobs.len() + 3), |_: u64| -> Work1 { work1(held, tiles, rows, holes, jobs, shop, reads, next, lost) }) {
-        let w = move w
-        all.append_move(std.mem.take(mut w.built))
-        read.append_move(std.mem.take(mut w.read))
-        for i in 0..3u64 { if w.px[i].len() > 0 { got[i] = std.mem.take(mut w.px[i]) } }
-    }
+    let mended: Vec<[Vec<Mended>; 3]> = []
+    for w in move std.tasks.run_workers<Vec<[Vec<Mended>; 3]>>(std.num.min(10u64, jobs.len() + 3), |_: u64| -> Vec<[Vec<Mended>; 3]> { work1(held, tiles, rows, holes, jobs, shop, reads, next, lost) }) { mended.append_move(move w) }
     for r in move rows { r.release() }
     let planes = shop.close()
     let _ = (std.sync.Atomic.into_inner(move reads), std.sync.Atomic.into_inner(move next))
     let gone = std.sync.Atomic.into_inner(move lost) != 0
-    let whole = holes.len() > 0
     for h in move holes { h.release() }
     if gone { fail Trouble.Broken }
-    if whole { return s.framed(move planes) }
-    let begun = false
-    for r in move read {
-        let (x, t) = move r
-        if !begun { s = move t } else { s.learn(x, t) }
-        begun = true
-    }
-    s.px = std.mem.take(mut got[0])
-    s.spare = std.mem.take(mut got[1])
-    s.joined(all)
-    s.finish()
+    // Each reader knows of its own tile how that's mended.
+    for m in mended { for p in 0..s.planes { for i in 0..m[p].len() { if m[p][i].how != 0 { s.mended[p][i] = m[p][i] } } } }
+    s.finish(move planes)
 }
 
 /// A tile: which bytes, what it covers in fours, and the first of its rows among all.
@@ -883,34 +876,26 @@ struct Tile1 { part: u64, from: u64, to: u64, r0: u64, r1: u64, c0: u64, c1: u64
 @derive(Copy)
 struct Job1 { strip: bool, n: u64 }
 
-@derive(std.Default)
-struct Work1 { built: Vec<Built> = [], read: Vec<(Tile1, Av)> = [], px: [Vec<u16>; 3] = [[], [], []] }
-
 /// First reads what still has to be read, each tile with what the frame says for itself; whoever
-/// comes after that gets the room for all of it, and then they build.
-priv fn work1(s: Av, tiles: Vec<Tile1>, rows: Vec<Row>, holes: Vec<Hole1>, jobs: Vec<Job1>, shop: Shop1, reads: std.sync.Atomic<u64>, next: std.sync.Atomic<u64>, lost: std.sync.Atomic<u32>) -> Work1 {
-    let out = Work1 {}
-    let strips = holes.len() > 0
+/// comes after that gets the room for all of it, and then they build. Gives how tiles are mended.
+priv fn work1(s: Av, tiles: Vec<Tile1>, rows: Vec<Row>, holes: Vec<Hole1>, jobs: Vec<Job1>, shop: Shop1, reads: std.sync.Atomic<u64>, next: std.sync.Atomic<u64>, lost: std.sync.Atomic<u32>) -> Vec<[Vec<Mended>; 3]> {
+    let out: Vec<[Vec<Mended>; 3]> = []
     loop {
         let i = reads.fetch_add(1, .AcqRel)
         if i < tiles.len() {
             let t = s.clone()
+            t.know(if s.o.big { 128 } else { 64 })
             if (try t.read_tile(tiles[i], rows, .Some(shop))) is .Err(_) { lost.store(1, .Release) }
             let end = if i + 1 < tiles.len() { tiles[i + 1].row } else { rows.len() }
             for j in tiles[i].row..end {
                 rows[j].load.close()
                 rows[j].maps.close()
             }
-            if !strips { out.read.push((tiles[i], move t)) }
+            out.push([std.mem.take(mut t.mended[0]), std.mem.take(mut t.mended[1]), std.mem.take(mut t.mended[2])])
         } else {
             let k = i - tiles.len()
             if k > 2 { break }
-            if strips {
-                if k < s.planes { shop.ready(k, s.plane(k)) }
-                continue
-            }
-            let n = if k == 0 || k == 1 && s.rung() { s.many } else { 0 }
-            if n > 0 { out.px[k] = std.Vec.filled(n, 0u16) }
+            if s.in_strips() { if k < s.planes { shop.ready(k, s.plane(k)) } } else if k == 0 || k == 1 && s.rung() { shop.ready(k, s.many) }
         }
     }
     let t = Tools.new()
@@ -918,55 +903,27 @@ priv fn work1(s: Av, tiles: Vec<Tile1>, rows: Vec<Row>, holes: Vec<Hole1>, jobs:
         let turn = next.fetch_add(1, .Relaxed)
         if turn >= jobs.len() { break }
         let j = jobs[turn]
-        if j.strip {
-            s.hole(j.n, holes[j.n], rows, shop)
-        } else {
+        if j.strip { s.hole(j.n, holes[j.n], rows, shop) } else {
             let b = build(rows, j.n, mut t, shop)
-            if strips { hand_on(rows[j.n], j.n, move b, holes) } else { out.built.push(move b) }
+            hand_on(rows[j.n], j.n, move b, holes)
         }
     }
     move out
 }
 
-/// Takes over what another tile's reader has found out.
-priv fn Av.learn(mut s: Av, x: Tile1, t: Av) {
-    let (sx, sy) = s.halves(1)
-    let w = (if x.c1 == s.cols { s.mw } else { x.c1 }) - x.c0
-    let down = if x.r1 == s.rows { s.size_y.len() / s.mw } else { x.r1 }
-    for y in x.r0..down {
-        let at = y * s.mw + x.c0
-        let _ = std.slice.copy_from(mut s.flat[at..(at + w)], t.flat[at..(at + w)])
-        let _ = std.slice.copy_from(mut s.size_y[at..(at + w)], t.size_y[at..(at + w)])
-        let _ = std.slice.copy_from(mut s.levels[at..(at + w)], t.levels[at..(at + w)])
-        if s.planes > 1 && y & sy == 0 {
-            let at = (y >> sy) * (s.mw >> sx) + (x.c0 >> sx)
-            let _ = std.slice.copy_from(mut s.size_c[at..(at + (w >> sx))], t.size_c[at..(at + (w >> sx))])
-        }
-        if y & 15 == 0 { for i in (x.c0 >> 4)..(x.c0 + w >> 4) { s.ring_map[(y >> 4) * (s.mw >> 4) + i] = t.ring_map[(y >> 4) * (s.mw >> 4) + i] } }
-    }
-    for p in 0..s.planes { for i in 0..s.mended[p].len() { if t.mended[p][i].how != 0 { s.mended[p][i] = t.mended[p][i] } } }
+/// Room for what's known of `high` rows of points. How strongly edges are smoothed is mostly the
+/// same everywhere.
+fn Av.know(mut s: Av, high: u64) {
+    let (n, many) = (high / 4, s.mw * high / 4)
+    s.flat = std.Vec.zeroed_u8(many)
+    s.size_y = std.Vec.zeroed_u8(many)
+    s.size_c = std.Vec.zeroed_u8(if s.planes > 1 { many >> s.o.sub[0] + s.o.sub[1] } else { 0 })
+    s.levels = std.Vec.filled(many, s.strength(0))
+    s.ring_map = std.Vec.filled((s.mw >> 4) * (n >> 4), 255u8)
 }
 
-/// What the reader has found out about `h` rows from `y` on, between `x` and `x + w`.
-priv fn Av.excerpt(s: Av, x: u64, y: u64, w: u64, h: u64) -> Maps1 {
-    let (sx, sy) = s.halves(1)
-    let m = Maps1 { flat: Vec.with_capacity(w * h), levels: std.Vec.filled(w * h, 0u32), size_y: Vec.with_capacity(w * h), size_c: Vec.with_capacity(w * h), ring: Vec.with_capacity(w * h / 256) }
-    for j in 0..h {
-        let at = (y + j) * s.mw + x
-        m.flat.push_bytes(s.flat[at..(at + w)])
-        m.size_y.push_bytes(s.size_y[at..(at + w)])
-        let _ = std.slice.copy_from(mut m.levels[(j * w)..((j + 1) * w)], s.levels[at..(at + w)])
-        if s.planes > 1 && j & sy == 0 {
-            let at = (y + j >> sy) * (s.mw >> sx) + (x >> sx)
-            m.size_c.push_bytes(s.size_c[at..(at + (w >> sx))])
-        }
-        if j & 15 == 0 {
-            let at = (y + j >> 4) * (s.mw >> 4) + (x >> 4)
-            m.ring.push_bytes(s.ring_map[at..(at + (w >> 4))])
-        }
-    }
-    move m
-}
+/// What's known, given away.
+fn Av.known(mut s: Av) -> Maps1 { Maps1 { flat: std.mem.take(mut s.flat), levels: std.mem.take(mut s.levels), size_y: std.mem.take(mut s.size_y), size_c: std.mem.take(mut s.size_c), ring: std.mem.take(mut s.ring_map) } }
 
 /// How many points a plane has.
 fn Av.plane(s: Av, p: u64) -> u64 { (if p + 1 < s.planes { s.base[p + 1] } else { s.many }) - s.base[p] }
@@ -979,25 +936,6 @@ fn Av.at_once(mut s: Av) {
     let g = s.ground()
     s.load.build(g, mut s.px, mut s.tools)
     s.load.clear()
-}
-
-/// Puts the rows that were built into the picture.
-priv fn Av.joined(mut s: Av, all: Vec<Built>) needs { std.tasks.Tasks } {
-    let side: u64 = if s.o.big { 32 } else { 16 }
-    let px = std.mem.take(mut s.px)
-    for p in 0..s.planes {
-        let (sx, sy) = s.halves(p)
-        let wide = s.wide[p]
-        let end = if p + 1 < s.planes { s.base[p + 1] } else { px.len() }
-        let (from, high) = (s.base[p], side * 4 >> sy)
-        std.tasks.par_for_chunks_mut(mut px[from..end], high * wide, |n: u64, mut b: [u16]| -> () {
-            for t in all { if t.g.y == n * side {
-                let (x, w) = (t.g.x * 4 >> sx, t.g.wide[p])
-                for j in 0..std.num.min(high, b.len() / wide) { let _ = std.slice.copy_from(mut b[(j * wide + x)..(j * wide + x + w)], t.px[(t.g.base[p] + j * w)..(t.g.base[p] + (j + 1) * w)]) }
-            } }
-        })
-    }
-    s.px = move px
 }
 
 /// Where the tiles of a group are.
@@ -1050,6 +988,10 @@ priv fn Av.tile(mut s: Av, rows: Vec<Row>, from: u64, shop: Option<view Shop1>) 
     let n = 1u64 << l - 2
     for i in 0..steps_to(s.r0, s.r1, n) {
         let r = s.r0 + i * n
+        if rows.len() > 0 {
+            s.off = r
+            s.off16 = r >> 4
+        }
         s.le_some = [[0; 32]; 3]
         for j in 0..steps_to(s.c0, s.c1, n) {
             let c = s.c0 + j * n
@@ -1068,8 +1010,19 @@ priv fn Av.tile(mut s: Av, rows: Vec<Row>, from: u64, shop: Option<view Shop1>) 
             if rows.len() == 0 { s.at_once() } else { let _ = rows[row].load.send(std.mem.replace(mut s.load, a_load(shop))) }
         }
         if rows.len() > 0 {
-            let q: view Row = rows[row]
-            let _ = q.maps.send(s.excerpt(q.g.x, r, q.w, n))
+            let _ = rows[row].maps.send(s.known())
+            let had: Option<Maps1> = .None
+            if shop is .Some(q) { had = q.maps.try_recv().ok() }
+            if move had is .Some(m) {
+                let m = move m
+                std.slice.fill(mut m.flat[0..m.flat.len()], 0)
+                std.slice.fill(mut m.ring[0..m.ring.len()], 255)
+                s.flat = std.mem.take(mut m.flat)
+                s.levels = std.mem.take(mut m.levels)
+                s.size_y = std.mem.take(mut m.size_y)
+                s.size_c = std.mem.take(mut m.size_c)
+                s.ring_map = std.mem.take(mut m.ring)
+            } else { s.know(n * 4) }
         }
         row += 1
     }
