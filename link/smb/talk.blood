@@ -54,6 +54,8 @@ pub struct Session {
     bells: Vec<std.sync.Semaphore>
     boxes: std.sync.Mutex<Vec<Vec<Said>>>
     trees: std.sync.Mutex<Vec<(str, Tree)>>
+    /// Room of messages that were read or sent, for the next ones: fresh room is slow.
+    spare: std.sync.Mutex<Vec<Vec<u8>>>
     /// Shares that aren't there: programs ask for the oddest names.
     none: std.sync.Mutex<Vec<str>>
     host: str
@@ -68,8 +70,12 @@ pub struct Session {
 }
 
 /// A question. What it asks comes after it.
-fn ask(what: u64, tree: Tree, room: u64) -> Pen {
-    let p = Pen { b: std.Vec.with_capacity(FRONT + HEAD + room) }
+fn ask(what: u64, tree: Tree, room: u64) -> Pen { ask_in(std.Vec.with_capacity(FRONT + HEAD + room), what, tree) }
+
+/// The same, written over what's in `b`.
+fn ask_in(move b: Vec<u8>, what: u64, tree: Tree) -> Pen {
+    b.clear()
+    let p = Pen { b: move b }
     p.zeros(FRONT)
     p.b.push_bytes([0xfeu8, 83, 77, 66, 64, 0])
     p.n16(1)
@@ -121,7 +127,24 @@ fn Session.post(s: Session, k: u64, move all: Vec<Pen>, cost: u64) -> u64 needs 
         front(mut whole, long)
     } else { whole = s.wax.close(whole.view_of()[FRONT..whole.len()], s.seals.fetch_add(1, .Relaxed), s.id) }
     if !s.out.with(|mut _: u64| -> bool { s.cord.send(whole) }) { s.over() }
+    s.keep(move whole)
     first
+}
+
+/// So many messages' room is kept, when it's worth it.
+const SPARE: u64 = 32
+const BIG: u64 = 128 << 10
+
+/// Keeps a message's room for another one.
+fn Session.keep(s: Session, move b: Vec<u8>) {
+    if b.len() < BIG { return }
+    s.spare.with(|mut all: Vec<Vec<u8>>| -> () { if all.len() < SPARE { all.push(std.mem.take(mut b)) } })
+}
+
+/// Room from before, with whatever is in it, or none.
+fn Session.used_room(s: Session) -> Vec<u8> {
+    let had = s.spare.with(|mut all: Vec<Vec<u8>>| -> Option<Vec<u8>> { (try all.pop()).ok() })
+    match move had { .Some(v) => v, .None => [] }
 }
 
 /// The connection is gone: everyone who waits gets to know.
@@ -158,24 +181,37 @@ fn Session.one(s: Session, k: u64, move p: Pen, cost: u64) -> Said needs { line.
 priv fn Session.next(s: Session) -> Vec<u8> needs { line.Net } {
     s.inn.with(|mut _: u64| -> Vec<u8> {
         if s.alive.load(.Acquire) == 0 { return [] }
-        whole(s.cord)
+        let n = coming(s.cord)
+        if n == 0 { return [] }
+        let b: Vec<u8> = if n < BIG { [] } else { s.used_room() }
+        if fetch(s.cord, mut b, n) { b } else { [] }
     })
 }
 
-/// A message without its length, empty when there's none. There's room for a seal behind it.
-fn whole(cord: reach.Cord) -> Vec<u8> needs { line.Net } {
+/// How long the next message is; 0 when there's none.
+priv fn coming(cord: reach.Cord) -> u64 needs { line.Net } {
     loop {
-        let head = std.Vec.zeroed_u8(4)
-        if !cord.fill(mut head) { return [] }
+        let head: [u8; 4] = [0; 4]
+        if !cord.fill(mut head) { return 0 }
         let n = std.bytes.load_u32_be(head, 0).to_u64()
         // Something from the days of NetBIOS that only says "still here".
         if n == 0x8500_0000 { continue }
-        if n < HEAD || n > 17 << 20 { return [] }
-        let b: Vec<u8> = std.Vec.with_capacity(n + 16)
-        b.resize_u8(n, 0)
-        if !cord.fill(mut b) { return [] }
-        return b
+        return if n < HEAD || n > 17 << 20 { 0 } else { n }
     }
+}
+
+/// Its `n` bytes, over whatever is in `b`. There's room for a seal behind them.
+priv fn fetch(cord: reach.Cord, mut b: Vec<u8>, n: u64) -> bool needs { line.Net } {
+    if b.len() == 0 { b.reserve_u8(n + 16) }
+    if b.len() > n { b.truncate(n) } else { b.resize_u8(n, 0) }
+    cord.fill(mut b)
+}
+
+/// A message without its length, empty when there's none.
+fn whole(cord: reach.Cord) -> Vec<u8> needs { line.Net } {
+    let n = coming(cord)
+    let b: Vec<u8> = []
+    if n > 0 && fetch(cord, mut b, n) { b } else { [] }
 }
 
 /// Takes in one message; false when there's no more, or it isn't right.
@@ -185,7 +221,7 @@ fn Session.once(s: Session) -> bool needs { line.Net } {
     let sealed = b[0] == 0xfd
     if sealed {
         let Some(d) = s.wax.open(mut b) else { return false }
-        b = move d
+        s.keep(std.mem.replace(mut b, move d))
     } else if !(s.wax is .None_) { return false }
     b.len() >= HEAD && b[0] == 0xfe && s.sort(move b, sealed)
 }
@@ -247,11 +283,12 @@ pub fn Session.alive(s: Session) -> bool { s.alive.load(.Acquire) != 0 }
 
 /// For a session nobody uses any more.
 pub fn Session.end(move s: Session) {
-    let Session { out, inn, who, boxes, trees, none, .. } = move s
+    let Session { out, inn, who, boxes, trees, none, spare, .. } = move s
     let _ = std.sync.Mutex.into_inner(move out)
     let _ = std.sync.Mutex.into_inner(move inn)
     let _ = std.sync.Mutex.into_inner(move who)
     let _ = std.sync.Mutex.into_inner(move boxes)
     let _ = std.sync.Mutex.into_inner(move trees)
     let _ = std.sync.Mutex.into_inner(move none)
+    let _ = std.sync.Mutex.into_inner(move spare)
 }
