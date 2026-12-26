@@ -8,10 +8,11 @@ fn Av.finish(mut s: Av, rough: bool) -> Frame needs { std.tasks.Tasks } {
     let mends = !rough && (s.mend[0] > 0 || s.mend[1] > 0 || s.mend[2] > 0)
     let rings = false
     if !rough { for i in 0..(1u64 << s.ring_bits) { for v in s.ring[i] { if v > 0 { rings = true } } } }
+    let kits = std.sync.Channel.unbounded<Kit>()
     let calm: Vec<u16> = []
     if rings {
         calm = std.Vec.filled(s.px.len(), 0u16)
-        s.rings(mut calm)
+        s.rings(mut calm, kits)
     }
     if s.denom != 8 {
         if rings { calm = s.widened(calm) }
@@ -30,7 +31,7 @@ fn Av.finish(mut s: Av, rough: bool) -> Frame needs { std.tasks.Tasks } {
             let (b, e) = (s.base[p], s.base[p] + (s.rows * 4 >> s.halves(p).1) * s.wide[p])
             let from = if rings { calm[b..e] } else { s.px[b..e] }
             std.tasks.par_for_chunks_mut(mut out[b..e], 1 << 18, |n: u64, mut o: [u16]| -> () { let _ = std.slice.copy_from(mut o, from[(n << 18)..((n << 18) + o.len())]) })
-            if s.mend[p] > 0 { s.mendings(p, if rings { calm } else { s.px }, mut out) }
+            if s.mend[p] > 0 { s.mendings(p, if rings { calm } else { s.px }, mut out, kits) }
         }
         s.px = move out
     } else if rings { s.px = move calm }
@@ -38,10 +39,17 @@ fn Av.finish(mut s: Av, rough: bool) -> Frame needs { std.tasks.Tasks } {
     let (sx, sy) = s.halves(1)
     let grey = s.planes == 1
     let h = if grey { s.px.len() / w } else { s.base[1] / w }
-    let u: Vec<u16> = if grey { [] } else { std.slice.to_vec(s.px[s.base[1]..s.base[2]]) }
-    let v: Vec<u16> = if grey { [] } else { std.slice.to_vec(s.px[s.base[2]..s.px.len()]) }
+    std.sync.Channel.release(move kits)
+    let u: Vec<u16> = if grey { [] } else { std.Vec.filled(s.base[2] - s.base[1], 0u16) }
+    let v: Vec<u16> = if grey { [] } else { std.Vec.filled(s.px.len() - s.base[2], 0u16) }
+    parted(s.px, s.base[1], mut u)
+    parted(s.px, s.base[2], mut v)
     s.px.truncate(w * h)
     Frame { w, h, y: std.mem.take(mut s.px), u: move u, v: move v, grey, bits: s.o.bits, bits_c: s.o.bits, crop: [0, w - s.shown, 0, h - s.h], full: s.o.full, matrix: s.o.matrix, sub: [sx, sy] }
+}
+
+priv fn parted(px: Vec<u16>, from: u64, mut to: Vec<u16>) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut to, 1 << 18, |n: u64, mut o: [u16]| -> () { let _ = std.slice.copy_from(mut o, px[(from + (n << 18))..(from + (n << 18) + o.len())]) })
 }
 
 /// Smooths a plane's edges: first those that go down, then those that go across. Edges of one kind
@@ -173,7 +181,7 @@ priv fn Av.ring_of(s: Av, r2: u64, c2: u64) -> Option<[i32; 4]> {
     if by[0] + by[1] + by[2] + by[3] == 0 { .None } else { .Some(by) }
 }
 
-priv fn Av.rings(s: Av, mut out: Vec<u16>) needs { std.tasks.Tasks } {
+priv fn Av.rings(s: Av, mut out: Vec<u16>, kits: std.sync.Channel<Kit>) needs { std.tasks.Tasks } {
     let k = (s.o.bits - 8).to_i32()
     let (down, across) = (s.rows >> 1, s.cols >> 1)
     // Which way each square goes, and how surely.
@@ -203,10 +211,17 @@ priv fn Av.rings(s: Av, mut out: Vec<u16>) needs { std.tasks.Tasks } {
             let some = false
             for r2 in (n * 8)..std.num.min(n * 8 + 8, down) { for c2 in 0..across { if !some && s.ring_of(r2, c2) is .Some(_) { some = true } } }
             if !some { return }
-            let near: Vec<i16> = std.Vec.filled(line * (rows + 4), NOWHERE)
+            let kit = a_kit(kits)
+            let near = std.mem.take(mut kit.near)
+            while near.len() < (s.cols * 4 + 20) * 68 { near.push(NOWHERE) }
             for j in 0..(rows + 4) {
                 let y = top + j
-                if y < 2 || y >= ph + 2 { continue }
+                if y < 2 || y >= ph + 2 {
+                    std.slice.fill(mut near[(j * line)..((j + 1) * line)], NOWHERE)
+                    continue
+                }
+                for i in [0u64, 1] { near[j * line + i] = NOWHERE }
+                for i in (pw + 2)..line { near[j * line + i] = NOWHERE }
                 let from = s.px[(base + (y - 2) * wide)..(base + (y - 2) * wide + pw)]
                 let at = j * line + 2
                 for i in 0..from.len() { near[at + i] = from[i].to_i16() }
@@ -225,44 +240,54 @@ priv fn Av.rings(s: Av, mut out: Vec<u16>) needs { std.tasks.Tasks } {
                 let y = r2 * h - top
                 unring(near, (y + 2) * line + c2 * w + 2, line, mut b, y * wide + c2 * w, wide, w, h, first, second, damp, dir, first >> k & 1 == 1)
             } }
+            kit.near = move near
+            kit_back(kits, move kit)
         })
     }
 }
 
 /// The direction in a square of eight, and how clear it is.
+@overflow(wrap)
 priv fn Av.towards(s: Av, y0: u64, x0: u64) -> (u64, i32) {
     let k = (s.o.bits - 8).to_u16()
-    let sums: [[i32; 15]; 8] = [[0; 15]; 8]
+    // Rows are added up at places of their own, eight points at a time. Two of the ways are seen
+    // in a mirror: what they cost is the same.
+    let steep: [[i16; 16]; 2] = [[0; 16]; 2]
+    let lean: [[i16; 16]; 2] = [[0; 16]; 2]
+    let flat: [[i32; 12]; 2] = [[0; 12]; 2]
+    let cost: [i32; 8] = [0; 8]
+    let whole = shorts(0)
+    let ones = shorts(1)
     for i in 0..8u64 {
         let row = (y0 + i) * s.wide[0] + x0
-        for j in 0..8u64 {
-            let x = (s.px[row + j] >> k).to_i32() - 128
-            sums[0][i + j] += x
-            sums[1][i + j / 2] += x
-            sums[2][i] += x
-            sums[3][3 + i - j / 2] += x
-            sums[4][7 + i - j] += x
-            sums[5][3 - i / 2 + j] += x
-            sums[6][j] += x
-            sums[7][i / 2 + j] += x
-        }
-    }
-    let part: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105]
-    let cost: [i32; 8] = [0; 8]
-    for i in 0..8u64 {
-        cost[2] += sums[2][i] * sums[2][i]
-        cost[6] += sums[6][i] * sums[6][i]
+        let q = s.px[row..(row + 8)]
+        let a: [i16; 8] = [0; 8]
+        for j in 0..8u64 { a[j] = (q[j] >> k).to_i16() - 128 }
+        let x = std.simd.i16x8.from_array(a)
+        whole = whole + x
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(steep[0], i) + x, mut steep[0], i)
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(steep[1], 7 - i) + x, mut steep[1], 7 - i)
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(lean[0], 3 - i / 2) + x, mut lean[0], 3 - i / 2)
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(lean[1], i / 2) + x, mut lean[1], i / 2)
+        let two = std.simd.i16x8.madd(x, ones)
+        std.simd.i32x4.store_slice(std.simd.i32x4.load_slice(flat[0], i) + two, mut flat[0], i)
+        std.simd.i32x4.store_slice(std.simd.i32x4.load_slice(flat[1], 7 - i) + two, mut flat[1], 7 - i)
+        let line = std.simd.i32x4.reduce_add(two)
+        cost[2] += line * line
     }
     cost[2] = cost[2] * 105
-    cost[6] = cost[6] * 105
-    for w in [0u64, 4] {
-        for i in 0..7u64 { cost[w] += (sums[w][i] * sums[w][i] + sums[w][14 - i] * sums[w][14 - i]) * part[i + 1] }
-        cost[w] += sums[w][7] * sums[w][7] * 105
+    cost[6] = std.simd.i32x4.reduce_add(std.simd.i16x8.madd(whole, whole)) * 105
+    let steeply: [i32; 15] = [840, 420, 280, 210, 168, 140, 120, 105, 120, 140, 168, 210, 280, 420, 840]
+    let leaning: [i32; 11] = [420, 210, 140, 105, 105, 105, 105, 105, 140, 210, 420]
+    for i in 0..15u64 {
+        cost[0] += steep[0][i].to_i32() * steep[0][i].to_i32() * steeply[i]
+        cost[4] += steep[1][i].to_i32() * steep[1][i].to_i32() * steeply[i]
     }
-    for w in [1u64, 3, 5, 7] {
-        for j in 0..5u64 { cost[w] += sums[w][3 + j] * sums[w][3 + j] }
-        cost[w] = cost[w] * 105
-        for j in 0..3u64 { cost[w] += (sums[w][j] * sums[w][j] + sums[w][10 - j] * sums[w][10 - j]) * part[2 * j + 2] }
+    for i in 0..11u64 {
+        cost[1] += flat[0][i] * flat[0][i] * leaning[i]
+        cost[3] += flat[1][i] * flat[1][i] * leaning[i]
+        cost[5] += lean[0][i].to_i32() * lean[0][i].to_i32() * leaning[i]
+        cost[7] += lean[1][i].to_i32() * lean[1][i].to_i32() * leaning[i]
     }
     let (best, way): (i32, u64) = (0, 0)
     for i in 0..8u64 { if cost[i] > best {
@@ -273,13 +298,16 @@ priv fn Av.towards(s: Av, y0: u64, x0: u64) -> (u64, i32) {
 }
 
 @inline
+@overflow(wrap)
 priv fn eights(v: i32) -> simd<i32, 8> { std.simd.i32x8.splat(v) }
 
 @inline
+@overflow(wrap)
 priv fn shorts(v: i32) -> simd<i16, 8> { std.simd.i16x8.splat(v.to_i16()) }
 
 /// How much a neighbour counts: the less, the further it's off.
 @inline(always)
+@overflow(wrap)
 priv fn held(d: simd<i16, 8>, most: simd<i16, 8>, by: simd<i16, 8>) -> simd<i16, 8> {
     let far = std.simd.i16x8.max(d, shorts(0) - d)
     let v = std.simd.i16x8.min(far, std.simd.i16x8.max(most - (far >> by), shorts(0)))
@@ -290,9 +318,11 @@ priv fn held(d: simd<i16, 8>, most: simd<i16, 8>, by: simd<i16, 8>) -> simd<i16,
 
 /// What's beyond the picture is larger than anything, and doesn't count as the largest.
 @inline(always)
+@overflow(wrap)
 priv fn there_or_0(a: simd<i16, 8>) -> simd<i16, 8> { a & (a >> shorts(14)) - shorts(1) }
 
 /// Clears one square of `near` at `at`, into `out`.
+@overflow(wrap)
 priv fn unring(near: [i16], at: u64, line: u64, mut out: [u16], to: u64, wide: u64, w: u64, h: u64, first: i32, second: i32, damp: i32, dir: u64, odd: bool) {
     let (n0, n1) = if odd { (shorts(3), shorts(3)) } else { (shorts(4), shorts(2)) }
     let (d1, d2) = (shorts(if first > 0 { std.num.max(damp - 31 + first.to_u32().leading_zeros().to_i32(), 0) } else { 0 }), shorts(if second > 0 { std.num.max(damp - 31 + second.to_u32().leading_zeros().to_i32(), 0) } else { 0 }))
@@ -359,30 +389,46 @@ priv fn Av.widened(s: Av, px: Vec<u16>) -> Vec<u16> {
 /// Room for a stripe of a part, with three points around it.
 priv const ROOM: u64 = 400
 
+/// Room to work in. It's kept and used again: given back each time, the system would have to clear
+/// it anew.
+struct Kit { src: Vec<i32>, tmp: Vec<i32>, sums: [Vec<i32>; 4], near: Vec<i16> }
+
+priv fn a_kit(kits: std.sync.Channel<Kit>) -> Kit {
+    let had = kits.try_recv()
+    match move had { .Ok(k) => k, .Err(_) => Kit { src: [], tmp: [], sums: [[], [], [], []], near: [] } }
+}
+
+priv fn kit_back(kits: std.sync.Channel<Kit>, move k: Kit) { let _ = kits.send(move k) }
+
 /// Mends a plane, part by part and in stripes. `calm`: the picture without ringing.
-priv fn Av.mendings(s: Av, p: u64, calm: Vec<u16>, mut out: Vec<u16>) needs { std.tasks.Tasks } {
+priv fn Av.mendings(s: Av, p: u64, calm: Vec<u16>, mut out: Vec<u16>, kits: std.sync.Channel<Kit>) needs { std.tasks.Tasks } {
     let (_, sy) = s.halves(p)
     let (wide, base) = (s.wide[p], s.base[p])
     // The first stripe is eight rows shorter than the others.
     let (short_one, end) = (base + (56u64 >> sy) * wide, base + (s.rows * 4 >> sy) * wide)
-    s.stripe(p, 0, calm, mut out[base..std.num.min(short_one, end)])
-    if short_one < end { std.tasks.par_for_chunks_mut(mut out[short_one..end], (64u64 >> sy) * wide, |n: u64, mut b: [u16]| -> () { s.stripe(p, n + 1, calm, mut b) }) }
+    s.stripe(p, 0, calm, kits, mut out[base..std.num.min(short_one, end)])
+    if short_one < end { std.tasks.par_for_chunks_mut(mut out[short_one..end], (64u64 >> sy) * wide, |n: u64, mut b: [u16]| -> () { s.stripe(p, n + 1, calm, kits, mut b) }) }
 }
 
-priv fn Av.stripe(s: Av, p: u64, n: u64, calm: Vec<u16>, mut out: [u16]) {
+priv fn Av.stripe(s: Av, p: u64, n: u64, calm: Vec<u16>, kits: std.sync.Channel<Kit>, mut out: [u16]) {
     let (sx, sy) = s.halves(p)
     let (pw, ph) = (s.shown + sx >> sx, s.h + sy >> sy)
     let size = s.mend_size[p]
     let (across, down) = (s.mend_many[p][0], s.mend_many[p][1])
     let (wide, base) = (s.wide[p], s.base[p])
-    let src = std.Vec.filled(ROOM * 72, 0i32)
-    let tmp = std.Vec.filled(ROOM * 72, 0i32)
-    let sums: [Vec<i32>; 4] = [std.Vec.filled(ROOM * 72, 0i32), std.Vec.filled(ROOM * 72, 0i32), std.Vec.filled(ROOM * 72, 0i32), std.Vec.filled(ROOM * 72, 0i32)]
-    let sums = move sums
+    let (first, end) = (if n == 0 { 0 } else { n * 64 - 8 >> sy }, std.num.min(n * 64 + 56 >> sy, ph))
+    if first >= end { return }
+    let part_y = std.num.min(down - 1, (n * 64 >> sy) / size)
+    let any = false
+    for x in 0..across { if s.mended[p][part_y * across + x].how > 0 { any = true } }
+    if !any { return }
+    let kit = a_kit(kits)
+    if kit.src.len() == 0 {
+        kit.src = std.Vec.filled(ROOM * 72, 0i32)
+        kit.tmp = std.Vec.filled(ROOM * 72, 0i32)
+        for i in 0..4u64 { kit.sums[i] = std.Vec.filled(ROOM * 72, 0i32) }
+    }
     {
-        let (first, end) = (if n == 0 { 0 } else { n * 64 - 8 >> sy }, std.num.min(n * 64 + 56 >> sy, ph))
-        if first >= end { return }
-        let part_y = std.num.min(down - 1, (n * 64 >> sy) / size)
         for part_x in 0..across {
             let m = s.mended[p][part_y * across + part_x]
             if m.how == 0 { continue }
@@ -397,17 +443,28 @@ priv fn Av.stripe(s: Av, p: u64, n: u64, calm: Vec<u16>, mut out: [u16]) {
                 let y = std.num.min(std.num.min(std.num.max(y, low), end + 1), ph - 1)
                 let mine = inner || y >= first && y < end
                 let row = base + y * wide
-                for i in 0..(w + 6) {
-                    let x = if x0 + i >= 3 { std.num.min(x0 + i - 3, pw - 1) } else { 0 }
-                    src[j * ROOM + i] = (if mine { calm[row + x] } else { s.px[row + x] }).to_i32()
-                }
+                // Three more on each side, and at the picture's sides the last one again.
+                let from = if mine { calm[row..(row + pw)] } else { s.px[row..(row + pw)] }
+                let (a, b) = (if x0 >= 3 { 0u64 } else { 3 }, std.num.min(w + 6, pw + 3 - x0))
+                points(from[(x0 + a - 3)..(x0 + b - 3)], mut kit.src[(j * ROOM + a)..(j * ROOM + b)])
+                for i in 0..a { kit.src[j * ROOM + i] = from[0].to_i32() }
+                for i in b..(w + 6) { kit.src[j * ROOM + i] = from[pw - 1].to_i32() }
             }
             let to = x0
-            if m.how == 1 { wiener(src, mut tmp, mut out, to, wide, w, h, m, s.o.bits) } else { guided(src, mut tmp, mut sums, mut out, to, wide, w, h, m, s.o.bits) }
+            if m.how == 1 { wiener(kit.src, mut kit.tmp, mut out, to, wide, w, h, m, s.o.bits) } else { guided(kit.src, mut kit.tmp, mut kit.sums, mut out, to, wide, w, h, m, s.o.bits) }
         }
     }
+    kit_back(kits, move kit)
 }
 
+@overflow(wrap)
+priv fn points(from: [u16], mut to: [i32]) {
+    let n = to.len()
+    if from.len() < n { return }
+    for i in 0..n { to[i] = from[i].to_i32() }
+}
+
+@overflow(wrap)
 priv fn wiener(src: Vec<i32>, mut tmp: Vec<i32>, mut out: [u16], to: u64, wide: u64, w: u64, h: u64, m: Mended, bits: u32) {
     let (r0, r1): (i32, i32) = if bits == 12 { (5, 9) } else { (3, 11) }
     let top = (1i32 << bits.to_i32()) - 1
@@ -442,6 +499,7 @@ priv fn yielding() -> [i32; 256] {
 }
 
 /// Smooths by the means of boxes around each point: large ones, small ones, or both.
+@overflow(wrap)
 priv fn guided(src: Vec<i32>, mut tmp: Vec<i32>, mut sums: [Vec<i32>; 4], mut out: [u16], to: u64, wide: u64, w: u64, h: u64, m: Mended, bits: u32) {
     let set = m.set.to_u64() * 4
     let (w0, w1) = (m.by[0], m.by[1])
@@ -482,15 +540,16 @@ priv fn guided(src: Vec<i32>, mut tmp: Vec<i32>, mut sums: [Vec<i32>; 4], mut ou
                     a = a + std.simd.i32x8.load_slice(sums[2], at + 2 - r + i)
                     b = b + std.simd.i32x8.load_slice(sums[3], at + 2 - r + i)
                 }
-                let (a, b) = (std.simd.i32x8.to_array(a), std.simd.i32x8.to_array(b))
-                for i in 0..8u64 {
-                    let (sa, sb) = if k == 0 { (a[i], b[i]) } else { (a[i] + (1i32 << 2 * k - 1) >> 2 * k, b[i] + (1i32 << k - 1) >> k) }
-                    let v = std.num.max(sa * n - sb * sb, 0)
-                    let z = std.num.min(v.to_i64() * by.to_i64() + 524288 >> 20, 255).to_u64()
-                    let a2 = YIELDING[z]
-                    sums[0][at + i] = a2
-                    sums[1][at + i] = ((256 - a2).to_i64() * b[i].to_i64() * part.to_i64() + 2048 >> 12).to_i32()
-                }
+                let (sa, sb): (simd<i32, 8>, simd<i32, 8>) = if k == 0 { (a, b) } else { (a + eights(1i32 << 2 * k - 1) >> eights(2 * k), b + eights(1i32 << k - 1) >> eights(k)) }
+                let v = std.simd.i32x8.max(sa * eights(n) - sb * sb, eights(0))
+                // It fits into 32 bits without a sign: what looks negative is large.
+                let z = v * eights(by) + eights(524288) >> eights(20)
+                let z = std.simd.i32x8.to_array(std.simd.i32x8.min(z | (z >> eights(31)) & eights(255) , eights(255)))
+                let a2: [i32; 8] = [0; 8]
+                for i in 0..8u64 { a2[i] = YIELDING[(z[i] & 255).to_u64()] }
+                let a2 = std.simd.i32x8.from_array(a2)
+                std.simd.i32x8.store_slice(a2, mut sums[0], at)
+                std.simd.i32x8.store_slice(((eights(256) - a2) * b * eights(part) + eights(2048) >> eights(12)) & eights(0xFFFFF), mut sums[1], at)
             }
         }
         let much = eights(if pass == 0 { w0 } else { w2 })
