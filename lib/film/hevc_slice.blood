@@ -68,6 +68,25 @@ fn scans() -> Vec<Vec<u8>> {
     move out
 }
 
+/// Which likelihood a place in a group of sixteen has, by the way through it and by whether there
+/// are numbers in the groups to the right (one) and below (two); the last sixteen are for blocks
+/// that are one group.
+@overflow(wrap)
+fn likely(scans: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for way in 0..3u64 { for near in 0..5u64 { for s in scans[way * 4 + 2] {
+        let (x, y) = ((s & 7).to_u64(), (s >> 3).to_u64())
+        out.push(match near {
+            0 => if x + y == 0 { 2 } else if x + y < 3 { 1 } else { 0 }
+            1 => if y == 0 { 2 } else if y == 1 { 1 } else { 0 }
+            2 => if x == 0 { 2 } else if x == 1 { 1 } else { 0 }
+            3 => 2
+            _ => SMALL[y * 4 + x]
+        })
+    } } }
+    move out
+}
+
 /// What each number of a block is multiplied by: 4, 8, 16 and 32 across, for three planes each.
 /// Empty: all by sixteen.
 @overflow(wrap)
@@ -98,7 +117,7 @@ fn weights(s: Seq, p: Pps) -> Vec<Vec<u8>> {
 }
 
 @overflow(wrap)
-fn Hevc.slice(mut h: Hevc, u: [u8], kind: u32) fails { Trouble } {
+fn Hevc.slice(mut h: Hevc, u: [u8], kind: u32, lanes: Vec<Lane>) fails { Trouble } {
     let b = Bits { d: plain(u), at: 16 }
     let first = b.flag()
     b.skip(1)
@@ -168,11 +187,11 @@ fn Hevc.slice(mut h: Hevc, u: [u8], kind: u32) fails { Trouble } {
     if from >= b.d.len() { fail Trouble.Broken }
     h.a.d = std.mem.take(mut b.d)
     h.a.start(from)
-    h.blocks(address, goes_on)?
+    h.blocks(address, goes_on, lanes)?
 }
 
 @overflow(wrap)
-priv fn Hevc.blocks(mut h: Hevc, address: u64, goes_on: bool) fails { Trouble } {
+priv fn Hevc.blocks(mut h: Hevc, address: u64, goes_on: bool, lanes: Vec<Lane>) fails { Trouble } {
     let i = h.place[address]
     let begun = i
     let qp = h.slices[h.now].qp
@@ -196,9 +215,18 @@ priv fn Hevc.blocks(mut h: Hevc, address: u64, goes_on: bool) fails { Trouble } 
         h.of[at] = h.now.to_u32() + 1
         h.made += 1
         h.read_sao(at, bx, by)
+        if by != h.row {
+            h.sheaves[h.row] = std.mem.replace(mut h.sheaf, std.mem.take(mut h.sheaves[by]))
+            h.row = by
+        }
         let log = h.s.ctb
         h.tree(bx << log.to_u64(), by << log.to_u64(), log, 0)?
         if h.a.over() { fail Trouble.Broken }
+        while h.sheaf.ends.len() <= bx { h.sheaf.ends.push(h.sheaf.steps.len().to_u32()) }
+        if bx == h.bw - 1 {
+            pass(lanes, by, std.mem.take(mut h.sheaf))
+            h.sent[by] = true
+        }
         let over = h.a.last()
         if h.p.rows && (if bx == 0 { false } else { h.tile[at - 1] == tile && (bx == 1 || h.tile[at - 2] != tile) }) { h.saved = h.a.ctx.clone() }
         i += 1
@@ -373,12 +401,16 @@ priv fn Hevc.unit(mut h: Hevc, x: u64, y: u64, log: u32, deep: u32) fails { Trou
 @overflow(wrap)
 priv fn Hevc.raw(mut h: Hevc, x: u64, y: u64, size: u64) {
     let b = Bits { d: std.mem.take(mut h.a.d), at: h.a.byte() * 8 }
-    let (n, up) = (h.s.pcm_bits.to_u64(), (h.s.bd - h.s.pcm_bits).to_u16())
-    for j in y..(y + size) { for i in x..(x + size) { h.y[j * h.w + i] = b.n(n).to_u16() << up } }
+    let (n, up) = (h.s.pcm_bits.to_u64(), h.s.bd - h.s.pcm_bits)
+    let log = (size.trailing_zeros()).to_u8()
+    for _ in 0..(size * size) { h.sheaf.numbers.push(b.n(n) << up) }
+    h.sheaf.steps.push(Step { x: x.to_u16(), y: y.to_u16(), c: 0, log, mode: 0, how: GIVEN, left: 0, over: 0, right: 0, low: 0, n: 0 })
     if !h.s.grey {
-        let (n, up) = (h.s.pcm_bits_c.to_u64(), (h.s.bdc - h.s.pcm_bits_c).to_u16())
-        for j in (y / 2)..(y + size) / 2 { for i in (x / 2)..(x + size) / 2 { h.u[j * h.cw + i] = b.n(n).to_u16() << up } }
-        for j in (y / 2)..(y + size) / 2 { for i in (x / 2)..(x + size) / 2 { h.v[j * h.cw + i] = b.n(n).to_u16() << up } }
+        let (n, up) = (h.s.pcm_bits_c.to_u64(), h.s.bdc - h.s.pcm_bits_c)
+        for c in 1..3u8 {
+            for _ in 0..(size * size / 4) { h.sheaf.numbers.push(b.n(n) << up) }
+            h.sheaf.steps.push(Step { x: (x / 2).to_u16(), y: (y / 2).to_u16(), c, log: log - 1, mode: 0, how: GIVEN, left: 0, over: 0, right: 0, low: 0, n: 0 })
+        }
     }
     let from = b.at + 7 >> 3
     h.a.d = std.mem.take(mut b.d)
@@ -445,37 +477,58 @@ priv fn Hevc.split(mut h: Hevc, p: Part) fails { Trouble } {
         h.now_qp = (h.last_qp + d + 52 + 2 * off) % (52 + off) - off
     }
     let mode = h.mode[(p.y >> 2) * h.mw + (p.x >> 2)].to_u32()
-    h.guess(0, p.x, p.y, p.log, mode)
-    if luma { h.rest(0, p.x, p.y, p.log, mode)? }
+    h.step(0, p.x, p.y, p.log, mode)
+    if luma { h.rest(0, p.x, p.y, p.log, mode) }
     h.mark(p.x, p.y, 1u64 << p.log.to_u64())
     if h.s.grey || (p.log == 2 && p.i != 3) { return }
     let (x, y, log) = if p.log == 2 { (p.bx / 2, p.by / 2, 2u32) } else { (p.x / 2, p.y / 2, p.log - 1) }
     let mode = h.chroma_mode
-    h.guess(1, x, y, log, mode)
-    if cb { h.rest(1, x, y, log, mode)? }
-    h.guess(2, x, y, log, mode)
-    if cr { h.rest(2, x, y, log, mode)? }
+    h.step(1, x, y, log, mode)
+    if cb { h.rest(1, x, y, log, mode) }
+    h.step(2, x, y, log, mode)
+    if cr { h.rest(2, x, y, log, mode) }
+}
+
+/// Notes a square to be guessed, and which points beside it are there by then. They're a stretch
+/// from the corner on: what's further away comes later.
+@overflow(wrap)
+priv fn Hevc.step(mut h: Hevc, c: u8, x: u64, y: u64, log: u32, mode: u32) {
+    let sub: u64 = if c == 0 { 0 } else { 1 }
+    let (px, py, half) = (x << sub, y << sub, (1u64 << log.to_u64()) << sub >> 2)
+    let at = h.block_at(px, py)
+    let (left, over): (u64, u64) = (0, 0)
+    if px > 0 && h.there(px - 1, py, at) {
+        left = half
+        while left < 2 * half && h.there(px - 1, py + left * 4, at) { left += 1 }
+    }
+    if py > 0 && h.there(px, py - 1, at) {
+        over = half
+        while over < 2 * half && h.there(px + over * 4, py - 1, at) { over += 1 }
+    }
+    let corner = px > 0 && py > 0 && h.there(px - 1, py - 1, at)
+    h.sheaf.steps.push(Step { x: x.to_u16(), y: y.to_u16(), c, log: log.to_u8(), mode: mode.to_u8(), how: if corner { CORNER } else { 0 }, left: left.to_u8(), over: over.to_u8(), right: 0, low: 0, n: 0 })
 }
 
 /// What's left between the guess and the picture.
 @overflow(wrap)
-priv fn Hevc.rest(mut h: Hevc, c: u64, x: u64, y: u64, log: u32, mode: u32) fails { Trouble } {
+priv fn Hevc.rest(mut h: Hevc, c: u64, x: u64, y: u64, log: u32, mode: u32) {
+    let (m, ctx, d) = (h.a.m, std.mem.take(mut h.a.ctx), std.mem.take(mut h.a.d))
     let n = 1u64 << log.to_u64()
     let lg = log.to_u64()
-    let skipped = h.p.skip && !h.bypassed && log == 2 && h.a.bin(TSKIP + (if c == 0 { 0u64 } else { 1 })) == 1
+    let skipped = h.p.skip && !h.bypassed && log == 2 && m.bin(mut ctx, d, TSKIP + (if c == 0 { 0u64 } else { 1 })) == 1
     // Where the last number is.
     let (off, shift): (u64, u64) = if c == 0 { (3 * (lg - 2) + (lg - 1 >> 2), lg + 1 >> 2) } else { (15, lg - 2) }
     let most = lg * 2 - 1
     let (lx, ly): (u64, u64) = (0, 0)
-    while lx < most && h.a.bin(LAST_X + off + (lx >> shift)) == 1 { lx += 1 }
-    while ly < most && h.a.bin(LAST_Y + off + (ly >> shift)) == 1 { ly += 1 }
+    while lx < most && m.bin(mut ctx, d, LAST_X + off + (lx >> shift)) == 1 { lx += 1 }
+    while ly < most && m.bin(mut ctx, d, LAST_Y + off + (ly >> shift)) == 1 { ly += 1 }
     if lx > 3 {
         let k = (lx >> 1) - 1
-        lx = (2 + (lx & 1) << k) + h.a.evens(k.to_u32()).to_u64()
+        lx = (2 + (lx & 1) << k) + m.evens(d, k.to_u32()).to_u64()
     }
     if ly > 3 {
         let k = (ly >> 1) - 1
-        ly = (2 + (ly & 1) << k) + h.a.evens(k.to_u32()).to_u64()
+        ly = (2 + (ly & 1) << k) + m.evens(d, k.to_u32()).to_u64()
     }
     let scan: u64 = if log == 2 || (log == 3 && c == 0) { if mode >= 6 && mode <= 14 { 2 } else if mode >= 22 && mode <= 30 { 1 } else { 0 } } else { 0 }
     if scan == 2 {
@@ -496,8 +549,7 @@ priv fn Hevc.rest(mut h: Hevc, c: u64, x: u64, y: u64, log: u32, mode: u32) fail
     let half = 1i64 << (down - 1)
     let flat = h.m4.len() == 0
     let which = (lg - 2) * 3 + c
-    let whole = n * n
-    for i in 0..whole { h.coef[i] = 0 }
+    let before = h.sheaf.numbers.len()
     // Groups of sixteen, from the last to the first.
     let groups: [u8; 81] = [0; 81]
     let (sx, sy) = (lx >> 2, ly >> 2)
@@ -521,7 +573,7 @@ priv fn Hevc.rest(mut h: Hevc, c: u64, x: u64, y: u64, log: u32, mode: u32) fail
         let has = true
         let must = false
         if k < begun && k > 0 {
-            has = h.a.bin(GROUP + (if near != 0 { 1u64 } else { 0 }) + (if c > 0 { 2u64 } else { 0 })) == 1
+            has = m.bin(mut ctx, d, GROUP + (if near != 0 { 1u64 } else { 0 }) + (if c > 0 { 2u64 } else { 0 })) == 1
             must = true
         }
         if !has { continue }
@@ -536,28 +588,20 @@ priv fn Hevc.rest(mut h: Hevc, c: u64, x: u64, y: u64, log: u32, mode: u32) fail
         }
         let base = if c == 0 { SIG } else { SIG + 27 }
         let add: u64 = if log == 2 { 0 } else if c == 0 { (if k > 0 { 3u64 } else { 0 }) + (if log == 3 { if scan == 0 { 9u64 } else { 15 } } else { 21 }) } else if log == 3 { 9 } else { 12 }
+        let table = (scan * 5 + (if log == 2 { 4 } else { near })) * 16
         while p > 0 {
             p -= 1
-            if p == 0 && must {
+            if p == 0 && must && count == 0 {
                 spots[count] = 0
                 count += 1
                 break
             }
-            let s = h.scans[inner][p].to_u64()
-            let (px, py) = (s & 7, s >> 3)
-            let ctx = if log == 2 { SMALL[py * 4 + px].to_u64() } else if p == 0 && k == 0 { 0 } else {
-                add + (match near {
-                    0 => if px + py == 0 { 2u64 } else if px + py < 3 { 1 } else { 0 }
-                    1 => if py == 0 { 2u64 } else if py == 1 { 1 } else { 0 }
-                    2 => if px == 0 { 2u64 } else if px == 1 { 1 } else { 0 }
-                    _ => 2
-                })
-            }
-            if h.a.bin(base + ctx) == 1 {
-                spots[count] = p.to_u8()
-                count += 1
-                must = false
-            }
+            // The first of all has a likelihood of its own.
+            let c = if p == 0 && k == 0 { base } else { base + add + h.near[table + p].to_u64() }
+            // Written down either way, and only counted if it's there.
+            spots[count & 15] = p.to_u8()
+            let there = m.bin(mut ctx, d, c).to_u64()
+            count += there
         }
         if count == 0 { continue }
         // How large each is.
@@ -567,24 +611,24 @@ priv fn Hevc.rest(mut h: Hevc, c: u64, x: u64, y: u64, log: u32, mode: u32) fail
         let sizes: [i32; 16] = [1; 16]
         let first: u64 = 99
         for j in 0..std.num.min(count, 8) {
-            if h.a.bin(MORE1 + set * 4 + one + (if c > 0 { 16u64 } else { 0 })) == 1 {
+            if m.bin(mut ctx, d, MORE1 + set * 4 + one + (if c > 0 { 16u64 } else { 0 })) == 1 {
                 one = 0
                 sizes[j] = 2
                 if first == 99 { first = j }
             } else if one > 0 && one < 3 { one += 1 }
         }
-        if first != 99 && h.a.bin(MORE2 + set + (if c > 0 { 4u64 } else { 0 })) == 1 { sizes[first] = 3 }
+        if first != 99 && m.bin(mut ctx, d, MORE2 + set + (if c > 0 { 4u64 } else { 0 })) == 1 { sizes[first] = 3 }
         let hidden = h.p.hide && !h.bypassed && spots[0] - spots[count - 1] > 3
         let told = if hidden { count - 1 } else { count }
-        let signs = h.a.evens(told.to_u32()) << (16 - told).to_u32()
+        let signs = m.evens(d, told.to_u32()) << (16 - told).to_u32()
         let rice: u32 = 0
         let sum: i32 = 0
         for j in 0..count {
             let v = sizes[j]
             if v == (if j >= 8 { 1i32 } else if j == first { 3 } else { 2 }) {
                 let pre: u32 = 0
-                while pre < 20 && h.a.even() == 1 { pre += 1 }
-                let rest = if pre <= 3 { (pre << rice) + h.a.evens(rice) } else { ((1u32 << (pre - 3)) + 2 << rice) + h.a.evens(pre - 3 + rice) }
+                while pre < 20 && m.even(d) == 1 { pre += 1 }
+                let rest = if pre <= 3 { (pre << rice) + m.evens(d, rice) } else { ((1u32 << (pre - 3)) + 2 << rice) + m.evens(d, pre - 3 + rice) }
                 v += rest.to_i32()
                 if v > 3i32 << rice.to_i32() { rice = std.num.min(rice + 1, 4) }
             }
@@ -594,38 +638,28 @@ priv fn Hevc.rest(mut h: Hevc, c: u64, x: u64, y: u64, log: u32, mode: u32) fail
             let s = h.scans[inner][spots[j].to_u64()].to_u64()
             let (cx, cy) = (gx * 4 + (s & 7), gy * 4 + (s >> 3))
             let spot = cy * n + cx
-            if h.bypassed { h.coef[spot] = v } else {
-                let m: i64 = if flat { 16 } else { h.m4[which][spot].to_i64() }
-                let full = v.to_i64() * m * scale + half >> down
-                h.coef[spot] = (if full < -32768 { -32768i64 } else if full > 32767 { 32767 } else { full }).to_i32()
+            let to: i32 = if h.bypassed { v } else {
+                let by: i64 = if flat { 16 } else { h.m4[which][spot].to_i64() }
+                let full = v.to_i64() * by * scale + half >> down
+                (if full < -32768 { -32768i64 } else if full > 32767 { 32767 } else { full }).to_i32()
             }
+            h.sheaf.numbers.push(spot.to_u32() << 16 | to.to_u32() & 65535)
             if cx > right { right = cx }
             if cy > low { low = cy }
         }
     }
-    let last = 20 - bd
-    if h.bypassed { for i in 0..whole { h.res[i] = h.coef[i] } } else if skipped {
-        for i in 0..16u64 { h.res[i] = (h.coef[i] << 7) + (1i32 << (last - 1)) >> last }
-    } else if c == 0 && log == 2 { sine(h.coef, mut h.res, last) } else if right == 0 && low == 0 {
-        let v = (h.coef[0] * 64 + 64 >> 7) * 64 + (1i32 << (last - 1)) >> last
-        for i in 0..whole { h.res[i] = v }
-    } else { cosine(h.coef, mut h.res, n, right + 1, low + 1, last) }
-    let top = (1i32 << bd) - 1
-    match c {
-        0 => add(mut h.y, h.w, x, y, n, h.res, top)
-        1 => add(mut h.u, h.cw, x, y, n, h.res, top)
-        _ => add(mut h.v, h.cw, x, y, n, h.res, top)
-    }
+    let i = h.sheaf.steps.len() - 1
+    h.a.m = m
+    h.a.ctx = move ctx
+    h.a.d = move d
+    let how = REST | (if skipped { SKIPPED } else { 0 }) | (if h.bypassed { EXACT } else { 0 })
+    let e = h.sheaf.steps[i]
+    e.how |= how
+    e.right = right.to_u8()
+    e.low = low.to_u8()
+    e.n = (h.sheaf.numbers.len() - before).to_u16()
+    h.sheaf.steps[i] = e
 }
 
 @overflow(wrap)
 fn for_colour(q: i32) -> i32 { if q < 30 { q } else if q >= 43 { q - 6 } else { FOR_COLOUR[(q - 30).to_u64()] } }
-
-@overflow(wrap)
-priv fn add(mut plane: Vec<u16>, w: u64, x: u64, y: u64, n: u64, res: Vec<i32>, top: i32) {
-    for j in 0..n {
-        let row = plane.slice_mut((y + j) * w + x, (y + j) * w + x + n)
-        let r = res[j * n..j * n + n]
-        for i in 0..n { row[i] = clamp(0, top, row[i].to_i32() + r[i]).to_u16() }
-    }
-}

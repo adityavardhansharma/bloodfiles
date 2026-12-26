@@ -1,9 +1,13 @@
 /// The arithmetic decoder that H.264 and H.265 share: each bin costs as much as it's a surprise.
 namespace film
 
-/// `value` is the offset with `ahead` more bits below it. A state is twice the probability's number
-/// and the likelier value.
-struct Arith { d: Vec<u8>, at: u64 = 0, value: u64 = 0, ahead: u32 = 0, range: u32 = 510, ctx: Vec<u8> = [] }
+/// Where it is. `value` is the offset with `ahead` more bits below it. Loops keep one of their own
+/// and give it back: that way it stays out of memory.
+@derive(Copy)
+struct Meter { at: u64 = 0, value: u64 = 0, ahead: u32 = 0, range: u32 = 510 }
+
+/// A state is twice the probability's number and the likelier value.
+struct Arith { d: Vec<u8>, m: Meter = Meter {}, ctx: Vec<u8> = [] }
 
 const LPS: [u8; 256] = [
     128,176,208,240, 128,167,197,227, 128,158,187,216, 123,150,178,205, 116,142,169,195, 111,135,160,185, 105,128,152,175, 100,122,144,166
@@ -15,107 +19,118 @@ const LPS: [u8; 256] = [
     12,14,17,20, 11,14,16,19, 11,13,15,18, 10,12,15,17, 10,12,14,16, 9,11,13,15, 9,11,12,14, 8,10,12,14
     8,9,11,13, 7,9,11,12, 7,9,10,12, 7,8,10,11, 6,8,9,11, 6,7,9,10, 6,7,8,9, 2,2,2,2
 ]
-const AFTER_LPS: [u8; 64] = [
-    0,0,1,2,2,4,4,5,6,7,8,9,9,11,11,12, 13,13,15,15,16,16,18,18,19,19,21,21,22,22,23,24
-    24,25,26,26,27,27,28,29,29,30,30,30,31,32,32,33, 33,33,34,34,35,35,35,36,36,36,37,37,37,38,38,63
+/// The state after: twice the state, and one if it was the less likely.
+const NEXT: [u8; 256] = [
+    2,1,3,0,4,0,5,1,6,2,7,3,8,4,9,5,10,4,11,5,12,8,13,9,14,8,15,9,16,10,17,11
+    18,12,19,13,20,14,21,15,22,16,23,17,24,18,25,19,26,18,27,19,28,22,29,23,30,22,31,23,32,24,33,25
+    34,26,35,27,36,26,37,27,38,30,39,31,40,30,41,31,42,32,43,33,44,32,45,33,46,36,47,37,48,36,49,37
+    50,38,51,39,52,38,53,39,54,42,55,43,56,42,57,43,58,44,59,45,60,44,61,45,62,46,63,47,64,48,65,49
+    66,48,67,49,68,50,69,51,70,52,71,53,72,52,73,53,74,54,75,55,76,54,77,55,78,56,79,57,80,58,81,59
+    82,58,83,59,84,60,85,61,86,60,87,61,88,60,89,61,90,62,91,63,92,64,93,65,94,64,95,65,96,66,97,67
+    98,66,99,67,100,66,101,67,102,68,103,69,104,68,105,69,106,70,107,71,108,70,109,71,110,70,111,71,112,72,113,73
+    114,72,115,73,116,72,117,73,118,74,119,75,120,74,121,75,122,74,123,75,124,76,125,77,124,76,125,77,126,126,127,127
 ]
 
 /// Starts at the byte `at`.
 @overflow(wrap)
 fn Arith.start(mut a: Arith, at: u64) {
-    a.at = at
-    a.value = 0
-    a.ahead = 0
-    a.range = 510
-    a.more()
+    a.m = Meter { at }
+    a.m.more(a.d)
     // Nine of the bits are the offset.
-    a.ahead -= 9
+    a.m.ahead -= 9
 }
 
 @inline
 @overflow(wrap)
-fn Arith.more(mut a: Arith) {
-    if a.at + 8 <= a.d.len() {
+fn Meter.more(mut m: Meter, d: Vec<u8>) {
+    if m.at + 8 <= d.len() {
         // As many bytes at once as there's room for.
-        let n = 48 - a.ahead.to_u64() >> 3
-        a.value = a.value << 8 * n | std.bytes.load_u64_be(a.d, a.at) >> 64 - 8 * n
-        a.at += n
-        a.ahead += (8 * n).to_u32()
+        let n = 48 - m.ahead.to_u64() >> 3
+        m.value = m.value << 8 * n | std.bytes.load_u64_be(d, m.at) >> 64 - 8 * n
+        m.at += n
+        m.ahead += (8 * n).to_u32()
         return
     }
-    while a.ahead <= 40 {
-        a.value = a.value << 8 | (if a.at < a.d.len() { a.d[a.at].to_u64() } else { 0 })
-        a.at += 1
-        a.ahead += 8
+    while m.ahead <= 40 {
+        m.value = m.value << 8 | (if m.at < d.len() { d[m.at].to_u64() } else { 0 })
+        m.at += 1
+        m.ahead += 8
     }
 }
 
 /// Far more was read than there is.
 @overflow(wrap)
-fn Arith.over(a: Arith) -> bool { a.at > a.d.len() + 64 }
+fn Arith.over(a: Arith) -> bool { a.m.at > a.d.len() + 64 }
 
 /// The byte after everything that was decoded.
 @overflow(wrap)
-fn Arith.byte(a: Arith) -> u64 { (a.at * 8 - a.ahead.to_u64() + 7) / 8 }
+fn Arith.byte(a: Arith) -> u64 { (a.m.at * 8 - a.m.ahead.to_u64() + 7) / 8 }
+
+/// Without a branch for the less likely: which it is can't be foreseen, that's the point of it.
+@inline(always)
+@overflow(wrap)
+fn Meter.bin(mut m: Meter, mut ctx: Vec<u8>, d: Vec<u8>, c: u64) -> u32 {
+    let s = ctx[c].to_u32()
+    let lps = LPS[((s >> 1 << 2) + (m.range >> 6 & 3)).to_u64() & 255].to_u32()
+    let rest = m.range - lps
+    let top = rest.to_u64() << m.ahead.to_u64()
+    let low = if m.value >= top { 1u32 } else { 0 }
+    m.value -= top & 0 - low.to_u64()
+    let r = rest ^ ((rest ^ lps) & 0 - low)
+    // Up to nine bits again.
+    let by = r.leading_zeros() - 23
+    m.range = r << by
+    m.ahead -= by
+    ctx[c] = NEXT[(s << 1 | low).to_u64() & 255]
+    if m.ahead < 16 { m.more(d) }
+    s & 1 ^ low
+}
+
+@inline(always)
+@overflow(wrap)
+fn Meter.even(mut m: Meter, d: Vec<u8>) -> u32 {
+    m.ahead -= 1
+    let top = m.range.to_u64() << m.ahead.to_u64()
+    let v = if m.value >= top { 1u32 } else { 0 }
+    m.value -= top & 0 - v.to_u64()
+    if m.ahead < 16 { m.more(d) }
+    v
+}
+
+@inline
+@overflow(wrap)
+fn Meter.evens(mut m: Meter, d: Vec<u8>, n: u32) -> u32 {
+    let v: u32 = 0
+    for _ in 0..n { v = v << 1 | m.even(d) }
+    v
+}
 
 @inline
 @overflow(wrap)
 fn Arith.bin(mut a: Arith, c: u64) -> u32 {
-    let s = a.ctx[c]
-    let lps = LPS[((s >> 1).to_u64() << 2) + (a.range >> 6 & 3).to_u64()].to_u32()
-    a.range -= lps
-    let top = a.range.to_u64() << a.ahead.to_u64()
-    if a.value < top {
-        if s < 124 { a.ctx[c] = s + 2 }
-        if a.range < 256 {
-            a.range = a.range << 1
-            a.ahead -= 1
-            if a.ahead < 16 { a.more() }
-        }
-        return (s & 1).to_u32()
-    }
-    a.value -= top
-    a.range = lps
-    // Up to nine bits again.
-    let by = lps.leading_zeros() - 23
-    a.range = lps << by
-    a.ahead -= by
-    if a.ahead < 16 { a.more() }
-    a.ctx[c] = if s < 2 { s ^ 1 } else { AFTER_LPS[(s >> 1).to_u64()] << 1 | (s & 1) }
-    (s & 1 ^ 1).to_u32()
+    let m = a.m
+    let v = m.bin(mut a.ctx, a.d, c)
+    a.m = m
+    v
 }
 
 @inline
 @overflow(wrap)
-fn Arith.even(mut a: Arith) -> u32 {
-    a.ahead -= 1
-    let top = a.range.to_u64() << a.ahead.to_u64()
-    let v: u32 = 0
-    if a.value >= top {
-        a.value -= top
-        v = 1
-    }
-    if a.ahead < 16 { a.more() }
-    v
-}
+fn Arith.even(mut a: Arith) -> u32 { a.m.even(a.d) }
 
 @overflow(wrap)
-fn Arith.evens(mut a: Arith, n: u32) -> u32 {
-    let v: u32 = 0
-    for _ in 0..n { v = v << 1 | a.even() }
-    v
-}
+fn Arith.evens(mut a: Arith, n: u32) -> u32 { a.m.evens(a.d, n) }
 
 /// Whether this is the end of something.
 @overflow(wrap)
 fn Arith.last(mut a: Arith) -> bool {
-    a.range -= 2
-    let top = a.range.to_u64() << a.ahead.to_u64()
-    if a.value >= top { return true }
-    if a.range < 256 {
-        a.range = a.range << 1
-        a.ahead -= 1
-        if a.ahead < 16 { a.more() }
+    a.m.range -= 2
+    let top = a.m.range.to_u64() << a.m.ahead.to_u64()
+    if a.m.value >= top { return true }
+    if a.m.range < 256 {
+        a.m.range = a.m.range << 1
+        a.m.ahead -= 1
+        if a.m.ahead < 16 { a.m.more(a.d) }
     }
     false
 }

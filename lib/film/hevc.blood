@@ -238,8 +238,10 @@ struct Hevc {
     /// Blocks: how many across and down, which slice each is of (one more than its number), which tile, and their order.
     bw: u64, bh: u64, of: Vec<u32>, tile: Vec<u32>, order: Vec<u64>, place: Vec<u64>, sao: Vec<Sao>, made: u64
     last_qp: i32, now_qp: i32, delta: i32, coded: bool, fresh: bool, qx: u64, qy: u64, chroma_mode: u32, bypassed: bool
-    saved: Vec<u8>, ended: Vec<u8>, coef: Vec<i32>, res: Vec<i32>, refs: Vec<i32>, smooth: Vec<i32>, line: Vec<i32>, any_keep: bool
-    m4: Vec<Vec<u8>>, scans: Vec<Vec<u8>>
+    saved: Vec<u8>, ended: Vec<u8>, any_keep: bool
+    /// What was read of the row of blocks `row`, and of the others that aren't whole yet.
+    sheaf: Sheaf, row: u64, sheaves: Vec<Sheaf>, sent: Vec<bool>, lost: bool
+    m4: Vec<Vec<u8>>, scans: Vec<Vec<u8>>, near: Vec<u8>
 }
 
 @derive(Copy)
@@ -263,62 +265,111 @@ priv fn Hevc.new(s: Seq, p: Pps) -> Hevc fails { Trouble } {
     let (cw, ch): (u64, u64) = if s.grey { (0, 0) } else { (s.w / 2, s.h / 2) }
     let (mw, mh) = (s.w / 4, s.h / 4)
     let n = mw * mh
+    let sheaves: Vec<Sheaf> = []
+    for _ in 0..bh { sheaves.push(Sheaf {}) }
     Hevc {
         s: s.clone(), p: move p, a: Arith { d: [] }, slices: [], now: 0
-        y: std.Vec.filled(s.w * s.h, 0u16), u: std.Vec.filled(cw * ch, 0u16), v: std.Vec.filled(cw * ch, 0u16), w: s.w, h: s.h, cw, ch
+        y: [], u: [], v: [], w: s.w, h: s.h, cw, ch
         mw, mh, done: std.Vec.filled(n, false), mode: std.Vec.filled(n, 1u8), deep: std.Vec.filled(n, 0u8), qp: std.Vec.filled(n, 0i8), edge: std.Vec.filled(n, 0u8), keep: std.Vec.filled(n, false)
         bw, bh, of: std.Vec.filled(bw * bh, 0u32), tile: move tile, order: move order, place: move place, sao: std.Vec.filled(bw * bh, Sao.none()), made: 0
         last_qp: 0, now_qp: 0, delta: 0, coded: false, fresh: true, qx: 0, qy: 0, chroma_mode: 0, bypassed: false
-        saved: [], ended: [], coef: std.Vec.filled(1024, 0i32), res: std.Vec.filled(1024, 0i32), refs: std.Vec.filled(200, 0i32), smooth: std.Vec.filled(200, 0i32), line: std.Vec.filled(200, 0i32), any_keep: false
-        m4: weights(s, p), scans: scans()
+        saved: [], ended: [], any_keep: false
+        sheaf: Sheaf {}, row: 0, sheaves: move sheaves, sent: std.Vec.filled(bh, false), lost: false
+        m4: weights(s, p), scans: scans(), near: likely(scans())
     }
 }
 
 /// The first picture that's whole in itself, out of the units of a stream.
-pub fn hevc(units: [Vec<u8>], most: u64) -> Frame fails { Trouble } {
-    let seqs: Map<u32, Seq> = Map.new()
-    let pics: Map<u32, Pps> = Map.new()
-    let pic: Option<Hevc> = .None
-    for u in units {
-        if u.len() < 3 { continue }
-        let kind = u[0] >> 1 & 63
-        // Other layers are for depth and such.
-        if (u[0] & 1) != 0 || u[1] >> 3 != 0 { continue }
-        match kind {
-            33 => {
-                let got = try Seq.read(u)
-                if got is .Ok(x) { seqs.insert(x.0, x.1.clone()) } else if got is .Err(e) { fail e }
-            }
-            34 => {
-                let (id, p) = Pps.read(u)?
-                pics.insert(id, p)
-            }
-            16 | 17 | 18 | 19 | 20 | 21 => {
-                if u[2] >> 7 == 1 {
-                    if pic is .Some(_) { break }
-                    let b = Bits { d: plain(u), at: 18 }
-                    let Some(p) = pics.get_cloned(b.ue()) else { fail Trouble.Broken }
-                    let Some(s) = seqs.get_cloned(p.seq) else { fail Trouble.Broken }
-                    pic = .Some(Hevc.new(s, p)?)
-                }
-                if pic is .Some(_) {
-                    let Some(x) = std.mem.replace(mut pic, .None) else { break }
-                    let x = move x
-                    x.slice(u, kind.to_u32())?
-                    pic = .Some(move x)
-                }
-            }
-            0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => if pic is .Some(_) { break }
-            _ => {}
-        }
+pub fn hevc(units: [Vec<u8>], most: u64) -> Frame needs { std.tasks.Tasks } fails { Trouble } {
+    let k = Known { seqs: Map.new(), pics: Map.new() }
+    let i: u64 = 0
+    while i < units.len() {
+        let made = k.look(units[i])?
+        if move made is .Some(h) { return picture(move h, units[i..units.len()], most)? }
+        i += 1
     }
-    let Some(x) = move pic else { fail Trouble.Broken }
-    let x = move x
-    if x.made * 2 < x.bw * x.bh { fail Trouble.Broken }
-    if !rough(x.w, x.h, most) {
-        x.unblock()
-        x.offsets()
+    fail Trouble.Broken
+}
+
+priv struct Known { seqs: Map<u32, Seq>, pics: Map<u32, Pps> }
+
+/// Learns from a unit; an empty picture if it's the start of one.
+priv fn Known.look(mut k: Known, u: [u8]) -> Option<Hevc> fails { Trouble } {
+    // Other layers are for depth and such.
+    if u.len() < 3 || (u[0] & 1) != 0 || u[1] >> 3 != 0 { return .None }
+    let kind = u[0] >> 1 & 63
+    if kind == 33 {
+        let (id, s) = Seq.read(u)?
+        k.seqs.insert(id, s)
+    } else if kind == 34 {
+        let (id, p) = Pps.read(u)?
+        k.pics.insert(id, p)
+    } else if kind >= 16 && kind < 22 && u[2] >> 7 == 1 {
+        let b = Bits { d: plain(u), at: 18 }
+        let Some(p) = k.pics.get_cloned(b.ue()) else { fail Trouble.Broken }
+        let Some(s) = k.seqs.get_cloned(p.seq) else { fail Trouble.Broken }
+        return .Some(Hevc.new(s, p)?)
     }
+    .None
+}
+
+/// The picture whose first part is the first of `units`.
+priv fn picture(move h: Hevc, units: [Vec<u8>], most: u64) -> Frame needs { std.tasks.Tasks } fails { Trouble } {
+    let g = Plan { w: h.w, h: h.h, cw: h.cw, ctb: h.s.ctb.to_u64(), bw: h.bw, bh: h.bh, bd: h.s.bd, bdc: h.s.bdc, strong: h.s.strong, grey: h.s.grey }
+    let lanes: Vec<Lane> = []
+    for _ in 0..h.bh { lanes.push(Lane.new()) }
+    let next = std.sync.Atomic.new<u64>(0)
+    let all: Vec<Strip> = []
+    let x = move h
+    if x.w * x.h < FEW {
+        x.read(units, lanes)
+        if !x.lost { all = lay(lanes, g, next) }
+    } else {
+        // The first reads, and helps when that's done.
+        let held = std.sync.Mutex.new(move x)
+        for w in move std.tasks.run_workers<Vec<Strip>>(std.num.min(16u64, g.bh + 1), |n: u64| -> Vec<Strip> { if n == 0 { ahead(held, units, lanes, g, next) } else { lay(lanes, g, next) } }) { all.append_move(move w) }
+        x = std.sync.Mutex.into_inner(move held)
+    }
+    for l in move lanes { l.release() }
+    let _ = std.sync.Atomic.into_inner(move next)
+    if x.lost || x.made * 2 < x.bw * x.bh { fail Trouble.Broken }
+    let smooth = !rough(x.w, x.h, most)
+    x.join(all, smooth)
+    if smooth { x.offsets() }
     let c = x.s.crop
     Frame { w: x.w, h: x.h, y: std.mem.take(mut x.y), u: std.mem.take(mut x.u), v: std.mem.take(mut x.v), grey: x.s.grey, bits: x.s.bd, bits_c: x.s.bdc, crop: c, full: x.s.full, matrix: x.s.matrix }
 }
+
+priv fn ahead(held: std.sync.Mutex<Hevc>, units: [Vec<u8>], lanes: Vec<Lane>, g: Plan, next: std.sync.Atomic<u64>) -> Vec<Strip> {
+    held.with(|mut x: Hevc| -> () { x.read(units, lanes) })
+    lay(lanes, g, next)
+}
+
+/// All parts of the picture. Every row is sent in the end, whether there's something in it or not:
+/// others wait for it.
+priv fn Hevc.read(mut h: Hevc, units: [Vec<u8>], lanes: Vec<Lane>) {
+    if (try h.parts(units, lanes)) is .Err(_) { h.lost = true }
+    h.sheaves[h.row] = std.mem.take(mut h.sheaf)
+    for r in 0..h.bh { if !h.sent[r] { pass(lanes, r, std.mem.take(mut h.sheaves[r])) } }
+}
+
+priv fn Hevc.parts(mut h: Hevc, units: [Vec<u8>], lanes: Vec<Lane>) fails { Trouble } {
+    let i: u64 = 0
+    while i < units.len() {
+        if !h.part(units[i], i == 0, lanes)? { return }
+        i += 1
+    }
+}
+
+/// One unit; whether the picture may go on after it.
+priv fn Hevc.part(mut h: Hevc, u: [u8], first: bool, lanes: Vec<Lane>) -> bool fails { Trouble } {
+    if u.len() < 3 || (u[0] & 1) != 0 || u[1] >> 3 != 0 { return true }
+    let kind = u[0] >> 1 & 63
+    if kind < 10 { return false }
+    if kind < 16 || kind > 21 { return true }
+    if !first && u[2] >> 7 == 1 { return false }
+    h.slice(u, kind.to_u32(), lanes)?
+    true
+}
+
+fn pass(lanes: Vec<Lane>, r: u64, move s: Sheaf) { let _ = lanes[r].sheaf.send(move s) }
