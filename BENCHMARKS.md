@@ -17,8 +17,8 @@ What to know when reading it:
 
 | | efblood | flushed | EchoFiles today | EchoFiles recorded | Nautilus recorded |
 |---|--:|--:|--:|--:|--:|
-| Copy files | 418 | 487 | 883 | 1,494 | 1,546 |
-| Copy a folder | 312 | 335 | 441 | 831 | 1,483 |
+| Copy files | 345 | 365 | 940 | 1,494 | 1,546 |
+| Copy a folder | 334 | 381 | 502 | 831 | 1,483 |
 | Move | 438 | 490 | 580 | 623 | 29,948 |
 | Move to another drive | 610 | 622 | 1,457 | 1,755 | 25,171 |
 | Trash | 506 | 601 | 853 | 1,394 | 14,537 |
@@ -32,12 +32,12 @@ What to know when reading it:
 
 | | efblood | flushed | EchoFiles today | Nautilus today |
 |---|--:|--:|--:|--:|
-| Copy files | 49 | 100 | 103 | 153 |
-| Copy a folder | 37 | **85** | 47 | 153 |
+| Copy files | 53 | 60 | 99 | 153 |
+| Copy a folder | 44 | **50** | 49 | 153 |
 | Move | 51 | 61 | 65 | 2,806 |
 | Move to another drive | 70 | 74 | 148 | 2,380 (recorded) |
-| Trash | 62 | 130 | 135 | 947 |
-| Restore | 56 | **66** | 60 | 2,436 |
+| Trash | 67 | 100 | 139 | 947 |
+| Restore | **62** | **69** | 60 | 2,436 |
 | Undo a copy | 52 | 85 | 127 | 1,544 (recorded) |
 | Merge a folder, replacing all | 81 | 137 | 740 | 4,451 (recorded) |
 | Trash 1,000 files with one name | 61 | **129** | 117 | 2,324 |
@@ -113,10 +113,13 @@ Seconds for the same real folder, next to the usual program. Bold: behind.
 | tar.gz | 0.50–0.54 | 0.79–0.82 | 0.57 | 9.1 |
 | tar.zst | 0.27–0.32 | 0.35 | 0.73 | 1.45 |
 | tar.xz, our own | 0.62–0.75 | 2.2 | 13.1 | 88 |
-| tar.xz, one stream (another folder: 68 MB, 300 MB unpacked) | **2.74** | 2.54 | | |
+| tar.xz, one stream (95 MB, 240 MB unpacked) | **2.16** | 1.96 | | |
 | zip | 0.24–0.25 | 0.82–0.87 | 0.64 | 8.3 |
 | 7z, our own | 0.65–0.73 | 2.25 | 12.7 | 93 |
-| 7z, another's | **3.3–3.4** | 2.8 | | |
+| 7z, another's (the same files) | **2.86** | 2.67 | | |
+
+One stream can only be read from front to back, on one core. There the usual library has its inner
+loop written by hand in assembly, and ours is 7 to 10 percent behind it.
 
 "There" is `bsdtar`. Ours packs on all cores and `bsdtar` on one, which is most of the difference.
 
@@ -145,33 +148,34 @@ list of 1,000 names, 1,000 small files.
 | | list | 59 | 143 |
 | | small files | 234 | 1,030 |
 | SFTP, 20 ms away (test build) | read | 1,259–1,291 | 5,277 |
-| | write | **5,589–5,649** | 5,230–5,269 |
+| | write | 1,795–1,825 | 5,230–5,340 |
 | | list | 324 | 747 |
 
 The FTP rows are from 26 December, against vsftpd, which is a real server; the ones before were
-against one in Python that was the limit itself. The others are from the 23rd. Since then SMB signs what it sends, and
+against one in Python that was the limit itself. So is writing over SFTP 20 ms away, which
+goes through four channels. The others are from the 23rd. Since then SMB signs what it sends, and
 was faster than `smbclient` with signing on; the SMB rows are from before, without it.
 
 ## Pictures and films
 
-Milliseconds for one picture, 12 megapixels unless it says so. "One thread" is the usual decoder held
-to one, because ours decodes on one.
+Milliseconds to decode one picture of 12 megapixels, by turns, the middle of 15 runs. Both on all
+cores; "one thread" is ffmpeg held to one, which is no slower for a single picture except with AV1.
 
 | | here | there |
 |---|--:|--:|
-| H.264 | **144–153** | ffmpeg 77–98 |
-| H.265 | **198–209** | ffmpeg 109–119 |
-| VP9 | **217–227** | ffmpeg 97–120 |
-| AV1 (on all cores here) | **165–187** | dav1d 71–94, ffmpeg 83–110 |
+| H.264 | 76 | ffmpeg 78, one thread 81 |
+| H.265 | 70 | ffmpeg 113, one thread 120 |
+| VP9 | 53 | ffmpeg 97, one thread 105 |
+| AV1 | **59** | dav1d 55 with its start, ffmpeg 55, one thread 93 |
 | A frame of a film, 640×360 | 4–25 | |
 | Raw photo | 8–130 | |
 | Sound: tags, cover, waves | 0.04–3; FLAC 19–21 | |
 | Font | 5, with Chinese 32 | |
 
-Those decoders are about twice as fast; their inner loops are written by hand for each processor. An
-earlier version of this table had ffmpeg's start and output in its times, which made ours look level.
-These are ffmpeg's own times for decoding. The pictures are the same, bit for bit, on every stream
-that was compared.
+For each bit of work theirs are still quicker: their inner loops are written by hand for each
+processor, and on one core dav1d needs about two thirds of our time. Ours makes up for it by spreading
+a single picture over the cores. The pictures are the same, bit for bit, on all 42 streams that have
+something to be compared with.
 
 ## Programs in colours
 
