@@ -1,0 +1,124 @@
+/// M4A and M4B: AAC in the boxes films have.
+namespace tune
+
+/// The boxes in `from..to`: their names, and where what's in them is.
+priv fn inside(d: [u8], from: u64, to: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let at = from
+    while at + 8 <= to && out.len() < 4096 {
+        let (n, head) = (big(d, at, 4), 8u64)
+        if n == 1 {
+            n = big(d, at + 8, 8)
+            head = 16
+        }
+        if n == 0 { n = to - at }
+        if n < head || n > to - at { break }
+        out.push((big(d, at + 4, 4), at + head, at + n))
+        at += n
+    }
+    out
+}
+
+/// The first box with that name, as `a/b/c` leads to it.
+priv fn way(d: [u8], from: u64, to: u64, names: [u64]) -> Option<(u64, u64)> {
+    let (a, b) = (from, to)
+    for n in names {
+        let found = false
+        for (name, x, y) in inside(d, a, b) { if name == n {
+            a = x
+            b = y
+            found = true
+            break
+        } }
+        if !found { return .None }
+    }
+    .Some((a, b))
+}
+
+const MDIA: u64 = 0x6D64_6961
+const MINF: u64 = 0x6D69_6E66
+const STBL: u64 = 0x7374_626C
+
+fn Tune.boxed(mut t: Tune) -> bool needs { film.Reel } {
+    t.form = "AAC"
+    let at: u64 = 0
+    let d: Vec<u8> = []
+    for _ in 0..4096u64 {
+        let h = film.Reel.read(at, 16)
+        if h.len() < 8 { return false }
+        let (n, head) = (big(h, 0, 4), 8u64)
+        if n == 1 {
+            n = big(h, 8, 8)
+            head = 16
+        }
+        if cut(h, 4, 8) == b"moov" {
+            if n > MOST * 2 || n < head { return false }
+            d = film.Reel.read(at + head, n - head)
+            break
+        }
+        if n < 8 || at + n < at { return false }
+        at += n
+    }
+    let all = d.len()
+    if way(d, 0, all, [0x7564_7461, 0x6D65_7461]) is .Some((a, b)) { if way(d, a + 4, b, [0x696C_7374]) is .Some((a, b)) { for (name, x, y) in inside(d, a, b) {
+        let Some((p, q)) = way(d, x, y, [0x6461_7461]) else { continue }
+        let v = cut(d, p + 8, q)
+        match name {
+            0xA96E_616D => t.say(b"TITLE", worded(v, 3))
+            0xA941_5254 => t.say(b"ARTIST", worded(v, 3))
+            0xA961_6C62 => t.say(b"ALBUM", worded(v, 3))
+            0xA964_6179 => t.say(b"DATE", worded(v, 3))
+            0x7472_6B6E => { if big(v, 2, 2) > 0 { t.say(b"TRACKNUMBER", if big(v, 4, 2) > 0 { "${big(v, 2, 2)}/${big(v, 4, 2)}" } else { "${big(v, 2, 2)}" }) } }
+            0x636F_7672 => { if t.art.len() == 0 { t.art = v.to_vec() } }
+            _ => {}
+        }
+    } } }
+    for (name, x, y) in inside(d, 0, all) {
+        if name != 0x7472_616B { continue }
+        let Some((h, _)) = way(d, x, y, [MDIA, 0x6864_6C72]) else { continue }
+        if big(d, h + 8, 4) != 0x736F_756E { continue }
+        let Some((m, _)) = way(d, x, y, [MDIA, 0x6D64_6864]) else { continue }
+        let new = big(d, m, 1) == 1
+        let (pace, long) = if new { (big(d, m + 20, 4), big(d, m + 24, 8)) } else { (big(d, m + 12, 4), big(d, m + 16, 4)) }
+        if pace == 0 || long > 1 << 50 { continue }
+        t.ms = long * 1000 / pace
+        let Some((a, b)) = way(d, x, y, [MDIA, MINF, STBL]) else { continue }
+        let Some((s, _)) = way(d, a, b, [0x7374_7364]) else { continue }
+        let kind = big(d, s + 12, 4)
+        t.channels = big(d, s + 32, 2)
+        t.rate = big(d, s + 40, 2)
+        if kind == 0x616C_6163 { t.form = "ALAC" }
+        if t.waves && kind == 0x6D70_3461 { t.levels(d, a, b) }
+        return true
+    }
+    false
+}
+
+/// The start of some blocks, all over it.
+priv fn Tune.levels(mut t: Tune, d: [u8], a: u64, b: u64) needs { film.Reel } {
+    let Some((sizes, sizes_end)) = way(d, a, b, [0x7374_737A]) else { return }
+    let Some((runs, _)) = way(d, a, b, [0x7374_7363]) else { return }
+    let (wide, places): (u64, u64) = if way(d, a, b, [0x7374_636F]) is .Some((p, _)) { (4, p) } else if way(d, a, b, [0x636F_3634]) is .Some((p, _)) { (8, p) } else { return }
+    let (same, count) = (big(d, sizes + 4, 4), big(d, sizes + 8, 4))
+    let chunks = big(d, places + 4, 4)
+    if count == 0 || chunks == 0 || same == 0 && (sizes_end - sizes) / 4 < count { return }
+    let peaks: Vec<f32> = []
+    let n = std.num.min(PARTS * 2, count)
+    let (run, block, done): (u64, u64, u64) = (0, 0, 0)
+    let entries = big(d, runs + 4, 4)
+    for c in 0..chunks {
+        while run + 1 < entries && big(d, runs + 8 + 12 * (run + 1), 4) <= c + 1 { run += 1 }
+        let at = big(d, places + 8 + wide * c, wide)
+        for _ in 0..big(d, runs + 8 + 12 * run + 4, 4) {
+            if block >= count { break }
+            if done < n && block == done * count / n {
+                peaks.push(aac(film.Reel.read(at, 64)))
+                done += 1
+            }
+            at += if same > 0 { same } else { big(d, sizes + 12 + 4 * block, 4) }
+            block += 1
+        }
+        if block >= count { break }
+    }
+    t.level(peaks)
+}
