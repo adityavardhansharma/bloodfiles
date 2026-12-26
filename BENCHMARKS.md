@@ -1,6 +1,6 @@
 # How fast it is
 
-Measured on 23 December 2026 on one laptop: Ryzen 9 4900HS, 16 GB, Hyprland 0.57, btrfs. Medians.
+Measured from 23 to 26 December 2026 on one laptop: Ryzen 9 4900HS, 16 GB, Hyprland 0.57, btrfs. Medians.
 "Recorded" is EchoFiles' own benchmark on the same laptop (its `bench/` folder); Nautilus was 50.2 then
 and is 51.1 now. Milliseconds unless it says otherwise.
 
@@ -47,28 +47,32 @@ Bold: behind EchoFiles.
 
 ## The command line
 
-Whole runs, with `ef`'s app and our keeper in memory.
+Whole runs by turns on 26 December, with `ef`'s app and our keeper in memory. The laptop's clock
+changes, so rows compare within themselves and not with each other. Bold: behind.
 
 | | efblood | ef | fd |
 |---|--:|--:|--:|
-| Best 20 | 3.3 | 5.9 | |
-| One letter, best 50 | 12.4 | 32.8 | |
-| All matches | 4.1 | 7.6 | |
-| Count everything | 18 | 142 | |
-| No match, with suggestions | 16.0 | 16.9 | |
-| Two words and an ending | 3.0 | 5.5 | |
-| Regular expression | 3.3 | 5.0 | |
-| By size | 3.7 | 99 | |
-| `fd` a project | 4.2 | 7.3 | 13.3 |
-| `fd -u` a project | 4.5 | 10.5 | 13.3 |
-| `fd --live -u`, whole drive | **82** | 71 | 108 |
-| recent | 2.4 | 3.1 | |
-| map | 5.9 | 9.8 | |
-| why | 3.1 | 4.4 | |
-| Summary | 16 | 38 | |
-| Duplicates, 811 lines | **9.5** | 9.0 | |
+| Best 20 | 5.7 | 8.6 | |
+| One letter, best 50 | 17.7 | 56 | |
+| All matches | 5.5 | 9.5 | |
+| Count everything | 23 | 186 | |
+| No match, with suggestions | 23.4 | 26.1 | |
+| Two words and an ending | 4.5 | 8.0 | |
+| Regular expression | 4.4 | 6.2 | |
+| By size (`ef` also reads four files in a cache folder) | 5.6 | 154 | |
+| `fd` a project | 6.6 | 10.1 | 15.3 |
+| `fd -u` a project | 6.7 | 14.3 | 16.1 |
+| `fd --live -u`, whole drive | 93 | 117 | 153 |
+| recent | 4.1 | 5.6 | |
+| map | 6.3 | 13.6 | |
+| why | 2.9 | 3.8 | |
+| Summary | 25 | 47 | |
+| Duplicates, 811 lines | **9.7** | 8.9 | |
 | 1,000,000 files: best 50 of 500,000 | 16 (12 with keeper) | 34 (recorded: **10.9**) | |
 | 1,000,000 files: make the index | 119 | 196 (recorded: 132 and 185) | |
+
+Without the keeper, and right after it starts, a search for a name that doesn't exist reads more
+from the disk: 110–185 ms.
 
 ## The window
 
@@ -109,10 +113,10 @@ Seconds for the same real folder, next to the usual program. Bold: behind.
 | tar.gz | 0.50–0.54 | 0.79–0.82 | 0.57 | 9.1 |
 | tar.zst | 0.27–0.32 | 0.35 | 0.73 | 1.45 |
 | tar.xz, our own | 0.62–0.75 | 2.2 | 13.1 | 88 |
-| tar.xz, one stream | **3.2** | 2.1 | | |
+| tar.xz, one stream (another folder: 68 MB, 300 MB unpacked) | **2.74** | 2.54 | | |
 | zip | 0.24–0.25 | 0.82–0.87 | 0.64 | 8.3 |
 | 7z, our own | 0.65–0.73 | 2.25 | 12.7 | 93 |
-| 7z, another's | **4.3** | 2.9 | | |
+| 7z, another's | **3.3–3.4** | 2.8 | | |
 
 "There" is `bsdtar`. Ours packs on all cores and `bsdtar` on one, which is most of the difference.
 
@@ -149,17 +153,19 @@ to one, because ours decodes on one.
 
 | | here | there |
 |---|--:|--:|
-| H.264 | 236–254 | ffmpeg 223 |
-| H.265 | 286 | ffmpeg 309 |
-| VP9 | 382–404 | ffmpeg, one thread 374–396 |
-| AV1 | **521–563** | dav1d, one thread 57–61 |
+| H.264 | **144–153** | ffmpeg 77–98 |
+| H.265 | **198–209** | ffmpeg 109–119 |
+| VP9 | **217–227** | ffmpeg 97–120 |
+| AV1 (on all cores here) | **165–187** | dav1d 71–94, ffmpeg 83–110 |
 | A frame of a film, 640×360 | 4–25 | |
-| Raw photo | 17–245 | |
-| Sound: tags, cover, waves | 0.04–3; FLAC **45–57** | |
+| Raw photo | 8–130 | |
+| Sound: tags, cover, waves | 0.04–3; FLAC 19–21 | |
 | Font | 5, with Chinese 32 | |
 
-AV1 is nine times slower than dav1d, whose inner loops are written by hand for each processor. The
-pictures are the same, bit for bit, on every stream that was compared.
+Those decoders are about twice as fast; their inner loops are written by hand for each processor. An
+earlier version of this table had ffmpeg's start and output in its times, which made ours look level.
+These are ffmpeg's own times for decoding. The pictures are the same, bit for bit, on every stream
+that was compared.
 
 ## Programs in colours
 
@@ -168,5 +174,5 @@ pictures are the same, bit for bit, on every stream that was compared.
 | | efblood | bat |
 |---|--:|--:|
 | 65 KB | 9 ms | 237 ms |
-| 19 MB | 1.3 s | 57 s |
+| 19 MB | 0.6 s | 57 s |
 | What it defines, 19 MB | 1.1 s | |
