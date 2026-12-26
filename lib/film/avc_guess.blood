@@ -225,8 +225,14 @@ fn Avc.unblock(mut h: Avc) {
     }
 }
 
-/// One edge: `a` goes over it, `d` along it.
 @inline
+@overflow(wrap)
+priv fn away(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.max(a - b, b - a) }
+
+@inline
+priv fn within(v: simd<i32, 8>, by: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.max(std.simd.i32x8.min(v, by), eights(0) - by) }
+
+/// One edge: `a` goes over it, `d` along it. Eight points at a time.
 @overflow(wrap)
 priv fn line(mut p: Vec<u16>, at: u64, a: u64, d: u64, n: u64, qp: i32, oa: i32, ob: i32, outer: bool, luma: bool, bd: u32) {
     let i = clamp(0, 51, qp + oa).to_u64()
@@ -235,44 +241,76 @@ priv fn line(mut p: Vec<u16>, at: u64, a: u64, d: u64, n: u64, qp: i32, oa: i32,
     if alpha == 0 || beta == 0 { return }
     let reach = REACH[i] << up
     let top = (256i32 << up) - 1
-    for k in 0..n {
-        let c = at + k * d
-        let (p1, p0, q0, q1) = (p[c - 2 * a].to_i32(), p[c - a].to_i32(), p[c].to_i32(), p[c + a].to_i32())
-        if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta { continue }
+    // How many points on each side are read.
+    let wide: u64 = if !luma { 2 } else if outer { 4 } else { 3 }
+    let span = (n - 1) * d + (2 * wide - 1) * a + 1
+    let from = at - wide * a
+    let w = p.slice_mut(from, from + span)
+    for k8 in 0..(n >> 3) {
+        let t: [[i32; 8]; 8] = [[0; 8]; 8]
+        // A point's own place among the eight that lie across the edge: 4 is the first behind it.
+        let first = 4 - wide
+        if d == 1 {
+            for j in 0..(2 * wide) {
+                let row = w[(j * a + k8 * 8)..(j * a + k8 * 8 + 8)]
+                for k in 0..8u64 { t[first + j][k] = row[k].to_i32() }
+            }
+        } else {
+            for k in 0..8u64 {
+                let row = w[((k8 * 8 + k) * d)..((k8 * 8 + k) * d + 2 * wide)]
+                for j in 0..(2 * wide) { t[first + j][k] = row[j].to_i32() }
+            }
+        }
+        let (p1, p0, q0, q1) = (std.simd.i32x8.from_array(t[2]), std.simd.i32x8.from_array(t[3]), std.simd.i32x8.from_array(t[4]), std.simd.i32x8.from_array(t[5]))
+        let much = away(p0, q0)
+        let on = (much < eights(alpha)) & (away(p1, p0) < eights(beta)) & (away(q1, q0) < eights(beta))
+        if !std.simd.boolx8.any(on) { continue }
+        let two = eights(2)
+        // Three on each side may change.
+        let o: [simd<i32, 8>; 6] = [std.simd.i32x8.from_array(t[1]), p1, p0, q0, q1, std.simd.i32x8.from_array(t[6])]
         if !luma {
             if outer {
-                p[c - a] = (2 * p1 + p0 + q1 + 2 >> 2).to_u16()
-                p[c] = (2 * q1 + q0 + p1 + 2 >> 2).to_u16()
+                o[2] = p1 + p1 + p0 + q1 + two >> two
+                o[3] = q1 + q1 + q0 + p1 + two >> two
             } else {
-                let by = clamp(-1 - reach, reach + 1, (q0 - p0 << 2) + p1 - q1 + 4 >> 3)
-                p[c - a] = clamp(0, top, p0 + by).to_u16()
-                p[c] = clamp(0, top, q0 - by).to_u16()
+                let by = within((q0 - p0 << two) + p1 - q1 + eights(4) >> eights(3), eights(reach + 1))
+                o[2] = std.simd.i32x8.clamp(p0 + by, 0, top)
+                o[3] = std.simd.i32x8.clamp(q0 - by, 0, top)
             }
-            continue
-        }
-        let (p2, q2) = (p[c - 3 * a].to_i32(), p[c + 2 * a].to_i32())
-        let (sp, sq) = ((p2 - p0).abs() < beta, (q2 - q0).abs() < beta)
-        if outer {
-            let close = (p0 - q0).abs() < (alpha >> 2) + 2
-            if sp && close {
-                let p3 = p[c - 4 * a].to_i32()
-                p[c - a] = (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4 >> 3).to_u16()
-                p[c - 2 * a] = (p2 + p1 + p0 + q0 + 2 >> 2).to_u16()
-                p[c - 3 * a] = (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4 >> 3).to_u16()
-            } else { p[c - a] = (2 * p1 + p0 + q1 + 2 >> 2).to_u16() }
-            if sq && close {
-                let q3 = p[c + 3 * a].to_i32()
-                p[c] = (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4 >> 3).to_u16()
-                p[c + a] = (p0 + q0 + q1 + q2 + 2 >> 2).to_u16()
-                p[c + 2 * a] = (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4 >> 3).to_u16()
-            } else { p[c] = (2 * q1 + q0 + p1 + 2 >> 2).to_u16() }
         } else {
-            let tc = reach + (if sp { 1i32 } else { 0 }) + (if sq { 1i32 } else { 0 })
-            let by = clamp(0 - tc, tc, (q0 - p0 << 2) + p1 - q1 + 4 >> 3)
-            if sp { p[c - 2 * a] = (p1 + clamp(0 - reach, reach, p2 + (p0 + q0 + 1 >> 1) - 2 * p1 >> 1)).to_u16() }
-            if sq { p[c + a] = (q1 + clamp(0 - reach, reach, q2 + (p0 + q0 + 1 >> 1) - 2 * q1 >> 1)).to_u16() }
-            p[c - a] = clamp(0, top, p0 + by).to_u16()
-            p[c] = clamp(0, top, q0 - by).to_u16()
+            let (p2, q2) = (o[0], o[5])
+            let (sp, sq) = (away(p2, p0) < eights(beta), away(q2, q0) < eights(beta))
+            if outer {
+                let close = much < eights((alpha >> 2) + 2)
+                let (sp, sq) = (sp & close, sq & close)
+                let (p3, q3) = (std.simd.i32x8.from_array(t[0]), std.simd.i32x8.from_array(t[7]))
+                let (all, four, three) = (p0 + q0, eights(4), eights(3))
+                o[2] = std.simd.i32x8.select(sp, p2 + p1 + p1 + all + all + q1 + four >> three, p1 + p1 + p0 + q1 + two >> two)
+                o[1] = std.simd.i32x8.select(sp, p2 + p1 + all + two >> two, p1)
+                o[0] = std.simd.i32x8.select(sp, p3 + p3 + p2 + p2 + p2 + p1 + all + four >> three, p2)
+                o[3] = std.simd.i32x8.select(sq, p1 + all + all + q1 + q1 + q2 + four >> three, q1 + q1 + q0 + p1 + two >> two)
+                o[4] = std.simd.i32x8.select(sq, all + q1 + q2 + two >> two, q1)
+                o[5] = std.simd.i32x8.select(sq, q3 + q3 + q2 + q2 + q2 + q1 + all + four >> three, q2)
+            } else {
+                let (one, none, r) = (eights(1), eights(0), eights(reach))
+                let by = within((q0 - p0 << two) + p1 - q1 + eights(4) >> eights(3), r + std.simd.i32x8.select(sp, one, none) + std.simd.i32x8.select(sq, one, none))
+                let half = p0 + q0 + one >> one
+                o[1] = std.simd.i32x8.select(sp, p1 + within(p2 + half - p1 - p1 >> one, r), p1)
+                o[4] = std.simd.i32x8.select(sq, q1 + within(q2 + half - q1 - q1 >> one, r), q1)
+                o[2] = std.simd.i32x8.clamp(p0 + by, 0, top)
+                o[3] = std.simd.i32x8.clamp(q0 - by, 0, top)
+            }
+        }
+        let (low, high): (u64, u64) = if !luma { (2, 4) } else if outer { (0, 6) } else { (1, 5) }
+        for j in low..high {
+            // Place 1 of the eight is the first of the six.
+            let v = std.simd.i32x8.to_array(std.simd.i32x8.select(on, o[j], std.simd.i32x8.from_array(t[j + 1])))
+            let to = (j + 1 - first) * a + k8 * 8 * d
+            if d == 1 {
+                let row: [u16; 8] = [0; 8]
+                for k in 0..8u64 { row[k] = v[k].to_u16() }
+                let _ = std.slice.copy_from(mut w[to..(to + 8)], row)
+            } else { for k in 0..8u64 { w[to + k * d] = v[k].to_u16() } }
         }
     }
 }
