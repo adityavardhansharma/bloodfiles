@@ -171,6 +171,8 @@ linear struct Shop1 {
     kits: std.sync.Channel<Kit>
     loads: std.sync.Channel<Load>
     rooms: std.sync.Channel<Vec<u16>>
+    /// For a few lines of a row, and what's known of them.
+    few: std.sync.Channel<Part1>
     maps: std.sync.Channel<Maps1>
     y: std.sync.Mutex<Vec<u16>>
     u: std.sync.Mutex<Vec<u16>>
@@ -179,16 +181,17 @@ linear struct Shop1 {
 
 fn Shop1.new() -> Shop1 {
     Shop1 {
-        kits: std.sync.Channel.unbounded<Kit>(), loads: std.sync.Channel.unbounded<Load>(), rooms: std.sync.Channel.unbounded<Vec<u16>>(), maps: std.sync.Channel.unbounded<Maps1>()
+        kits: std.sync.Channel.unbounded<Kit>(), loads: std.sync.Channel.unbounded<Load>(), rooms: std.sync.Channel.unbounded<Vec<u16>>(), few: std.sync.Channel.unbounded<Part1>(), maps: std.sync.Channel.unbounded<Maps1>()
         y: std.sync.Mutex.new<Vec<u16>>([]), u: std.sync.Mutex.new<Vec<u16>>([]), v: std.sync.Mutex.new<Vec<u16>>([])
     }
 }
 
 fn Shop1.close(move s: Shop1) -> [Vec<u16>; 3] {
-    let Shop1 { kits, loads, rooms, maps, y, u, v } = move s
+    let Shop1 { kits, loads, rooms, few, maps, y, u, v } = move s
     std.sync.Channel.release(move kits)
     std.sync.Channel.release(move loads)
     std.sync.Channel.release(move rooms)
+    std.sync.Channel.release(move few)
     std.sync.Channel.release(move maps)
     [std.sync.Mutex.into_inner(move y), std.sync.Mutex.into_inner(move u), std.sync.Mutex.into_inner(move v)]
 }
@@ -230,13 +233,16 @@ fn Av.hand_on(s: Av, r: Row, move b: Built, holes: Vec<Hole1>, shop: Shop1) {
     let all = holes.len()
     for n in 0..holes.len() { if r.lies_on(n) {
         let (a, e) = (std.num.max(if n == 0 { 0 } else { n * 16 - 4 }, y0), std.num.min(n * 16 + 20, y1))
-        if a == y0 && e == y1 { all = n } else { let _ = holes[n].parts.send(if whole { Part1 { built: s.lines(b, a, e), maps: s.known_of(maps, a, e, n), whole } } else { Part1 { built: Built {}, maps: Maps1 {}, whole } }) }
+        if a == y0 && e == y1 { all = n } else { let _ = holes[n].parts.send(if whole { s.some_of(b, maps, a, e, n, shop) } else { Part1 { built: Built {}, maps: Maps1 {}, whole } }) }
     } }
     if all < holes.len() { let _ = holes[all].parts.send(Part1 { built: move b, maps: move maps, whole }) } else { shop.back(move b, move maps) }
 }
 
-/// Some lines of a row, from the fours `a` to `e`.
-priv fn Av.lines(s: Av, b: Built, a: u64, e: u64) -> Built {
+/// Some lines of a row, from the fours `a` to `e`, and what's known of them, for strip `n`.
+priv fn Av.some_of(s: Av, b: Built, m: Maps1, a: u64, e: u64, n: u64, shop: Shop1) -> Part1 {
+    let had = shop.few.try_recv()
+    let q: Part1 = match move had { .Ok(q) => move q, .Err(_) => Part1 { built: Built {}, maps: Maps1 {}, whole: true } }
+    let q = move q
     let g = b.g
     g.y = a
     let size: u64 = 0
@@ -245,27 +251,33 @@ priv fn Av.lines(s: Av, b: Built, a: u64, e: u64) -> Built {
         g.base[p] = size
         size += g.wide[p] * (e - a) * 4 >> sy
     }
-    let px = std.Vec.filled(size, 0u16)
+    let px = std.mem.take(mut q.built.px)
+    if px.len() < size { px = std.Vec.filled(size, 0u16) }
     for p in 0..s.planes {
         let (_, sy) = s.halves(p)
         let (from, n) = (b.g.base[p] + ((a - b.g.y) * 4 >> sy) * g.wide[p], g.wide[p] * (e - a) * 4 >> sy)
         let _ = std.slice.copy_from(mut px[g.base[p]..(g.base[p] + n)], b.px[from..(from + n)])
     }
-    Built { g, w: b.w, h: e - a, px: move px }
-}
-
-/// The same of what's known, for strip `n`.
-priv fn Av.known_of(s: Av, m: Maps1, a: u64, e: u64, n: u64) -> Maps1 {
+    q.built = Built { g, w: b.w, h: e - a, px: move px }
     let (sx, sy) = s.halves(1)
     let (from, to) = ((a - m.from) * s.mw, (e - m.from) * s.mw)
-    let levels = std.Vec.filled(to - from, 0u32)
-    let _ = std.slice.copy_from(mut levels[0..(to - from)], m.levels[from..to])
-    let ring: Vec<u8> = []
-    if n >= m.from16 && (n - m.from16 + 1) * (s.mw >> 4) <= m.ring.len() { ring.push_bytes(m.ring[((n - m.from16) * (s.mw >> 4))..((n - m.from16 + 1) * (s.mw >> 4))]) }
-    Maps1 {
-        flat: m.flat[from..to].to_vec(), levels: move levels, size_y: m.size_y[from..to].to_vec()
-        size_c: if s.planes > 1 { m.size_c[(from >> sx + sy)..(to >> sx + sy)].to_vec() } else { [] }, ring: move ring, from: a, from16: n
+    let many = to - from
+    if q.maps.levels.len() < many {
+        q.maps.flat = std.Vec.zeroed_u8(many)
+        q.maps.size_y = std.Vec.zeroed_u8(many)
+        q.maps.size_c = std.Vec.zeroed_u8(many)
+        q.maps.levels = std.Vec.filled(many, 0u32)
     }
+    let _ = std.slice.copy_from(mut q.maps.flat[0..many], m.flat[from..to])
+    let _ = std.slice.copy_from(mut q.maps.size_y[0..many], m.size_y[from..to])
+    let _ = std.slice.copy_from(mut q.maps.levels[0..many], m.levels[from..to])
+    if s.planes > 1 { let _ = std.slice.copy_from(mut q.maps.size_c[0..(many >> sx + sy)], m.size_c[(from >> sx + sy)..(to >> sx + sy)]) }
+    q.maps.ring.clear()
+    if n >= m.from16 && (n - m.from16 + 1) * (s.mw >> 4) <= m.ring.len() { q.maps.ring.push_bytes(m.ring[((n - m.from16) * (s.mw >> 4))..((n - m.from16 + 1) * (s.mw >> 4))]) }
+    q.maps.from = a
+    q.maps.from16 = n
+    q.whole = true
+    move q
 }
 
 /// Room that's free again.
