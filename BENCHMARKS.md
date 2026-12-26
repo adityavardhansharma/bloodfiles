@@ -127,10 +127,10 @@ list of 1,000 names, 1,000 small files.
 
 | | | here | there |
 |---|---|--:|--:|
-| FTP, curl | read | **331–374** | 164–176 |
-| | write | **553–606** | 436–476 |
-| | list | **25** | 19 |
-| | small files | **1,450** | 1,213 (one connection) |
+| FTP, curl | read | **261–378** | 199–224 |
+| | write | **604–658** | 504–594 |
+| | list | **55** | 29 |
+| | small files | **1,966** | 1,740 (one connection) |
 | FTPS, curl | read | 808–835 | 823–881 |
 | | write | **876–1,031** | 790–872 |
 | | small files | 2,442–2,513 | 2,492–2,772 |
@@ -145,6 +145,9 @@ list of 1,000 names, 1,000 small files.
 | SFTP, 20 ms away (test build) | read | 1,259–1,291 | 5,277 |
 | | write | **5,589–5,649** | 5,230–5,269 |
 | | list | 324 | 747 |
+
+The FTP rows are from 26 December, the others from the 23rd. Since then SMB signs what it sends, and
+was faster than `smbclient` with signing on; the SMB rows are from before, without it.
 
 ## Pictures and films
 
