@@ -1,0 +1,381 @@
+/// Work that isn't finished, kept with all its layers: an OpenRaster file, which GIMP and Krita open
+/// too. Beside what they need is what only we understand: the photo as it came, its recipe, and
+/// every layer as it was made, so that nothing of it is fixed yet.
+namespace convert
+
+/// Something to go on with.
+pub struct Project {
+    pub photo: image.Image, pub notes: Vec<u8>, pub pool: collage.Pool, pub page: collage.Page
+    /// The fonts the words are in, in the order they're counted.
+    pub fonts: Vec<str>
+}
+
+pub fn is_project(name: [u8]) -> bool { kinds.ending(name) == b"ora" }
+
+const MIX: [(str, collage.Blend); 15] = [("svg:src-over", .Normal), ("svg:multiply", .Multiply), ("svg:screen", .Screen), ("svg:overlay", .Overlay), ("svg:soft-light", .SoftLight), ("svg:hard-light", .HardLight), ("svg:darken", .Darken), ("svg:lighten", .Lighten), ("svg:color-dodge", .Dodge), ("svg:color-burn", .Burn), ("svg:plus", .Add), ("svg:difference", .Difference), ("svg:hue", .Hue), ("svg:saturation", .Saturation), ("svg:color", .Colour)]
+priv fn mix_word(b: collage.Blend) -> str {
+    for m in MIX { if m.1 == b { return m.0.clone() } }
+    if b == .Lightness { "svg:luminosity" } else { "svg:src-over" }
+}
+priv fn mix_of(w: str) -> collage.Blend {
+    for m in MIX { if m.0 == w { return m.1 } }
+    if w == "svg:luminosity" { .Lightness } else { .Normal }
+}
+
+/// A zip whose things are packed already.
+struct Case { out: Vec<u8>, list: Vec<u8>, n: u64 }
+priv fn le(mut b: Vec<u8>, v: u64, bytes: u64) { for i in 0..bytes { b.push((v >> (8 * i) & 255).to_u8()) } }
+fn Case.put(mut c: Case, name: str, d: [u8]) {
+    let at = c.out.len()
+    let head: Vec<u8> = []
+    le(mut head, 20, 2)
+    // Names in UTF-8; stored; the first day there is.
+    le(mut head, 0x800, 2)
+    le(mut head, 0, 4)
+    le(mut head, 0x21, 2)
+    le(mut head, std.hash.crc32(d).to_u64(), 4)
+    le(mut head, d.len(), 4)
+    le(mut head, d.len(), 4)
+    le(mut head, name.len(), 2)
+    le(mut head, 0, 2)
+    c.out.push_bytes(b"PK\x03\x04")
+    c.out.push_bytes(head)
+    c.out.push_bytes(std.bytes.of_str(name))
+    c.out.push_bytes(d)
+    c.list.push_bytes(b"PK\x01\x02")
+    le(mut c.list, 20, 2)
+    c.list.push_bytes(head)
+    le(mut c.list, 0, 6)
+    le(mut c.list, 0, 4)
+    le(mut c.list, at, 4)
+    c.list.push_bytes(std.bytes.of_str(name))
+    c.n += 1
+}
+fn Case.close(move c: Case) -> Vec<u8> {
+    let Case { out, list, n } = move c
+    let out = move out
+    let at = out.len()
+    out.push_bytes(list)
+    out.push_bytes(b"PK\x05\x06")
+    le(mut out, 0, 4)
+    le(mut out, n, 2)
+    le(mut out, n, 2)
+    le(mut out, list.len(), 4)
+    le(mut out, at, 4)
+    le(mut out, 0, 2)
+    out
+}
+
+priv fn as_png(i: image.Image) -> Vec<u8> needs { std.tasks.Tasks } {
+    let got = try image.png_encode_wide(i)
+    (move got).ok() ?? []
+}
+
+/// Only where there's something: the picture, and where it goes on the plane.
+priv fn trimmed(px: [u8], w: u64, h: u64) -> (image.Image, u64, u64) {
+    let (x0, y0, x1, y1): (u64, u64, u64, u64) = (w, h, 0, 0)
+    for y in 0..h {
+        let (a, b) = (y * w * 4, (y + 1) * w * 4)
+        let l = a + 3
+        while l < b && px[l] == 0 { l += 4 }
+        if l >= b { continue }
+        let r = b - 1
+        while px[r] == 0 { r -= 4 }
+        x0 = std.num.min(x0, (l - a) / 4)
+        x1 = std.num.max(x1, (r - a) / 4 + 1)
+        y0 = std.num.min(y0, y)
+        y1 = y + 1
+    }
+    if x1 == 0 { return (image.Image { w: 1, h: 1, pixels: [0, 0, 0, 0] }, 0, 0) }
+    let out: Vec<u8> = Vec.with_capacity((x1 - x0) * (y1 - y0) * 4)
+    for y in y0..y1 { out.push_bytes(px[((y * w + x0) * 4)..((y * w + x1) * 4)]) }
+    (image.Image { w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32(), pixels: move out }, x0, y0)
+}
+
+/// Squares as a picture; what has one byte a point is grey.
+priv fn sheet_of(pool: collage.Pool, t: collage.Tiles) -> (image.Image, u64, u64) {
+    let d = pool.flat(t)
+    if t.deep == 4 { return trimmed(d, t.w, t.h) }
+    let px = Vec.zeroed_u8(d.len() * 4)
+    for i in 0..d.len() { if d[i] > 0 {
+        for c in 0..3u64 { px[i * 4 + c] = d[i] }
+        px[i * 4 + 3] = 255
+    } }
+    trimmed(px, t.w, t.h)
+}
+
+priv fn line_safe(s: str) -> str { s.replace("\\", "\\\\").replace("\n", "\\n") }
+priv fn line_back(s: str) -> str {
+    let (out, b, i): (Vec<u8>, [u8], u64) = ([], std.bytes.of_str(s), 0)
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() {
+            out.push(if b[i + 1] == 'n' { '\n' } else { b[i + 1] })
+            i += 2
+            continue
+        }
+        out.push(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+priv fn dyed(c: [u8; 3]) -> str { "${c[0]} ${c[1]} ${c[2]}" }
+
+/// Keeps everything at `to`. `photo`: as it came; `from`: the file it came from.
+pub fn keep_project(pool: collage.Pool, page: collage.Page, fonts: collage.Fonts, photo: image.Image, from: [u8], to: [u8]) -> i32 needs { std.os.Libc, std.tasks.Tasks, kernel.Calls } {
+    let c = Case { out: [], list: [], n: 0 }
+    c.put("mimetype", b"image/openraster")
+    // For everyone: as it looks, and each layer that's a picture on its own.
+    let base = photo.clone()
+    let bare = collage.Page { recipe: page.recipe.clone(), mend: page.mend.clone() }
+    let made = pool.print(bare, mut base, fonts)
+    let (w, h) = (made.w.to_u64(), made.h.to_u64())
+    let (tw, th) = page.recipe.turned(photo.w.to_f64(), photo.h.to_f64())
+    let eye = collage.View { x: std.f64.round(page.recipe.crop[0].to_f64() * tw), y: std.f64.round(page.recipe.crop[1].to_f64() * th), k: 1.0, w, h }
+    let all: Vec<str> = []
+    for l in page.layers {
+        if l.what is .Develop { .. } || l.what is .Blur { .. } || l.what is .Squares { .. } { continue }
+        let px = Vec.zeroed_u8(w * h * 4)
+        pool.lay([collage.Layer { shown: true, alpha: 1.0, blend: .Normal, ..l.clone() }], fonts, eye, mut px)
+        let (i, x, y) = trimmed(px, w, h)
+        c.put("data/layer${l.id}.png", as_png(i))
+        let name = std.bytes.Bytes.new()
+        xml.escape_attr(mut name, l.name)
+        all.push("<layer name=\"${std.text.from_utf8_lossy(name)}\" src=\"data/layer${l.id}.png\" x=\"$x\" y=\"$y\" opacity=\"${l.alpha}\" visibility=\"${if l.shown { "visible" } else { "hidden" }}\" composite-op=\"${mix_word(l.blend)}\"/>")
+    }
+    let stack = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<image version=\"0.0.3\" w=\"$w\" h=\"$h\"><stack>"
+    for i in 0..all.len() { stack = "$stack${all[all.len() - 1 - i]}" }
+    stack = "$stack<layer name=\"Photo\" src=\"data/photo.png\" x=\"0\" y=\"0\"/></stack></image>\n"
+    c.put("stack.xml", std.bytes.of_str(stack))
+    c.put("data/photo.png", as_png(made))
+    let whole = made.clone()
+    pool.lay(page.layers, fonts, eye, mut whole.pixels)
+    c.put("mergedimage.png", as_png(whole))
+    let (sw, sh) = thumbs.fit(whole.w, whole.h, 256)
+    let small = try image.resize_with_cap(whole, sw, sh, 1 << 30)
+    if move small is .Ok(s) { c.put("Thumbnails/thumbnail.png", as_png(s)) }
+
+    // For ourselves: how it came to look like that.
+    let (kept, ending) = came_from(from)
+    if kept.len() == 0 {
+        kept = as_png(photo)
+        ending = "png"
+    }
+    c.put("own/photo.$ending", kept)
+    let t = "bloodfile 1\nphoto $ending\nmade ${page.made}\nplane ${tw.to_u64()} ${th.to_u64()}\n"
+    for n in fonts.names { t = "${t}face $n\n" }
+    for r in page.recipe.say().split("\n") { if r != "" { t = "${t}set $r\n" } }
+    if !page.mend.empty() {
+        let (i, x, y) = sheet_of(pool, page.mend)
+        c.put("own/mend.png", as_png(i))
+        t = "${t}mend $x $y ${page.mend.w} ${page.mend.h}\n"
+    }
+    for l in page.layers {
+        let q = l.place
+        t = "${t}layer ${l.id}\nname ${line_safe(l.name)}\nlook ${if l.shown { 1u32 } else { 0u32 }} ${l.alpha} ${mix_word(l.blend)} ${l.blend.name()}\nplace ${q.x} ${q.y} ${q.w} ${q.h} ${q.turn}\n"
+        match l.what {
+            .Paint { tiles } => {
+                let (i, x, y) = sheet_of(pool, tiles)
+                c.put("own/paint${l.id}.png", as_png(i))
+                t = "${t}paint $x $y ${tiles.w} ${tiles.h}\n"
+            }
+            .Picture { pic } => {
+                c.put("own/picture${l.id}.png", as_png(pool.pics[pic.to_u64()][0]))
+                t = "${t}picture\n"
+            }
+            .Words { words } => t = "${t}words ${words.size} ${words.font} ${words.align} ${words.lines} ${words.gap} ${words.edge} ${words.plate} ${words.shadow} ${dyed(words.ink)} ${dyed(words.edge_ink)} ${dyed(words.plate_ink)}\ntext ${line_safe(words.text)}\n"
+            .Figure { figure } => t = "${t}figure ${what_form(figure.form)} ${if figure.filled { 1u32 } else { 0u32 }} ${figure.line} ${figure.round} ${figure.sides} ${dyed(figure.ink)}\n"
+            .Develop { recipe } => {
+                t = "${t}develop\n"
+                for r in recipe.say().split("\n") { if r != "" { t = "${t}set $r\n" } }
+            }
+            .Blur { by } => t = "${t}blur $by\n"
+            .Squares { by } => t = "${t}squares $by\n"
+        }
+        if l.mask is .Some(m) {
+            let (i, x, y) = sheet_of(pool, m)
+            c.put("own/mask${l.id}.png", as_png(i))
+            t = "${t}mask $x $y ${m.w} ${m.h}\n"
+        }
+    }
+    c.put("own/page.txt", std.bytes.of_str(t))
+    save(to, c.close())
+}
+
+/// The photo's own bytes, as they were before any of this, and what kind they are.
+priv fn came_from(from: [u8]) -> (Vec<u8>, str) needs { std.os.Libc } {
+    let d = disk.read_upto(from, 1 << 30) ?? []
+    if !is_project(from) { return (move d, std.text.from_utf8_lossy(kinds.ending(from))) }
+    let Some(b) = packs.bag(move d) else { return ([], "") }
+    for l in std.text.from_utf8_lossy(b.open("own/page.txt")).split("\n") { if l.starts_with("photo ") { return (b.open(std.bytes.of_str("own/photo.${l[6..l.len()]}")), "${l[6..l.len()]}") } }
+    ([], "")
+}
+
+priv fn what_form(f: collage.Form) -> str { match f { .Box => "box", .Oval => "oval", .Line => "line", .Arrow => "arrow", .Star => "star", .Polygon => "polygon" } }
+priv fn form_from(w: str) -> collage.Form { match w { "oval" => .Oval, "line" => .Line, "arrow" => .Arrow, "star" => .Star, "polygon" => .Polygon, _ => .Box } }
+
+priv fn from_png(b: packs.Bag, name: str) -> Option<image.Image> {
+    let got = try image.decode(b.open(std.bytes.of_str(name)), image.Caps { max_pixels: 1 << 30 })
+    (move got).ok()
+}
+
+/// A picture from the file back into squares.
+priv fn tiled(b: packs.Bag, mut pool: collage.Pool, name: str, n: Vec<f32>, deep: u64) -> collage.Tiles {
+    if n.len() < 4 || n[2] > 65535.0 || n[3] > 65535.0 || n[2] * n[3] > 1.0e9 { return collage.Tiles {} }
+    let (x, y, w, h) = (n[0].to_u64(), n[1].to_u64(), n[2].to_u64(), n[3].to_u64())
+    let Some(i) = from_png(b, name) else { return collage.Tiles.new(w, h, deep) }
+    let px = Vec.zeroed_u8(w * h * deep)
+    let (iw, ih) = (i.w.to_u64(), i.h.to_u64())
+    for r in 0..ih { if y + r < h { for k in 0..iw { if x + k < w {
+        let (o, to) = ((r * iw + k) * 4, ((y + r) * w + x + k) * deep)
+        for c in 0..deep { px[to + c] = i.pixels[o + c] }
+    } } } }
+    pool.cut(px, w, h, deep)
+}
+
+priv fn numbers(words: Vec<str>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for w in words { out.push(((try std.num.parse_f64(w)).ok() ?? 0.0).to_f32()) }
+    out
+}
+
+/// Names the fonts of its words the way `s` counts them.
+pub fn Project.lettered(mut p: Project, mut s: Shelf) needs { std.os.Libc } {
+    for i in 0..p.page.layers.len() { if p.page.layers[i].what is .Words { words } {
+        let w = words.clone()
+        let n = w.font.to_u64()
+        w.font = if n < p.fonts.len() { s.font(p.fonts[n]) ?? 0 } else { 0 }
+        s.spare(w.text)
+        p.page.layers[i].what = .Words { words: move w }
+    } }
+}
+
+/// What was kept, or nothing where that isn't such a file.
+pub fn open_project(path: [u8]) -> Option<Project> needs { std.os.Libc, std.tasks.Tasks } {
+    let b = packs.bag(disk.read_upto(path, 2 << 30) ?? [])?
+    let own = std.text.from_utf8_lossy(b.open("own/page.txt"))
+    if !own.starts_with("bloodfile 1\n") { return foreign(b) }
+    let pool = collage.Pool.new()
+    let page = collage.Page {}
+    let photo: Option<(image.Image, Vec<u8>)> = .None
+    let fonts: Vec<str> = []
+    for line in own.split("\n") {
+        let words: Vec<str> = []
+        for w in line.split(" ") { if w != "" { words.push("$w") } }
+        if words.len() == 0 { continue }
+        let rest = if line.len() > words[0].len() + 1 { "${line[(words[0].len() + 1)..line.len()]}" } else { "" }
+        let first = words[0].clone()
+        let n = numbers(words[1..].to_vec())
+        // A layer's own lines come after it.
+        let at = page.layers.len()
+        match first {
+            "photo" => photo = read_bytes(b.open(std.bytes.of_str("own/photo.$rest")), rest)
+            "made" => if n.len() > 0 { page.made = n[0].to_u32() }
+            "face" => fonts.push(move rest)
+            "set" => {
+                let _ = if words.len() < 2 { "" } else if at == 0 { page.recipe.hear(words[1], words[2..].to_vec()) } else if page.layers[at - 1].what is .Develop { recipe } {
+                    let r = recipe.clone()
+                    let bad = r.hear(words[1], words[2..].to_vec())
+                    page.layers[at - 1].what = .Develop { recipe: move r }
+                    bad
+                } else { "" }
+            }
+            "mend" => page.mend = tiled(b, mut pool, "own/mend.png", n, 4)
+            "layer" => if n.len() > 0 { page.layers.push(collage.Layer { id: n[0].to_u32() }) }
+            _ => if at > 0 {
+                let id = page.layers[at - 1].id
+                match first {
+                    "name" => page.layers[at - 1].name = line_back(rest)
+                    "look" => if words.len() > 4 {
+                        page.layers[at - 1].shown = n[0] > 0.0
+                        page.layers[at - 1].alpha = std.num.clamp(n[1], 0.0, 1.0)
+                        page.layers[at - 1].blend = collage.blend_named(std.text.join(words[4..].to_vec(), " ")) ?? mix_of(words[3])
+                    }
+                    "place" => if n.len() > 4 { page.layers[at - 1].place = collage.Place { x: n[0], y: n[1], w: n[2], h: n[3], turn: n[4] } }
+                    "paint" => page.layers[at - 1].what = .Paint { tiles: tiled(b, mut pool, "own/paint$id.png", n, 4) }
+                    "mask" => page.layers[at - 1].mask = .Some(tiled(b, mut pool, "own/mask$id.png", n, 1))
+                    "picture" => if from_png(b, "own/picture$id.png") is .Some(i) { page.layers[at - 1].what = .Picture { pic: pool.keep(i.clone()) } }
+                    "words" => if n.len() > 16 { page.layers[at - 1].what = .Words { words: collage.Words { text: "", size: n[0], font: n[1].to_u32(), align: n[2].to_u32(), lines: n[3], gap: n[4], edge: n[5], plate: n[6], shadow: n[7], ink: dye(n, 8), edge_ink: dye(n, 11), plate_ink: dye(n, 14) } } }
+                    "text" => if page.layers[at - 1].what is .Words { words: w } {
+                        let w = w.clone()
+                        w.text = line_back(rest)
+                        page.layers[at - 1].what = .Words { words: move w }
+                    }
+                    "figure" => if n.len() > 7 { page.layers[at - 1].what = .Figure { figure: collage.Figure { form: form_from(words[1]), filled: n[1] > 0.0, line: n[2], round: n[3], sides: n[4].to_u32(), ink: dye(n, 5) } } }
+                    "develop" => page.layers[at - 1].what = .Develop { recipe: darkroom.Recipe {} }
+                    "blur" => if n.len() > 0 { page.layers[at - 1].what = .Blur { by: n[0] } }
+                    "squares" => if n.len() > 0 { page.layers[at - 1].what = .Squares { by: n[0] } }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let (i, notes) = (move photo)?
+    .Some(Project { photo: move i, notes: move notes, pool: move pool, page: move page, fonts: move fonts })
+}
+
+priv fn dye(n: Vec<f32>, i: u64) -> [u8; 3] { [shade(n[i]), shade(n[i + 1]), shade(n[i + 2])] }
+priv fn shade(x: f32) -> u8 { std.num.clamp(x, 0.0, 255.0).to_u8() }
+priv fn far(tag: [u8], name: str, usual: f32) -> f32 {
+    let Some(t) = said_of(tag, name) else { return usual }
+    let n = ((try std.num.parse_f64(t)).ok() ?? usual.to_f64()).to_f32()
+    if n != n || n.abs() > 1.0e6 { usual } else { n }
+}
+
+/// What another program made: every layer is a picture.
+priv fn foreign(b: packs.Bag) -> Option<Project> needs { std.tasks.Tasks } {
+    let s = b.open("stack.xml")
+    let (w, h): (u64, u64) = (0, 0)
+    let pool = collage.Pool.new()
+    let found: Vec<collage.Layer> = []
+    // Where the stacks around it begin, how much is seen of them, and whether anything.
+    let around: Vec<(f32, f32, f32, bool)> = [(0.0, 0.0, 1.0, true)]
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] != '<' {
+            i += 1
+            continue
+        }
+        let e = i
+        let quote: u8 = 0
+        while e < s.len() && (s[e] != '>' || quote != 0) {
+            if quote != 0 { if s[e] == quote { quote = 0 } } else if s[e] == '"' || s[e] == '\'' { quote = s[e] }
+            e += 1
+        }
+        let tag = s[(i + 1)..e]
+        let up = around[around.len() - 1]
+        let seen = (said_of(tag, "visibility") ?? "visible") != "hidden"
+        if tag.starts_with(b"image") {
+            w = std.num.clamp(far(tag, "w", 0.0), 0.0, 65535.0).to_u64()
+            h = std.num.clamp(far(tag, "h", 0.0), 0.0, 65535.0).to_u64()
+        } else if tag.starts_with(b"/stack") { if around.len() > 1 { let _ = (try around.pop()).ok() } } else if tag.starts_with(b"stack") {
+            if !tag.ends_with(b"/") { around.push((up.0 + far(tag, "x", 0.0), up.1 + far(tag, "y", 0.0), up.2 * far(tag, "opacity", 1.0), up.3 && seen)) }
+        } else if tag.starts_with(b"layer") {
+            if from_png(b, said_of(tag, "src") ?? "") is .Some(p) {
+                let (pw, ph) = (p.w.to_f32(), p.h.to_f32())
+                found.push(collage.Layer { name: said_of(tag, "name") ?? "Picture", shown: up.3 && seen, alpha: std.num.clamp(up.2 * far(tag, "opacity", 1.0), 0.0, 1.0), blend: mix_of(said_of(tag, "composite-op") ?? ""), what: .Picture { pic: pool.keep(p.clone()) }, place: collage.Place { x: up.0 + far(tag, "x", 0.0) + pw / 2.0, y: up.1 + far(tag, "y", 0.0) + ph / 2.0, w: pw, h: ph } })
+            }
+        }
+        i = e + 1
+    }
+    if w == 0 || h == 0 || w * h > 1 << 28 { return .None }
+    let page = collage.Page {}
+    for k in 0..found.len() { let _ = page.add(found[found.len() - 1 - k].clone()) }
+    .Some(Project { photo: image.Image { w: w.to_u32(), h: h.to_u32(), pixels: Vec.zeroed_u8(w * h * 4) }, notes: [], pool: move pool, page: move page, fonts: [] })
+}
+
+/// What a tag says about `name`.
+priv fn said_of(tag: [u8], name: str) -> Option<str> {
+    let n = std.bytes.of_str(name)
+    let i: u64 = 1
+    while i + n.len() + 2 < tag.len() {
+        if (tag[i - 1] == ' ' || tag[i - 1] == '\n' || tag[i - 1] == '\t') && tag[i..(i + n.len())] == n && tag[i + n.len()] == '=' {
+            let q = tag[i + n.len() + 1]
+            let from = i + n.len() + 2
+            let to = from
+            while to < tag.len() && tag[to] != q { to += 1 }
+            return .Some(xml.decode(tag[from..to]))
+        }
+        i += 1
+    }
+    .None
+}
