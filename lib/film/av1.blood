@@ -1084,6 +1084,15 @@ priv fn Av.places(s: Av, first: u64, last: u64, from: u64, part: u64) -> Vec<Til
 
 /// Reads a tile. With `rows` each large square goes there, in order.
 fn Av.read_tile(mut s: Av, x: Tile1, bytes: Vec<u8>, old: Refs1, rows: Vec<Row>, shop: Option<view Shop1>) fails { Trouble } {
+    s.open_tile(x, bytes)
+    for i in 0..s.rows_in(x) { s.tile_row(i, old, rows, x.row + i, shop)? }
+}
+
+/// How many rows of large squares a tile has.
+fn Av.rows_in(s: Av, x: Tile1) -> u64 { steps_to(x.r0, x.r1, if s.o.big { 32 } else { 16 }) }
+
+/// Begins with a tile.
+fn Av.open_tile(mut s: Av, x: Tile1, bytes: Vec<u8>) {
     s.d = bytes[x.from..x.to].to_vec()
     s.r0 = x.r0
     s.r1 = x.r1
@@ -1092,16 +1101,6 @@ fn Av.read_tile(mut s: Av, x: Tile1, bytes: Vec<u8>, old: Refs1, rows: Vec<Row>,
     s.b.start(s.d, 0, s.d.len())
     s.b.fixed = s.fixed
     let _ = std.slice.copy_from(mut s.cdf[0..s.first.len()], s.first)
-    s.tile(old, rows, x.row, shop)?
-}
-
-/// A symbol, by where its likelihoods are.
-@inline(always)
-fn Av.one(mut s: Av, at: u64, n: u64) -> u64 { s.b.one(s.d, mut s.cdf, at, n) }
-
-@overflow(wrap)
-priv fn Av.tile(mut s: Av, old: Refs1, rows: Vec<Row>, from: u64, shop: Option<view Shop1>) fails { Trouble } {
-    let row = from
     s.now_q = s.q
     s.now_level = [0; 4]
     for p in 0..3u64 {
@@ -1109,50 +1108,56 @@ priv fn Av.tile(mut s: Av, old: Refs1, rows: Vec<Row>, from: u64, shop: Option<v
         s.mend_last[p] = [3, -7, 15, 3, -7, 15]
         s.guide_last[p] = [-32, 31]
     }
+}
+
+/// A symbol, by where its likelihoods are.
+@inline(always)
+fn Av.one(mut s: Av, at: u64, n: u64) -> u64 { s.b.one(s.d, mut s.cdf, at, n) }
+
+/// Reads row `i` of the tile it's at.
+@overflow(wrap)
+fn Av.tile_row(mut s: Av, i: u64, old: Refs1, rows: Vec<Row>, row: u64, shop: Option<view Shop1>) fails { Trouble } {
     let l: u64 = if s.o.big { 7 } else { 6 }
     let n = 1u64 << l - 2
-    for i in 0..steps_to(s.r0, s.r1, n) {
-        let r = s.r0 + i * n
-        if rows.len() > 0 {
-            s.off = r
-            s.off16 = r >> 4
+    let r = s.r0 + i * n
+    if rows.len() > 0 {
+        s.off = r
+        s.off16 = r >> 4
+    }
+    s.le_some = [[0; 48]; 3]
+    for j in 0..steps_to(s.c0, s.c1, n) {
+        let c = s.c0 + j * n
+        s.fresh = s.finer
+        for p in 0..s.planes {
+            let (sx, sy) = s.halves(p)
+            let (w, h) = (s.c1 - c >> sx, s.r1 - r >> sy)
+            let (mx, my) = (n >> sx, n >> sy)
+            s.done[p][0] = (2u64 << std.num.min(w, mx + 1)) - 1
+            for y in 1..(my + 2) { s.done[p][y] = if y <= h && y <= my { 1 } else { 0 } }
+            if s.mend[p] > 0 { s.parts(p, r, c, n) }
         }
-        s.le_some = [[0; 48]; 3]
-        for j in 0..steps_to(s.c0, s.c1, n) {
-            let c = s.c0 + j * n
-            s.fresh = s.finer
-            for p in 0..s.planes {
-                let (sx, sy) = s.halves(p)
-                let (w, h) = (s.c1 - c >> sx, s.r1 - r >> sy)
-                let (mx, my) = (n >> sx, n >> sy)
-                s.done[p][0] = (2u64 << std.num.min(w, mx + 1)) - 1
-                for y in 1..(my + 2) { s.done[p][y] = if y <= h && y <= my { 1 } else { 0 } }
-                if s.mend[p] > 0 { s.parts(p, r, c, n) }
-            }
-            s.divide(r, c, l, old)
-            if s.lost || s.b.at > s.b.end + 16 { fail Trouble.Broken }
-            if s.keeps {} else if rows.len() == 0 { s.at_once(old) } else if j % PARCEL == PARCEL - 1 || c + n >= s.c1 { let _ = rows[row].load.send(std.mem.replace(mut s.load, a_load(shop))) }
-        }
-        if s.keeps {
-            s.loads.push(std.mem.take(mut s.load))
-            if s.spare.loads.len() > 0 { s.load = (try s.spare.loads.pop()).ok() ?? Load {} }
-        }
-        if rows.len() > 0 {
-            let _ = rows[row].maps.send(s.known())
-            let had: Option<Maps1> = .None
-            if shop is .Some(q) { had = q.maps.try_recv().ok() }
-            if move had is .Some(m) {
-                let m = move m
-                std.slice.fill(mut m.flat[0..m.flat.len()], 0)
-                std.slice.fill(mut m.ring[0..m.ring.len()], 255)
-                s.flat = std.mem.take(mut m.flat)
-                s.levels = std.mem.take(mut m.levels)
-                s.size_y = std.mem.take(mut m.size_y)
-                s.size_c = std.mem.take(mut m.size_c)
-                s.ring_map = std.mem.take(mut m.ring)
-            } else { s.know(n * 4) }
-        }
-        row += 1
+        s.divide(r, c, l, old)
+        if s.lost || s.b.at > s.b.end + 16 { fail Trouble.Broken }
+        if s.keeps {} else if rows.len() == 0 { s.at_once(old) } else if j % PARCEL == PARCEL - 1 || c + n >= s.c1 { let _ = rows[row].load.send(std.mem.replace(mut s.load, a_load(shop))) }
+    }
+    if s.keeps {
+        s.loads.push(std.mem.take(mut s.load))
+        if s.spare.loads.len() > 0 { s.load = (try s.spare.loads.pop()).ok() ?? Load {} }
+    }
+    if rows.len() > 0 {
+        let _ = rows[row].maps.send(s.known())
+        let had: Option<Maps1> = .None
+        if shop is .Some(q) { had = q.maps.try_recv().ok() }
+        if move had is .Some(m) {
+            let m = move m
+            std.slice.fill(mut m.flat[0..m.flat.len()], 0)
+            std.slice.fill(mut m.ring[0..m.ring.len()], 255)
+            s.flat = std.mem.take(mut m.flat)
+            s.levels = std.mem.take(mut m.levels)
+            s.size_y = std.mem.take(mut m.size_y)
+            s.size_c = std.mem.take(mut m.size_c)
+            s.ring_map = std.mem.take(mut m.ring)
+        } else { s.know(n * 4) }
     }
 }
 
