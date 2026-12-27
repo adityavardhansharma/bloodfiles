@@ -1,0 +1,218 @@
+/// What's heard, for models that can listen: pieces of sound as small as speech needs, sixteen
+/// thousand numbers a second and one channel, cut where it's quiet, each knowing when it begins.
+namespace watch
+
+/// A second of sound costs a model about this many tokens at most.
+const EAR_TOKENS: i64 = 32
+/// How long a piece is at most. All who listen take that much at once.
+const PIECE: i64 = 300_000_000
+const LOW: u64 = 16000
+
+pub struct Clip { pub name: str, pub from: i64, pub to: i64, pub loud: f32 }
+
+/// Brings sound down (or up) to sixteen thousand a second: each number is made of those around it,
+/// weighed so that nothing too high to be kept folds back.
+struct Lower { up: u64, down: u64, taps: u64, by: Vec<f32>, x: Vec<f32>, phase: u64 = 0, out: Vec<u8> = [] }
+
+fn common(a: u64, b: u64) -> u64 { if b == 0 { a } else { common(b, a % b) } }
+
+fn Lower.new(rate: u64) -> Lower {
+    let g = common(rate, LOW)
+    let (up, down) = (LOW / g, rate / g)
+    // How much of the band is kept: up to where a sixteenth is left for the slope.
+    let part = std.num.min(LOW.to_f64() / rate.to_f64(), 1.0) * 0.94
+    let taps = (64.0 / part).to_u64() + 15 >> 4 << 4
+    let by: Vec<f32> = Vec.with_capacity(up * taps)
+    let half = taps.to_f64() / 2.0
+    for p in 0..up {
+        let row: Vec<f64> = []
+        let sum = 0.0
+        for i in 0..taps {
+            let t = i.to_f64() - half + 1.0 - p.to_f64() / up.to_f64()
+            let a = t * part * 3.141592653589793
+            let u = t / half
+            let w = if u.abs() >= 1.0 { 0.0 } else { 0.42 + 0.5 * (3.141592653589793 * u).cos() + 0.08 * (6.283185307179586 * u).cos() }
+            let v = (if a.abs() < 0.000000001 { 1.0 } else { a.sin() / a }) * w
+            sum += v
+            row.push(v)
+        }
+        for v in row { by.push((v / sum).to_f32()) }
+    }
+    // The first number stands in the middle of its neighbours: before it there's nothing.
+    Lower { up, down, taps, by, x: std.Vec.filled<f32>(taps / 2 - 1, 0.0) }
+}
+
+@inline(always)
+priv fn weighed(a: [f32], b: [f32]) -> f32 {
+    let sum = std.simd.f32x8.splat(0.0)
+    let more = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 16 <= a.len() && i + 16 <= b.len() {
+        sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), sum)
+        more = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), more)
+        i += 16
+    }
+    std.simd.f32x8.reduce_add(sum + more)
+}
+
+/// Makes all that can be made of what's there.
+fn Lower.run(mut l: Lower) {
+    let x = std.mem.take(mut l.x)
+    let (at, n): (u64, u64) = (0, x.len())
+    while at + l.taps <= n {
+        let v = (std.num.clamp(weighed(x[at..(at + l.taps)], l.by[(l.phase * l.taps)..((l.phase + 1) * l.taps)]), -1.0, 1.0) * 32767.0).round().to_i32().cast_unsigned()
+        l.out.push((v & 255).to_u8())
+        l.out.push((v >> 8 & 255).to_u8())
+        l.phase += l.down
+        at += l.phase / l.up
+        l.phase %= l.up
+    }
+    // Steps are shorter than what's looked at: there's always more than is left out.
+    l.x = x.slice(std.num.min(at, n), n)
+}
+
+/// One number of all channels: what's in the middle counts most, as that's where people speak;
+/// the deepest sounds don't.
+fn mixed(x: [f32], ch: u64, mut out: Vec<f32>) {
+    if ch == 1 {
+        for v in x { out.push(v) }
+        return
+    }
+    let i: u64 = 0
+    while i + ch <= x.len() {
+        if ch == 2 { out.push((x[i] + x[i + 1]) * 0.5) } else {
+            let (sum, all): (f32, f32) = (0.0, 0.0)
+            for c in 0..ch {
+                let w: f32 = if c == 2 { 1.0 } else if c == 3 && ch > 5 { 0.0 } else { 0.5 }
+                sum += x[i + c] * w
+                all += w
+            }
+            out.push(sum / all * 1.4)
+        }
+        i += ch
+    }
+}
+
+/// The sound of a track from one time to another, as a file that says how it's written.
+fn voice(n: u64, from: i64, to: i64) -> Vec<u8> needs { tape.Source } {
+    let want = ((to - from).to_u64() * LOW / 1_000_000) * 2
+    let got = try tape.open()
+    let Ok(x) = move got else { return [] }
+    let t = move x
+    if n >= t.tracks.len() { return [] }
+    let Some(e) = play.Ear.new(t.tracks[n]) else { return [] }
+    let e = move e
+    t.only(n)
+    // Some decoders need a little before what counts.
+    let _ = t.seek(std.num.max(from - 200_000, 0))
+    let (x, rate, next): (Vec<f32>, u64, i64) = ([], 0, 0)
+    let l = Lower.new(LOW)
+    while l.out.len() < want && t.packet() is .Some(p) {
+        x.clear()
+        e.packet(p.d, mut x)
+        if x.len() == 0 || e.channels == 0 || e.rate == 0 { continue }
+        if e.rate.to_u64() != rate {
+            // How fast it is may turn out only now. What was made already stays.
+            rate = e.rate.to_u64()
+            let had = std.mem.take(mut l.out)
+            l = Lower.new(rate)
+            next = (had.len() / 2).to_i64() * rate.to_i64() / LOW.to_i64()
+            l.out = move had
+        }
+        let ch = e.channels.to_u64()
+        let at = (p.time - t.tracks[n].skip - from) * rate.to_i64() / 1_000_000
+        let first: u64 = 0
+        // Small differences are how times are rounded; a hole is silence, so that times stay true.
+        if at > next + rate.to_i64() / 20 { for _ in 0..std.num.min(at - next, (to - from) / 1_000_000 * rate.to_i64() + rate.to_i64()) { l.x.push(0.0) } } else if at < next - rate.to_i64() / 20 || next == 0 && at < 0 { first = std.num.min((next - at).to_u64(), x.len() / ch) }
+        next = std.num.max(next, at + (x.len() / ch).to_i64())
+        if first * ch < x.len() { mixed(x[(first * ch)..x.len()], ch, mut l.x) }
+        if l.x.len() > 16384 { l.run() }
+    }
+    for _ in 0..l.taps { l.x.push(0.0) }
+    l.run()
+    l.out.truncate(want)
+    while l.out.len() < want { l.out.push(0) }
+    let d: Vec<u8> = Vec.with_capacity(want + 44)
+    d.push_bytes(b"RIFF")
+    four(mut d, want + 36)
+    d.push_bytes(b"WAVEfmt ")
+    four(mut d, 16)
+    // Plain numbers, one channel.
+    d.push_bytes([1u8, 0, 1, 0])
+    four(mut d, LOW)
+    four(mut d, LOW * 2)
+    d.push_bytes([2u8, 0, 16, 0])
+    d.push_bytes(b"data")
+    four(mut d, want)
+    d.push_bytes(l.out)
+    move d
+}
+priv fn four(mut d: Vec<u8>, v: u64) { for i in 0..4u64 { d.push((v >> 8 * i & 255).to_u8()) } }
+
+/// Where to cut: pieces no longer than they may be, each ending where it's quietest in its last
+/// fifth, so that no word is torn apart.
+fn pieces(h: Heard, from: i64, to: i64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    let at = from
+    while to - at > PIECE {
+        let (best, least): (i64, f32) = (at + PIECE, 1000.0)
+        let t = at + PIECE * 4 / 5
+        while t < at + PIECE {
+            // Three tenths of a second together: a pause, not the gap within a word.
+            let v = h.at(t - 100_000, t + 200_000)
+            if v <= least {
+                least = v
+                best = t + 50_000
+            }
+            t += 100_000
+        }
+        out.push((at, best))
+        at = best
+    }
+    out.push((at, to))
+    move out
+}
+
+/// The sound of the film, or of a stretch of it, in files.
+fn Answer.voiced(mut a: Answer, k: Known) needs { tape.Source, std.tasks.Tasks } {
+    let Some(n) = k.sound else {
+        a.wrong = if k.sounds.len() == 0 { "it has no sound" } else { "its sound can't be decoded: ${listed(k.sounds, ", ")}" }
+        return
+    }
+    let cuts = pieces(k.heard, k.from, k.to)
+    let clips: Vec<Clip> = []
+    scope {
+        let hands: Vec<std.tasks.Task<Vec<u8>, std.tasks.NoError>> = []
+        for (from, to) in cuts {
+            // Nobody has to listen to silence.
+            let db = k.heard.at(from, to)
+            if db < -75.0 { continue }
+            clips.push(Clip { name: "voice-${clips.len() + 1}.wav", from, to, loud: db })
+            hands.push(fork { voice(n, from, to) })
+        }
+        let i: u64 = 0
+        for h in move hands {
+            let d = std.tasks.Task.join_ok(move h)
+            a.sounds.push(Page { name: clips[i].name.clone(), d: move d, w: 0, h: 0 })
+            i += 1
+        }
+    }
+    if clips.len() == 0 {
+        a.wrong = "there's only silence"
+        return
+    }
+    let out = "${k.head()}${if k.voices.len() > 0 { "It has captions: --words gives what's said for far fewer tokens. Listen for how it's said, and for what isn't speech.\n" } else { "" }}\n"
+    let rows: Vec<str> = []
+    let long: i64 = 0
+    for c in clips {
+        long += c.to - c.from
+        out = "$out${c.name}  ${clock(c.from)}–${clock(c.to)}  ${loud(c.loud)}${if c.from > 0 { "; add ${clock(c.from)} to times in it" } else { "" }}\n"
+        rows.push("{\"file\":${json(c.name)},\"from\":${sec(c.from)},\"to\":${sec(c.to)},\"sound\":${json(loud(c.loud))}}")
+    }
+    let hush: Vec<str> = []
+    for e in k.events { if e.1 > e.0 { hush.push("${clock(e.0)}–${clock(e.1)}") } }
+    if hush.len() > 0 && hush.len() <= 40 { out = "${out}Silent: ${listed(hush, ", ")}\n" }
+    a.cost = (long * EAR_TOKENS / 1_000_000).to_u64()
+    a.text = move out
+    a.data = "{\"name\":${json(k.name)},\"seconds\":${sec(k.long)},\"captions\":${if k.voices.len() > 0 { "true" } else { "false" }},\"rate\":$LOW,\"channels\":1,\"media_type\":\"audio/wav\",\"voice\":[${listed(rows, ",")}]}"
+}

@@ -78,6 +78,7 @@ Marked `+` are things the old programs can't do.
 - [x] `+` A player: H.264, H.265, VP9 and AV1 pictures, through the graphics card where it can; captions, tracks, speed. Not yet: AV1 with movement on our own decoder, captions made of pictures (PGS)
 - [x] `+` Sound: AAC, HE-AAC with both its versions, MP3, MP2, Opus, Vorbis, FLAC, ALAC, Dolby Digital and Plus
 - [x] `+` `efblood watch`: a film for programs that can't watch one, with times, scenes and what's said
+- [x] `+` `efblood watch --voice`: its sound for models that can listen, in pieces that know when they begin
 - [x] `+` A picture editor with layers, masks, brushes, text, curves and an unlimited history; all of it in `efblood edit` as well
 - [x] `+` Letters that join, stack or run from right to left (Arabic, Hebrew, Indian scripts, Thai) in names, documents, code and on pictures. Not yet: Sinhala, Khmer, Burmese, Tibetan
 - [x] `+` GIFs move in the preview and are made from films; `efblood convert film.mp4 gif`

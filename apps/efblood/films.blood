@@ -2,7 +2,7 @@
 /// that matter, each with its time. An agent needs a shell and a way to look at a picture, nothing else.
 namespace efblood
 
-const WATCH_VALUES: [str; 13] = ["--from", "--to", "--at", "--strip", "--gap", "--compare", "--find", "--frames", "--budget", "--crop", "--captions", "--out", "--quality"]
+const WATCH_VALUES: [str; 14] = ["--sound", "--from", "--to", "--at", "--strip", "--gap", "--compare", "--find", "--frames", "--budget", "--crop", "--captions", "--out", "--quality"]
 
 pub fn is_watch(first: str, rest: [Vec<u8>], at: Place) -> bool needs { std.os.Libc } {
     if first != "watch" { return false }
@@ -23,6 +23,9 @@ said, and makes sheets of pictures of the moments that matter, each with its num
   --crop X,Y,W,H      only this part of the picture, in percent: 50,0,50,50 is the top right quarter
   --words             everything that's said; --find TEXT only the lines with it
   --captions LANG     which captions to use: en, hindi, ...
+  --voice             what's heard, as sound files for models that can listen: 16 kHz, one channel, cut
+                      in pauses; --sound LANG picks the language. A transcript put beside the film as
+                      NAME.srt is its captions from then on
   --frames N          how many pictures; --budget N as many as cost a model about N tokens
   --each              every picture a file of its own; --out FOLDER where they go
   --quick             only pictures and captions, without studying what moves
@@ -39,8 +42,8 @@ pub fn watch_main(rest: [Vec<u8>], at: Place) -> u8 needs { std.os.Libc, std.sys
     let path = at.path(plain(rest, WATCH_VALUES)[0])
     let words: Vec<(str, str)> = []
     for v in WATCH_VALUES { if value(rest, v) is .Some(x) { words.push((v.clone(), std.text.from_utf8_lossy(x))) } }
-    for v in ["--words", "--each", "--quick"] { if flag(rest, v) { words.push((v.clone(), "")) } }
-    let Some(eye) = watch.Eye.open("/proc/self/exe", flag(rest, "--words") || value(rest, "--find") is .Some(_)) else { return failed("there's no room to make pictures") }
+    for v in ["--words", "--voice", "--each", "--quick"] { if flag(rest, v) { words.push((v.clone(), "")) } }
+    let Some(eye) = watch.Eye.open("/proc/self/exe", flag(rest, "--words") || flag(rest, "--voice") || value(rest, "--find") is .Some(_)) else { return failed("there's no room to make pictures") }
     let eye = move eye
     let a = ask_film(path, words, mut eye, at.cache)
     eye.close()
@@ -52,18 +55,25 @@ pub fn watch_main(rest: [Vec<u8>], at: Place) -> u8 needs { std.os.Libc, std.sys
         disk.join(at.cache, "blood_file/watch/${h % 0xFFFFFFFF}")
     }
     let files: Vec<str> = []
-    if a.pages.len() > 0 {
+    let heard: Vec<str> = []
+    if a.pages.len() + a.sounds.len() > 0 {
         if (try std.os.mkdir_all(std.text.from_utf8_lossy(dir))) is .Err(_) { return failed("${shown(dir)}: it can't be made") }
         for p in a.pages {
             let to = std.text.from_utf8_lossy(disk.join(dir, p.name))
             if (try std.fs_ops.write_atomic(to, p.d)) is .Err(_) { return failed("$to: it can't be written") }
             files.push(to)
         }
+        for p in a.sounds {
+            let to = std.text.from_utf8_lossy(disk.join(dir, p.name))
+            if (try std.fs_ops.write_atomic(to, p.d)) is .Err(_) { return failed("$to: it can't be written") }
+            heard.push(to)
+        }
     }
     if flag(rest, "--json") {
         // Names become the places they were written to.
         let out = a.data.clone()
         for i in 0..files.len() { out = out.replace("\"${a.pages[i].name}\"", quote(files[i])) }
+        for i in 0..heard.len() { out = out.replace("\"${a.sounds[i].name}\"", quote(heard[i])) }
         print(out)
         return 0
     }
@@ -72,6 +82,11 @@ pub fn watch_main(rest: [Vec<u8>], at: Place) -> u8 needs { std.os.Libc, std.sys
         print(if files.len() == 1 { "Pictures (each has its number and time above it, left to right, then down):" } else { "Pictures, ${files.len()} files (each has its number and time above it, left to right, then down):" })
         for i in 0..files.len() { print("  ${files[i]}  ${a.pages[i].w}×${a.pages[i].h}") }
         print("They cost a model about ${a.cost} tokens.\n")
+    }
+    if heard.len() > 0 {
+        print("Sound (16 kHz, one channel, WAV):")
+        for i in 0..heard.len() { print("  ${heard[i]}  ${a.sounds[i].d.len() / 1000} kB") }
+        print("Listening costs a model at most about ${a.cost} tokens. Can't listen? Then ask one that can to write down what's said, with times, and put that beside the film as NAME.srt: --words and all else here use it.\n")
     }
     print(closer(shown(path), words))
     0
@@ -93,6 +108,7 @@ priv fn closer(path: str, words: Vec<(str, str)>) -> str {
     if !has(words, "--strip") { out = "$out  efblood watch $p --strip 0:12.5           how it moves there\n" }
     if !has(words, "--compare") { out = "$out  efblood watch $p --compare 0:10,0:14      what's different\n" }
     if !has(words, "--find") { out = "$out  efblood watch $p --find WORD              when something is said\n" }
+    if !has(words, "--voice") { out = "$out  efblood watch $p --voice                  what's heard, for models that can listen\n" }
     move out
 }
 priv fn has(words: Vec<(str, str)>, k: str) -> bool {
@@ -118,7 +134,7 @@ fn ask_film(path: [u8], words: Vec<(str, str)>, mut eye: watch.Eye, cache: [u8])
 priv fn put(path: [u8], words: Vec<(str, str)>, mut eye: watch.Eye, cache: [u8]) -> watch.Answer needs { tape.Source, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, movie.Own } {
     let long: i64 = 0
     if (try tape.open()) is .Ok(t) { long = t.long }
-    let q = watch.Question { wish: watch.Wish { voice: said_of(words, "--captions"), study: !has(words, "--quick"), listen: !has(words, "--quick") }, apart: has(words, "--each"), find: said_of(words, "--find") }
+    let q = watch.Question { wish: watch.Wish { voice: said_of(words, "--captions"), study: !has(words, "--quick"), listen: !has(words, "--quick"), tongue: said_of(words, "--sound") }, apart: has(words, "--each"), find: said_of(words, "--find") }
     for (k, v) in words { match k.clone() {
         "--from" | "--to" => {
             let Some(t) = watch.when(v, long) else { return watch.Answer { wrong: "$k: $v isn't a time" } }
@@ -137,6 +153,7 @@ priv fn put(path: [u8], words: Vec<(str, str)>, mut eye: watch.Eye, cache: [u8])
         "--budget" => q.budget = (try std.num.parse_u64(v)).ok() ?? 0
         "--quality" => q.quality = std.num.clamp(((try std.num.parse_u64(v)).ok() ?? 88), 1, 100).to_u32()
         "--words" | "--find" => q.ask = .Words
+        "--voice" => q.ask = .Voice
         "--crop" => {
             let n: u64 = 0
             for w in v.split(",") {
