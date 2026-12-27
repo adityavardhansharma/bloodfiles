@@ -1,0 +1,195 @@
+/// What changes points instead of numbers is done by the worker, which has them: strokes,
+/// selections, mending. It answers with what the page is then.
+namespace easel
+
+/// Where a stroke goes.
+@derive(Copy, Eq, Show)
+enum Onto { Layer { id: u32 }, Mask { id: u32 }, Select, Heal, Clone { x: f32, y: f32 } }
+
+enum Op {
+    Begin { onto: Onto, brush: collage.Brush, x: f32, y: f32 }
+    To { x: f32, y: f32 }
+    End
+    /// Whatever a line goes around.
+    Round { line: Vec<[f32; 2]>, how: collage.Join }
+    Wand { x: f32, y: f32, reach: f32, how: collage.Join }
+    /// Softer by so much, and larger by so much.
+    Edge { soft: f32, grow: f32 }
+    Invert
+    /// Everything on the plane turned with the photo.
+    Turn { w: f64, h: f64, quarters: u32, mirror: bool }
+    /// What's selected, as it's seen, becomes a picture of its own.
+    Lift
+    Open { path: Vec<u8> }
+}
+
+/// What came of it.
+enum Got {
+    Paint { id: u32, tiles: collage.Tiles }
+    Mask { id: u32, tiles: collage.Tiles }
+    Select { tiles: Option<collage.Tiles> }
+    Mend { tiles: collage.Tiles }
+    Page { page: collage.Page }
+    /// A picture that can be laid on, its size, and where its middle goes.
+    Picture { pic: u32, w: f32, h: f32, x: f32, y: f32 }
+}
+
+fn put_in(mut p: collage.Page, g: Got) {
+    match g {
+        .Paint { id, tiles } => if p.find(id) is .Some(i) { p.layers[i].what = .Paint { tiles: tiles.clone() } }
+        .Mask { id, tiles } => if p.find(id) is .Some(i) { p.layers[i].mask = .Some(tiles.clone()) }
+        .Select { tiles } => p.select = tiles.clone()
+        .Mend { tiles } => p.mend = tiles.clone()
+        .Page { page } => {
+            p.layers = page.layers.clone()
+            p.select = page.select.clone()
+        }
+        .Picture { .. } => {}
+    }
+}
+
+/// Everything the worker keeps between one picture and the next.
+struct Hands { pool: collage.Pool, shelf: convert.Shelf, bare: collage.Bare, stroke: Vec<collage.Stroke>, onto: Onto, source: Vec<collage.Stroke>, first: [f32; 2] }
+
+fn Hands.do(mut h: Hands, op: Op, page: collage.Page, mut photo: image.Image) -> Option<Got> needs { kernel.Calls, std.os.Libc, std.tasks.Tasks } {
+    let (fw, fh) = (photo.w.to_u64(), photo.h.to_u64())
+    let (tw, th) = page.recipe.turned(fw.to_f64(), fh.to_f64())
+    let (tw, th) = (tw.to_u64(), th.to_u64())
+    match op {
+        .Begin { onto, brush, x, y } => {
+            h.onto = onto
+            let was: collage.Tiles = match onto {
+                .Layer { id } => if page.find(id) is .Some(i) && page.layers[i].what is .Paint { tiles } { tiles.clone() } else { collage.Tiles.new(tw, th, 4) }
+                .Mask { id } => {
+                    // A layer without a mask shows all of itself.
+                    let had = if page.find(id) is .Some(i) { page.layers[i].mask.clone() } else { Option<collage.Tiles>.None }
+                    if had is .Some(m) { m.clone() } else { h.pool.cut(std.Vec.filled(tw * th, 255u8), tw, th, 1) }
+                }
+                .Select => if page.select is .Some(m) { m.clone() } else { collage.Tiles.new(tw, th, 1) }
+                _ => collage.Tiles.new(tw, th, 4)
+            }
+            let mends = onto is .Heal || onto is .Clone { .. }
+            let s = collage.Stroke.new(if mends { collage.Brush { alpha: 0.45, ink: [232, 50, 76], ..brush } } else { brush }, was)
+            s.to(x, y)
+            h.first = [x, y]
+            if mends {
+                let k = collage.Stroke.new(collage.Brush { alpha: 1.0, ..brush }, collage.Tiles.new(fw, fh, 1))
+                let q = darkroom.Frame.of(page.recipe, fw, fh, true).at(x.to_f64(), y.to_f64())
+                k.to(q.0.to_f32(), q.1.to_f32())
+                h.source = [move k]
+            }
+            h.stroke = [move s]
+            return h.pressed(page)
+        }
+        .To { x, y } => {
+            if h.stroke.len() == 0 { return .None }
+            h.stroke[0].to(x, y)
+            if h.source.len() > 0 {
+                let q = darkroom.Frame.of(page.recipe, fw, fh, true).at(x.to_f64(), y.to_f64())
+                h.source[0].to(q.0.to_f32(), q.1.to_f32())
+            }
+            return h.pressed(page)
+        }
+        .End => {
+            if h.stroke.len() > 0 { h.stroke[0].end() }
+            let got = h.pressed(page)
+            h.stroke = []
+            if h.source.len() == 0 { return got }
+            let source = std.mem.take(mut h.source)
+            source[0].end()
+            h.pool.press(mut source[0], .None)
+            let Some(spot) = h.pool.spot(source[0].now) else { return .None }
+            let from = if h.onto is .Clone { x, y } {
+                let f = darkroom.Frame.of(page.recipe, fw, fh, true)
+                let (a, b) = (f.at(x.to_f64(), y.to_f64()), f.at(h.first[0].to_f64(), h.first[1].to_f64()))
+                ((a.0 - b.0).to_i64(), (a.1 - b.1).to_i64())
+            } else { spot.like(photo) }
+            // On a photo of its own, so that what's kept as it came is known to be.
+            let _ = h.bare.dress(h.pool, mut photo, page.mend)
+            let now = photo.clone()
+            let t = h.pool.mend(mut now, page.mend, spot, from, h.onto is .Heal)
+            return .Some(.Mend { tiles: move t })
+        }
+        .Round { line, how } => return h.chosen(page, collage.round_line(line, tw, th), how, tw, th)
+        .Wand { x, y, reach, how } => {
+            if x < 0.0 || y < 0.0 || x >= tw.to_f32() || y >= th.to_f32() { return .None }
+            let i = h.whole(page, photo)
+            return h.chosen(page, collage.alike(i.pixels, tw, th, x.to_u64(), y.to_u64(), reach, true), how, tw, th)
+        }
+        .Edge { soft, grow } => {
+            if page.select is .Some(t) { return h.chosen(page, collage.feathered(h.pool.flat(t), tw, th, soft, grow), .New, tw, th) }
+        }
+        .Invert => {
+            let m = if page.select is .Some(t) { h.pool.flat(t) } else { Vec.zeroed_u8(tw * th) }
+            for i in 0..m.len() { m[i] = 255 - m[i] }
+            return h.chosen(page, move m, .New, tw, th)
+        }
+        .Turn { w, h: high, quarters, mirror } => {
+            let p = page.clone()
+            h.pool.turn(mut p, w, high, quarters, mirror)
+            return .Some(.Page { page: move p })
+        }
+        .Lift => {
+            let Some(t) = page.select.clone() else { return .None }
+            let i = h.whole(page, photo)
+            let m = h.pool.flat(t)
+            let (x0, y0, x1, y1): (u64, u64, u64, u64) = (tw, th, 0, 0)
+            for y in 0..th { for x in 0..tw { if m[y * tw + x] > 0 {
+                x0 = std.num.min(x0, x)
+                x1 = std.num.max(x1, x + 1)
+                y0 = std.num.min(y0, y)
+                y1 = std.num.max(y1, y + 1)
+            } } }
+            if x1 == 0 { return .None }
+            let (w, high) = (x1 - x0, y1 - y0)
+            let px: Vec<u8> = Vec.with_capacity(w * high * 4)
+            for y in y0..y1 { for x in x0..x1 {
+                let o = (y * tw + x) * 4
+                for c in 0..3u64 { px.push(i.pixels[o + c]) }
+                px.push(((i.pixels[o + 3].to_u32() * m[y * tw + x].to_u32() + 127) / 255).to_u8())
+            } }
+            let pic = h.pool.keep(image.Image { w: w.to_u32(), h: high.to_u32(), pixels: move px })
+            return .Some(.Picture { pic, w: w.to_f32(), h: high.to_f32(), x: (x0 + x1).to_f32() / 2.0, y: (y0 + y1).to_f32() / 2.0 })
+        }
+        .Open { path } => {
+            let got = try convert.read(path, 0)
+            let Ok(x) = move got else { return .None }
+            let (i, _) = move x
+            let (w, high) = (i.w.to_f32(), i.h.to_f32())
+            // No larger than half of what it's laid on.
+            let k = std.num.min(std.num.min(tw.to_f32() * 0.5 / w, th.to_f32() * 0.5 / high), 1.0)
+            let pic = h.pool.keep(move i)
+            return .Some(.Picture { pic, w: w * k, h: high * k, x: tw.to_f32() / 2.0, y: th.to_f32() / 2.0 })
+        }
+    }
+    .None
+}
+
+priv fn Hands.pressed(mut h: Hands, page: collage.Page) -> Option<Got> {
+    let onto = h.onto
+    let within = if onto is .Layer { .. } { page.select.clone() } else { Option<collage.Tiles>.None }
+    if h.stroke.len() == 0 { return .None }
+    h.pool.press(mut h.stroke[0], within)
+    let tiles = h.stroke[0].now.clone()
+    match onto {
+        .Layer { id } => .Some(.Paint { id, tiles: move tiles })
+        .Mask { id } => .Some(.Mask { id, tiles: move tiles })
+        .Select => .Some(.Select { tiles: .Some(move tiles) })
+        _ => .None
+    }
+}
+
+priv fn Hands.chosen(mut h: Hands, page: collage.Page, move m: Vec<u8>, how: collage.Join, w: u64, high: u64) -> Option<Got> {
+    let was = if page.select is .Some(t) { h.pool.flat(t) } else { [] }
+    let m = if how == .New { move m } else { collage.joined(was, m, how) }
+    let t = h.pool.cut(m, w, high, 1)
+    .Some(.Select { tiles: if t.empty() { .None } else { .Some(move t) } })
+}
+
+/// All of it as it's seen, with nothing cut away.
+priv fn Hands.whole(mut h: Hands, page: collage.Page, photo: image.Image) -> image.Image needs { std.tasks.Tasks } {
+    let p = page.clone()
+    p.recipe.crop = [0.0, 0.0, 1.0, 1.0]
+    let i = photo.clone()
+    h.pool.print(p, mut i, h.shelf.fonts)
+}

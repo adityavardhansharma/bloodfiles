@@ -2,7 +2,7 @@
 namespace easel
 
 @derive(Copy, Eq, Show)
-enum Tool { Nothing, Crop, Light, Colour, Curve, Looks, Detail }
+enum Tool { Nothing, Crop, Light, Colour, Curve, Looks, Detail, Mend, Select, Draw, Words, Shapes, Layers }
 
 @derive(Copy, Eq, Show)
 enum Part { Begin, Go, End }
@@ -16,6 +16,7 @@ enum Act {
     Pick { tool: Tool }, Undo, Redo, Save, Plain { on: bool }, Split, Start, Turn, Mirror, Shape { n: u64 }, Fit, Whole, Closer, Farther, Look { n: u64 }, Range { n: u64 }, Channel { n: u64 }, Leave
     /// Back to nothing: one number, or what a point of the curve was.
     Zero { n: u64 }
+    Lay { do: Lay }
 }
 
 enum Msg {
@@ -23,11 +24,14 @@ enum Msg {
     Do { act: Act }
     Slide { n: u64, at: f32, part: Part }, Nudge { n: u64, by: f32 }
     /// On the picture: where in the window.
-    Touch { x: f32, y: f32, part: Part, twice: bool }, Hover { x: f32, y: f32 }, Wheel { x: f32, y: f32, dy: f32 }
+    Touch { x: f32, y: f32, part: Part, twice: bool, alt: bool, shift: bool }, Hover { x: f32, y: f32 }, Wheel { x: f32, y: f32, dy: f32 }
     Bend { x: f32, y: f32, part: Part, twice: bool }
     Dial { x: f32, part: Part, twice: bool }
     Press { key: ui.KeyIn, mods: ui.Mods }, Letters { text: str }
     Quiet { n: u64 }
+    Typed { change: ui.FieldChange }
+    /// A place on the plane of colours.
+    Tint { x: f32, y: f32 }
 }
 
 /// A slider: what it's called, which number of the recipe it is, and how far it goes either way.
@@ -68,19 +72,40 @@ const REST: [Slider; 9] = [
 ]
 
 /// All of them by one number.
-fn slider(n: u64) -> Slider { if n < 6 { LIGHT[n].clone() } else if n < 10 { COLOUR[n - 6].clone() } else if n < 16 { DETAIL[n - 10].clone() } else { REST[n - 16].clone() } }
+fn slider(n: u64) -> Slider { if n >= KIT { TOOLSET[n - KIT].clone() } else if n < 6 { LIGHT[n].clone() } else if n < 10 { COLOUR[n - 6].clone() } else if n < 16 { DETAIL[n - 10].clone() } else { REST[n - 16].clone() } }
 const AMOUNT: u64 = 16
 const RANGE: u64 = 17
 const LEVEL: u64 = 20
 const LEAN: u64 = 23
 
+/// Those that belong to brushes and layers.
+const KIT: u64 = 25
+const TOOLSET: [Slider; 13] = [
+    Slider { name: "Size", key: "", least: 0.0, most: 10.0 }
+    Slider { name: "Softness", key: "", least: 0.0, most: 100.0 }
+    Slider { name: "Strength", key: "", least: 1.0, most: 100.0 }
+    Slider { name: "Reach", key: "", least: 0.0, most: 100.0 }
+    Slider { name: "Strength", key: "", least: 0.0, most: 100.0 }
+    Slider { name: "Size", key: "", least: 2.0, most: 11.0 }
+    Slider { name: "Plate", key: "", least: 0.0, most: 100.0 }
+    Slider { name: "Outline", key: "", least: 0.0, most: 40.0 }
+    Slider { name: "Shadow", key: "", least: 0.0, most: 40.0 }
+    Slider { name: "Line", key: "", least: 0.0, most: 8.0 }
+    Slider { name: "Round corners", key: "", least: 0.0, most: 40.0 }
+    Slider { name: "Sides", key: "", least: 3.0, most: 12.0 }
+    Slider { name: "How much", key: "", least: 0.0, most: 9.0 }
+]
+
 const FORMS: [(str, f64); 8] = [("Free", 0.0), ("Its own", -1.0), ("1:1", 1.0), ("5:4", 1.25), ("4:3", 1.3333333333), ("3:2", 1.5), ("16:9", 1.7777777778), ("21:9", 2.3333333333)]
 
 struct Easel {
     path: Vec<u8>, name: str, w: f32, h: f32, scale: f32, full: bool
-    tool: Tool, r: darkroom.Recipe, past: Vec<darkroom.Recipe>, next: Vec<darkroom.Recipe>
+    tool: Tool
+    /// The numbers that are being changed: the photo's own, or those of a layer that develops.
+    r: darkroom.Recipe, page: collage.Page, kit: Kit, past: Vec<collage.Page>, next: Vec<collage.Page>
+    typed: ui.TextField, shown: Vec<u8>, heard: u64, fonts: Vec<str>
     /// What was changed last, so that pulling at one thing is one step.
-    last: u64, saved: darkroom.Recipe
+    last: u64, saved: collage.Page
     full_w: f64, full_h: f64, trouble: str, opened: bool
     rev: u64, sights: u64, smalls: u64
     /// What's shown: where, how large all of it would be, and how many points there are of what.
@@ -96,6 +121,7 @@ struct Easel {
 }
 
 fn Easel.number(e: Easel, n: u64) -> f32 {
+    if n >= KIT { return e.kit_number(n) }
     if n >= RANGE && n < LEVEL { return e.r.hues[e.range][n - RANGE] }
     match n {
         20 => e.r.levels[0]
@@ -108,6 +134,7 @@ fn Easel.number(e: Easel, n: u64) -> f32 {
 fn Easel.give(mut e: Easel, n: u64, to: f32) {
     let s = slider(n)
     let to = std.num.clamp(to, s.least, s.most)
+    if n >= KIT { return e.kit_give(n, to) }
     if n >= RANGE && n < LEVEL {
         e.r.hues[e.range][n - RANGE] = std.f32.round(to)
         return
@@ -125,8 +152,9 @@ fn Easel.give(mut e: Easel, n: u64, to: f32) {
 fn Easel.mark(mut e: Easel, what: u64) {
     if what != 0 && what == e.last { return }
     e.last = what
-    if e.past.len() > 0 { if e.past[e.past.len() - 1] == e.r { return } }
-    e.past.push(e.r.clone())
+    e.settle()
+    if e.past.len() > 0 { if e.past[e.past.len() - 1] == e.page { return } }
+    e.past.push(e.page.clone())
     e.next = []
 }
 
@@ -146,9 +174,10 @@ fn Easel.room(e: Easel) -> (f32, f32, f32, f32) {
 /// Tells the worker what's wanted now.
 fn Easel.ask(mut e: Easel, b: Bench) {
     e.rev += 1
+    e.settle()
     let (_, _, w, h) = e.room()
     let whole = e.tool == .Crop
-    let wish = Wish { rev: e.rev, recipe: e.r.clone(), whole, w: (w * e.scale).to_u64(), h: (h * e.scale).to_u64(), zoom: if whole { 0.0 } else { e.want }, x: e.cx, y: e.cy, plain: e.plain, split: if whole { 0.0 } else { e.split ?? 0.0 }, looks: e.tool == .Looks }
+    let wish = Wish { rev: e.rev, page: e.page.clone(), heard: e.heard, whole, w: (w * e.scale).to_u64(), h: (h * e.scale).to_u64(), zoom: if whole { 0.0 } else { e.want }, x: e.cx, y: e.cy, plain: e.plain, split: if whole { 0.0 } else { e.split ?? 0.0 }, looks: e.tool == .Looks }
     std.sync.Shared.with_mutex<News, ()>(b.news, |mut n: News| n.wish = wish.clone())
 }
 
@@ -161,14 +190,32 @@ fn Easel.hear(mut e: Easel, b: Bench, state: std.sync.Shared<std.sync.Mutex<host
         (n.full_w, n.full_h, n.trouble.clone(), n.opened, s, n.saved.clone(), n.failed)
     })
     let began = !e.opened && opened
+    let (gots, done) = std.sync.Shared.with_mutex<News, (Vec<Got>, u64)>(b.news, |mut n: News| (std.mem.take(mut n.gots), n.done))
+    if gots.len() > 0 {
+        e.settle()
+        for g in gots {
+            put_in(mut e.page, g)
+            if g is .Picture { pic, w, h, x, y } { if pic != std.u32.MAX { let _ = e.new_layer(.Picture { pic }, collage.Place { x, y, w, h }) } }
+        }
+        e.heard = done
+        e.take_up()
+        e.ask(b)
+    }
     e.full_w = fw.to_f64()
     e.full_h = fh.to_f64()
     e.trouble = move trouble
     e.opened = opened
-    if began { e.ask(b) }
+    if began {
+        e.fonts = std.sync.Shared.with_mutex<News, Vec<str>>(b.news, |mut n: News| n.fonts.clone())
+        let least = std.num.min(fw, fh).to_f32()
+        e.kit.size = std.num.clamp(least * 0.05, 8.0, 900.0)
+        e.kit.words.size = std.num.clamp(least * 0.09, 12.0, 1800.0)
+        e.kit.figure.line = std.num.clamp(least * 0.008, 2.0, 200.0)
+        e.ask(b)
+    }
     if saves > 0 {
         if failed { e.say("It couldn't be saved", mut cmds) } else {
-            e.saved = e.r.clone()
+            e.saved = e.page.clone()
             e.say("Saved as ${std.text.from_utf8_lossy(disk.name_of(saved))}", mut cmds)
             if e.leaving { e.quit = true }
         }
@@ -191,6 +238,7 @@ fn Easel.hear(mut e: Easel, b: Bench, state: std.sync.Shared<std.sync.Mutex<host
             e.all_h = (s.all_h / e.scale.to_f64()).to_f32()
             e.zoom = s.zoom
             e.pic += 1
+            e.shown = std.mem.take(mut s.px)
             e.bars = std.mem.take(mut s.bars)
             if e.tool == .Light || e.tool == .Curve { e.hills(state) }
         }
@@ -287,19 +335,27 @@ fn Easel.pull(mut e: Easel, x: f32, y: f32) {
 fn Easel.do(mut e: Easel, a: Act, b: Bench, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc } {
     match a {
         .Pick { tool } => {
+            e.settle()
+            // The frame is the photo's alone.
+            if tool == .Crop { e.choose(0) }
             e.tool = if e.tool == tool { .Nothing } else { tool }
+            e.kit.masks = false
             e.grip = .Nothing
         }
         .Undo => {
             let Some(r) = (try e.past.pop()).ok() else { return }
-            e.next.push(e.r.clone())
-            e.r = move r
+            e.settle()
+            e.next.push(e.page.clone())
+            e.page = move r
+            e.take_up()
             e.last = 0
         }
         .Redo => {
             let Some(r) = (try e.next.pop()).ok() else { return }
-            e.past.push(e.r.clone())
-            e.r = move r
+            e.settle()
+            e.past.push(e.page.clone())
+            e.page = move r
+            e.take_up()
             e.last = 0
         }
         .Save => {
@@ -312,11 +368,16 @@ fn Easel.do(mut e: Easel, a: Act, b: Bench, mut cmds: ui.Cmds<Msg>) needs { std.
         .Split => e.split = if e.split is .Some(_) { .None } else { .Some(0.5) }
         .Start => {
             e.mark(0)
-            e.r = darkroom.Recipe {}
+            if e.aimed() { e.r = darkroom.Recipe {} } else {
+                e.page = collage.Page {}
+                e.kit.pick = 0
+                e.r = darkroom.Recipe {}
+            }
             e.shape = 0
         }
         .Turn => {
             e.mark(0)
+            e.turned(3, false, b)
             e.r.turn = (e.r.turn + 3) % 4
             // What's kept turns along.
             let c = e.r.crop
@@ -326,6 +387,7 @@ fn Easel.do(mut e: Easel, a: Act, b: Bench, mut cmds: ui.Cmds<Msg>) needs { std.
         }
         .Mirror => {
             e.mark(0)
+            e.turned(0, true, b)
             // Mirrored as it's seen, whichever way it's turned.
             e.r.mirror = !e.r.mirror
             if e.r.turn % 2 == 1 { e.r.turn = (e.r.turn + 2) % 4 }
@@ -368,6 +430,9 @@ fn Easel.do(mut e: Easel, a: Act, b: Bench, mut cmds: ui.Cmds<Msg>) needs { std.
         .Zero { n } => {
             e.mark(0)
             match n {
+                26 => e.kit.soft = 30.0
+                27 | 29 => e.give(n, 100.0)
+                25 | 28 | 30 | 34 | 36 | 37 => {}
                 20 => e.r.levels[0] = 0.0
                 21 => e.r.levels[1] = 1.0
                 22 => e.r.levels[2] = 1.0
@@ -375,8 +440,13 @@ fn Easel.do(mut e: Easel, a: Act, b: Bench, mut cmds: ui.Cmds<Msg>) needs { std.
                 _ => e.give(n, 0.0)
             }
         }
+        .Lay { do } => {
+            e.lay(do, b, mut cmds)
+            return
+        }
         .Leave => {
-            if e.r == e.saved || e.leaving { e.quit = true } else {
+            e.settle()
+            if e.page == e.saved || e.leaving { e.quit = true } else {
                 e.leaving = true
                 e.say("It isn't saved. Ctrl+S saves it, Esc once more leaves", mut cmds)
             }
@@ -502,9 +572,14 @@ fn Easel.on(mut e: Easel, move m: Msg, b: Bench, state: std.sync.Shared<std.sync
             e.give(n, e.number(n) + by * (s.most - s.least) / 200.0)
             e.ask(b)
         }
-        .Touch { x, y, part, twice } => e.touch(x, y, part, twice, b)
+        .Touch { x, y, part, twice, alt, shift } => {
+            e.kit.far = shift
+            if e.tool.lays() { e.touch_layers(x, y, part, twice, alt, b, mut cmds) } else { e.touch(x, y, part, twice, b) }
+        }
         .Hover { x, y } => {
-            if e.grip == .Nothing { host.pointer(state, pointer_for(e.grabbed(x, y), e)) }
+            e.kit.over_x = x
+            e.kit.over_y = y
+            if e.tool.lays() { host.pointer(state, e.layer_pointer(x, y)) } else if e.grip == .Nothing { host.pointer(state, pointer_for(e.grabbed(x, y), e)) }
         }
         .Wheel { x, y, dy } => {
             if e.tool == .Crop {
@@ -545,10 +620,29 @@ fn Easel.on(mut e: Easel, move m: Msg, b: Bench, state: std.sync.Shared<std.sync
             e.ask(b)
         }
         .Press { key, mods } => e.press(key, mods, b, mut cmds)
+        .Typed { change } => {
+            let _ = e.typed.apply_change(change)
+            e.mark(201)
+            // A stroke between spaces is a new line.
+            let t = e.typed.value.replace(" / ", "\n")
+            e.reword(|mut w: collage.Words| w.text = t.clone())
+            e.kit.words.text = ""
+            e.ask(b)
+        }
+        .Tint { x, y } => e.paint_with(colour_at(x, y), b)
         .Letters { text } => {
             let a: Option<Act> = match text {
                 "1" | "c" => .Some(.Pick { tool: .Crop }), "2" | "l" => .Some(.Pick { tool: .Light }), "3" => .Some(.Pick { tool: .Colour }), "4" => .Some(.Pick { tool: .Curve }), "5" => .Some(.Pick { tool: .Looks }), "6" => .Some(.Pick { tool: .Detail })
                 "r" => .Some(.Turn), "m" => .Some(.Mirror), "b" => .Some(.Plain { on: !e.plain }), "s" => .Some(.Split), "0" => .Some(.Fit), "z" => .Some(.Whole), "+" | "=" => .Some(.Closer), "-" => .Some(.Farther)
+                "7" | "h" => .Some(.Pick { tool: .Mend }), "8" => .Some(.Pick { tool: .Select }), "9" | "p" => .Some(.Pick { tool: .Draw }), "t" => .Some(.Pick { tool: .Words }), "u" => .Some(.Pick { tool: .Shapes }), "v" => .Some(.Pick { tool: .Layers })
+                "[" => {
+                    e.kit.size = std.num.max(e.kit.size / 1.2, 1.0)
+                    .None
+                }
+                "]" => {
+                    e.kit.size = std.num.min(e.kit.size * 1.2, 1000.0)
+                    .None
+                }
                 "f" => {
                     cmds.fullscreen()
                     .None
@@ -568,10 +662,22 @@ fn Easel.press(mut e: Easel, key: ui.KeyIn, mods: ui.Mods, b: Bench, mut cmds: u
             'z' => e.do(if mods.shift { .Redo } else { .Undo }, b, mut cmds)
             'Z' | 'y' => e.do(.Redo, b, mut cmds)
             's' => e.do(.Save, b, mut cmds)
+            'd' => e.do(.Lay { do: .Twin }, b, mut cmds)
+            'a' => e.do(.Lay { do: if mods.shift { .None } else { .All } }, b, mut cmds)
+            'A' => e.do(.Lay { do: .None }, b, mut cmds)
+            'i' => e.do(.Lay { do: .Invert }, b, mut cmds)
+            'j' => e.do(.Lay { do: .Lift }, b, mut cmds)
             'w' | 'q' => e.do(.Leave, b, mut cmds)
             _ => {}
         } }
         .Escape => if e.tool != .Nothing { e.do(.Pick { tool: e.tool }, b, mut cmds) } else { e.do(.Leave, b, mut cmds) }
+        .Delete | .Backspace => if e.picked() is .Some(_) { e.do(.Lay { do: .Drop }, b, mut cmds) }
+        .Left | .Right | .Up | .Down => { if e.picked() is .Some(i) { if e.page.layers[i].placed() {
+            e.mark(202)
+            let by: f32 = if mods.shift { 10.0 } else { 1.0 }
+            match key { .Left => e.page.layers[i].place.x -= by, .Right => e.page.layers[i].place.x += by, .Up => e.page.layers[i].place.y -= by, _ => e.page.layers[i].place.y += by }
+            e.ask(b)
+        } } }
         .Enter => if e.tool != .Nothing { e.do(.Pick { tool: e.tool }, b, mut cmds) }
         _ => {}
     }
@@ -632,16 +738,37 @@ priv fn pointer_for(g: Grip, e: Easel) -> u32 { match g {
     _ => 0
 } }
 
+/// Everything over the photo turns along with it. Before the photo's own turn is changed.
+priv fn Easel.turned(mut e: Easel, quarters: u32, mirror: bool, b: Bench) {
+    if e.page.layers.len() == 0 && e.page.select is .None { return }
+    let (w, h) = e.page.recipe.turned(e.full_w, e.full_h)
+    e.order(b, .Turn { w, h, quarters, mirror })
+}
+
+/// Every colour on one plane: from red to red across, from white down to black.
+fn colour_at(x: f32, y: f32) -> [u8; 3] {
+    let (h, y) = (std.num.clamp(x, 0.0, 1.0) * 6.0, std.num.clamp(y, 0.0, 1.0))
+    let out: [u8; 3] = [0, 0, 0]
+    for c in 0..3u64 {
+        let d = (h - c.to_f32() * 2.0).abs()
+        let pure = std.num.clamp(2.0 - std.num.min(d, 6.0 - d), 0.0, 1.0)
+        let v = if y < 0.5 { 1.0 - (1.0 - pure) * y * 2.0 } else { pure * (2.0 - y * 2.0) }
+        out[c] = (v * 255.0 + 0.5).to_u8()
+    }
+    out
+}
+
 /// Opens the window for the photo at `path`.
 pub fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, path: [u8]) -> u8 needs { ipc.Messages, std.os.Libc, std.sys.Clock, std.sys.Process, kernel.Calls, std.tasks.Tasks, host.Raw } {
     let bell = kernel.Bell.new() ?? kernel.Bell { hears: -1, rings: -1 }
     let b = Bench { news: std.sync.Shared.new_mutex<News>(News {}), bell }
     let e = Easel {
-        path: path.to_vec(), name: std.text.from_utf8_lossy(disk.name_of(path)), w: 1180.0, h: 760.0, scale: 1.0, full: false, tool: .Light, r: darkroom.Recipe {}, past: [], next: [], last: 0, saved: darkroom.Recipe {}
+        path: path.to_vec(), name: std.text.from_utf8_lossy(disk.name_of(path)), w: 1180.0, h: 760.0, scale: 1.0, full: false, tool: .Light, r: darkroom.Recipe {}, page: collage.Page {}, kit: Kit {}, past: [], next: [], typed: ui.TextField {}, shown: [], heard: 0, fonts: [], last: 0, saved: collage.Page {}
         full_w: 1.0, full_h: 1.0, trouble: "", opened: false, rev: 0, sights: 0, smalls: 0, x: 0.0, y: 0.0, sw: 0.0, sh: 0.0, all_w: 0.0, all_h: 0.0, zoom: 1.0, whole: false, pic: 0, bars: []
         want: 0.0, cx: 0.5, cy: 0.5, plain: false, split: .None, grip: .Nothing, from_x: 0.0, from_y: 0.0, from_crop: [0.0, 0.0, 1.0, 1.0], from_cx: 0.5, from_cy: 0.5, from_angle: 0.0
         shape: 0, tall: false, range: 0, channel: 0, point: .None, hint: "", hints: 0, quit: false, leaving: false, pulls: .None, bends: false, dials: false
     }
+    host.picture(state, 4, all_colours(), 528, 168)
     let mine = path.to_vec()
     scope {
         let worker = fork { work(b, mine) }
@@ -663,7 +790,8 @@ pub fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, path: [u8]) -> u8 
                     }
                     let pressed = m is .Do { .. } || m is .Slide { .. } || m is .Touch { .. } || m is .Bend { .. } || m is .Dial { .. }
                     e.on(move m, b, state, mut cmds)
-                    if pressed { cmds.focus(ui.key("root")) }
+                    // Words that are picked can be typed on at once.
+                    if pressed { cmds.focus(ui.key(if e.tool == .Words && e.picked() is .Some(_) { "words" } else { "root" })) }
                 }) {}
         }
         std.sync.Shared.with_mutex<News, ()>(b.news, |mut n: News| n.quit = true)

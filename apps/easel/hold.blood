@@ -1,0 +1,617 @@
+/// Layers in the window: which one is meant, and what the pointer does to them.
+namespace easel
+
+@derive(Copy, Eq, Show)
+enum Around { Box, Oval, Lasso, Wand, Brush }
+
+/// What of a layer was taken hold of.
+@derive(Copy, Eq, Show)
+enum Held { Nothing, All, Corner { n: u64 }, Turn, New }
+
+/// Everything that's chosen for the tools that work on layers.
+struct Kit {
+    /// The layer that's meant; 0 for the photo.
+    pick: u32 = 0
+    size: f32 = 60.0, soft: f32 = 30.0, strength: f32 = 100.0, reach: f32 = 14.0, by: f32 = 20.0, erase: bool = false, masks: bool = false
+    ink: [u8; 3] = [232, 50, 76]
+    clones: bool = false, from: Option<[f32; 2]> = .None
+    around: Around = .Box, join: collage.Join = .New, line: Vec<[f32; 2]> = []
+    figure: collage.Figure = collage.Figure {}, words: collage.Words = collage.Words {}
+    held: Held = .Nothing, was: collage.Place = collage.Place {}, was_size: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0, busy: bool = false, blends: bool = false, far: bool = false, over_x: f32 = -100.0, over_y: f32 = -100.0
+}
+
+/// The tools beyond the photo itself.
+fn Tool.lays(t: Tool) -> bool { t == .Mend || t == .Select || t == .Draw || t == .Words || t == .Shapes || t == .Layers }
+
+/// How the whole photo is framed and developed, whatever is being changed.
+fn Easel.base(e: Easel) -> darkroom.Recipe { if e.aimed() { e.page.recipe.clone() } else { e.r.clone() } }
+
+/// Whether the numbers belong to a layer instead of the photo.
+fn Easel.aimed(e: Easel) -> bool { if e.page.find(e.kit.pick) is .Some(i) { e.page.layers[i].what is .Develop { .. } } else { false } }
+
+/// Writes the numbers where they belong.
+fn Easel.settle(mut e: Easel) { if e.aimed() { if e.page.find(e.kit.pick) is .Some(i) { e.page.layers[i].what = .Develop { recipe: e.r.clone() } } } else { e.page.recipe = e.r.clone() } }
+
+/// Takes the numbers from what's meant now.
+fn Easel.take_up(mut e: Easel) {
+    if e.page.find(e.kit.pick) is .Some(i) {
+        if e.page.layers[i].what is .Develop { recipe } {
+            e.r = recipe.clone()
+            return
+        }
+    } else { e.kit.pick = 0 }
+    e.r = e.page.recipe.clone()
+}
+
+fn Easel.choose(mut e: Easel, id: u32) {
+    e.settle()
+    e.kit.pick = id
+    e.kit.masks = false
+    e.take_up()
+}
+
+/// The plane under a place in the window, and the other way round.
+fn Easel.scale_of(e: Easel) -> f32 {
+    let r = e.base()
+    let (tw, _) = r.turned(e.full_w, e.full_h)
+    let wide = if e.tool == .Crop { tw } else { std.num.max(tw * (r.crop[2] - r.crop[0]).to_f64(), 1.0) }
+    std.num.max((e.all_w.to_f64() / wide).to_f32(), 0.0001)
+}
+priv fn Easel.origin(e: Easel) -> (f32, f32) {
+    // Where the plane's own corner would be in the window.
+    let r = e.base()
+    let (tw, th) = r.turned(e.full_w, e.full_h)
+    let k = e.scale_of()
+    let (hx, hy) = (std.num.max(e.all_w - e.sw, 0.0), std.num.max(e.all_h - e.sh, 0.0))
+    let ox = if hx < 1.0 { 0.0 } else { std.num.clamp(e.cx.to_f32() * e.all_w - e.sw / 2.0, 0.0, hx) }
+    let oy = if hy < 1.0 { 0.0 } else { std.num.clamp(e.cy.to_f32() * e.all_h - e.sh / 2.0, 0.0, hy) }
+    if e.tool == .Crop { return (e.x - ox, e.y - oy) }
+    (e.x - ox - r.crop[0] * tw.to_f32() * k, e.y - oy - r.crop[1] * th.to_f32() * k)
+}
+fn Easel.plane(e: Easel, x: f32, y: f32) -> [f32; 2] {
+    let (ox, oy) = e.origin()
+    let k = e.scale_of()
+    [(x - ox) / k, (y - oy) / k]
+}
+fn Easel.window(e: Easel, x: f32, y: f32) -> [f32; 2] {
+    let (ox, oy) = e.origin()
+    let k = e.scale_of()
+    [ox + x * k, oy + y * k]
+}
+
+/// The four corners of a place in the window, and where it's turned from.
+fn Easel.corners(e: Easel, q: collage.Place, flat: f32) -> [[f32; 2]; 5] {
+    let t = q.turn.to_f64() * std.f64.PI / 180.0
+    let (c, s) = (std.f64.cos(t).to_f32(), std.f64.sin(t).to_f32())
+    let k = e.scale_of()
+    let (w, h) = (q.w.abs() / 2.0, std.num.max(q.h.abs() / 2.0, flat / k))
+    let out: [[f32; 2]; 5] = [[0.0, 0.0]; 5]
+    let all: [[f32; 2]; 5] = [[-w, -h], [w, -h], [w, h], [-w, h], [0.0, -h - 26.0 / k]]
+    for i in 0..5u64 { out[i] = e.window(q.x + all[i][0] * c - all[i][1] * s, q.y + all[i][0] * s + all[i][1] * c) }
+    out
+}
+
+/// Whether a place in the window lies on a layer.
+priv fn Easel.on_it(e: Easel, l: collage.Layer, x: f32, y: f32) -> bool {
+    if !l.shown || !l.placed() { return false }
+    let p = e.plane(x, y)
+    let q = l.place
+    let t = q.turn.to_f64() * std.f64.PI / 180.0
+    let (c, s) = (std.f64.cos(t).to_f32(), std.f64.sin(t).to_f32())
+    let (dx, dy) = (p[0] - q.x, p[1] - q.y)
+    let more = 8.0 / e.scale_of()
+    (dx * c + dy * s).abs() <= q.w.abs() / 2.0 + more && (dy * c - dx * s).abs() <= q.h.abs() / 2.0 + more
+}
+
+fn Easel.picked(e: Easel) -> Option<u64> { if e.kit.pick == 0 { .None } else { e.page.find(e.kit.pick) } }
+
+/// What would be taken hold of there.
+fn Easel.holds(e: Easel, x: f32, y: f32) -> Held {
+    if e.picked() is .Some(i) { if e.page.layers[i].placed() {
+        let c = e.corners(e.page.layers[i].place, 10.0)
+        if (x - c[4][0]).abs() < 13.0 && (y - c[4][1]).abs() < 13.0 { return .Turn }
+        for n in 0..4u64 { if (x - c[n][0]).abs() < 12.0 && (y - c[n][1]).abs() < 12.0 { return .Corner { n } } }
+        if e.on_it(e.page.layers[i], x, y) { return .All }
+    } }
+    .Nothing
+}
+
+fn Easel.new_layer(mut e: Easel, move what: collage.What, place: collage.Place) -> u32 {
+    let id = e.page.add(collage.Layer { what: move what, place })
+    e.kit.pick = id
+    e.kit.masks = false
+    id
+}
+
+/// A layer that can be painted on: the one that's meant, or a new one.
+priv fn Easel.canvas(mut e: Easel) -> u32 {
+    if e.picked() is .Some(i) { if e.page.layers[i].what is .Paint { .. } { return e.kit.pick } }
+    let (tw, th) = e.base().turned(e.full_w, e.full_h)
+    let id = e.new_layer(.Paint { tiles: collage.Tiles.new(tw.to_u64(), th.to_u64(), 4) }, collage.Place {})
+    e.take_up()
+    id
+}
+
+fn Easel.order(mut e: Easel, b: Bench, move op: Op) { std.sync.Shared.with_mutex<News, ()>(b.news, |mut n: News| n.ops.push(op.clone())) }
+
+/// How large words are, as close as can be told here; the worker knows better.
+fn Easel.words_place(e: Easel, w: collage.Words, x: f32, y: f32) -> collage.Place {
+    let (lines, long): (u64, u64) = (0, 1)
+    for l in w.text.split("\n") {
+        lines += 1
+        let n: u64 = 0
+        for _ in l.chars() { n += 1 }
+        long = std.num.max(long, n)
+    }
+    collage.Place { x, y, w: long.to_f32() * w.size * 0.56, h: lines.to_f32() * w.size * w.lines }
+}
+
+/// The pointer on the photo, with a tool that works on layers.
+fn Easel.touch_layers(mut e: Easel, x: f32, y: f32, part: Part, twice: bool, alt: bool, b: Bench, mut cmds: ui.Cmds<Msg>) {
+    e.kit.over_x = x
+    e.kit.over_y = y
+    let p = e.plane(x, y)
+    let brush = collage.Brush { size: e.kit.size, hard: 1.0 - e.kit.soft / 100.0, alpha: e.kit.strength / 100.0, ink: e.kit.ink, erase: e.kit.erase }
+    match part {
+        .Begin => {
+            if alt && e.tool != .Mend {
+                // The colour that's there.
+                if e.seen(x, y) is .Some(c) { e.paint_with(c, b) }
+                return
+            }
+            e.kit.x = p[0]
+            e.kit.y = p[1]
+            match e.tool {
+                .Mend => {
+                    if e.kit.clones && (alt || e.kit.from is .None) {
+                        e.kit.from = .Some(p)
+                        e.say("From here. Now paint where it goes", mut cmds)
+                        return
+                    }
+                    e.mark(0)
+                    e.kit.busy = true
+                    let onto: Onto = if e.kit.clones { if e.kit.from is .Some(f) { .Clone { x: f[0], y: f[1] } } else { .Heal } } else { .Heal }
+                    e.order(b, .Begin { onto, brush: collage.Brush { erase: false, alpha: 1.0, ..brush }, x: p[0], y: p[1] })
+                }
+                .Draw => {
+                    e.mark(0)
+                    e.kit.busy = true
+                    let id = if e.kit.masks { e.kit.pick } else { e.canvas() }
+                    e.order(b, .Begin { onto: if e.kit.masks { .Mask { id } } else { .Layer { id } }, brush, x: p[0], y: p[1] })
+                }
+                .Select => {
+                    e.mark(0)
+                    e.kit.busy = true
+                    match e.kit.around {
+                        .Wand => {
+                            e.kit.busy = false
+                            e.order(b, .Wand { x: p[0], y: p[1], reach: e.kit.reach, how: e.kit.join })
+                        }
+                        .Brush => e.order(b, .Begin { onto: .Select, brush: collage.Brush { erase: e.kit.join == .Take, alpha: 1.0, ..brush }, x: p[0], y: p[1] })
+                        _ => e.kit.line = [p]
+                    }
+                }
+                _ => {
+                    let held = e.holds(x, y)
+                    if held == .Nothing && !(e.tool == .Shapes) {
+                        // The topmost there, or nothing.
+                        let found: u32 = 0
+                        for l in e.page.layers { if e.on_it(l, x, y) { found = l.id } }
+                        if found != 0 {
+                            e.choose(found)
+                            held = .All
+                        } else if e.tool == .Words {
+                            e.mark(0)
+                            let w = e.kit.words.clone()
+                            w.text = "Words"
+                            w.ink = e.kit.ink
+                            let q = e.words_place(w, p[0], p[1])
+                            let _ = e.new_layer(.Words { words: move w }, q)
+                            e.take_up()
+                            e.typed = ui.TextField { value: "Words" }
+                            cmds.focus(ui.key("words"))
+                            e.ask(b)
+                            return
+                        } else { e.choose(0) }
+                    }
+                    if held == .Nothing && e.tool == .Shapes {
+                        e.mark(0)
+                        let f = e.kit.figure
+                        f.ink = e.kit.ink
+                        let _ = e.new_layer(.Figure { figure: f }, collage.Place { x: p[0], y: p[1] })
+                        e.take_up()
+                        held = .New
+                    } else if held != .Nothing { e.mark(0) }
+                    e.kit.held = held
+                    if e.picked() is .Some(i) {
+                        e.kit.was = e.page.layers[i].place
+                        e.kit.was_size = if e.page.layers[i].what is .Words { words } { words.size } else { 0.0 }
+                        if e.page.layers[i].what is .Words { words } { e.typed = ui.TextField { value: words.text.replace("\n", " / ") } }
+                    }
+                    let _ = twice
+                }
+            }
+            e.ask(b)
+        }
+        .Go => {
+            if e.kit.busy && e.tool == .Select && (e.kit.around == .Box || e.kit.around == .Oval) {
+                e.kit.line = [[e.kit.x, e.kit.y], p]
+                return
+            }
+            if e.kit.busy && e.tool == .Select && e.kit.around == .Lasso {
+                e.kit.line.push(p)
+                return
+            }
+            if e.kit.busy {
+                e.order(b, .To { x: p[0], y: p[1] })
+                e.ask(b)
+                return
+            }
+            if e.kit.held != .Nothing {
+                e.drag(p)
+                e.ask(b)
+            }
+        }
+        .End => {
+            if e.kit.busy && e.tool == .Select && e.kit.around != .Brush {
+                let l = std.mem.take(mut e.kit.line)
+                if e.kit.around != .Lasso && l.len() == 2 {
+                    let (a, c) = (l[0], l[1])
+                    let (x0, y0, w, h) = (std.num.min(a[0], c[0]), std.num.min(a[1], c[1]), (a[0] - c[0]).abs(), (a[1] - c[1]).abs())
+                    l = if e.kit.around == .Oval { collage.oval(x0, y0, w, h) } else { [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]] }
+                }
+                // A mere click takes the selection away.
+                e.order(b, .Round { line: move l, how: e.kit.join })
+            } else if e.kit.busy { e.order(b, .End) }
+            e.kit.busy = false
+            if e.kit.held == .New { if e.picked() is .Some(i) {
+                let q = e.page.layers[i].place
+                // Only clicked: as large as is usual.
+                if q.w < 4.0 / e.scale_of() && q.h < 4.0 / e.scale_of() {
+                    let (tw, th) = e.base().turned(e.full_w, e.full_h)
+                    let s = (std.num.min(tw, th) * 0.25).to_f32()
+                    e.page.layers[i].place = collage.Place { x: q.x, y: q.y, w: s, h: if e.kit.figure.form == .Line || e.kit.figure.form == .Arrow { 0.0 } else { s }, turn: 0.0 }
+                }
+            } }
+            e.kit.held = .Nothing
+            e.last = 0
+            e.ask(b)
+        }
+    }
+}
+
+/// Moves, sizes or turns the layer that's held.
+priv fn Easel.drag(mut e: Easel, p: [f32; 2]) {
+    let Some(i) = e.picked() else { return }
+    let q = e.kit.was
+    let (dx, dy) = (p[0] - e.kit.x, p[1] - e.kit.y)
+    let line = e.page.layers[i].what is .Figure { figure } && (figure.form == .Line || figure.form == .Arrow)
+    match e.kit.held {
+        .All => {
+            q.x += dx
+            q.y += dy
+            // It stays in the middle when it's nearly there.
+            let r = e.base()
+            let (tw, th) = r.turned(e.full_w, e.full_h)
+            let near = 6.0 / e.scale_of()
+            let (mx, my) = ((r.crop[0] + r.crop[2]) / 2.0 * tw.to_f32(), (r.crop[1] + r.crop[3]) / 2.0 * th.to_f32())
+            if (q.x - mx).abs() < near { q.x = mx }
+            if (q.y - my).abs() < near { q.y = my }
+        }
+        .Turn => {
+            let a = std.f64.atan2((p[1] - q.y).to_f64(), (p[0] - q.x).to_f64()) * 180.0 / std.f64.PI + 90.0
+            let a = a.to_f32()
+            // Quarters and halves of them are easy to find.
+            for k in -4..9i32 { if (a - k.to_f32() * 45.0).abs() < 2.5 { a = k.to_f32() * 45.0 } }
+            q.turn = a
+        }
+        .New => if line {
+            let long = std.f32.sqrt(dx * dx + dy * dy)
+            q = collage.Place { x: e.kit.x + dx / 2.0, y: e.kit.y + dy / 2.0, w: long, h: 0.0, turn: (std.f64.atan2(dy.to_f64(), dx.to_f64()) * 180.0 / std.f64.PI).to_f32() }
+        } else {
+            let (w, h) = (dx.abs(), dy.abs())
+            if e.kit.far { h = w }
+            q = collage.Place { x: e.kit.x + w * dx.signum() / 2.0, y: e.kit.y + h * dy.signum() / 2.0, w, h, turn: 0.0 }
+        }
+        .Corner { n } => {
+            // The corner across from it stays where it is.
+            let t = q.turn.to_f64() * std.f64.PI / 180.0
+            let (c, s) = (std.f64.cos(t).to_f32(), std.f64.sin(t).to_f32())
+            let (sx, sy): (f32, f32) = (if n == 1 || n == 2 { 1.0 } else { -1.0 }, if n >= 2 { 1.0 } else { -1.0 })
+            let (w0, h0) = (q.w.abs(), q.h.abs())
+            let (fx, fy) = (q.x - (sx * w0 * c - sy * h0 * s) / 2.0, q.y - (sx * w0 * s + sy * h0 * c) / 2.0)
+            let (vx, vy) = (p[0] - fx, p[1] - fy)
+            let (w, h) = (std.num.max((vx * c + vy * s) * sx, 1.0), std.num.max((vy * c - vx * s) * sy, 1.0))
+            let free = !(e.page.layers[i].what is .Words { .. } || e.page.layers[i].what is .Picture { .. }) || e.kit.far
+            if line { h = 0.0 } else if !free || e.page.layers[i].what is .Words { .. } {
+                let k = std.num.max(w / std.num.max(w0, 1.0), h / std.num.max(h0, 1.0))
+                w = w0 * k
+                h = h0 * k
+            }
+            if e.page.layers[i].what is .Words { words } {
+                let w2 = words.clone()
+                w2.size = std.num.max(e.kit.was_size * w / std.num.max(w0, 1.0), 4.0)
+                e.page.layers[i].what = .Words { words: move w2 }
+            }
+            q.x = fx + (sx * w * c - sy * h * s) / 2.0
+            q.y = fy + (sx * w * s + sy * h * c) / 2.0
+            q.w = if e.kit.was.w < 0.0 { -w } else { w }
+            q.h = h
+        }
+        _ => return
+    }
+    e.page.layers[i].place = q
+}
+
+/// The colour that's seen at a place in the window.
+priv fn Easel.seen(e: Easel, x: f32, y: f32) -> Option<[u8; 3]> {
+    let (px, py) = ((x - e.x) * e.scale, (y - e.y) * e.scale)
+    let (w, h) = ((e.sw * e.scale + 0.5).to_u64(), (e.sh * e.scale + 0.5).to_u64())
+    if px < 0.0 || py < 0.0 || px.to_u64() >= w || py.to_u64() >= h { return .None }
+    let o = (py.to_u64() * w + px.to_u64()) * 4
+    if o + 3 >= e.shown.len() { return .None }
+    .Some([e.shown[o], e.shown[o + 1], e.shown[o + 2]])
+}
+
+/// From now on this colour, also for what's picked.
+fn Easel.paint_with(mut e: Easel, c: [u8; 3], b: Bench) {
+    e.kit.ink = c
+    if e.picked() is .Some(i) {
+        match e.page.layers[i].what.clone() {
+            .Words { words } => {
+                e.mark(200)
+                let w = words.clone()
+                w.ink = c
+                e.page.layers[i].what = .Words { words: move w }
+            }
+            .Figure { figure } => {
+                e.mark(200)
+                e.page.layers[i].what = .Figure { figure: collage.Figure { ink: c, ..figure } }
+            }
+            _ => {}
+        }
+    }
+    e.ask(b)
+}
+
+/// Numbers of the tools and of the layer that's picked.
+fn Easel.kit_number(e: Easel, n: u64) -> f32 {
+    let (f, w, a, by) = if e.picked() is .Some(i) {
+        let l: view collage.Layer = e.page.layers[i]
+        (if l.what is .Figure { figure } { figure } else { e.kit.figure }, if l.what is .Words { words } { words.clone() } else { e.kit.words.clone() }, l.alpha * 100.0, match l.what { .Blur { by } => by, .Squares { by } => by, _ => e.kit.by })
+    } else { (e.kit.figure, e.kit.words.clone(), 100.0f32, e.kit.by) }
+    match n {
+        25 => std.f64.log2(std.num.max(e.kit.size, 1.0).to_f64()).to_f32()
+        26 => e.kit.soft
+        27 => e.kit.strength
+        28 => e.kit.reach
+        29 => a
+        30 => std.f64.log2(std.num.max(w.size, 1.0).to_f64()).to_f32()
+        31 => w.plate * 100.0
+        32 => w.edge * 100.0
+        33 => w.shadow * 100.0
+        34 => std.f64.log2(std.num.max(f.line, 1.0).to_f64()).to_f32()
+        35 => std.f32.sqrt(f.round)
+        36 => f.sides.to_f32()
+        _ => std.f64.log2(std.num.max(by, 1.0).to_f64()).to_f32()
+    }
+}
+
+fn Easel.kit_give(mut e: Easel, n: u64, v: f32) {
+    let up = std.f64.exp2(v.to_f64()).to_f32()
+    match n {
+        25 => { e.kit.size = up; return }
+        26 => { e.kit.soft = std.f32.round(v); return }
+        27 => { e.kit.strength = std.f32.round(v); return }
+        28 => { e.kit.reach = std.f32.round(v); return }
+        _ => {}
+    }
+    let i = e.picked()
+    if n == 29 {
+        if i is .Some(i) { e.page.layers[i].alpha = std.f32.round(v) / 100.0 }
+        return
+    }
+    let w = e.kit.words.clone()
+    let f = e.kit.figure
+    if i is .Some(k) {
+        if e.page.layers[k].what is .Words { words } { w = words.clone() }
+        if e.page.layers[k].what is .Figure { figure } { f = figure }
+    }
+    let size = w.size
+    match n {
+        30 => w.size = up
+        31 => w.plate = std.f32.round(v) / 100.0
+        32 => w.edge = std.f32.round(v) / 100.0
+        33 => w.shadow = std.f32.round(v) / 100.0
+        34 => f.line = up
+        35 => f.round = v * v
+        36 => f.sides = std.f32.round(v).to_u32()
+        _ => {
+            e.kit.by = up
+            if i is .Some(k) { match e.page.layers[k].what {
+                .Blur { .. } => e.page.layers[k].what = .Blur { by: up }
+                .Squares { .. } => e.page.layers[k].what = .Squares { by: up }
+                _ => {}
+            } }
+            return
+        }
+    }
+    if i is .Some(k) {
+        if e.page.layers[k].what is .Words { .. } && n < 34 {
+            e.page.layers[k].place.w *= w.size / size
+            e.page.layers[k].place.h *= w.size / size
+            e.page.layers[k].what = .Words { words: w.clone() }
+        }
+        if e.page.layers[k].what is .Figure { .. } && n >= 34 { e.page.layers[k].what = .Figure { figure: f } }
+    }
+    if n < 34 { e.kit.words = move w } else { e.kit.figure = f }
+}
+
+/// Changes the words that are picked, or how new ones will be.
+fn Easel.reword(mut e: Easel, change: |mut collage.Words| -> ()) {
+    change(mut e.kit.words)
+    if e.picked() is .Some(i) { if e.page.layers[i].what is .Words { words } {
+        let w = words.clone()
+        change(mut w)
+        let q = e.page.layers[i].place
+        let to = e.words_place(w, q.x, q.y)
+        if w.text != words.text || w.font != words.font { e.page.layers[i].place = collage.Place { w: to.w, h: to.h, ..q } }
+        e.page.layers[i].what = .Words { words: move w }
+    } }
+}
+
+fn Easel.reshape(mut e: Easel, change: |mut collage.Figure| -> ()) {
+    change(mut e.kit.figure)
+    if e.picked() is .Some(i) { if e.page.layers[i].what is .Figure { figure } {
+        let f = figure
+        change(mut f)
+        e.page.layers[i].what = .Figure { figure: f }
+    } }
+}
+
+/// What the buttons for layers do.
+@derive(Copy, Eq, Show)
+enum Lay {
+    Pick { id: u32 }, Show { id: u32 }, Up, Down, Drop, Twin, Blend { n: u64 }, Blends, Whole
+    Around { of: Around }, Join { how: collage.Join }, All, None, Invert, Soften, Grow, Shrink
+    /// What's done with a selection: a layer of its own for light and colour, or softer, or in squares, or filled.
+    Only, Blur, Squares, Fill, Lift
+    Erase { on: bool }, Masks { on: bool }, Unmask, MaskNow, Clone { on: bool }
+    Form { of: collage.Form }, Filled, Align { n: u32 }, Font { n: u32 }, Ink { c: [u8; 3] }
+}
+
+fn Easel.lay(mut e: Easel, l: Lay, b: Bench, mut cmds: ui.Cmds<Msg>) {
+    let i = e.picked()
+    match l {
+        .Pick { id } => {
+            e.choose(id)
+            if e.picked() is .Some(k) { if e.page.layers[k].what is .Words { words } { e.typed = ui.TextField { value: words.text.replace("\n", " / ") } } }
+        }
+        .Whole => e.choose(0)
+        .Show { id } => { if e.page.find(id) is .Some(k) {
+            e.mark(0)
+            e.page.layers[k].shown = !e.page.layers[k].shown
+        } }
+        .Up => { if i is .Some(k) { if k + 1 < e.page.layers.len() {
+            e.mark(0)
+            e.page.layers.swap(k, k + 1)
+        } } }
+        .Down => { if i is .Some(k) { if k > 0 {
+            e.mark(0)
+            e.page.layers.swap(k, k - 1)
+        } } }
+        .Drop => { if i is .Some(k) {
+            e.mark(0)
+            let _ = (try e.page.layers.remove(k)).ok()
+            e.kit.pick = 0
+            e.take_up()
+        } }
+        .Twin => { if i is .Some(k) {
+            e.mark(0)
+            let t = e.page.layers[k].clone()
+            t.place.x += 24.0 / e.scale_of()
+            t.place.y += 24.0 / e.scale_of()
+            t.name = ""
+            let id = e.page.add(move t)
+            e.choose(id)
+        } }
+        .Blends => e.kit.blends = !e.kit.blends
+        .Blend { n } => { if i is .Some(k) {
+            e.mark(0)
+            e.page.layers[k].blend = collage.BLENDS[n].1
+        } }
+        .Around { of } => e.kit.around = of
+        .Join { how } => e.kit.join = how
+        .All => {
+            e.mark(0)
+            let (tw, th) = e.base().turned(e.full_w, e.full_h)
+            let (w, h) = (tw.to_f32(), th.to_f32())
+            e.order(b, .Round { line: [[0.0f32, 0.0], [w, 0.0], [w, h], [0.0, h]], how: .New })
+        }
+        .None => {
+            e.mark(0)
+            e.page.select = .None
+        }
+        .Invert | .Soften | .Grow | .Shrink => {
+            if e.page.select is .None && l != .Invert { return e.say("Nothing is selected", mut cmds) }
+            e.mark(0)
+            let far = std.num.max(4.0 / e.scale_of(), 1.0)
+            e.order(b, match l { .Invert => Op.Invert, .Soften => .Edge { soft: far, grow: 0.0 }, .Grow => .Edge { soft: 0.0, grow: far }, _ => .Edge { soft: 0.0, grow: -far } })
+        }
+        .Only | .Blur | .Squares | .Fill => {
+            e.mark(0)
+            e.settle()
+            let (tw, th) = e.base().turned(e.full_w, e.full_h)
+            let much = std.num.max((std.num.min(tw, th) * 0.015).to_f32(), 2.0)
+            let what: collage.What = match l {
+                .Only => .Develop { recipe: darkroom.Recipe {} }
+                .Blur => .Blur { by: much }
+                .Squares => .Squares { by: much * 1.6 }
+                _ => .Figure { figure: collage.Figure { filled: true, line: 0.0, ink: e.kit.ink } }
+            }
+            let place = if l == .Fill { collage.Place { x: tw.to_f32() / 2.0, y: th.to_f32() / 2.0, w: tw.to_f32(), h: th.to_f32() } } else { collage.Place {} }
+            let _ = e.new_layer(move what, place)
+            if e.picked() is .Some(k) { e.page.layers[k].mask = e.page.select.clone() }
+            e.page.select = .None
+            e.take_up()
+            e.tool = if l == .Only { .Light } else { .Layers }
+        }
+        .Lift => {
+            if e.page.select is .None { return e.say("Nothing is selected", mut cmds) }
+            e.mark(0)
+            e.order(b, .Lift)
+            e.tool = .Layers
+        }
+        .Erase { on } => {
+            e.kit.erase = on
+        }
+        .Masks { on } => {
+            if i is .None { return e.say("Pick a layer first", mut cmds) }
+            e.kit.masks = on
+            if on { e.tool = .Draw }
+        }
+        .MaskNow => { if i is .Some(k) {
+            if e.page.select is .None { return e.say("Nothing is selected", mut cmds) }
+            e.mark(0)
+            e.page.layers[k].mask = e.page.select.clone()
+            e.page.select = .None
+        } }
+        .Unmask => { if i is .Some(k) {
+            e.mark(0)
+            e.page.layers[k].mask = .None
+        } }
+        .Clone { on } => {
+            e.kit.clones = on
+            e.kit.from = .None
+        }
+        .Form { of } => {
+            e.mark(0)
+            e.reshape(|mut f: collage.Figure| f.form = of)
+        }
+        .Filled => {
+            e.mark(0)
+            e.reshape(|mut f: collage.Figure| f.filled = !f.filled)
+        }
+        .Align { n } => {
+            e.mark(0)
+            e.reword(|mut w: collage.Words| w.align = n)
+        }
+        .Font { n } => {
+            e.mark(0)
+            e.reword(|mut w: collage.Words| w.font = n)
+        }
+        .Ink { c } => return e.paint_with(c, b)
+    }
+    e.ask(b)
+}
+
+/// How the pointer looks over the photo with one of these tools.
+fn Easel.layer_pointer(e: Easel, x: f32, y: f32) -> u32 {
+    if e.tool == .Mend || e.tool == .Draw || e.tool == .Select { return 8 }
+    match e.holds(x, y) {
+        .Turn => 7
+        .Corner { n } => if n % 2 == 0 { 5 } else { 6 }
+        .All => 10
+        _ => if e.tool == .Shapes { 8 } else if e.tool == .Words { 2 } else { 0 }
+    }
+}

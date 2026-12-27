@@ -1,9 +1,14 @@
 /// Whoever makes what the window shows: always the newest wish, never one that's old already.
 namespace easel
 
+/// The fonts there are from the start.
+const FACES: [str; 6] = ["Adwaita Sans SemiBold", "Anton", "Adwaita Sans", "Liberation Serif", "Liberation Mono", "iA Writer Quattro"]
+
 /// What the window would like to see.
 pub struct Wish {
-    rev: u64 = 0, recipe: darkroom.Recipe = darkroom.Recipe {}
+    rev: u64 = 0, page: collage.Page = collage.Page {}
+    /// Up to which of the worker's answers the page has them all.
+    heard: u64 = 0
     /// All of the picture with nothing cut away, to choose from.
     whole: bool = false
     /// Room there is, in points of the screen; how many of them one of the picture's is, 0 for as
@@ -25,6 +30,9 @@ pub struct Sight {
 
 pub struct News {
     wish: Wish = Wish {}, quit: bool = false
+    ops: Vec<Op> = [], gots: Vec<Got> = [], done: u64 = 0
+    /// How large words are is only known where the letters are.
+    fonts: Vec<str> = []
     sight: Sight = Sight {}, sights: u64 = 0
     /// How large the picture is, once it's open; what's wrong with it.
     full_w: u64 = 0, full_h: u64 = 0, trouble: str = "", opened: bool = false
@@ -62,27 +70,35 @@ fn work(b: Bench, path: [u8]) needs { std.os.Libc, std.sys.Clock, std.tasks.Task
         })
         return
     }
-    let (i, _) = move r
+    let (i, notes) = move r
     let (fw, fh) = (i.w.to_u64(), i.h.to_u64())
     let c = Copies { all: [move i], exact: .None, exact_at: 0.0 }
+    let h = Hands { pool: collage.Pool.new(), shelf: convert.Shelf.new(convert.font_folders()), bare: collage.Bare.new(), stroke: [], onto: .Select, source: [], first: [0.0, 0.0] }
+    for n in FACES { let _ = h.shelf.font(n) }
     b.tell(|mut n: News| {
         n.full_w = fw
         n.full_h = fh
         n.opened = true
+        n.fonts = h.shelf.fonts.names.clone()
     })
     let (done, looked): (u64, Option<darkroom.Recipe>) = (0, .None)
-    // The plate from before, and what it was made for.
+    // The plate from before, what it was made for, and what it was developed to.
     let plate: Option<darkroom.Plate> = .None
     let base: Option<darkroom.Plate> = .None
     let (made_for, base_for): (Option<Wish>, Option<darkroom.Recipe>) = (.None, .None)
+    let (print, print_for): (Vec<u8>, Option<darkroom.Recipe>) = ([], .None)
     let out: Vec<u8> = []
+    // Answers the window may not have heard yet.
+    let (answers, first): (Vec<Got>, u64) = ([], 0)
     loop {
-        let (wish, quit, save, quality) = std.sync.Shared.with_mutex<News, (Option<Wish>, bool, Option<Vec<u8>>, u32)>(b.news, |mut n: News| (if n.wish.rev != done && n.wish.w > 0 { .Some(n.wish.clone()) } else { .None }, n.quit, std.mem.replace(mut n.save, .None), n.quality))
+        let (wish, quit, save, quality, ops) = std.sync.Shared.with_mutex<News, (Option<Wish>, bool, Option<Vec<u8>>, u32, Vec<Op>)>(b.news, |mut n: News| (if (n.wish.rev != done || n.ops.len() > 0) && n.wish.w > 0 { .Some(n.wish.clone()) } else { .None }, n.quit, std.mem.replace(mut n.save, .None), n.quality, std.mem.take(mut n.ops)))
         if quit { return }
         if move save is .Some(to) {
-            let r = std.sync.Shared.with_mutex<News, darkroom.Recipe>(b.news, |mut n: News| n.wish.recipe.clone())
+            let page = std.sync.Shared.with_mutex<News, collage.Page>(b.news, |mut n: News| n.wish.page.clone())
             let form = convert.form_of(kinds.ending(to)) ?? 0
-            let bad = convert.edit(path, to, r, convert.Want { form, quality })
+            let i = c.all[0].clone()
+            let made = h.pool.print(page, mut i, h.shelf.fonts)
+            let bad = convert.keep_as(move made, to, notes, convert.Want { form, quality })
             b.tell(|mut n: News| {
                 n.saved = to.clone()
                 n.saves += 1
@@ -101,7 +117,30 @@ fn work(b: Bench, path: [u8]) needs { std.os.Libc, std.sys.Clock, std.tasks.Task
             let half = halved(l)
             c.all.push(move half)
         }
-        let f = darkroom.Frame.of(x.recipe, fw, fh, x.whole)
+        while first < x.heard && answers.len() > 0 {
+            let _ = (try answers.remove(0)).ok()
+            first += 1
+        }
+        first = std.num.max(first, x.heard)
+        for g in answers { put_in(mut x.page, g) }
+        h.dressed(mut c, x.page.mend, mut made_for, mut base_for)
+        if ops.len() > 0 {
+            let new: Vec<Got> = []
+            for op in ops {
+                let got = h.do(op, x.page, mut c.all[0])
+                let got = move got ?? Got.Picture { pic: std.u32.MAX, w: 0.0, h: 0.0, x: 0.0, y: 0.0 }
+                put_in(mut x.page, got)
+                answers.push(got.clone())
+                new.push(move got)
+            }
+            h.dressed(mut c, x.page.mend, mut made_for, mut base_for)
+            b.tell(|mut n: News| {
+                n.done += new.len()
+                for g in new { n.gots.push(g.clone()) }
+            })
+        }
+        let recipe = x.page.recipe.clone()
+        let f = darkroom.Frame.of(recipe, fw, fh, x.whole)
         let (tw, th) = (f.w.to_f64(), f.h.to_f64())
         let fits = std.num.min(std.num.min(x.w.to_f64() / tw, x.h.to_f64() / th), 1.0)
         let zoom = if x.zoom <= 0.0 { fits } else { x.zoom }
@@ -111,7 +150,7 @@ fn work(b: Bench, path: [u8]) needs { std.os.Libc, std.sys.Clock, std.tasks.Task
         let top = if all_h <= x.h.to_f64() { std.f64.floor((x.h.to_f64() - all_h) / 2.0) } else { std.f64.round(std.num.clamp(x.h.to_f64() / 2.0 - x.y * all_h, x.h.to_f64() - all_h, 0.0)) }
         let (sx, sy) = (std.num.max(-left, 0.0), std.num.max(-top, 0.0))
         let (sw, sh) = (std.num.min(all_w - sx, x.w.to_f64()), std.num.min(all_h - sy, x.h.to_f64()))
-        let same = if made_for is .Some(m) { m.whole == x.whole && m.w == x.w && m.h == x.h && m.zoom == x.zoom && m.x == x.x && m.y == x.y && framed_alike(m.recipe, x.recipe) } else { false }
+        let same = if made_for is .Some(m) { m.whole == x.whole && m.w == x.w && m.h == x.h && m.zoom == x.zoom && m.x == x.x && m.y == x.y && framed_alike(m.page.recipe, recipe) } else { false }
         if !same {
             // At a size that's looked at for longer it's made as well as can be.
             if x.zoom <= 0.0 && zoom < 0.999 && (c.exact is .None || c.exact_at != zoom) && !x.whole {
@@ -129,12 +168,13 @@ fn work(b: Bench, path: [u8]) needs { std.os.Libc, std.sys.Clock, std.tasks.Task
             let _ = by
             let p = move p
             p.within(sx, sy, all_w, all_h)
-            p.calm(x.recipe.smooth)
+            p.calm(recipe.smooth)
             plate = .Some(move p)
             made_for = .Some(x.clone())
+            print_for = .None
         }
         // How light it is around something is found out from all of it, not only from what's seen.
-        if x.recipe.near() && !(if base_for is .Some(q) { framed_alike(q, x.recipe) } else { false }) {
+        if recipe.near() && !(if base_for is .Some(q) { framed_alike(q, recipe) } else { false }) {
             let k = std.num.min(640.0 / std.num.max(tw, th), 1.0)
             let (bw, bh) = (std.num.max(std.f64.round(tw * k), 1.0), std.num.max(std.f64.round(th * k), 1.0))
             let (n, _) = c.pick(k)
@@ -142,11 +182,21 @@ fn work(b: Bench, path: [u8]) needs { std.os.Libc, std.sys.Clock, std.tasks.Task
             let q = move q
             q.study()
             base = .Some(move q)
-            base_for = .Some(x.recipe.clone())
+            base_for = .Some(recipe.clone())
         }
         if plate is .Some(p) {
             let bare = darkroom.Recipe {}
-            if x.recipe.near() { if base is .Some(q) { p.develop_with(x.recipe, q, mut out) } } else { p.develop(x.recipe, mut out) }
+            if !(if print_for is .Some(q) { q == recipe } else { false }) {
+                if recipe.near() { if base is .Some(q) { p.develop_with(recipe, q, mut print) } } else { p.develop(recipe, mut print) }
+                print_for = .Some(recipe.clone())
+            }
+            if out.len() != print.len() { out = print.clone() } else { let _ = std.slice.copy_bytes(mut out[0..out.len()], print[0..print.len()]) }
+            // The plane goes on beyond what's kept.
+            let (pw, ph) = recipe.turned(fw.to_f64(), fh.to_f64())
+            let (kx, ky): (f64, f64) = if x.whole { (0.0, 0.0) } else { (std.f64.round(recipe.crop[0].to_f64() * pw), std.f64.round(recipe.crop[1].to_f64() * ph)) }
+            let k = all_w / tw
+            let eye = collage.View { x: kx + sx / k, y: ky + sy / k, k, w: p.w, h: p.h }
+            if !x.plain { h.pool.lay(x.page.layers, h.shelf.fonts, eye, mut out) }
             let bars = counted(out)
             let was: Vec<u8> = []
             if x.plain || x.split > 0.0 {
@@ -155,9 +205,14 @@ fn work(b: Bench, path: [u8]) needs { std.os.Libc, std.sys.Clock, std.tasks.Task
                 let to = if x.plain { p.w } else { std.num.clamp(x.split.to_f64() * all_w - sx, 0.0, p.w.to_f64()).to_u64() }
                 for y in 0..p.h { let _ = std.slice.copy_bytes(mut out[(y * p.w * 4)..((y * p.w + to) * 4)], was[(y * p.w * 4)..((y * p.w + to) * 4)]) }
             }
+            if !x.plain {
+                // What's being gone over with the mending brush.
+                if h.stroke.len() > 0 { if h.onto is .Heal || h.onto is .Clone { .. } { h.pool.lay([collage.Layer { what: .Paint { tiles: h.stroke[0].now.clone() } }], h.shelf.fonts, eye, mut out) } }
+                if x.page.select is .Some(m) { h.pool.ants(m, eye, mut out) }
+            }
             let rev = x.rev
-            let (w, h) = (p.w, p.h)
-            let s = Sight { rev, px: std.mem.take(mut out), w, h, x: std.num.max(left, 0.0), y: std.num.max(top, 0.0), all_w, all_h, zoom, bars: move bars }
+            let (w, high) = (p.w, p.h)
+            let s = Sight { rev, px: std.mem.take(mut out), w, h: high, x: std.num.max(left, 0.0), y: std.num.max(top, 0.0), all_w, all_h, zoom, bars: move bars }
             // What the window didn't take is used again.
             out = std.sync.Shared.with_mutex<News, Vec<u8>>(b.news, |mut n: News| {
                 let old = std.mem.replace(mut n.sight, s.clone())
@@ -166,11 +221,28 @@ fn work(b: Bench, path: [u8]) needs { std.os.Libc, std.sys.Clock, std.tasks.Task
             })
             b.bell.ring()
         }
-        if x.looks && !(if looked is .Some(q) { same_but_look(q, x.recipe) } else { false }) {
-            looked = .Some(x.recipe.clone())
-            b.looks(c, x.recipe, fw, fh)
+        if x.looks && !(if looked is .Some(q) { same_but_look(q, recipe) } else { false }) {
+            looked = .Some(recipe.clone())
+            b.looks(c, recipe, fw, fh)
         }
     }
+}
+
+/// Mends the photo, and its smaller copies where that shows.
+priv fn Hands.dressed(mut h: Hands, mut c: Copies, t: collage.Tiles, mut made_for: Option<Wish>, mut base_for: Option<darkroom.Recipe>) needs { std.tasks.Tasks } {
+    let Some(b) = h.bare.dress(h.pool, mut c.all[0], t) else { return }
+    let b = b
+    for i in 1..c.all.len() {
+        b = (b.0 / 2, b.1 / 2, (b.2 + 1) / 2, (b.3 + 1) / 2)
+        let (sw, w) = (c.all[i - 1].w.to_u64(), c.all[i].w.to_u64())
+        for y in b.1..std.num.min(b.3, c.all[i].h.to_u64()) { for x in b.0..std.num.min(b.2, w) { for k in 0..4u64 {
+            let o = (y * 2 * sw + x * 2) * 4 + k
+            c.all[i].pixels[(y * w + x) * 4 + k] = ((c.all[i - 1].pixels[o].to_u32() + c.all[i - 1].pixels[o + 4].to_u32() + c.all[i - 1].pixels[o + sw * 4].to_u32() + c.all[i - 1].pixels[o + sw * 4 + 4].to_u32() + 2) >> 2).to_u8()
+        } } }
+    }
+    c.exact = .None
+    made_for = .None
+    base_for = .None
 }
 
 /// Whether both keep the same part of the picture, with as much noise.
