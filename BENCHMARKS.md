@@ -198,6 +198,28 @@ end, exactly as dav1d does on all 58 test films. For the decoding alone **dav1d 
 cycles** (1.65 billion against 3.1 for 151 pictures of 1080p); the player as a whole still needs less
 than mpv.
 
+### Older films
+
+Decoding alone, one thread, millions of processor cycles. Fewer is better.
+
+| | here | ffmpeg |
+|---|--:|--:|
+| MPEG-2, 1080p, 60 a second | 5,303 | 5,304 |
+| MPEG-2, 4:2:2 test film | 249 | 285 |
+| MPEG-2, small test film | 300 | 390 |
+| DivX kind, small, B pictures | 93 | 207 |
+| DivX kind, small, quarter points | 146 | 236 |
+| Xvid, small, bent pictures and quarter points | 158 | 240 |
+| DivX kind, 1080p at 108 Mbit/s | 7,182 | 7,208 |
+
+The small films are over so quickly that ffmpeg's own start counts there.
+
+Every picture is the same as ffmpeg's plain C decoder makes, bit for bit, on all test films (14 of
+MPEG-4 part 2), with these exceptions, where ffmpeg isn't what the standard says: two MPEG-2 test
+streams whose waves go beyond what's allowed, five H.265 streams with lossless squares, and B pictures
+of interlaced MPEG-4 when ffmpeg uses several threads (with one it agrees). Lavc also forgets one
+movement where a slice begins, writing as well as reading; for films it wrote ours does the same.
+
 ### Sound
 
 Billions of processor cycles for a whole file, ffmpeg held to one thread. Fewer is better.
