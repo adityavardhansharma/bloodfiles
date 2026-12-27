@@ -1,0 +1,276 @@
+/// Ogg: packets of several tracks cut up and laid on pages. A page says when its last whole packet
+/// ends, and nothing else about time.
+namespace tape
+
+@derive(Copy)
+priv struct Page { id: u64, at: u64, body: u64, end: u64, grain: i64, flags: u8 }
+
+/// The page at `at`, or the first one behind it, not further than a window away.
+priv fn Tape.page(mut t: Tape, at: u64) -> Option<Page> needs { Source } {
+    let from = at
+    loop {
+        let h = t.bytes(from, 27)
+        if h.len() < 27 { return .None }
+        if h[0..4] == b"OggS" && h[4] == 0 {
+            let n = h[26].to_u64()
+            let s = t.bytes(from + 27, n)
+            let size: u64 = 0
+            for x in s { size += x.to_u64() }
+            return .Some(Page { id: le(h, 14, 4), at: from, body: from + 27 + n, end: from + 27 + n + size, grain: le(h, 6, 8).cast_signed(), flags: h[5] })
+        }
+        let w = t.bytes(from, 65536)
+        let k: u64 = 1
+        while k + 4 <= w.len() && !(w[k] == 79 && w[k + 1] == 103 && w[k + 2] == 103 && w[k + 3] == 83) { k += 1 }
+        from += k
+        if w.len() < 27 || from > at + 4 * WINDOW { return .None }
+    }
+}
+
+/// The packets that end on this page; what's left waits for the next. One whose beginning was
+/// never seen is empty.
+priv fn Tape.packets(mut t: Tape, p: Page, who: u64) -> Vec<Vec<u8>> needs { Source } {
+    let out: Vec<Vec<u8>> = []
+    let sizes = t.bytes(p.at + 27, p.body - p.at - 27)
+    let d = t.bytes(p.body, p.end - p.body)
+    let had = std.mem.take(mut t.pages[who])
+    // Without its beginning a packet is of no use.
+    let lost = p.flags & 1 == 1 && had.len() == 0
+    if p.flags & 1 == 0 { had = [] }
+    let at: u64 = 0
+    let open = false
+    for s in sizes {
+        let to = std.num.min(at + s.to_u64(), d.len())
+        had.push_bytes(d[at..to])
+        at = to
+        open = s == 255
+        if !open {
+            out.push(if lost { [] } else { std.mem.take(mut had) })
+            lost = false
+            had = []
+        }
+    }
+    if open && !lost { t.pages[who] = move had }
+    move out
+}
+
+priv fn wise(d: [u8], word: [u8]) -> bool { d.len() >= word.len() && d[0..word.len()] == word }
+
+/// How long an Opus packet is, in steps of which 48,000 are a second.
+fn opus_long(d: [u8]) -> i64 {
+    if d.len() == 0 { return 0 }
+    let c = (d[0] >> 3).to_u64()
+    let one = if c < 12 { [480i64, 960, 1920, 2880][c & 3] } else if c < 16 { [480i64, 960][c & 1] } else { 120i64 << (c & 3).to_i64() }
+    match d[0] & 3 {
+        0 => one
+        3 => if d.len() > 1 { one * (d[1] & 63).to_i64() } else { 0 }
+        _ => one * 2
+    }
+}
+
+/// Words about the whole: `KEY=words`, how many first.
+priv fn Tape.say(mut t: Tape, d: [u8], from: u64) {
+    let at = from + 4 + le(d, from, 4)
+    let n = le(d, at, 4)
+    at += 4
+    for _ in 0..std.num.min(n, 1000) {
+        let size = le(d, at, 4)
+        at += 4
+        if size > d.len() || at + size > d.len() { return }
+        if size < 1000 {
+            let s = std.text.from_utf8_lossy(d[at..(at + size)])
+            let k = s.find("=") ?? s.len()
+            if k < s.len() {
+                let is = "${s[(k + 1)..s.len()].trim()}"
+                let word: Vec<u8> = []
+                for x in d[at..(at + k)] { word.push(if x >= 97 && x < 123 { x - 32 } else { x }) }
+                match std.text.from_utf8_lossy(word) {
+                    "TITLE" => t.title = is
+                    "ARTIST" => t.artist = is
+                    "ALBUM" => t.album = is
+                    _ => {}
+                }
+            }
+        }
+        at += size
+    }
+}
+
+fn Tape.leaves(mut t: Tape) needs { Source } fails { Trouble } {
+    t.kind = .Pages
+    t.shape = "Ogg"
+    let at: u64 = 0
+    // For each track how many packets in front aren't sound, and those that have come.
+    let (needs, heads): (Vec<u64>, Vec<Vec<Vec<u8>>>) = ([], [])
+    loop {
+        let Some(p) = t.page(at) else { break }
+        if p.flags & 2 != 0 {
+            t.tracks.push(Track { id: p.id })
+            t.pages.push([])
+            t.grain.push(0)
+            heads.push([])
+            needs.push(1)
+        }
+        let who = t.track_of(p.id)
+        if who < t.tracks.len() && heads[who].len() < needs[who] {
+            let all = t.packets(p, who)
+            for d in all {
+                if heads[who].len() == 0 { needs[who] = first_words(d, mut t.tracks[who]) }
+                if heads[who].len() < needs[who] { heads[who].push(d.clone()) }
+            }
+        }
+        at = p.end
+        let done = true
+        for i in 0..needs.len() { if heads[i].len() < needs[i] { done = false } }
+        if done && p.flags & 2 == 0 { break }
+        if done { if t.page(at) is .Some(n) { if n.flags & 2 == 0 { break } } }
+        if at > 64 * WINDOW { fail Trouble.Broken }
+    }
+    if t.tracks.len() == 0 { fail Trouble.Broken }
+    for i in 0..t.tracks.len() {
+        let h = std.mem.take(mut heads[i])
+        match t.tracks[i].code {
+            .Vorbis => {
+                if h.len() < 3 { fail Trouble.Broken }
+                // As Matroska lays them together.
+                let s: Vec<u8> = [2]
+                for k in 0..2u64 {
+                    let n = h[k].len()
+                    while n >= 255 {
+                        s.push(255)
+                        n -= 255
+                    }
+                    s.push(n.to_u8())
+                }
+                for x in h { s.push_bytes(x) }
+                t.tracks[i].setup = move s
+                t.say(h[1], 7)
+            }
+            .Opus => {
+                t.tracks[i].setup = h[0].clone()
+                if h.len() > 1 { t.say(h[1], 8) }
+            }
+            .Flac => t.tracks[i].setup = h[0][9..h[0].len()].to_vec()
+            _ => {}
+        }
+    }
+    t.first = at
+    t.at = at
+    // The last page that says when it ends.
+    let from = t.size - std.num.min(t.size, 131072)
+    let main = t.voice()
+    while t.page(from) is .Some(p) {
+        if p.id == t.tracks[main].id && p.grain > 0 { t.long = millionths(p.grain, t.tracks[main].rate.to_u64()) - t.tracks[main].skip }
+        from = p.end
+    }
+    t.long = std.num.max(t.long, 0)
+    t.at = t.first
+}
+
+/// The track that tells the time.
+priv fn Tape.voice(t: Tape) -> u64 {
+    for i in 0..t.tracks.len() { if t.tracks[i].sort == .Sound { return i } }
+    0
+}
+
+priv fn Tape.track_of(t: Tape, id: u64) -> u64 {
+    for i in 0..t.tracks.len() { if t.tracks[i].id == id { return i } }
+    t.tracks.len()
+}
+
+/// What the first packet of a track says; how many of them there are before the sound.
+priv fn first_words(d: [u8], mut c: Track) -> u64 {
+    if wise(d, b"OpusHead") && d.len() >= 19 {
+        c.sort = .Sound
+        c.code = .Opus
+        c.name = "Opus"
+        c.rate = 48000
+        c.channels = d[9].to_u32()
+        c.skip = millionths(le(d, 10, 2).to_i64(), 48000)
+        return 2
+    }
+    if wise(d, b"\x01vorbis") && d.len() >= 30 {
+        c.sort = .Sound
+        c.code = .Vorbis
+        c.name = "Vorbis"
+        c.channels = d[11].to_u32()
+        c.rate = le(d, 12, 4).to_u32()
+        c.bits = le(d, 20, 4)
+        return 3
+    }
+    if wise(d, b"\x7FFLAC") && d.len() >= 51 {
+        let v = be(d, 27, 8)
+        c.sort = .Sound
+        c.code = .Flac
+        c.name = "FLAC"
+        c.rate = (v >> 44).to_u32()
+        c.channels = (v >> 41 & 7).to_u32() + 1
+        return 1 + be(d, 7, 2)
+    }
+    c.name = if wise(d, b"\x80theora") { "Theora" } else { "?" }
+    1
+}
+
+fn Tape.leaf(mut t: Tape) -> Option<Packet> needs { Source } { loop {
+    if t.found.pop_front() is .Some(p) { return .Some(move p) }
+    let Some(p) = t.page(t.at) else { return .None }
+    t.at = p.end
+    let who = t.track_of(p.id)
+    if who >= t.tracks.len() || t.tracks[who].sort != .Sound || (if t.alone is .Some(k) { k != who } else { false }) { continue }
+    let all = t.packets(p, who)
+    let n = all.len().to_i64()
+    if n == 0 { continue }
+    let rate = t.tracks[who].rate.to_u64()
+    // Opus says how long each is; the others share what this page adds.
+    let (sum, begin) = (0i64, t.grain[who])
+    let opus = t.tracks[who].code == .Opus
+    if opus {
+        for d in all { sum += opus_long(d) }
+        // The last page may end early: its packets begin where the one before ended.
+        if p.flags & 4 == 0 && p.grain >= sum { begin = p.grain - sum }
+    } else { sum = if p.grain > begin { p.grain - begin } else { 0 } }
+    let at = begin
+    for i in 0..all.len() {
+        let long = if opus { opus_long(all[i]) } else { sum * (i.to_i64() + 1) / n - sum * i.to_i64() / n }
+        if all[i].len() > 0 { t.found.push_back(Packet { track: who, time: millionths(at, rate), long: millionths(long, rate), key: true, d: std.mem.take(mut all[i]) }) }
+        at += long
+    }
+    t.grain[who] = if p.grain > 0 { p.grain } else { at }
+} }
+
+fn Tape.leaf_seek(mut t: Tape, time: i64) -> i64 needs { Source } {
+    t.found.clear()
+    for i in 0..t.pages.len() { t.pages[i] = [] }
+    let main = t.voice()
+    let rate = t.tracks[main].rate
+    let to = ((std.num.max(time, 0) + t.tracks[main].skip).to_f64() * rate.to_f64() / 1000000.0).to_i64()
+    // Halved until it's near: the last page that ends before.
+    let (a, b, was) = (t.first, t.size, 0i64)
+    while b > a {
+        let m = if b - a > 65536 { (a + b) / 2 } else { a }
+        let (k, here): (u64, Option<Page>) = (m, .None)
+        while t.page(k) is .Some(p) {
+            if p.at >= b { break }
+            if p.id == t.tracks[main].id && p.grain >= 0 {
+                here = .Some(p)
+                break
+            }
+            k = p.end
+        }
+        let Some(p) = here else {
+            if m == a { break }
+            b = m
+            continue
+        }
+        if p.grain <= to {
+            a = p.end
+            was = p.grain
+        } else {
+            if m == a { break }
+            b = m
+        }
+    }
+    t.at = a
+    for i in 0..t.grain.len() { t.grain[i] = millionths(was, rate.to_u64()) * t.tracks[i].rate.to_i64() / 1000000 }
+    t.grain[main] = was
+    millionths(was, rate.to_u64()) - (if was > 0 { t.tracks[main].skip } else { 0 })
+}
