@@ -1,0 +1,158 @@
+/// Films in a window: moving pictures are the window's own surface, painted by someone else, and
+/// what the app draws lies on another above it. Showing the next picture takes nothing but a few
+/// words to the compositor, which the player sends itself the moment they're due.
+namespace host
+
+/// What a window with a film has besides.
+struct Reel {
+    on: bool = false
+    /// The surface above, and what sizes it. 0 when there's nothing to see on it.
+    over: u32 = 0, over_part: u32 = 0, over_view: u32 = 0, bare: bool = false
+    /// The file pictures lie in, as the compositor knows it, and the pictures: their names there,
+    /// and which of them it's still reading.
+    pool: u32 = 0, names: Vec<u32> = [], busy: Vec<bool> = [], w: u32 = 0, h: u32 = 0
+    /// One black point, until there's a picture.
+    dark: u32 = 0
+    awake: u32 = 0
+    /// Without a screen: the picture as it would be seen, for whoever takes one of the window.
+    seen: Vec<u8> = []
+}
+
+/// Windows opened from now on have a film below them.
+pub fn filming(state: std.sync.Shared<std.sync.Mutex<Host>>) { std.sync.Shared.with_mutex<Host, ()>(state, |mut h: Host| {
+    h.reel.on = true
+    h.scene.bare = true
+}) }
+
+/// The surface above, right after the window's own was made.
+fn Host.lay_over(mut h: Host, i: u64) needs { ipc.Messages, Raw, std.os.Libc } {
+    let (sub, c, views) = (h.display[0].subs, h.display[0].compositor, h.display[0].viewporter)
+    if !h.reel.on || sub == 0 || views == 0 { return }
+    let over = h.display[0].make(.Surface)
+    let part = h.display[0].make(.Other)
+    let view = h.display[0].make(.Other)
+    h.display[0].wire.call(c, 0, [over])
+    h.display[0].wire.call(sub, 1, [part, over, h.wins[i].surface])
+    // It's drawn when it likes, not when the film is.
+    h.display[0].wire.call(part, 5, [])
+    h.display[0].wire.call(views, 1, [view, over])
+    h.reel.over = over
+    h.reel.over_part = part
+    h.reel.over_view = view
+    let Some(m) = Shared.new(4096, true) else { return }
+    let _ = Raw.memcpy(m.at, [10, 9, 9, 255])
+    let pool = h.display[0].make(.Other)
+    let dark = h.display[0].make(.Other)
+    h.display[0].wire.out_files.push(m.fd)
+    h.display[0].wire.call(h.display[0].shm, 0, [pool, 4096])
+    h.display[0].wire.call(pool, 0, [dark, 0, 1, 1, 4, 1])
+    h.display[0].wire.call(pool, 1, [])
+    h.display[0].wire.flush()
+    m.close()
+    h.reel.dark = dark
+}
+
+/// Shows black, as large as the window, until there's a picture.
+fn Host.darken(mut h: Host, i: u64) {
+    if h.reel.dark == 0 || h.reel.names.len() > 0 { return }
+    let (s, v) = (h.wins[i].surface, h.wins[i].view)
+    h.display[0].wire.call(s, 1, [h.reel.dark, 0, 0])
+    h.display[0].wire.call(s, 2, [0, 0, 0x7FFF_FFFF, 0x7FFF_FFFF])
+    h.display[0].wire.call(v, 2, [h.wins[i].w.to_u32(), h.wins[i].h.to_u32()])
+    h.display[0].wire.call(s, 6, [])
+}
+
+/// Takes the pictures at `places` in a file, all of one size and with `step` bytes from line to
+/// line, in place of those there were. `most`: how much of the file is used.
+pub fn reel_cut(state: std.sync.Shared<std.sync.Mutex<Host>>, fd: i32, most: u32, places: [u32], w: u32, h: u32, step: u32) needs { ipc.Messages } {
+    std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| {
+        s.reel.w = w
+        s.reel.h = h
+        if s.display.len() == 0 || s.wins.len() == 0 || s.wins[0].surface == 0 { return }
+        if s.reel.pool == 0 {
+            let pool = s.display[0].make(.Other)
+            let shm = s.display[0].shm
+            s.display[0].wire.out_files.push(fd)
+            s.display[0].wire.call(shm, 0, [pool, most])
+            s.reel.pool = pool
+        }
+        // What's on the screen stays there even when its name is gone.
+        for n in s.reel.names { s.display[0].wire.call(n, 0, []) }
+        s.reel.names = []
+        s.reel.busy = []
+        for p in places {
+            let id = s.display[0].make(.Buffer)
+            s.display[0].wire.call(s.reel.pool, 0, [id, p, w, h, step, 1])
+            s.reel.names.push(id)
+            s.reel.busy.push(false)
+        }
+        s.display[0].wire.flush()
+    })
+}
+
+/// Which pictures the compositor is reading, one bit each.
+pub fn reel_busy(state: std.sync.Shared<std.sync.Mutex<Host>>) -> u64 {
+    std.sync.Shared.with_mutex<Host, u64>(state, |mut s: Host| {
+        let n: u64 = 0
+        for i in 0..s.reel.busy.len() { if s.reel.busy[i] { n |= 1 << i } }
+        n
+    })
+}
+
+/// What to say to the compositor to show picture `n`, and where: `[]` when nobody listens. From
+/// now on it counts as being read.
+pub fn reel_words(state: std.sync.Shared<std.sync.Mutex<Host>>, n: u64) -> (i32, Vec<u8>) {
+    std.sync.Shared.with_mutex<Host, (i32, Vec<u8>)>(state, |mut s: Host| {
+        if s.display.len() == 0 || s.wins.len() == 0 || s.wins[0].surface == 0 || n >= s.reel.names.len() || s.display[0].wire.dead { return (-1, []) }
+        s.reel.busy[n] = true
+        let w = wire.Wire.new(-1)
+        w.call(s.wins[0].surface, 1, [s.reel.names[n], 0, 0])
+        w.call(s.wins[0].surface, 9, [0, 0, s.reel.w, s.reel.h])
+        w.call(s.wins[0].view, 2, [s.wins[0].w.to_u32(), s.wins[0].h.to_u32()])
+        w.call(s.wins[0].surface, 6, [])
+        (s.display[0].wire.sock, std.mem.take(mut w.out))
+    })
+}
+
+/// How many pixels the window has, or nothing while there's none.
+pub fn reel_size(state: std.sync.Shared<std.sync.Mutex<Host>>) -> (u32, u32) { std.sync.Shared.with_mutex<Host, (u32, u32)>(state, |mut s: Host| if s.wins.len() == 0 { (0u32, 0u32) } else { s.wins[0].pixels() }) }
+
+/// Without a screen: the picture there is now.
+pub fn reel_seen(state: std.sync.Shared<std.sync.Mutex<Host>>, move px: Vec<u8>) { std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| s.reel.seen = px.clone()) }
+
+/// Whether anyone looks at a screen.
+pub fn reel_hidden(state: std.sync.Shared<std.sync.Mutex<Host>>) -> bool { std.sync.Shared.with_mutex<Host, bool>(state, |mut s: Host| s.shot.len() > 0) }
+
+/// Takes away what lies above the film, or lets it be there again.
+pub fn reel_bare(state: std.sync.Shared<std.sync.Mutex<Host>>, on: bool) needs { ipc.Messages } {
+    std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| {
+        if s.reel.bare == on { return }
+        s.reel.bare = on
+        if s.wins.len() > 0 {
+            s.wins[0].waiting = false
+            for c in 0..s.wins[0].canvases.len() { s.wins[0].canvases[c].fresh = true }
+        }
+        if on && s.reel.over != 0 && s.display.len() > 0 {
+            s.display[0].wire.call(s.reel.over, 1, [0, 0, 0])
+            s.display[0].wire.call(s.reel.over, 6, [])
+            s.display[0].wire.flush()
+        }
+    })
+}
+
+/// Keeps the screen from going dark.
+pub fn reel_awake(state: std.sync.Shared<std.sync.Mutex<Host>>, on: bool) needs { ipc.Messages } {
+    std.sync.Shared.with_mutex<Host, ()>(state, |mut s: Host| {
+        if s.display.len() == 0 || s.wins.len() == 0 || s.display[0].idles == 0 || on == (s.reel.awake != 0) { return }
+        if on {
+            let id = s.display[0].make(.Other)
+            let (m, w) = (s.display[0].idles, s.wins[0].surface)
+            s.display[0].wire.call(m, 1, [id, w])
+            s.reel.awake = id
+        } else {
+            s.display[0].wire.call(s.reel.awake, 0, [])
+            s.reel.awake = 0
+        }
+        s.display[0].wire.flush()
+    })
+}
