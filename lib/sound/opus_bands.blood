@@ -188,13 +188,21 @@ priv fn udiv(a: i32, b: i32) -> i32 { (a.to_u32() / b.to_u32()).to_i32() }
 
 /// What all parts of a band have in common. `m` holds the points (0), the bands so far for
 /// repeating them higher up (NORM on), and room for changing one of those (SPARE).
-struct Shaper { m: [f32; 4096] = [0.0; 4096], tmp: [f32; 256] = [0.0; 256], y: [i32; 256] = [0; 256], i: u64 = 0, one: u64 = 0, spread: u32 = 0, tf: i32 = 0, left: i32 = 0, seed: u32 = 0, plain: bool = false }
+struct Shaper { m: [f32; 4096] = [0.0; 4096], full: [u32; 4096] = [0xFFFF_FFFF; 4096], tmp: [f32; 256] = [0.0; 256], y: [i32; 256] = [0; 256], i: u64 = 0, one: u64 = 0, spread: u32 = 0, tf: i32 = 0, left: i32 = 0, seed: u32 = 0, plain: bool = false }
 const NORM: u64 = 1920
 const NORM_TWO: u64 = 2544
 const SPARE: u64 = 3168
 priv const NOWHERE: u64 = 0xFFFF_FFFF
 
-fn Shaper.new() -> Shaper { Shaper {} }
+fn Shaper.new() -> Shaper {
+    let s = Shaper {}
+    // For each count of points: in how many ways fewer than so many pulses fit, as far as that's a number.
+    for n in 0..177u64 { for k in 0..15u64 {
+        let end = if k == 14 { 1272 } else { row(k + 1) + k + 1 }
+        if n >= k { if row(k) + n < end { s.full[n * 16 + k] = way(row(k) + n) } } else { s.full[n * 16 + k] = way(row(n) + k) }
+    } }
+    move s
+}
 
 @inline(always)
 @overflow(wrap)
@@ -393,9 +401,14 @@ priv fn ways(n: u64, k: u64) -> u32 { if n < k { way(row(n) + k) } else { way(ro
 @overflow(wrap)
 priv fn Shaper.pulses(mut s: Shaper, mut r: Range, x: u64, n: u64, k: u64, blocks: u32, gain: f32) -> u32 {
     let i = r.among(ways(n, k) + ways(n, k + 1))
-    let (left, sum, at, all) = (n, 0i32, 0u64, k)
+    let (left, sum, all) = (n, 0i32, k)
     let k = k
-    while left > 2 {
+    let j: u64 = 0
+    while j < n {
+        std.simd.i32x8.store_slice(std.simd.i32x8.splat(0), mut s.y, j)
+        j += 8
+    }
+    while left > 2 && k > 1 {
         let (had, down, p) = (k, false, 0u32)
         if k >= left {
             let from = row(left)
@@ -417,49 +430,57 @@ priv fn Shaper.pulses(mut s: Shaper, mut r: Range, x: u64, n: u64, k: u64, block
                 }
             }
         } else {
-            // Most points have nothing.
-            let (a, b) = (row(k), row(k + 1))
-            p = way(a + left)
-            let q = way(b + left)
+            // Most points have nothing; for the others all that could be are looked at together.
+            let at = left * 16 + k
+            let q = s.full[at + 1 & 4095]
+            p = s.full[at & 4095]
             while p <= i && i < q && left > 2 && left > k {
                 i -= p
-                s.y[at & 255] = 0
-                at += 1
                 left -= 1
-                p = way(a + left)
-                q = way(b + left)
+                at -= 16
+                p = s.full[at & 4095]
+                q = s.full[at + 1 & 4095]
             }
-            if left <= 2 || left <= k { continue }
+            if left <= 2 || left <= k {
+                continue
+            }
+            let at = left * 16 & 4080
             down = i >= q
             if down { i -= q }
-            k -= 1
-            p = way(row(k) + left)
-            while p > i {
-                k -= 1
-                p = way(row(k) + left)
-            }
+            let v = std.simd.u32x8.splat(i)
+            let few = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(s.full, at) <= v)
+            if few == 255 { few |= std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(s.full, at + 8) <= v) << 8 }
+            k = (31 - few.leading_zeros()).to_u64()
+            p = s.full[at + k & 4095]
         }
         i -= p
         let v = (had - k).to_i32()
-        s.y[at & 255] = if down { -v } else { v }
+        s.y[n - left & 255] = if down { -v } else { v }
         sum += v * v
-        at += 1
         left -= 1
     }
-    let p = (2 * k + 1).to_u32()
-    let down = i >= p
-    if down { i -= p }
-    let had = k
-    k = (i + 1 >> 1).to_u64()
-    if k > 0 { i -= (2 * k - 1).to_u32() }
-    let v = (had - k).to_i32()
-    s.y[at & 255] = if down { -v } else { v }
-    sum += v * v
-    let v = k.to_i32()
-    s.y[at + 1 & 255] = if i != 0 { -v } else { v }
-    sum += v * v
+    let at = n - left
+    if k == 1 {
+        // The last one: its place counts up for more and down again for less.
+        let down = i.to_u64() >= left
+        s.y[at + (if down { 2 * left - 1 - i.to_u64() } else { i.to_u64() }) & 255] = if down { -1 } else { 1 }
+        sum += 1
+    } else if k > 1 {
+        let p = (2 * k + 1).to_u32()
+        let down = i >= p
+        if down { i -= p }
+        let had = k
+        k = (i + 1 >> 1).to_u64()
+        if k > 0 { i -= (2 * k - 1).to_u32() }
+        let v = (had - k).to_i32()
+        s.y[at & 255] = if down { -v } else { v }
+        sum += v * v
+        let v = k.to_i32()
+        s.y[at + 1 & 255] = if i != 0 { -v } else { v }
+        sum += v * v
+    }
     let g = gain / sum.to_f32().sqrt()
-    let j: u64 = 0
+    j = 0
     while j + 8 <= n {
         to8(mut s.m, x + j, std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(s.y, j)) * all8(g))
         j += 8
@@ -497,46 +518,127 @@ priv fn Shaper.turn(mut s: Shaper, x: u64, n: u64, blocks: u64, k: u64) {
     }
     let each = n / blocks
     for i in 0..blocks {
-        if far > 0 { turned(mut s.m, x + i * each, each, far, d, c) }
-        turned(mut s.m, x + i * each, each, 1, c, d)
+        if far > 0 { turned_far(mut s.m, x + i * each, each, far, d, c) }
+        turned(mut s.m, x + i * each, each, c, d)
     }
 }
+/// Each has `f` of the last in it; `Lean` says how that's worked out for eight at once.
+priv struct Lean { f1: simd<f32, 8>, f2: simd<f32, 8>, f4: simd<f32, 8>, all: simd<f32, 8> }
 @inline(always)
-priv fn turned(mut m: [f32; 4096], x: u64, n: u64, step: u64, c: f32, s: f32) {
-    if n <= step { return }
-    if step == 1 {
-        // Each leans on the one before, which stays at hand.
-        let a = m[x & 4095]
-        for i in x..(x + n - 1) {
-            let b = m[i + 1 & 4095]
-            m[i & 4095] = c * a - s * b
-            a = c * b + s * a
+priv fn Lean.new(f: f32) -> Lean {
+    let g = f * f
+    let h = g * g
+    Lean { f1: all8(f), f2: all8(g), f4: all8(h), all: std.simd.f32x8.from_array([f, g, g * f, h, h * f, h * g, h * g * f, h * h]) }
+}
+@inline(always)
+priv fn back8(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.from_array([v.lane(7), v.lane(6), v.lane(5), v.lane(4), v.lane(3), v.lane(2), v.lane(1), v.lane(0)]) }
+@inline(always)
+priv fn after(a: f32, v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.from_array([a, v.lane(0), v.lane(1), v.lane(2), v.lane(3), v.lane(4), v.lane(5), v.lane(6)]) }
+
+/// Neighbours turned into each other, there and back.
+@inline(always)
+priv fn turned(mut m: [f32; 4096], x: u64, n: u64, c: f32, s: f32) {
+    if n < 2 { return }
+    let (a, i) = (m[x & 4095], x + 1)
+    if n > 8 {
+        let (l, cc, ss) = (Lean.new(s), all8(c), all8(s))
+        while i + 8 <= x + n {
+            let v = at8(m, i)
+            let y = below(v * cc, a, l.f1, l.f2, l.f4, l.all)
+            to8(mut m, i - 1, after(a, y) * cc - v * ss)
+            a = y.lane(7)
+            i += 8
         }
-        m[x + n - 1 & 4095] = a
-        if n < 3 { return }
-        let (i, b) = (x + n - 2, m[x + n - 2 & 4095])
-        while i > x {
-            i -= 1
-            let a = m[i & 4095]
-            m[i + 1 & 4095] = c * b + s * a
-            b = c * a - s * b
-        }
-        m[x & 4095] = b
-        return
     }
-    for i in x..(x + n - step) {
-        let (a, b) = (m[i & 4095], m[i + step & 4095])
-        m[i + step & 4095] = c * b + s * a
-        m[i & 4095] = c * a - s * b
+    while i < x + n {
+        let b = m[i & 4095]
+        m[i - 1 & 4095] = c * a - s * b
+        a = c * b + s * a
+        i += 1
+    }
+    m[x + n - 1 & 4095] = a
+    if n < 3 { return }
+    let (i, b) = (x + n - 2, m[x + n - 2 & 4095])
+    if n > 9 {
+        let (l, cc, ss) = (Lean.new(-s), all8(c), all8(s))
+        while i >= x + 8 {
+            let v = back8(at8(m, i - 8))
+            let y = below(v * cc, b, l.f1, l.f2, l.f4, l.all)
+            to8(mut m, i - 7, back8(after(b, y) * cc + v * ss))
+            b = y.lane(7)
+            i -= 8
+        }
+    }
+    while i > x {
+        i -= 1
+        let a = m[i & 4095]
+        m[i + 1 & 4095] = c * b + s * a
+        b = c * a - s * b
+    }
+    m[x & 4095] = b
+}
+
+/// The same for those `step` apart.
+@inline(always)
+priv fn turned_far(mut m: [f32; 4096], x: u64, n: u64, step: u64, c: f32, s: f32) {
+    if n <= step { return }
+    let (i, end) = (x, x + n - step)
+    if step >= 8 {
+        let (cc, ss) = (all8(c), all8(s))
+        while i + 8 <= end {
+            pair8(mut m, i, step, cc, ss)
+            i += 8
+        }
+    }
+    if step >= 4 {
+        let (cc, ss) = (std.simd.f32x4.splat(c), std.simd.f32x4.splat(s))
+        while i + 4 <= end {
+            pair4(mut m, i, step, cc, ss)
+            i += 4
+        }
+    }
+    while i < end {
+        pair1(mut m, i, step, c, s)
+        i += 1
     }
     if n < 2 * step + 1 { return }
     let i = x + n - 2 * step
+    if step >= 8 {
+        let (cc, ss) = (all8(c), all8(s))
+        while i >= x + 8 {
+            i -= 8
+            pair8(mut m, i, step, cc, ss)
+        }
+    }
+    if step >= 4 {
+        let (cc, ss) = (std.simd.f32x4.splat(c), std.simd.f32x4.splat(s))
+        while i >= x + 4 {
+            i -= 4
+            pair4(mut m, i, step, cc, ss)
+        }
+    }
     while i > x {
         i -= 1
-        let (a, b) = (m[i & 4095], m[i + step & 4095])
-        m[i + step & 4095] = c * b + s * a
-        m[i & 4095] = c * a - s * b
+        pair1(mut m, i, step, c, s)
     }
+}
+@inline(always)
+priv fn pair8(mut m: [f32; 4096], i: u64, step: u64, c: simd<f32, 8>, s: simd<f32, 8>) {
+    let (a, b) = (at8(m, i), at8(m, i + step))
+    to8(mut m, i + step, c * b + s * a)
+    to8(mut m, i, c * a - s * b)
+}
+@inline(always)
+priv fn pair4(mut m: [f32; 4096], i: u64, step: u64, c: simd<f32, 4>, s: simd<f32, 4>) {
+    let (a, b) = (std.simd.f32x4.load_slice(m, i), std.simd.f32x4.load_slice(m, i + step))
+    std.simd.f32x4.store_slice(c * b + s * a, mut m, i + step)
+    std.simd.f32x4.store_slice(c * a - s * b, mut m, i)
+}
+@inline(always)
+priv fn pair1(mut m: [f32; 4096], i: u64, step: u64, c: f32, s: f32) {
+    let (a, b) = (m[i & 4095], m[i + step & 4095])
+    m[i + step & 4095] = c * b + s * a
+    m[i & 4095] = c * a - s * b
 }
 
 /// `n` points from `at`, `g` times as large, to `to`.
