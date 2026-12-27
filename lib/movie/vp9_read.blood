@@ -1,0 +1,1122 @@
+/// Reading VP9: how likely everything is, blocks, movements and numbers (VP9 Bitstream & Decoding
+/// Process Specification, sections 6.3, 6.4, 8.4 and 9). What's read of a row of squares of 64 goes
+/// into three lists, for building.
+namespace movie
+
+@inline(always)
+priv fn z_g8(mem: World, p: u64) -> u8 { mem.v[p & SEA] }
+@inline(always)
+priv fn z_p8(mut mem: World, p: u64, v: u8) { mem.v[p & SEA] = v }
+@inline(always)
+priv fn z_g16(mem: World, p: u64) -> u16 { std.bytes.load_u16_le(mem.v, p & SEA) }
+@inline(always)
+priv fn z_p16(mut mem: World, p: u64, v: u16) { std.bytes.store_u16_le_slice(mut mem.v, p & SEA, v) }
+@inline(always)
+priv fn z_g32(mem: World, p: u64) -> u32 { std.bytes.load_u32_le(mem.v, p & SEA) }
+@inline(always)
+priv fn z_p32(mut mem: World, p: u64, v: u32) { std.bytes.store_u32_le_slice(mut mem.v, p & SEA, v) }
+@inline(always)
+priv fn z_g64(mem: World, p: u64) -> u64 { std.bytes.load_u64_le(mem.v, p & SEA) }
+@inline(always)
+priv fn z_p64(mut mem: World, p: u64, v: u64) { std.bytes.store_u64_le_slice(mut mem.v, p & SEA, v) }
+@inline(always)
+@overflow(wrap)
+priv fn z_up(mut mem: World, p: u64) { z_p32(mut mem, p, z_g32(mem, p) + 1) }
+
+/// Yes or no, each as likely as it's said to be, in 256ths. The bits that count stand at the top
+/// of `value`; `left` says how many are known beyond the eight that are always needed.
+@derive(Copy)
+struct Bool9 { value: u64 = 0, range: u64 = 255, left: i32 = -8, at: u64 = 0, end: u64 = 0 }
+
+@inline(always)
+@overflow(wrap)
+priv fn Bool9.fill(mut b: Bool9, d: Vec<u8>) {
+    let known = (b.left + 8).to_u64()
+    let w: u64 = 0
+    if b.at + 8 <= b.end { w = std.bytes.load_u64_be(d, b.at) } else { w = tail9(d, b.at, b.end) }
+    b.value = b.value | w >> known
+    let n = 64 - known >> 3
+    b.at += n
+    b.left += (n * 8).to_i32()
+}
+/// The last few bytes, and zeros after them.
+@inline(never)
+priv fn tail9(d: Vec<u8>, at: u64, end: u64) -> u64 {
+    let w: u64 = 0
+    for i in 0..8u64 { w = w << 8 | (if at + i < end && at + i < d.len() { d[at + i].to_u64() } else { 0 }) }
+    w
+}
+@overflow(wrap)
+fn Bool9.new(d: Vec<u8>, at: u64, end: u64) -> Bool9 {
+    let b = Bool9 { at, end }
+    b.fill(d)
+    // The first is always a no.
+    let _ = b.yes(d, 128)
+    b
+}
+
+@inline(always)
+@overflow(wrap)
+fn Bool9.yes(mut b: Bool9, d: Vec<u8>, p: u64) -> bool {
+    let part = 1 + ((b.range - 1) * p >> 8)
+    let line = part << 56
+    let v = b.value >= line
+    if v {
+        b.value -= line
+        b.range -= part
+    } else { b.range = part }
+    let by = b.range.leading_zeros() - 56
+    b.range = b.range << by
+    b.value = b.value << by
+    b.left -= by.to_i32()
+    if b.left < 0 { b.fill(d) }
+    v
+}
+@inline(always)
+fn Bool9.one(mut b: Bool9, d: Vec<u8>, p: u64) -> u64 { if b.yes(d, p) { 1 } else { 0 } }
+@overflow(wrap)
+fn Bool9.n(mut b: Bool9, d: Vec<u8>, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n { v = v << 1 | b.one(d, 128) }
+    v
+}
+
+/// A likelihood said anew, or left as it is.
+@overflow(wrap)
+priv fn Bool9.renew(mut b: Bool9, d: Vec<u8>, p: u8) -> u8 {
+    if !b.yes(d, 252) { return p }
+    let v = if b.n(d, 1) == 0 { b.n(d, 4) } else if b.n(d, 1) == 0 { b.n(d, 4) + 16 } else if b.n(d, 1) == 0 { b.n(d, 5) + 32 } else {
+        let k = b.n(d, 7)
+        64 + (if k < 65 { k } else { (k << 1) - 65 + b.n(d, 1) })
+    }
+    // Twenty far apart come first, then the rest in order.
+    let far = if v < 20 { 7 + v * 13 } else {
+        let r = v - 20
+        std.num.min(r + 1 + (r + 6) / 12, 253)
+    }
+    let m = p.to_u64() - 1
+    (if m * 2 <= 255 { 1 + round9(far, m) } else { 255 - round9(far, 254 - m) }).to_u8()
+}
+@overflow(wrap)
+priv fn round9(v: u64, m: u64) -> u64 { if v > 2 * m { v } else if v & 1 == 1 { m - (v + 1 >> 1) } else { m + (v >> 1) } }
+/// Those of movements are said as they are.
+@overflow(wrap)
+priv fn Bool9.anew(mut b: Bool9, d: Vec<u8>, p: u8) -> u8 { if b.yes(d, 252) { (b.n(d, 7) << 1 | 1).to_u8() } else { p } }
+
+/// Where things are counted, in numbers of 32 bits from `R9_COUNTS`.
+const C9_WAYS: u64 = 0
+const C9_TINTS: u64 = 40
+const C9_TAPS: u64 = 140
+const C9_MOVES: u64 = 152
+const C9_INNER: u64 = 180
+const C9_BOTH: u64 = 188
+const C9_ONE: u64 = 198
+const C9_PAIR: u64 = 218
+const C9_TX32: u64 = 228
+const C9_TX16: u64 = 236
+const C9_TX8: u64 = 242
+const C9_BARE: u64 = 246
+const C9_JOINT: u64 = 252
+const C9_PARTS: u64 = 256
+const C9_SPLITS: u64 = 360
+const C9_COEFS: u64 = 424
+const C9_ALL: u64 = 3304
+
+/// Within the parts of a movement: its side, how far roughly, the nearest finer or not, bits of
+/// those further, and the finest steps. First likelihoods, then counts.
+const V9_FAR: u64 = 1
+const V9_NEAR: u64 = 11
+const V9_BITS: u64 = 12
+const V9_NEAR_Q: u64 = 22
+const V9_Q: u64 = 28
+const V9_NEAR_E: u64 = 31
+const V9_E: u64 = 32
+const U9_FAR: u64 = 2
+const U9_NEAR: u64 = 13
+const U9_BITS: u64 = 15
+const U9_NEAR_Q: u64 = 35
+const U9_Q: u64 = 43
+const U9_NEAR_E: u64 = 47
+const U9_E: u64 = 49
+
+/// What's known of a block to those below and to the right of it.
+const I9_SKIP: u32 = 1
+const I9_INTRA: u32 = 32
+const I9_COMP: u32 = 64
+const I9_TOLD: u32 = 1 << 11
+
+/// The order numbers come in: for each its place in rows of 32, the two places beside it that say
+/// how large it will be, and which stretch it's in.
+const WALK9: [u64; 2048] = walk9()
+@overflow(wrap)
+priv fn walk9() -> [u64; 2048] {
+    let out: [u64; 2048] = [0; 2048]
+    let from: u64 = 0
+    for t in 0..4u64 {
+        let l = 4u64 << t
+        for order in 0..(if t < 3 { 3u64 } else { 1 }) {
+            for i in 0..(l * l) {
+                let p = film.SCANS[from + i].to_u64()
+                let (x, y) = (p % l, p / l)
+                let me = y * 32 + x
+                let (a, b): (u64, u64) = (0, 0)
+                if i > 0 {
+                    let (u, v) = (if y > 0 { me - 32 } else { me - 1 }, if x > 0 { me - 1 } else { me - 32 })
+                    a = if order == 1 { v } else { u }
+                    b = if order == 2 { u } else { v }
+                }
+                let band: u64 = if i == 0 { 0 } else if i < 3 { 1 } else if i < 6 { 2 } else if i < 10 { 3 } else if i < (if t == 0 { 13u64 } else { 21 }) { 4 } else { 5 }
+                out[from + i] = me | a << 16 | b << 32 | band * 24 << 48
+            }
+            from += l * l
+        }
+    }
+    out
+}
+/// How far right and down the first so many numbers reach, in fours: three bits each.
+const REACH9: [u8; 2048] = reach9()
+@overflow(wrap)
+priv fn reach9() -> [u8; 2048] {
+    let out: [u8; 2048] = [0; 2048]
+    let from: u64 = 0
+    for t in 0..4u64 {
+        let l = 4u64 << t
+        for _ in 0..(if t < 3 { 3u64 } else { 1 }) {
+            let (x, y): (u64, u64) = (0, 0)
+            for i in 0..(l * l) {
+                let p = film.SCANS[from + i].to_u64()
+                if p % l > x { x = p % l }
+                if p / l > y { y = p / l }
+                out[from + i] = (x >> 2 | y >> 2 << 3).to_u8()
+            }
+            from += l * l
+        }
+    }
+    out
+}
+
+/// How likely things are for the picture at hand: from where the one before left off, and changed
+/// by what the picture says itself.
+@overflow(wrap)
+fn Make9.likely_now(mut h: Make9, mut mem: World) {
+    let s = h.head
+    let start = h.room + R9_WAYS + s.from * 2048
+    for i in 0..P9_ALL { h.p[i] = z_g8(mem, start + i) }
+    let b = Bool9.new(h.d, s.at, s.at + s.size)
+    h.tx = 0
+    if !s.lossless {
+        h.tx = b.n(h.d, 2)
+        if h.tx == 3 { h.tx += b.n(h.d, 1) }
+    }
+    if h.tx == 4 {
+        for i in 0..2u64 { h.p[P9_TX8 + i] = b.renew(h.d, h.p[P9_TX8 + i]) }
+        for i in 0..4u64 { h.p[P9_TX16 + i] = b.renew(h.d, h.p[P9_TX16 + i]) }
+        for i in 0..6u64 { h.p[P9_TX32 + i] = b.renew(h.d, h.p[P9_TX32 + i]) }
+    }
+    for t in 0..=std.num.min(h.tx, 3) {
+        if b.n(h.d, 1) == 0 { continue }
+        for i in 0..4u64 { for band in 0..6u64 { for c in 0..(if band == 0 { 3u64 } else { 6 }) { for k in 0..3u64 {
+            let j = P9_COEFS + (((t * 4 + i) * 6 + band) * 6 + c) * 3 + k
+            h.p[j] = b.renew(h.d, h.p[j])
+        } } } }
+    }
+    h.more(mut b, P9_BARE, 3)
+    h.both = 0
+    if s.alone { return }
+    h.more(mut b, P9_MOVES, 21)
+    if s.taps == 4 { h.more(mut b, P9_TAPS, 8) }
+    h.more(mut b, P9_INNER, 4)
+    if s.pairs {
+        h.both = b.n(h.d, 1)
+        if h.both == 1 { h.both += b.n(h.d, 1) }
+        if h.both == 2 { h.more(mut b, P9_BOTH, 5) }
+    }
+    if h.both != 1 { h.more(mut b, P9_ONE, 10) }
+    if h.both != 0 { h.more(mut b, P9_PAIR, 5) }
+    h.more(mut b, P9_WAYS, 36)
+    h.more(mut b, P9_SPLITS, 48)
+    h.other(mut b, P9_JOINT, 3)
+    for c in 0..2u64 { h.other(mut b, P9_PARTS + c * 33, 22) }
+    for c in 0..2u64 { h.other(mut b, P9_PARTS + c * 33 + V9_NEAR_Q, 9) }
+    if s.fine { for c in 0..2u64 { h.other(mut b, P9_PARTS + c * 33 + V9_NEAR_E, 2) } }
+}
+priv fn Make9.more(mut h: Make9, mut b: Bool9, at: u64, n: u64) { for i in at..(at + n) { h.p[i] = b.renew(h.d, h.p[i]) } }
+priv fn Make9.other(mut h: Make9, mut b: Bool9, at: u64, n: u64) { for i in at..(at + n) { h.p[i] = b.anew(h.d, h.p[i]) } }
+
+/// Three likelihoods to a number, for reading.
+@overflow(wrap)
+fn Make9.spread(h: Make9, mut mem: World) { for i in 0..576u64 { z_p32(mut mem, h.room + R9_PROBS + i * 4, h.p[P9_COEFS + i * 3].to_u32() | h.p[P9_COEFS + i * 3 + 1].to_u32() << 8 | h.p[P9_COEFS + i * 3 + 2].to_u32() << 16) } }
+
+/// What was counted moves likelihoods, by how much there was of it (section 8.4).
+@inline
+@overflow(wrap)
+priv fn learned9(p: u8, no: u64, yes: u64, most: u64, by: u64) -> u8 {
+    let all = no + yes
+    if all == 0 { return p }
+    let by = by * std.num.min(all, most) / most
+    let seen = std.num.min(std.num.max(((no << 8) + (all >> 1)) / all, 1), 255)
+    (p.to_i32() + ((seen.to_i32() - p.to_i32()) * by.to_i32() + 128 >> 8)).to_u8()
+}
+
+/// What the next picture begins with.
+@overflow(wrap)
+fn Make9.learn(mut h: Make9, mut mem: World) {
+    let s = h.head
+    let to = h.room + R9_WAYS + s.to * 2048
+    let c = h.room + R9_COUNTS
+    let by: u64 = if s.alone || !s.after_key { 112 } else { 128 }
+    for i in 0..576u64 {
+        if i % 36 / 6 == 0 && i % 6 > 2 { continue }
+        let (p, k) = (to + P9_COEFS + i * 3, c + (C9_COEFS + i * 5) * 4)
+        let (zero, one, more) = (z_g32(mem, k).to_u64(), z_g32(mem, k + 4).to_u64(), z_g32(mem, k + 8).to_u64())
+        z_p8(mut mem, p, learned9(z_g8(mem, p), z_g32(mem, k + 12).to_u64(), z_g32(mem, k + 16).to_u64(), 24, by))
+        z_p8(mut mem, p + 1, learned9(z_g8(mem, p + 1), zero, one + more, 24, by))
+        z_p8(mut mem, p + 2, learned9(z_g8(mem, p + 2), one, more, 24, by))
+    }
+    if s.alone {
+        for i in P9_TX32..P9_JOINT { z_p8(mut mem, to + i, h.p[i]) }
+        return
+    }
+    let l = Lesson9 { to, c }
+    for i in 0..3u64 { l.two(mut mem, P9_BARE + i, C9_BARE + i * 2) }
+    for i in 0..4u64 { l.two(mut mem, P9_INNER + i, C9_INNER + i * 2) }
+    if h.both == 2 { for i in 0..5u64 { l.two(mut mem, P9_BOTH + i, C9_BOTH + i * 2) } }
+    if h.both != 0 { for i in 0..5u64 { l.two(mut mem, P9_PAIR + i, C9_PAIR + i * 2) } }
+    if h.both != 1 { for i in 0..10u64 { l.two(mut mem, P9_ONE + i, C9_ONE + i * 2) } }
+    for i in 0..16u64 { l.row(mut mem, P9_SPLITS + i * 3, C9_SPLITS + i * 4, 4) }
+    if h.tx == 4 { for i in 0..2u64 {
+        l.two(mut mem, P9_TX8 + i, C9_TX8 + i * 2)
+        l.row(mut mem, P9_TX16 + i * 2, C9_TX16 + i * 3, 3)
+        l.row(mut mem, P9_TX32 + i * 3, C9_TX32 + i * 4, 4)
+    } }
+    if s.taps == 4 { for i in 0..4u64 { l.row(mut mem, P9_TAPS + i * 2, C9_TAPS + i * 3, 3) } }
+    for i in 0..7u64 {
+        // Nearest, near, not at all, new.
+        let k = C9_MOVES + i * 4
+        let (a, b, z, n) = (l.n(mem, k), l.n(mem, k + 1), l.n(mem, k + 2), l.n(mem, k + 3))
+        l.put(mut mem, P9_MOVES + i * 3, z, a + b + n)
+        l.put(mut mem, P9_MOVES + i * 3 + 1, a, b + n)
+        l.put(mut mem, P9_MOVES + i * 3 + 2, b, n)
+    }
+    l.row(mut mem, P9_JOINT, C9_JOINT, 4)
+    for i in 0..2u64 {
+        let (p, k) = (P9_PARTS + i * 33, C9_PARTS + i * 51)
+        l.two(mut mem, p, k)
+        let v: [u64; 11] = [0; 11]
+        for j in 0..11u64 { v[j] = l.n(mem, k + U9_FAR + j) }
+        let rest = v[1] + v[2] + v[3] + v[4] + v[5] + v[6] + v[7] + v[8] + v[9] + v[10]
+        let q = p + V9_FAR
+        l.put(mut mem, q, v[0], rest)
+        rest -= v[1]
+        l.put(mut mem, q + 1, v[1], rest)
+        rest -= v[2] + v[3]
+        l.put(mut mem, q + 2, v[2] + v[3], rest)
+        l.put(mut mem, q + 3, v[2], v[3])
+        rest -= v[4] + v[5]
+        l.put(mut mem, q + 4, v[4] + v[5], rest)
+        l.put(mut mem, q + 5, v[4], v[5])
+        rest -= v[6]
+        l.put(mut mem, q + 6, v[6], rest)
+        l.put(mut mem, q + 7, v[7] + v[8], v[9] + v[10])
+        l.put(mut mem, q + 8, v[7], v[8])
+        l.put(mut mem, q + 9, v[9], v[10])
+        l.two(mut mem, p + V9_NEAR, k + U9_NEAR)
+        for j in 0..10u64 { l.two(mut mem, p + V9_BITS + j, k + U9_BITS + j * 2) }
+        for j in 0..2u64 { l.row(mut mem, p + V9_NEAR_Q + j * 3, k + U9_NEAR_Q + j * 4, 4) }
+        l.row(mut mem, p + V9_Q, k + U9_Q, 4)
+        if s.fine {
+            l.two(mut mem, p + V9_NEAR_E, k + U9_NEAR_E)
+            l.two(mut mem, p + V9_E, k + U9_E)
+        }
+    }
+    for i in 0..4u64 { l.ways(mut mem, P9_WAYS + i * 9, C9_WAYS + i * 10) }
+    for i in 0..10u64 { l.ways(mut mem, P9_TINTS + i * 9, C9_TINTS + i * 10) }
+}
+
+@derive(Copy)
+priv struct Lesson9 { to: u64, c: u64 }
+priv fn Lesson9.n(l: Lesson9, mem: World, k: u64) -> u64 { z_g32(mem, l.c + k * 4).to_u64() }
+priv fn Lesson9.put(l: Lesson9, mut mem: World, p: u64, no: u64, yes: u64) { z_p8(mut mem, l.to + p, learned9(z_g8(mem, l.to + p), no, yes, 20, 128)) }
+priv fn Lesson9.two(l: Lesson9, mut mem: World, p: u64, k: u64) { l.put(mut mem, p, l.n(mem, k), l.n(mem, k + 1)) }
+/// One of `n`, each asked for in turn.
+@overflow(wrap)
+priv fn Lesson9.row(l: Lesson9, mut mem: World, p: u64, k: u64, n: u64) {
+    let rest: u64 = 0
+    for i in 0..n { rest += l.n(mem, k + i) }
+    for i in 0..(n - 1) {
+        let v = l.n(mem, k + i)
+        rest -= v
+        l.put(mut mem, p + i, v, rest)
+    }
+}
+/// Ways of guessing: 0 even, 1 down, 2 across, 3 down left, 4 to 6 down right, 7 up, 8 steep, 9 slope.
+@overflow(wrap)
+priv fn Lesson9.ways(l: Lesson9, mut mem: World, p: u64, k: u64) {
+    let v: [u64; 10] = [0; 10]
+    let rest: u64 = 0
+    for i in 0..10u64 {
+        v[i] = l.n(mem, k + i)
+        rest += v[i]
+    }
+    rest -= v[0]
+    l.put(mut mem, p, v[0], rest)
+    rest -= v[9]
+    l.put(mut mem, p + 1, v[9], rest)
+    rest -= v[1]
+    l.put(mut mem, p + 2, v[1], rest)
+    let some = v[2] + v[4] + v[5]
+    rest -= some
+    l.put(mut mem, p + 3, some, rest)
+    l.put(mut mem, p + 4, v[2], v[4] + v[5])
+    l.put(mut mem, p + 5, v[4], v[5])
+    rest -= v[3]
+    l.put(mut mem, p + 6, v[3], rest)
+    rest -= v[8]
+    l.put(mut mem, p + 7, v[8], rest)
+    l.put(mut mem, p + 8, v[6], v[7])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Make9.count(h: Make9, mut mem: World, k: u64) { if h.counts { z_up(mut mem, h.room + R9_COUNTS + k * 4) } }
+/// Asks once, by the likelihood at `p`, and counts at `k` or the next.
+@inline(always)
+@overflow(wrap)
+priv fn Make9.asked(mut h: Make9, mut mem: World, p: u64, k: u64) -> u64 {
+    let v = h.b.one(h.d, h.p[p].to_u64())
+    h.count(mut mem, k + v)
+    v
+}
+
+/// Which way of guessing, by nine likelihoods from `at`.
+@overflow(wrap)
+priv fn Bool9.way(mut b: Bool9, d: Vec<u8>, t: [u8], k: u64) -> u64 {
+    if !b.yes(d, t[k].to_u64()) { return 0 }
+    if !b.yes(d, t[k + 1].to_u64()) { return 9 }
+    if !b.yes(d, t[k + 2].to_u64()) { return 1 }
+    if !b.yes(d, t[k + 3].to_u64()) {
+        if !b.yes(d, t[k + 4].to_u64()) { return 2 }
+        return 4 + b.one(d, t[k + 5].to_u64())
+    }
+    if !b.yes(d, t[k + 6].to_u64()) { return 3 }
+    if !b.yes(d, t[k + 7].to_u64()) { return 8 }
+    6 + b.one(d, t[k + 8].to_u64())
+}
+
+/// A row of squares of 64, right across.
+@overflow(wrap)
+fn Make9.read_row(mut h: Make9, mut mem: World, r: u64) {
+    h.nb = 0
+    h.nt = 0
+    h.nn = 0
+    h.read_more(mut mem, r)
+}
+/// The same behind what was read already.
+@overflow(wrap)
+fn Make9.read_more(mut h: Make9, mut mem: World, r: u64) {
+    let s = h.head
+    let n = 1u64 << s.across
+    let supers = h.span / 8
+    // The first row of a tile begins with new bytes.
+    for t in 0..(1u64 << s.down) { if (t * h.tall >> s.down) == r / 8 && ((t + 1) * h.tall >> s.down) > t * h.tall >> s.down { for c in 0..n {
+        let (a, b) = h.tiles[t * n + c]
+        h.bools[c] = Bool9.new(h.d, a, b)
+    } } }
+    for c in 0..n {
+        h.c0 = (c * supers >> s.across) * 8
+        h.c1 = std.num.min(((c + 1) * supers >> s.across) * 8, h.cols)
+        let first: u32 = if s.alone { 0 } else { 8 }
+        for i in 0..8u64 { z_p32(mut mem, h.room + R9_BESIDE + i * 4, first) }
+        for i in 0..6u64 { z_p64(mut mem, h.room + R9_BESIDE_SOME + i * 8, 0) }
+        h.b = h.bools[c]
+        let x = h.c0
+        while x < h.c1 {
+            h.split(mut mem, r, x, 3)
+            x += 8
+        }
+        h.bools[c] = h.b
+    }
+}
+
+/// A square of 8 << `l`, whole, halved or quartered.
+@overflow(wrap)
+priv fn Make9.split(mut h: Make9, mut mem: World, r: u64, c: u64, l: u64) {
+    if r >= h.rows || c >= h.cols { return }
+    let half = 1u64 << l >> 1
+    let (down, across) = (r + half < h.rows, c + half < h.cols)
+    let (a, b) = (z_g32(mem, h.room + R9_OVER + c * 4) >> 12 + l.to_u32() & 1, z_g32(mem, h.room + R9_BESIDE + (r & 7) * 4) >> 12 + l.to_u32() & 1)
+    let i = l * 4 + (b * 2 + a).to_u64()
+    let p: [u8; 3] = if h.head.alone { [film.KEY_SPLITS[i * 3], film.KEY_SPLITS[i * 3 + 1], film.KEY_SPLITS[i * 3 + 2]] } else { [h.p[P9_SPLITS + i * 3], h.p[P9_SPLITS + i * 3 + 1], h.p[P9_SPLITS + i * 3 + 2]] }
+    // 0 whole, 1 halves above each other, 2 side by side, 3 quarters.
+    let how: u64 = if down && across || l == 0 {
+        if !h.b.yes(h.d, p[0].to_u64()) { 0 } else if !h.b.yes(h.d, p[1].to_u64()) { 1 } else { 2 + h.b.one(h.d, p[2].to_u64()) }
+    } else if across { if h.b.yes(h.d, p[1].to_u64()) { 3 } else { 1 } } else if down { if h.b.yes(h.d, p[2].to_u64()) { 3 } else { 2 } } else { 3 }
+    if !h.head.alone { h.count(mut mem, C9_SPLITS + i * 4 + how) }
+    let (wl, hl) = (if how >= 2 { l } else { l + 1 }, if how & 1 == 1 { l } else { l + 1 })
+    if l == 0 {
+        h.block(mut mem, r, c, wl, hl)
+    } else if how == 3 {
+        h.split(mut mem, r, c, l - 1)
+        h.split(mut mem, r, c + half, l - 1)
+        h.split(mut mem, r + half, c, l - 1)
+        h.split(mut mem, r + half, c + half, l - 1)
+    } else {
+        h.block(mut mem, r, c, wl, hl)
+        if how == 1 && down { h.block(mut mem, r + half, c, wl, hl) }
+        if how == 2 && across { h.block(mut mem, r, c + half, wl, hl) }
+    }
+}
+
+/// `n` numbers of 32 bits, all the same: 1, 2, 4 or 8.
+@inline(always)
+@overflow(wrap)
+priv fn same9(mut mem: World, p: u64, n: u64, v: u32) {
+    if n == 8 { std.simd.u32x8.store(std.simd.u32x8.splat(v), mut mem.v, p & SEA) } else if n == 4 { std.simd.u32x4.store(std.simd.u32x4.splat(v), mut mem.v, p & SEA) } else {
+        z_p32(mut mem, p, v)
+        if n == 2 { z_p32(mut mem, p + 4, v) }
+    }
+}
+/// The same of 64 bits, 1 to 16 of them.
+@inline(always)
+@overflow(wrap)
+priv fn same9_64(mut mem: World, p: u64, n: u64, v: u64) {
+    if n < 4 {
+        for i in 0..n { z_p64(mut mem, p + i * 8, v) }
+        return
+    }
+    let b: [u8; 32] = [0; 32]
+    for i in 0..4u64 { std.bytes.store_u64_le_slice(mut b, i * 8, v) }
+    let all = std.simd.u32x8.load(b, 0)
+    let i: u64 = 0
+    while i < n {
+        std.simd.u32x8.store(all, mut mem.v, p + i * 8 & SEA)
+        i += 4
+    }
+}
+/// Bytes: 1, 2, 4, 8 or 16.
+@inline(always)
+@overflow(wrap)
+priv fn same9_8(mut mem: World, p: u64, n: u64, v: u64) {
+    let all = v * 0x101010101010101
+    if n >= 8 {
+        z_p64(mut mem, p, all)
+        if n == 16 { z_p64(mut mem, p + 8, all) }
+    } else if n == 4 { z_p32(mut mem, p, (all & 0xFFFFFFFF).to_u32()) } else if n == 2 { z_p16(mut mem, p, (all & 0xFFFF).to_u16()) } else { z_p8(mut mem, p, v.to_u8()) }
+}
+/// Whether any of `n` bytes isn't zero.
+@inline(always)
+priv fn any9(mem: World, p: u64, n: u64) -> u64 { if n == 1 { z_g8(mem, p).to_u64() } else if (if n == 2 { z_g16(mem, p).to_u64() } else if n == 4 { z_g32(mem, p).to_u64() } else { z_g64(mem, p) }) != 0 { 1 } else { 0 } }
+
+/// Twice as much room, and some.
+@inline(never)
+priv fn larger9(mut v: Vec<u32>) { for _ in 0..(v.len() + 4096) { v.push(0) } }
+
+priv fn is9(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// How movements around are said to go, by how those above and to the left do: guessed within, by
+/// one of the neighbours, not at all, in a new way.
+const AROUND9: [u8; 16] = [6, 5, 5, 5, 5, 2, 1, 3, 5, 1, 0, 3, 5, 3, 3, 4]
+
+/// A block of 4 << `wl` by 4 << `hl` points at `c`, `r` in eights.
+@overflow(wrap)
+priv fn Make9.block(mut h: Make9, mut mem: World, r: u64, c: u64, wl: u64, hl: u64) {
+    let s = h.head
+    let (bw, bh) = (std.num.max(1u64 << wl >> 1, 1), std.num.max(1u64 << hl >> 1, 1))
+    let small = wl == 0 || hl == 0
+    let (at_a, at_l) = (h.room + R9_OVER + c * 4, h.room + R9_BESIDE + (r & 7) * 4)
+    let (a, l) = (z_g32(mem, at_a), z_g32(mem, at_l))
+    let (up, le) = (r > 0, c > h.c0)
+    let info: u32 = 0
+    let zone: u64 = 0
+    let (w8, h8) = (std.num.min(bw, h.cols - c), std.num.min(bh, h.rows - r))
+    if s.zoned {
+        let old = false
+        if !s.alone {
+            old = !s.map
+            if s.map && s.told { old = h.b.yes(h.d, s.told_likely[((a >> 11 & 1) + (l >> 11 & 1)).to_u64()].to_u64()) }
+        }
+        if old {
+            info |= I9_TOLD
+            if h.old_zones != 0 {
+                zone = 8
+                for y in 0..h8 { for x in 0..w8 { zone = std.num.min(zone, z_g8(mem, h.old_zones + (r + y) * h.span + c + x).to_u64()) } }
+                zone = zone & 7
+            }
+        } else if s.map {
+            let i = h.b.one(h.d, s.likely[0].to_u64())
+            let j = h.b.one(h.d, s.likely[1 + i].to_u64())
+            zone = i * 4 + j * 2 + h.b.one(h.d, s.likely[3 + i * 2 + j].to_u64())
+        }
+        if s.map || s.alone { for y in 0..h8 { for x in 0..w8 { z_p8(mut mem, h.zones + (r + y) * h.span + c + x, zone.to_u8()) } } }
+    }
+    let z = s.zones[zone]
+    let bare = s.zoned && z[13] == 1
+    let skip = bare
+    if !skip {
+        let k = ((a & I9_SKIP) + (l & I9_SKIP)).to_u64()
+        skip = h.asked(mut mem, P9_BARE + k, C9_BARE + k * 2) == 1
+    }
+    let from: i32 = if s.zoned { z[12] } else { -1 }
+    let (ai, li) = (a >> 5 & 1, l >> 5 & 1)
+    let inner = s.alone
+    if !inner {
+        if from >= 0 { inner = from == 0 } else {
+            let k = if up && le { if ai + li == 2 { 3 } else { ai + li } } else if up { 2 * ai } else if le { 2 * li } else { 0 }
+            inner = h.asked(mut mem, P9_INNER + k.to_u64(), C9_INNER + k.to_u64() * 2) == 0
+        }
+    }
+    let most = std.num.min(std.num.min(wl, hl), 3)
+    let tx = std.num.min(most, h.tx)
+    if h.tx == 4 {
+        tx = most
+        if (inner || !skip) && most > 0 {
+            let x = if a & I9_SKIP != 0 { most } else { (a >> 1 & 3).to_u64() }
+            let y = if l & I9_SKIP != 0 { most } else { (l >> 1 & 3).to_u64() }
+            if !le { y = x }
+            if !up { x = y }
+            let k: u64 = if !up && !le || x + y > most { 1 } else { 0 }
+            tx = 0
+            let (p, n) = match most { 1 => (P9_TX8 + k, C9_TX8 + k * 2), 2 => (P9_TX16 + k * 2, C9_TX16 + k * 3), _ => (P9_TX32 + k * 3, C9_TX32 + k * 4) }
+            while tx < most && h.b.yes(h.d, h.p[p + tx].to_u64()) { tx += 1 }
+            h.count(mut mem, n + tx)
+        }
+    }
+    info |= (if skip { I9_SKIP } else { 0 }) | tx.to_u32() << 1
+    let head = (c | (r & 7) << 12 | wl << 15 | hl << 18 | tx << 21).to_u32()
+    if h.nb + 16 > h.blocks.len() { larger9(mut h.blocks) }
+    let me = h.nb
+    let ways: u64 = 0
+    let level: i32 = 0
+    if inner {
+        info |= I9_INTRA
+        let (dx, dy) = (if wl == 0 { 1u64 } else { 2 }, if hl == 0 { 1u64 } else { 2 })
+        let m: [u64; 4] = [0; 4]
+        if s.alone {
+            let (u, v): ([u64; 2], [u64; 2]) = ([(a >> 16 & 15).to_u64(), (a >> 20 & 15).to_u64()], [(l >> 16 & 15).to_u64(), (l >> 20 & 15).to_u64()])
+            for y in 0..2u64 { for x in 0..2u64 {
+                if x > 0 && dx == 2 { m[y * 2 + 1] = m[y * 2] } else if y > 0 && dy == 2 { m[2 + x] = m[x] } else { m[y * 2 + x] = h.b.way(h.d, film.KEY_MODES, (u[x] * 10 + v[y]) * 9) }
+                u[x] = m[y * 2 + x]
+                v[y] = m[y * 2 + x]
+            } }
+            ways = h.b.way(h.d, film.KEY_MODES_UV, m[3] * 9)
+        } else {
+            let size: u64 = if small { 0 } else { std.num.min(std.num.min(wl, hl), 3) }
+            for y in 0..2u64 { for x in 0..2u64 { if x > 0 && dx == 2 { m[y * 2 + 1] = m[y * 2] } else if y > 0 && dy == 2 { m[2 + x] = m[x] } else {
+                m[y * 2 + x] = h.b.way(h.d, h.p, P9_WAYS + size * 9)
+                h.count(mut mem, C9_WAYS + size * 10 + m[y * 2 + x])
+            } } }
+            ways = h.b.way(h.d, h.p, P9_TINTS + m[3] * 9)
+            h.count(mut mem, C9_TINTS + m[3] * 10 + ways)
+        }
+        ways = ways << 16 | m[0] | m[1] << 4 | m[2] << 8 | m[3] << 12
+        level = z[4]
+        h.nb = me + 2
+        h.blocks[me + 1] = ((ways << 6).to_u32()) | level.to_u32()
+        // What's to the right and below asks for what's nearest to it.
+        let (above, beside) = (info | ((m[2] | m[3] << 4) << 16).to_u32() | (15u32 << wl.to_u32() & 15) << 12, info | ((m[1] | m[3] << 4) << 16).to_u32() | (15u32 << hl.to_u32() & 15) << 12)
+        same9(mut mem, at_a, bw, above)
+        same9(mut mem, at_l, bh, beside)
+        for y in 0..h8 { for x in 0..w8 { z_p16(mut mem, h.rf + ((r + y) * h.span + c + x) * 2, 0xFFFF) } }
+    } else {
+        let v = h.copied(mut mem, r, c, wl, hl, a, l, from, bare, info, me)
+        info = v
+        level = z[(6 + (info >> 25 & 3) * 2 + (info >> 27 & 1)).to_u64()]
+        h.blocks[me + 1] = level.to_u32()
+    }
+    let some = false
+    let first = h.nt
+    if !skip { some = h.waves(mut mem, r, c, wl, hl, tx, zone, if inner { ways } else { 0 }, inner) } else {
+        for p in 0..3u64 {
+            let half: u64 = if p == 0 { 0 } else { 1 }
+            same9_8(mut mem, h.room + R9_SOME + p * 2112 + (c * 2 >> half), bw * 2 >> half, 0)
+            same9_8(mut mem, h.room + R9_BESIDE_SOME + p * 16 + ((r & 7) * 2 >> half), bh * 2 >> half, 0)
+        }
+    }
+    if !skip && !some && !small && !inner {
+        skip = true
+        h.nt = first
+        same9(mut mem, at_a, bw, z_g32(mem, at_a) | I9_SKIP)
+        same9(mut mem, at_l, bh, z_g32(mem, at_l) | I9_SKIP)
+    }
+    h.blocks[me] = head | (if skip { 1u32 << 23 } else { 0 }) | (if inner { 1u32 << 24 } else { 0 }) | (info >> 6 & 1) << 25 | (info >> 28 & 3) << 26 | (if inner { 0 } else { info >> 25 & 3 }) << 28 | (if inner { 0 } else { info >> 30 }) << 30
+}
+
+/// Two parts of a movement in one number: across in the lower half, down in the upper.
+@inline(always)
+priv fn both9(x: i32, y: i32) -> u32 { x.to_i16().to_u16().to_u32() | y.to_i16().to_u16().to_u32() << 16 }
+@inline(always)
+fn across9(m: u32) -> i32 { (m & 0xFFFF).to_u16().to_i16().to_i32() }
+@inline(always)
+fn down9(m: u32) -> i32 { (m >> 16).to_u16().to_i16().to_i32() }
+
+/// Looking for how neighbours move: the first that's found, or the first that's different from it.
+@derive(Copy)
+priv struct Seek9 { near: bool, part: u32 = 0, some: bool = false, last: u32 = 0, any: bool = false, raw: u32 = 0, x0: i32 = 0, x1: i32 = 0, y0: i32 = 0, y1: i32 = 0, out: u32 = 0 }
+
+@inline(always)
+priv fn Seek9.within(s: Seek9, m: u32) -> u32 { both9(film.clamp(s.x0, s.x1, across9(m)), film.clamp(s.y0, s.y1, down9(m))) }
+/// Whether that's it.
+@inline(always)
+priv fn Seek9.own(mut s: Seek9, m: u32) -> bool {
+    s.out = m
+    if !s.near { return true }
+    if !s.some {
+        s.some = true
+        s.last = m
+        return false
+    }
+    m != s.last
+}
+@inline(always)
+priv fn Seek9.offer(mut s: Seek9, m: u32) -> bool {
+    if s.part > 0 {
+        let v = s.within(m)
+        if !s.any {
+            s.out = v
+            if v != s.last { return true }
+            s.any = true
+            s.raw = m
+            return false
+        }
+        if m == s.raw { return false }
+        // What the first decoder did here is how it has to be.
+        s.out = if v != s.last { v } else { 0 }
+        return true
+    }
+    if s.near {
+        if !s.some {
+            s.some = true
+            s.last = m
+            return false
+        }
+        if m == s.last { return false }
+    }
+    s.out = s.within(m)
+    true
+}
+@inline(always)
+@overflow(wrap)
+priv fn back9(m: u32) -> u32 { both9(0 - across9(m), 0 - down9(m)) }
+
+/// Where a block is and what's found out about it on the way.
+@derive(Copy)
+priv struct Spot9 { r: u64, c: u64, wl: u64, hl: u64, refs: [i32; 2] = [0; 2], pair: bool = false, mv: [[u32; 2]; 4] = [[0; 2]; 4] }
+
+/// How a block that's copied from picture `z` of its two moves, by those around it. `part`: which
+/// quarter, or none (-1).
+@overflow(wrap)
+priv fn Make9.seek(h: Make9, mem: World, b: Spot9, z: u64, near: bool, part: i32) -> u32 {
+    let (r, c, ref) = (b.r, b.c, b.refs[z].to_u32())
+    let (w, k) = (std.num.max(1i32 << b.wl.to_i32() >> 1, 1), std.num.max(1i32 << b.hl.to_i32() >> 1, 1))
+    let s = Seek9 { near, part: if part > 0 { 1 } else { 0 }, x0: -128 - c.to_i32() * 64, y0: -128 - r.to_i32() * 64, x1: 128 + (h.cols.to_i32() - c.to_i32() - w) * 64, y1: 128 + (h.rows.to_i32() - r.to_i32() - k) * 64 }
+    let at = r * h.span + c
+    let first: u64 = 0
+    if part >= 0 {
+        if part == 1 || part == 2 { if s.own(b.mv[0][z]) { return s.out } } else if part == 3 { if s.own(b.mv[2][z]) || s.own(b.mv[1][z]) || s.own(b.mv[0][z]) { return s.out } }
+        if r > 0 {
+            let f = z_g16(mem, h.rf + (at - h.span) * 2).to_u32()
+            let p = h.room + R9_OVER_MV + (2 * c + (part & 1).to_u64()) * 8
+            if f & 255 == ref { if s.offer(z_g32(mem, p)) { return s.out } } else if f >> 8 == ref { if s.offer(z_g32(mem, p + 4)) { return s.out } }
+        }
+        if c > h.c0 {
+            let f = z_g16(mem, h.rf + (at - 1) * 2).to_u32()
+            let p = h.room + R9_BESIDE_MV + (2 * (r & 7) + (part >> 1).to_u64()) * 8
+            if f & 255 == ref { if s.offer(z_g32(mem, p)) { return s.out } } else if f >> 8 == ref { if s.offer(z_g32(mem, p + 4)) { return s.out } }
+        }
+        first = 2
+    }
+    let around = BESIDE9[b.wl * 5 + b.hl]
+    // What they are, for when none of them is copied from the same picture.
+    let seen: [u32; 8] = [0xFFFF; 8]
+    let places: [u64; 8] = [0; 8]
+    for i in 0..8u64 {
+        let (x, y) = (c.to_i64() + around[i * 2].to_i64(), r.to_i64() + around[i * 2 + 1].to_i64())
+        if x < h.c0.to_i64() || x >= h.cols.to_i64() || y < 0 || y >= h.rows.to_i64() { continue }
+        let p = y.to_u64() * h.span + x.to_u64()
+        let f = z_g16(mem, h.rf + p * 2).to_u32()
+        seen[i] = f
+        places[i] = p
+        if i < first { continue }
+        if f & 255 == ref { if s.offer(z_g32(mem, h.mv + p * 8)) { return s.out } } else if f >> 8 == ref { if s.offer(z_g32(mem, h.mv + p * 8 + 4)) { return s.out } }
+    }
+    let before: u32 = 0xFFFF
+    let was: u64 = 0
+    if h.old_mv != 0 {
+        before = z_g16(mem, h.old_rf + at * 2).to_u32()
+        was = z_g64(mem, h.old_mv + at * 8)
+        if before & 255 == ref { if s.offer((was & 0xFFFFFFFF).to_u32()) { return s.out } } else if before >> 8 == ref { if s.offer((was >> 32).to_u32()) { return s.out } }
+    }
+    // Those copied from others, turned around where that lies on the other side in time.
+    for i in 0..9u64 {
+        let f = if i < 8 { seen[i] } else { before }
+        if f == 0xFFFF { continue }
+        let v = if i < 8 { z_g64(mem, h.mv + places[i] * 8) } else { was }
+        let (m, n) = ((v & 0xFFFFFFFF).to_u32(), (v >> 32).to_u32())
+        let (x, y) = (f & 255, f >> 8)
+        if x != ref && x < 3 { if s.offer(if h.head.turned[x.to_u64()] != h.head.turned[ref.to_u64()] { back9(m) } else { m }) { return s.out } }
+        if y != ref && y < 3 && m != n { if s.offer(if h.head.turned[y.to_u64()] != h.head.turned[ref.to_u64()] { back9(n) } else { n }) { return s.out } }
+    }
+    s.within(0)
+}
+
+@inline(always)
+priv fn even9(v: i32) -> i32 { if v & 1 == 0 { v } else if v < 0 { v + 1 } else { v - 1 } }
+
+/// One part of a movement: 0 down, 1 across.
+@overflow(wrap)
+priv fn Make9.part(mut h: Make9, mut mem: World, i: u64, fine: bool) -> i32 {
+    let (p, k) = (P9_PARTS + i * 33, C9_PARTS + i * 51)
+    let back = h.asked(mut mem, p, k)
+    // How far roughly: from the nearest to those 1024 points away.
+    let q = p + V9_FAR
+    let far: u64 = if !h.b.yes(h.d, h.p[q].to_u64()) { 0 } else if !h.b.yes(h.d, h.p[q + 1].to_u64()) { 1 } else if !h.b.yes(h.d, h.p[q + 2].to_u64()) { 2 + h.b.one(h.d, h.p[q + 3].to_u64()) } else if !h.b.yes(h.d, h.p[q + 4].to_u64()) { 4 + h.b.one(h.d, h.p[q + 5].to_u64()) } else if !h.b.yes(h.d, h.p[q + 6].to_u64()) { 6 } else if !h.b.yes(h.d, h.p[q + 7].to_u64()) { 7 + h.b.one(h.d, h.p[q + 8].to_u64()) } else { 9 + h.b.one(h.d, h.p[q + 9].to_u64()) }
+    h.count(mut mem, k + U9_FAR + far)
+    let n: u64 = 0
+    let (f, g, e, u) = if far > 0 {
+        for j in 0..far { n |= h.asked(mut mem, p + V9_BITS + j, k + U9_BITS + j * 2) << j }
+        (p + V9_Q, k + U9_Q, p + V9_E, k + U9_E)
+    } else {
+        n = h.asked(mut mem, p + V9_NEAR, k + U9_NEAR)
+        (p + V9_NEAR_Q + n * 3, k + U9_NEAR_Q + n * 4, p + V9_NEAR_E, k + U9_NEAR_E)
+    }
+    let t: u64 = if !h.b.yes(h.d, h.p[f].to_u64()) { 0 } else if !h.b.yes(h.d, h.p[f + 1].to_u64()) { 1 } else { 2 + h.b.one(h.d, h.p[f + 2].to_u64()) }
+    h.count(mut mem, g + t)
+    n = n << 3 | t << 1
+    if fine { n |= h.asked(mut mem, e, u) } else {
+        n |= 1
+        h.count(mut mem, u + 1)
+    }
+    if far > 0 { n += 8u64 << far }
+    let v = n.to_i32() + 1
+    if back == 1 { 0 - v } else { v }
+}
+
+/// The movement of a block or a quarter of one. `way`: 0 the nearest, 1 the next, 2 none, 3 new.
+@overflow(wrap)
+priv fn Make9.moved(mut h: Make9, mut mem: World, b: Spot9, way: u64, part: i32) -> [u32; 2] {
+    let out: [u32; 2] = [0; 2]
+    if way == 2 { return out }
+    for z in 0..(if b.pair { 2u64 } else { 1 }) {
+        let m = h.seek(mem, b, z, way == 1, if way == 3 { -1 } else { part })
+        if way == 3 || part < 0 {
+            let (x, y) = (across9(m), down9(m))
+            let fine = h.head.fine && x.abs() < 64 && y.abs() < 64
+            if !fine {
+                x = even9(x)
+                y = even9(y)
+            }
+            if way == 3 {
+                let p = P9_JOINT
+                let j: u64 = if !h.b.yes(h.d, h.p[p].to_u64()) { 0 } else if !h.b.yes(h.d, h.p[p + 1].to_u64()) { 1 } else { 2 + h.b.one(h.d, h.p[p + 2].to_u64()) }
+                h.count(mut mem, C9_JOINT + j)
+                if j >= 2 { y += h.part(mut mem, 0, fine) }
+                if j & 1 == 1 { x += h.part(mut mem, 1, fine) }
+            }
+            m = both9(x, y)
+        }
+        out[z] = m
+    }
+    out
+}
+
+/// Which way, by three likelihoods for what's around.
+@inline(always)
+@overflow(wrap)
+priv fn Make9.how(mut h: Make9, mut mem: World, k: u64) -> u64 {
+    let p = P9_MOVES + k * 3
+    let v: u64 = if !h.b.yes(h.d, h.p[p].to_u64()) { 2 } else if !h.b.yes(h.d, h.p[p + 1].to_u64()) { 0 } else if h.b.yes(h.d, h.p[p + 2].to_u64()) { 3 } else { 1 }
+    h.count(mut mem, C9_MOVES + k * 4 + v)
+    v
+}
+
+priv fn if9(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// Which one or two of three pictures a block is copied from.
+@overflow(wrap)
+priv fn Make9.sources(mut h: Make9, mut mem: World, a: u32, l: u32, up: bool, le: bool) -> (bool, [i32; 2]) {
+    let s = h.head
+    let (ai, li, ac, lc, ar, lr) = (a & I9_INTRA != 0, l & I9_INTRA != 0, a & I9_COMP != 0, l & I9_COMP != 0, a >> 7 & 3, l >> 7 & 3)
+    let f = s.fixed
+    let pair = h.both == 1
+    if h.both == 2 {
+        let k = if up && le {
+            if ac && lc { 4 } else if ac { 2 + if9(li || lr == f) } else if lc { 2 + if9(ai || ar == f) } else { if9((!ai && ar == f) != (!li && lr == f)) }
+        } else if up { if ac { 3 } else { if9(!ai && ar == f) } } else if le { if lc { 3 } else { if9(!li && lr == f) } } else { 1 }
+        pair = h.asked(mut mem, P9_BOTH + k, C9_BOTH + k * 2) == 1
+    }
+    let out: [i32; 2] = [0, 255]
+    if pair {
+        let at: u64 = if s.turned[f.to_u64()] { 1 } else { 0 }
+        let (x, y) = (s.other[0], s.other[1])
+        let k: u64 = if up && le {
+            if ai { if li { 2 } else { 1 + 2 * if9(lr != y) } } else if li { 1 + 2 * if9(ar != y) } else if lr == ar && ar == y { 0 } else if !lc && !ac {
+                if ar == f && lr == x || lr == f && ar == x { 4 } else if ar == lr { 3 } else { 1 }
+            } else if !lc { if ar == y && lr != y { 1 } else if lr == y && ar != y { 2 } else { 4 } } else if !ac { if lr == y && ar != y { 1 } else if ar == y && lr != y { 2 } else { 4 } } else if lr == ar { 4 } else { 2 }
+        } else if up { if ai { 2 } else { (if ac { 4 } else { 3 }) * if9(ar != y) } } else if le { if li { 2 } else { (if lc { 4 } else { 3 }) * if9(lr != y) } } else { 2 }
+        let v = h.asked(mut mem, P9_PAIR + k, C9_PAIR + k * 2)
+        out[at] = f.to_i32()
+        out[1 - at] = s.other[v].to_i32()
+        return (true, out)
+    }
+    let k: u64 = if up && !ai {
+        if le && !li {
+            if lc { if ac { 1 + if9(f == 0 || lr == 0 || ar == 0) } else { 3 * if9(ar == 0) + if9(f == 0 || lr == 0) } } else if ac { 3 * if9(lr == 0) + if9(f == 0 || ar == 0) } else { 2 * if9(lr == 0) + 2 * if9(ar == 0) }
+        } else if ac { 1 + if9(f == 0 || ar == 0) } else { 4 * if9(ar == 0) }
+    } else if le && !li { if lc { 1 + if9(f == 0 || lr == 0) } else { 4 * if9(lr == 0) } } else { 2 }
+    if h.asked(mut mem, P9_ONE + k * 2, C9_ONE + k * 4) == 0 { return (false, out) }
+    let (a1, l1) = (f == 1 || ar == 1, f == 1 || lr == 1)
+    k = if up && le {
+        if li { if ai { 2 } else if ac { 1 + 2 * if9(a1) } else if ar == 0 { 3 } else { 4 * if9(ar == 1) } } else if ai { if lc { 1 + 2 * if9(l1) } else if lr == 0 { 3 } else { 4 * if9(lr == 1) } } else if ac {
+            if lc { if lr == ar { 3 * if9(l1) } else { 2 } } else if lr == 0 { 1 + 2 * if9(a1) } else { 3 * if9(lr == 1) + if9(a1) }
+        } else if lc { if ar == 0 { 1 + 2 * if9(l1) } else { 3 * if9(ar == 1) + if9(l1) } } else if ar == 0 { if lr == 0 { 3 } else { 4 * if9(lr == 1) } } else if lr == 0 { 4 * if9(ar == 1) } else { 2 * if9(lr == 1) + 2 * if9(ar == 1) }
+    } else if up { if ai || !ac && ar == 0 { 2 } else if ac { 3 * if9(a1) } else { 4 * if9(ar == 1) } } else if le { if li || !lc && lr == 0 { 2 } else if lc { 3 * if9(l1) } else { 4 * if9(lr == 1) } } else { 2 }
+    out[0] = 1 + h.asked(mut mem, P9_ONE + k * 2 + 1, C9_ONE + k * 4 + 2).to_i32()
+    (false, out)
+}
+
+/// A block that's copied: from where, and how it moved. What's said of it, with its pictures and
+/// whether it moved in the uppermost bits.
+@overflow(wrap)
+priv fn Make9.copied(mut h: Make9, mut mem: World, r: u64, c: u64, wl: u64, hl: u64, a: u32, l: u32, from: i32, bare: bool, info: u32, me: u64) -> u32 {
+    let s = h.head
+    let (up, le) = (r > 0, c > h.c0)
+    let (bw, bh) = (std.num.max(1u64 << wl >> 1, 1), std.num.max(1u64 << hl >> 1, 1))
+    let small = wl == 0 || hl == 0
+    let (at_a, at_l) = (h.room + R9_OVER + c * 4, h.room + R9_BESIDE + (r & 7) * 4)
+    let b = Spot9 { r, c, wl, hl }
+    if from > 0 { b.refs = [from - 1, 255] } else {
+        let (pair, refs) = h.sources(mut mem, a, l, up, le)
+        b.pair = pair
+        b.refs = refs
+    }
+    let way: u64 = 2
+    if !small && !bare {
+        let off: u64 = if wl == 4 && hl == 4 { 12 } else if wl == 3 && hl == 3 { 4 } else { 0 }
+        let k = AROUND9[((z_g32(mem, at_a + off) >> 3 & 3) * 4 + (z_g32(mem, at_l + off) >> 3 & 3)).to_u64()].to_u64()
+        way = h.how(mut mem, k)
+    }
+    let (taps, told): (u32, u32) = (s.taps, 0)
+    if taps == 4 {
+        let (x, y) = (up && a >> 3 & 3 != 0, le && l >> 3 & 3 != 0)
+        let (fa, fl) = (a >> 9 & 3, l >> 9 & 3)
+        let k = (if x { if y { if fa == fl { fl } else { 3 } } else { fa } } else if y { fl } else { 3 }).to_u64()
+        told = if !h.b.yes(h.d, h.p[P9_TAPS + k * 2].to_u64()) { 0 } else { 1 + h.b.one(h.d, h.p[P9_TAPS + k * 2 + 1].to_u64()).to_u32() }
+        h.count(mut mem, C9_TAPS + k * 3 + told.to_u64())
+        // Said: usual, smooth, sharp.
+        taps = match told { 0 => 1, 1 => 0, _ => 2 }
+    }
+    let n = me + 2
+    if small {
+        let k = AROUND9[((a >> 3 & 3) * 4 + (l >> 3 & 3)).to_u64()].to_u64()
+        let m: [u64; 4] = [0; 4]
+        for i in 0..4u64 { if i & 1 == 1 && wl == 1 {
+            m[i] = m[i - 1]
+            b.mv[i] = b.mv[i - 1]
+        } else if i > 1 && hl == 1 {
+            m[i] = m[i - 2]
+            b.mv[i] = b.mv[i - 2]
+        } else {
+            m[i] = h.how(mut mem, k)
+            b.mv[i] = h.moved(mut mem, b, m[i], i.to_i32())
+        } }
+        way = m[3]
+        for i in 0..4u64 {
+            h.blocks[n + i * 2] = b.mv[i][0]
+            h.blocks[n + i * 2 + 1] = b.mv[i][1]
+        }
+        n += 8
+    } else {
+        let v = h.moved(mut mem, b, way, -1)
+        b.mv = [v; 4]
+        h.blocks[n] = v[0]
+        h.blocks[n + 1] = v[1]
+        n += if b.pair { 2 } else { 1 }
+    }
+    h.nb = n
+    let cat: u32 = match way { 2 => 2, 3 => 3, _ => 1 }
+    let one = if b.pair { b.refs[if s.turned[s.other[0].to_u64()] { 1u64 } else { 0 }] } else { b.refs[0] }
+    let info = info | cat << 3 | (if b.pair { I9_COMP } else { 0 }) | one.to_u32() << 7 | told << 9
+    same9(mut mem, at_a, bw, info | (15u32 << wl.to_u32() & 15) << 12)
+    same9(mut mem, at_l, bh, info | (15u32 << hl.to_u32() & 15) << 12)
+    let last = b.mv[3][0].to_u64() | b.mv[3][1].to_u64() << 32
+    let (pa, pl) = (h.room + R9_OVER_MV + c * 16, h.room + R9_BESIDE_MV + (r & 7) * 16)
+    if small {
+        z_p64(mut mem, pa, b.mv[2][0].to_u64() | b.mv[2][1].to_u64() << 32)
+        z_p64(mut mem, pa + 8, last)
+        z_p64(mut mem, pl, b.mv[1][0].to_u64() | b.mv[1][1].to_u64() << 32)
+        z_p64(mut mem, pl + 8, last)
+    } else {
+        same9_64(mut mem, pa, bw * 2, last)
+        same9_64(mut mem, pl, bh * 2, last)
+    }
+    // For everyone who comes later, the next picture too.
+    let two = (b.refs[0] | b.refs[1] << 8).to_u16()
+    let (w8, h8) = (std.num.min(bw, h.cols - c), std.num.min(bh, h.rows - r))
+    let pairs = two.to_u64() * 0x1000100010001
+    for y in 0..h8 {
+        let at = (r + y) * h.span + c
+        if w8 == bw {
+            same9_64(mut mem, h.mv + at * 8, bw, last)
+            if bw >= 4 {
+                z_p64(mut mem, h.rf + at * 2, pairs)
+                if bw == 8 { z_p64(mut mem, h.rf + at * 2 + 8, pairs) }
+                continue
+            }
+        } else { for x in 0..w8 { z_p64(mut mem, h.mv + (at + x) * 8, last) } }
+        for x in 0..w8 { z_p16(mut mem, h.rf + (at + x) * 2, two) }
+    }
+    info & 0x1FFFFFF | b.refs[0].to_u32() << 25 | (if way != 2 { 1u32 << 27 } else { 0 }) | taps << 28 | (if b.pair { b.refs[1].to_u32() << 30 } else { 0 })
+}
+
+/// The numbers of all squares of a block, into the lists: whether there are any.
+@overflow(wrap)
+priv fn Make9.waves(mut h: Make9, mut mem: World, r: u64, c: u64, wl: u64, hl: u64, tx: u64, zone: u64, ways: u64, inner: bool) -> bool {
+    let (bw, bh) = (std.num.max(1u64 << wl >> 1, 1), std.num.max(1u64 << hl >> 1, 1))
+    let small = wl == 0 || hl == 0
+    let txc = if small { 0 } else { std.num.min(tx, std.num.min(wl, hl) - 1) }
+    let z = h.head.zones[zone]
+    if h.nt + 512 > h.txs.len() { larger9(mut h.txs) }
+    let any = false
+    for p in 0..3u64 {
+        let half: u64 = if p == 0 { 0 } else { 1 }
+        let t = if p == 0 { tx } else { txc }
+        // All in fours: the block, and how much of it is in the picture.
+        let (nw, nh) = (bw * 2 >> half, bh * 2 >> half)
+        let (iw, ih) = (std.num.min(nw, (h.cols - c) * 2 >> half), std.num.min(nh, (h.rows - r) * 2 >> half))
+        let (pa, pl) = (h.room + R9_SOME + p * 2112 + (c * 2 >> half), h.room + R9_BESIDE_SOME + p * 16 + ((r & 7) * 2 >> half))
+        let n = 1u64 << t
+        let set = (t * 4 + (if p == 0 { 0u64 } else { 2 }) + (if inner { 0u64 } else { 1 })) * 36
+        let (dc, ac) = if p == 0 { (z[0], z[1]) } else { (z[2], z[3]) }
+        let y: u64 = 0
+        while y < ih {
+            let x: u64 = 0
+            while x < iw {
+                let beside = any9(mem, pa + x, n) + any9(mem, pl + y, n)
+                let kind: u64 = if p > 0 || h.head.lossless || !inner || t == 3 { 0 } else { match ways >> (if small { (y * 2 + x) * 4 } else { 0 }) & 15 { 1 | 5 | 8 => 1, 2 | 6 | 7 => 2, 4 | 9 => 3, _ => 0 } }
+                let from = match t { 0 => (kind % 3) * 16, 1 => 48 + (kind % 3) * 64, 2 => 240 + (kind % 3) * 256, _ => 1008u64 }
+                if h.nn + 1024 > h.nums.len() { larger9(mut h.nums) }
+                let v = if h.counts { h.numbers(mut mem, t, set, beside, from, dc, ac) } else { h.numbers_quick(mut mem, t, set, beside, from, dc, ac) }
+                h.txs[h.nt] = v | kind.to_u32() << 29
+                h.nt += 1
+                let some: u64 = if v != 0 { 1 } else { 0 }
+                if some == 1 { any = true }
+                same9_8(mut mem, pa + x, n, some)
+                same9_8(mut mem, pl + y, n, some)
+                x += n
+            }
+            // Beyond the picture there's nothing.
+            if iw < nw { for i in iw..(nw + 8) { z_p8(mut mem, pa + i, 0) } }
+            y += n
+        }
+        if ih < nh { for i in ih..nh { z_p8(mut mem, pl + i, 0) } }
+    }
+    any
+}
+
+priv const REST9: [u8; 14] = [254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+
+@inline(never)
+priv fn Make9.numbers(mut h: Make9, mut mem: World, t: u64, set: u64, beside: u64, from: u64, dc: i32, ac: i32) -> u32 { h.numbers_of(mut mem, t, set, beside, from, dc, ac, true) }
+@inline(never)
+priv fn Make9.numbers_quick(mut h: Make9, mut mem: World, t: u64, set: u64, beside: u64, from: u64, dc: i32, ac: i32) -> u32 { h.numbers_of(mut mem, t, set, beside, from, dc, ac, false) }
+
+/// The numbers of one square: a word that says how many places were gone through, how many numbers
+/// there are, whether they're large, and how far they reach.
+@inline(always)
+@overflow(wrap)
+priv fn Make9.numbers_of(mut h: Make9, mut mem: World, t: u64, set: u64, beside: u64, from: u64, dc: i32, ac: i32, counts: bool) -> u32 {
+    let all = 16u64 << (t * 2)
+    let b = h.b
+    let (likely, tally, seen) = (h.room + R9_PROBS + set * 4, h.room + R9_COUNTS + (C9_COEFS + set * 5) * 4, h.room + R9_SEEN)
+    let half: i32 = if t == 3 { 1 } else { 0 }
+    // `k` in fours: which of six a place is, by those beside it, and its stretch.
+    let k = beside * 4
+    let n = h.nn
+    let (i, sum): (u64, u64) = (0, 0)
+    let by = dc
+    let w = z_g32(mem, likely + k)
+    loop {
+        if !b.yes(h.d, (w & 255).to_u64()) {
+            if counts { z_up(mut mem, tally + k * 5 + 12) }
+            break
+        }
+        if counts { z_up(mut mem, tally + k * 5 + 16) }
+        let e = WALK9[from + i & 2047]
+        let none = false
+        while !b.yes(h.d, (w >> 8 & 255).to_u64()) {
+            if counts { z_up(mut mem, tally + k * 5) }
+            z_p8(mut mem, seen + (e & 1023), 0)
+            i += 1
+            by = ac
+            if i == all {
+                none = true
+                break
+            }
+            e = WALK9[from + i & 2047]
+            k = (e >> 48) + (1 + z_g8(mem, seen + (e >> 16 & 1023)).to_u64() + z_g8(mem, seen + (e >> 32 & 1023)).to_u64() >> 1) * 4
+            w = z_g32(mem, likely + k)
+        }
+        if none { break }
+        let (v, class): (u64, u8) = (1, 1)
+        if !b.yes(h.d, (w >> 16).to_u64()) { if counts { z_up(mut mem, tally + k * 5 + 4) } } else {
+            if counts { z_up(mut mem, tally + k * 5 + 8) }
+            let g = ((w >> 16).to_u64() - 1) * 8
+            if !b.yes(h.d, film.PARETO[g].to_u64()) {
+                if !b.yes(h.d, film.PARETO[g + 1].to_u64()) {
+                    v = 2
+                    class = 2
+                } else {
+                    v = 3 + b.one(h.d, film.PARETO[g + 2].to_u64())
+                    class = 3
+                }
+            } else if !b.yes(h.d, film.PARETO[g + 3].to_u64()) {
+                class = 4
+                if !b.yes(h.d, film.PARETO[g + 4].to_u64()) { v = 5 + b.one(h.d, 159) } else {
+                    v = 7 + (b.one(h.d, 165) << 1)
+                    v += b.one(h.d, 145)
+                }
+            } else {
+                class = 5
+                v = b.large(h.d, g, h.head.bits)
+            }
+        }
+        z_p8(mut mem, seen + (e & 1023), class)
+        // No number may be larger, whatever a broken file says.
+        let x = std.num.min(v * by.to_u64() >> half.to_u64(), 0x1FFFFF)
+        sum += x
+        let y = if b.yes(h.d, 128) { 0 - x.to_i32() } else { x.to_i32() }
+        h.nums[n] = (e & 1023).to_u32() << 22 | y.to_u32() & 0x3FFFFF
+        n += 1
+        by = ac
+        i += 1
+        if i == all { break }
+        let e = WALK9[from + i & 2047]
+        k = (e >> 48) + (1 + z_g8(mem, seen + (e >> 16 & 1023)).to_u64() + z_g8(mem, seen + (e >> 32 & 1023)).to_u64() >> 1) * 4
+        w = z_g32(mem, likely + k)
+    }
+    h.b = b
+    let some = n - h.nn
+    h.nn = n
+    if some == 0 {
+        // Zeros alone count as something, too.
+        return i.to_u32()
+    }
+    i.to_u32() | some.to_u32() << 11 | (if sum > 30000 { 1u32 << 22 } else { 0 }) | REACH9[from + i - 1 & 2047].to_u32() << 23
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn Bool9.large(mut b: Bool9, d: Vec<u8>, g: u64, bits: u32) -> u64 {
+    if !b.yes(d, film.PARETO[g + 5].to_u64()) { return if !b.yes(d, film.PARETO[g + 6].to_u64()) { 11 + b.rest(d, [173, 148, 140]) } else { 19 + b.rest(d, [176, 155, 140, 135]) } }
+    if !b.yes(d, film.PARETO[g + 7].to_u64()) { return 35 + b.rest(d, [180, 157, 141, 134, 130]) }
+    let v: u64 = 0
+    for _ in 0..(bits - 8) { v = v << 1 | b.one(d, 255) }
+    67 + (v << 14 | b.rest(d, REST9))
+}
+@inline
+@overflow(wrap)
+priv fn Bool9.rest(mut b: Bool9, d: Vec<u8>, p: [u8]) -> u64 {
+    let v: u64 = 0
+    for k in p { v = v << 1 | b.one(d, k.to_u64()) }
+    v
+}
