@@ -1,0 +1,637 @@
+/// Vorbis I: bands' outlines as straight lines, what's in them as vectors from the file's own books.
+namespace sound
+
+/// Bits from the front, the lowest of each byte first.
+priv struct Drops { d: Vec<u8> = [], at: u64 = 0, end: u64 = 0 }
+priv fn Drops.new(d: [u8]) -> Drops {
+    let t = Drops { d: Vec.with_capacity(d.len() + 16), end: d.len() * 8 }
+    t.d.push_bytes(d)
+    t.d.push_bytes([0u8; 16])
+    move t
+}
+@inline(always)
+priv fn Drops.look(t: Drops) -> u64 {
+    let i = t.at >> 3
+    if i + 8 > t.d.len() { return 0 }
+    std.bytes.load_u64_le(t.d, i) >> (t.at & 7)
+}
+@inline(always)
+@overflow(wrap)
+priv fn Drops.n(mut t: Drops, n: u64) -> u32 {
+    let v = t.look() & (1u64 << n) - 1
+    t.at += n
+    v.to_u32()
+}
+@inline(always)
+priv fn Drops.bit(mut t: Drops) -> bool { t.n(1) == 1 }
+priv fn Drops.over(t: Drops) -> bool { t.at > t.end }
+
+/// A book: codes, and the vector each stands for. Codes of up to ten bits are found at once, the
+/// others in order.
+priv struct Book { size: u64 = 0, dims: u64 = 0, first: Vec<u32> = [], codes: Vec<u32> = [], what: Vec<u32> = [], values: Vec<f32> = [] }
+priv const QUICK: u64 = 10
+
+priv struct Floor { parts: Vec<u8> = [], dims: [u8; 16] = [0; 16], subs: [u8; 16] = [0; 16], main: [u8; 16] = [0; 16], books: [[i16; 8]; 16] = [[-1; 8]; 16], by: u32 = 1, xs: Vec<u16> = [], order: Vec<u8> = [], low: Vec<u8> = [], high: Vec<u8> = [] }
+priv struct Rest { kind: u32 = 0, from: u64 = 0, to: u64 = 0, part: u64 = 1, kinds: u64 = 1, main: u64 = 0, books: Vec<[i16; 8]> = [] }
+priv struct Map { pairs: Vec<(u8, u8)> = [], which: Vec<u8> = [], floors: Vec<u8> = [], rests: Vec<u8> = [] }
+@derive(Copy)
+priv struct Kind { long: bool = false, map: u64 = 0 }
+
+pub struct Vorbis {
+    pub rate: u32, pub channels: u32
+    sizes: [u64; 2], books: Vec<Book>, floors: Vec<Floor>, rests: Vec<Rest>, maps: Vec<Map>, kinds: Vec<Kind>, waves: Vec<Wave>, rise: [Vec<f32>; 2]
+    x: Vec<Vec<f32>>, past: Vec<Vec<f32>>, m: Vec<f32>, all: Vec<f32>, line: Vec<f32>, had: u64, ys: Vec<[i32; 72]>, says: Vec<u8>, order: Vec<u64>
+}
+
+priv fn bits_of(v: u64) -> u64 { 64 - v.leading_zeros() }
+
+@overflow(wrap)
+priv fn number(v: u32) -> f32 {
+    let (m, e) = ((v & 0x1F_FFFF).to_f64(), (v >> 21 & 1023).to_i32() - 788)
+    (std.f64.pow(2.0, e.to_f64()) * (if v >> 31 == 1 { -m } else { m })).to_f32()
+}
+
+@overflow(wrap)
+priv fn Book.read(mut t: Drops) -> Book fails { Trouble } {
+    if t.n(24) != 0x564342 { fail .Broken }
+    let b = Book { dims: t.n(16).to_u64() }
+    let n = t.n(24).to_u64()
+    if n * 1 > t.end * 8 + 65536 { fail .Broken }
+    b.size = n
+    let lens: Vec<u8> = std.Vec.zeroed_u8(n)
+    if t.bit() {
+        let (i, l) = (0u64, t.n(5) + 1)
+        while i < n {
+            let many = t.n(bits_of(n - i)).to_u64()
+            if i + many > n || l > 32 || t.over() { fail .Broken }
+            for k in i..(i + many) { lens[k] = l.to_u8() }
+            i += many
+            l += 1
+        }
+    } else {
+        let some = t.bit()
+        for i in 0..n { if !some || t.bit() { lens[i] = t.n(5).to_u8() + 1 } }
+        if t.over() { fail .Broken }
+    }
+    // Each takes the first place that's free for its length.
+    let free: [u32; 33] = [0; 33]
+    let (long, used): (Vec<(u32, u32)>, u64) = ([], 0)
+    b.first = std.Vec.filled(1u64 << QUICK, 0u32)
+    for i in 0..n {
+        let l = lens[i].to_u64()
+        if l == 0 { continue }
+        used += 1
+        let at = free[l]
+        if l < 32 && at >> l.to_u32() != 0 { fail .Broken }
+        let code = if l == 32 { at } else { at << (32 - l.to_u32()) }
+        let j = l
+        while j > 0 {
+            if free[j] & 1 == 1 {
+                if j == 1 { free[1] += 1 } else { free[j] = free[j - 1] << 1 }
+                break
+            }
+            free[j] += 1
+            j -= 1
+        }
+        let from = at
+        for j in (l + 1)..33 {
+            if free[j] >> 1 != from { break }
+            from = free[j]
+            free[j] = free[j - 1] << 1
+        }
+        let what = i.to_u32() << 8 | l.to_u32()
+        if l <= QUICK {
+            let k = back32(code).to_u64()
+            while k < 1u64 << QUICK {
+                b.first[k] = what
+                k += 1u64 << l
+            }
+        } else { long.push((code, what)) }
+    }
+    if used == 1 { for k in 0..(1u64 << QUICK) { for i in 0..n { if lens[i] > 0 { b.first[k] = i.to_u32() << 8 | lens[i].to_u32() } } } }
+    long.sort()
+    for x in long {
+        b.codes.push(x.0)
+        b.what.push(x.1)
+    }
+    let kind = t.n(4)
+    if kind > 2 { fail .Broken }
+    if kind > 0 {
+        let (low, step) = (number(t.n(32)), number(t.n(32)))
+        let wide = t.n(4).to_u64() + 1
+        let adds = t.bit()
+        if b.dims == 0 || n * b.dims > 1 << 24 { fail .Broken }
+        let many = n * b.dims
+        if kind == 1 {
+            many = 0
+            loop {
+                let (p, k) = (1u64, 0u64)
+                while k < b.dims && p <= n {
+                    p *= many + 1
+                    k += 1
+                }
+                if p > n { break }
+                many += 1
+            }
+        }
+        if many * wide > t.end { fail .Broken }
+        let v: Vec<f32> = []
+        for _ in 0..many { v.push(t.n(wide).to_f32()) }
+        for i in 0..n {
+            let (last, div) = (0.0f32, 1u64)
+            for k in 0..b.dims {
+                let q = if kind == 1 { v[i / div % many] } else { v[i * b.dims + k] } * step + low + last
+                if adds { last = q }
+                b.values.push(q)
+                if kind == 1 { div *= many }
+            }
+        }
+    }
+    if t.over() { fail .Broken }
+    move b
+}
+priv fn back32(v: u32) -> u32 {
+    let v = v >> 16 | v << 16
+    v = v >> 8 & 0x00FF00FF | (v & 0x00FF00FF) << 8
+    v = v >> 4 & 0x0F0F0F0F | (v & 0x0F0F0F0F) << 4
+    v = v >> 2 & 0x33333333 | (v & 0x33333333) << 2
+    v >> 1 & 0x55555555 | (v & 0x55555555) << 1
+}
+
+/// The next code's number: what it is above how long it is; 0 when there's none such.
+@inline(always)
+@overflow(wrap)
+priv fn Book.code(b: Book, w: u64) -> u32 {
+    let e = b.first[w & (1u64 << QUICK) - 1]
+    if e != 0 { e } else { b.rare((w & 0xFFFF_FFFF).to_u32()) }
+}
+@overflow(wrap)
+priv fn Book.rare(b: Book, w: u32) -> u32 {
+    let v = back32(w)
+    let (lo, hi) = (0u64, b.codes.len())
+    while lo < hi {
+        let mid = lo + hi >> 1
+        if b.codes[mid] <= v { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0 }
+    let l = b.what[lo - 1] & 255
+    if l < 32 && (b.codes[lo - 1] ^ v) >> (32 - l) != 0 { return 0 }
+    b.what[lo - 1]
+}
+/// The same, and goes on behind it. A code that isn't there ends everything.
+@inline(always)
+@overflow(wrap)
+priv fn Drops.code(mut t: Drops, b: Book) -> u64 {
+    let e = b.code(t.look())
+    if e == 0 { t.at = t.end + 64 } else { t.at += (e & 255).to_u64() }
+    (e >> 8).to_u64()
+}
+
+/// From the three packets in front of the sound, as Matroska keeps them.
+pub fn Vorbis.new(d: [u8]) -> Vorbis fails { Trouble } {
+    if d.len() < 3 || d[0] != 2 { fail .Broken }
+    let (at, sizes): (u64, [u64; 2]) = (1, [0; 2])
+    for i in 0..2u64 { loop {
+        if at >= d.len() { fail .Broken }
+        at += 1
+        sizes[i] += d[at - 1].to_u64()
+        if d[at - 1] != 255 { break }
+    } }
+    if at + sizes[0] + sizes[1] > d.len() { fail .Broken }
+    let (a, b) = (at + sizes[0], at + sizes[0] + sizes[1])
+    Vorbis.from(d[at..a], d[b..d.len()])?
+}
+
+/// From the first and the third of them.
+pub fn Vorbis.from(one: [u8], three: [u8]) -> Vorbis fails { Trouble } {
+    if one.len() < 30 || three.len() < 7 || one[0] != 1 || three[0] != 5 { fail .Broken }
+    let v = Vorbis { rate: std.bytes.load_u32_le(one, 12), channels: one[11].to_u32(), sizes: [1u64 << (one[28] & 15), 1u64 << (one[28] >> 4)], books: [], floors: [], rests: [], maps: [], kinds: [], waves: [], rise: [[], []], x: [], past: [], m: [], all: [], line: [], had: 0, ys: [], says: [], order: [] }
+    let ch = v.channels.to_u64()
+    if ch == 0 || ch > 16 || v.rate == 0 || v.sizes[0] < 64 || v.sizes[1] > 8192 || v.sizes[0] > v.sizes[1] { fail .Broken }
+    let t = Drops.new(three[7..three.len()])
+    let books = t.n(8).to_u64() + 1
+    for _ in 0..books { v.books.push(Book.read(mut t)?) }
+    for _ in 0..=t.n(6) { if t.n(16) != 0 { fail .Broken } }
+    for _ in 0..=t.n(6) {
+        if t.n(16) != 1 { fail .Unsupported }
+        v.floors.push(floor_of(mut t, books)?)
+    }
+    for _ in 0..=t.n(6) {
+        let r = Rest { kind: t.n(16), from: t.n(24).to_u64(), to: t.n(24).to_u64(), part: t.n(24).to_u64() + 1, kinds: t.n(6).to_u64() + 1, main: t.n(8).to_u64() }
+        if r.kind > 2 || r.main >= books || r.to < r.from { fail .Broken }
+        let which: Vec<u32> = []
+        for _ in 0..r.kinds {
+            let low = t.n(3)
+            which.push(low | (if t.bit() { t.n(5) << 3 } else { 0 }))
+        }
+        for w in which {
+            let x: [i16; 8] = [-1; 8]
+            for k in 0..8u64 { if w >> k.to_u32() & 1 == 1 {
+                let b = t.n(8).to_u64()
+                if b >= books || v.books[b].values.len() == 0 { fail .Broken }
+                x[k] = b.to_i16()
+            } }
+            r.books.push(x)
+        }
+        if v.books[r.main].dims == 0 { fail .Broken }
+        v.rests.push(move r)
+    }
+    for _ in 0..=t.n(6) {
+        if t.n(16) != 0 { fail .Broken }
+        let m = Map {}
+        let subs = if t.bit() { t.n(4).to_u64() + 1 } else { 1 }
+        if t.bit() { for _ in 0..=t.n(8) {
+            let w = bits_of(ch - 1)
+            let (a, b) = (t.n(w), t.n(w))
+            if a == b || a.to_u64() >= ch || b.to_u64() >= ch { fail .Broken }
+            m.pairs.push((a.to_u8(), b.to_u8()))
+        } }
+        if t.n(2) != 0 { fail .Broken }
+        for _ in 0..ch { m.which.push(if subs > 1 { t.n(4).to_u8() } else { 0 }) }
+        for x in m.which { if x.to_u64() >= subs { fail .Broken } }
+        for _ in 0..subs {
+            t.at += 8
+            let (f, r) = (t.n(8), t.n(8))
+            if f.to_u64() >= v.floors.len() || r.to_u64() >= v.rests.len() { fail .Broken }
+            m.floors.push(f.to_u8())
+            m.rests.push(r.to_u8())
+        }
+        v.maps.push(move m)
+    }
+    for _ in 0..=t.n(6) {
+        let long = t.bit()
+        t.at += 32
+        let k = Kind { long, map: t.n(8).to_u64() }
+        if k.map >= v.maps.len() { fail .Broken }
+        v.kinds.push(k)
+    }
+    if t.over() { fail .Broken }
+    for i in 0..2u64 {
+        let n = v.sizes[i]
+        v.waves.push(Wave.new(n))
+        for k in 0..(n / 2) {
+            let a = std.f64.sin((k.to_f64() + 0.5) / n.to_f64() * std.f64.PI)
+            v.rise[i].push(std.f64.sin(std.f64.PI / 2.0 * a * a).to_f32())
+        }
+    }
+    let half = v.sizes[1] / 2
+    for _ in 0..ch {
+        v.x.push(std.Vec.filled(half + 8, 0.0f32))
+        v.past.push(std.Vec.filled(half, 0.0f32))
+        v.ys.push([0; 72])
+    }
+    v.m = std.Vec.filled(half, 0.0f32)
+    v.line = std.Vec.filled(half, 0.0f32)
+    v.all = std.Vec.filled(half * ch + 16, 0.0f32)
+    for i in 0..ch { v.order.push(match (ch, i) { (3 | 5 | 6 | 7 | 8, 1) => 2, (3 | 5 | 6 | 7 | 8, 2) => 1, (6, 3) => 4, (6, 4) => 5, (6, 5) => 3, (7, 3) => 5, (7, 4) => 6, (7, 5) => 4, (7, 6) => 3, (8, 3) => 6, (8, 4) => 7, (8, 5) => 4, (8, 6) => 5, (8, 7) => 3, _ => i }) }
+    move v
+}
+
+priv fn floor_of(mut t: Drops, books: u64) -> Floor fails { Trouble } {
+    let f = Floor {}
+    let most: u64 = 0
+    for _ in 0..t.n(5) {
+        let k = t.n(4)
+        most = std.num.max(most, k.to_u64() + 1)
+        f.parts.push(k.to_u8())
+    }
+    for k in 0..most {
+        f.dims[k] = t.n(3).to_u8() + 1
+        f.subs[k] = t.n(2).to_u8()
+        if f.subs[k] > 0 {
+            f.main[k] = t.n(8).to_u8()
+            if f.main[k].to_u64() >= books { fail .Broken }
+        }
+        for j in 0..(1u64 << f.subs[k]) {
+            f.books[k][j] = t.n(8).to_i16() - 1
+            if f.books[k][j] >= books.to_i16() { fail .Broken }
+        }
+    }
+    f.by = t.n(2) + 1
+    let wide = t.n(4).to_u64()
+    f.xs.push(0)
+    f.xs.push((1u32 << wide.to_u32()).to_u16())
+    for k in f.parts { for _ in 0..f.dims[k.to_u64()] { f.xs.push(t.n(wide).to_u16()) } }
+    let n = f.xs.len()
+    if n > 65 { fail .Broken }
+    let at: Vec<(u16, u8)> = []
+    for i in 0..n { at.push((f.xs[i], i.to_u8())) }
+    at.sort()
+    for i in 1..n { if at[i].0 == at[i - 1].0 { fail .Broken } }
+    for x in at { f.order.push(x.1) }
+    for i in 0..n {
+        let (lo, hi) = (0u64, 1u64)
+        for k in 0..std.num.min(i, n) {
+            if f.xs[k] < f.xs[i] && f.xs[k] > f.xs[lo] { lo = k }
+            if f.xs[k] > f.xs[i] && f.xs[k] < f.xs[hi] { hi = k }
+        }
+        f.low.push(lo.to_u8())
+        f.high.push(hi.to_u8())
+    }
+    move f
+}
+
+/// The outline's corners. False when there's nothing in this channel.
+@overflow(wrap)
+priv fn Vorbis.corners(mut v: Vorbis, mut t: Drops, floor: u64, c: u64) -> bool {
+    if !t.bit() { return false }
+    let f = v.floors[floor]
+    let top = ([256i32, 128, 86, 64])[(f.by - 1).to_u64()]
+    let wide = bits_of((top - 1).to_u64())
+    let y: [i32; 72] = [0; 72]
+    y[0] = t.n(wide).to_i32()
+    y[1] = t.n(wide).to_i32()
+    let i: u64 = 2
+    for p in f.parts {
+        let k = p.to_u64()
+        let sub = f.subs[k]
+        let which = if sub > 0 { t.code(v.books[f.main[k].to_u64()]) } else { 0 }
+        for _ in 0..f.dims[k] {
+            let b = f.books[k][which & (1u64 << sub) - 1]
+            which = which >> sub
+            y[i & 63] = if b >= 0 { t.code(v.books[b.to_u64()]).to_i32() } else { 0 }
+            i += 1
+        }
+    }
+    // Each is told by how far it lies off the line between its neighbours. Below 0: not used.
+    let out: [i32; 72] = [-1; 72]
+    out[0] = y[0]
+    out[1] = y[1]
+    for i in 2..f.xs.len() {
+        let (l, h) = (f.low[i].to_u64(), f.high[i].to_u64())
+        let (ya, yb) = (out[l] & 0xFFFF, out[h] & 0xFFFF)
+        let (dx, d) = (f.xs[h].to_i32() - f.xs[l].to_i32(), (yb - ya).abs() * (f.xs[i].to_i32() - f.xs[l].to_i32()))
+        let guess = if yb < ya { ya - d / dx } else { ya + d / dx }
+        let (up, down, q) = (top - guess, guess, y[i])
+        if q == 0 {
+            out[i] = guess | 0x10000
+            continue
+        }
+        out[l] = out[l] & 0xFFFF
+        out[h] = out[h] & 0xFFFF
+        let room = 2 * std.num.min(up, down)
+        out[i] = std.num.clamp(if q >= room { if up > down { q - down + guess } else { guess - q + up - 1 } } else if q & 1 == 1 { guess - (q + 1 >> 1) } else { guess + (q >> 1) }, 0, 255)
+    }
+    v.ys[c] = out
+    true
+}
+
+/// Lays the outline over the channel's `n` numbers.
+@overflow(wrap)
+priv fn Vorbis.outlined(mut v: Vorbis, floor: u64, c: u64, n: u64) {
+    let f = v.floors[floor]
+    let y = v.ys[c]
+    let by = f.by.to_i32()
+    let (lx, ly) = (0i32, (y[0] & 0xFFFF) * by)
+    let x = std.mem.take(mut v.x[c])
+    let end = n.to_i32()
+    for i in 1..f.order.len() {
+        let k = f.order[i].to_u64()
+        if y[k] & 0x10000 != 0 { continue }
+        let (hx, hy) = (f.xs[k].to_i32(), y[k] * by)
+        if lx < end { slope(mut x, lx, ly, hx, hy, end) }
+        lx = hx
+        ly = hy
+    }
+    if lx < end { louder(mut x, lx.to_u64(), n, VORBIS_LOUD[(ly & 255).to_u64()]) }
+    v.x[c] = move x
+}
+@inline(always)
+@overflow(wrap)
+priv fn slope(mut x: [f32], x0: i32, y0: i32, x1: i32, y1: i32, end: i32) {
+    let (dx, dy) = (x1 - x0, y1 - y0)
+    if dy == 0 {
+        louder(mut x, x0.to_u64(), std.num.min(x1, end).to_u64(), VORBIS_LOUD[(y0 & 255).to_u64()])
+        return
+    }
+    let base = dy / dx
+    let (far, more) = (dy.abs() - base.abs() * dx, if dy < 0 { base - 1 } else { base + 1 })
+    let (y, off) = (y0, 0i32)
+    for i in x0..std.num.min(x1, end) {
+        x[i.to_u64()] *= VORBIS_LOUD[(y & 255).to_u64()]
+        off += far
+        if off >= dx {
+            off -= dx
+            y += more
+        } else { y += base }
+    }
+}
+
+/// What's in the bands: `n` numbers for each channel of `who`, added up from vectors.
+@overflow(wrap)
+priv fn Vorbis.filled(mut v: Vorbis, mut t: Drops, rest: u64, who: [u64], has: [bool], n: u64) {
+    let r = v.rests[rest]
+    let any = false
+    for k in 0..who.len() { any = any || has[k] }
+    if !any { return }
+    // All channels as one, taking turns.
+    let one = r.kind == 2
+    let (lanes, long) = if one { (1u64, n * who.len()) } else { (who.len(), n) }
+    let (from, to) = (std.num.min(r.from, long), std.num.min(r.to, long))
+    let main = v.books[r.main]
+    let parts = (to - from) / r.part
+    if parts == 0 { return }
+    let says = std.mem.take(mut v.says)
+    if says.len() < lanes * (parts + main.dims) { says = std.Vec.zeroed_u8(lanes * (parts + main.dims)) }
+    let wide = parts + main.dims
+    let pass: u64 = 0
+    while pass < 8 {
+        let p: u64 = 0
+        while p < parts {
+            if pass == 0 { for c in 0..lanes { if one || has[c] {
+                let k = t.code(main)
+                let i = main.dims
+                while i > 0 {
+                    i -= 1
+                    says[c * wide + p + i] = (k % r.kinds).to_u8()
+                    k /= r.kinds
+                }
+            } } }
+            if t.over() { break }
+            let stop = std.num.min(p + main.dims, parts)
+            while p < stop {
+                for c in 0..lanes { if one || has[c] {
+                    let b = r.books[says[c * wide + p].to_u64()][pass]
+                    if b >= 0 {
+                        let at = from + p * r.part
+                        if one { added(mut t, v.books[b.to_u64()], mut v.all, at, r.part, 1) } else { added(mut t, v.books[b.to_u64()], mut v.x[who[c]], at, r.part, if r.kind == 1 { 1 } else { 0 }) }
+                    }
+                } }
+                p += 1
+            }
+        }
+        if t.over() { break }
+        pass += 1
+    }
+    v.says = move says
+    if !one { return }
+    let many = who.len()
+    if many == 2 {
+        let (a, b) = (std.mem.take(mut v.x[who[0]]), std.mem.take(mut v.x[who[1]]))
+        let i: u64 = 0
+        while i < n {
+            let (p, q) = (at8(v.all, 2 * i), at8(v.all, 2 * i + 8))
+            to8(mut a, i, std.simd.f32x8.from_array([p.lane(0), p.lane(2), p.lane(4), p.lane(6), q.lane(0), q.lane(2), q.lane(4), q.lane(6)]))
+            to8(mut b, i, std.simd.f32x8.from_array([p.lane(1), p.lane(3), p.lane(5), p.lane(7), q.lane(1), q.lane(3), q.lane(5), q.lane(7)]))
+            to8(mut v.all, 2 * i, all8(0.0))
+            to8(mut v.all, 2 * i + 8, all8(0.0))
+            i += 8
+        }
+        v.x[who[0]] = move a
+        v.x[who[1]] = move b
+        return
+    }
+    for k in 0..many { for i in 0..n { v.x[who[k]][i] = v.all[i * many + k] } }
+    for i in 0..(n * many) { v.all[i] = 0.0 }
+}
+
+/// Vectors for `n` numbers from `at` on; `step` 0: each vector's numbers lie as far apart as there are vectors.
+@inline
+@overflow(wrap)
+priv fn added(mut t: Drops, b: Book, mut x: [f32], at: u64, n: u64, step: u64) {
+    let (dims, p, d) = (b.dims, t.at, t.d.view_of())
+    let values = b.values.view_of()
+    let first = b.first.view_of()
+    let i: u64 = 0
+    let many = n / dims
+    while i < many {
+        let o = p >> 3
+        if o + 8 > d.len() {
+            t.at = t.end + 64
+            return
+        }
+        // Several fit into what's read at once.
+        let w = std.bytes.load_u64_le(d, o) >> (p & 7)
+        let e = first[w & (1u64 << QUICK) - 1]
+        if e == 0 { e = b.rare((w & 0xFFFF_FFFF).to_u32()) }
+        if e == 0 {
+            t.at = t.end + 64
+            return
+        }
+        p += (e & 255).to_u64()
+        let q = (e >> 8).to_u64() * dims
+        if step == 0 { for k in 0..dims { x[at + i + k * many] += values[q + k] } } else {
+            let to = at + i * dims
+            if dims == 2 {
+                x[to] += values[q]
+                x[to + 1] += values[q + 1]
+            } else {
+                let k: u64 = 0
+                while k + 4 <= dims {
+                    let v = std.simd.f32x4.load_slice(x, to + k) + std.simd.f32x4.load_slice(values, q + k)
+                    std.simd.f32x4.store_slice(v, mut x, to + k)
+                    k += 4
+                }
+                while k < dims {
+                    x[to + k] += values[q + k]
+                    k += 1
+                }
+            }
+        }
+        i += 1
+    }
+    t.at = p
+}
+
+/// One packet's sound is added to `out`. The first after the start or a jump gives none.
+pub fn Vorbis.packet(mut v: Vorbis, d: [u8], mut out: Vec<f32>) fails { Trouble } {
+    let t = Drops.new(d)
+    if t.bit() { return }
+    let kind = t.n(bits_of(v.kinds.len() - 1)).to_u64()
+    if kind >= v.kinds.len() || t.over() { fail .Broken }
+    let k = v.kinds[kind]
+    let size: u64 = if k.long { 1 } else { 0 }
+    let n = v.sizes[size]
+    if k.long { t.at += 2 }
+    let ch = v.channels.to_u64()
+    let subs = v.maps[k.map].floors.len()
+    let (loud, has): ([bool; 16], [bool; 16]) = ([false; 16], [false; 16])
+    for c in 0..ch {
+        let f = v.maps[k.map].floors[v.maps[k.map].which[c].to_u64()].to_u64()
+        loud[c] = v.corners(mut t, f, c)
+        has[c] = loud[c]
+        let i: u64 = 0
+        while i < n / 2 {
+            to8(mut v.x[c], i, all8(0.0))
+            i += 8
+        }
+    }
+    if t.over() { fail .Broken }
+    for i in 0..v.maps[k.map].pairs.len() {
+        let (a, b) = (v.maps[k.map].pairs[i].0.to_u64(), v.maps[k.map].pairs[i].1.to_u64())
+        if has[a] || has[b] {
+            has[a] = true
+            has[b] = true
+        }
+    }
+    for s in 0..subs {
+        let (who, some): (Vec<u64>, Vec<bool>) = ([], [])
+        for c in 0..ch { if v.maps[k.map].which[c].to_u64() == s {
+            who.push(c)
+            some.push(has[c])
+        } }
+        let r = v.maps[k.map].rests[s].to_u64()
+        v.filled(mut t, r, who, some, n / 2)
+    }
+    let i = v.maps[k.map].pairs.len()
+    while i > 0 {
+        i -= 1
+        let (a, b) = (v.maps[k.map].pairs[i].0.to_u64(), v.maps[k.map].pairs[i].1.to_u64())
+        let (x, y) = (std.mem.take(mut v.x[a]), std.mem.take(mut v.x[b]))
+        parted(mut x, mut y, n / 2)
+        v.x[a] = move x
+        v.x[b] = move y
+    }
+    let had = v.had
+    let (q, pq) = (n / 4, had / 4)
+    let o = std.num.min(q, pq)
+    let base = out.len()
+    let many = if had == 0 { 0 } else { q + pq }
+    for _ in 0..(many * ch) { out.push(0.0) }
+    for c in 0..ch {
+        let m = std.mem.take(mut v.m)
+        if loud[c] {
+            let f = v.maps[k.map].floors[v.maps[k.map].which[c].to_u64()].to_u64()
+            v.outlined(f, c, n / 2)
+            v.waves[size].back(v.x[c], 0, 1, mut m, 0, 1.0)
+        } else { for i in 0..(n / 2) { m[i] = 0.0 } }
+        if had > 0 {
+            let r = v.rise[if n < had { size } else if had < n { 0 } else { size }].view_of()
+            let past = v.past[c].view_of()
+            for i in 0..(pq - o) { v.line[i] = past[i] }
+            let to = pq - o
+            let i: u64 = 0
+            while i < o {
+                // Each point of the old and the new makes two.
+                let (a, b) = (at8(past, to + i), turned_back(at8(m, o - 8 - i)))
+                let (w, u) = (at8(r, i), turned_back(at8(r, 2 * o - 8 - i)))
+                to8(mut v.line, to + i, a * u - b * w)
+                to8(mut v.line, to + 2 * o - 8 - i, turned_back(a * w + b * u))
+                i += 8
+            }
+            for i in o..q { v.line[to + o + i] = m[i] }
+            let place = base + (if c < v.order.len() { v.order[c] } else { c })
+            for i in 0..many { out[place + i * ch] = v.line[i] }
+        }
+        for i in 0..q { v.past[c][i] = m[q + i] }
+        v.m = move m
+    }
+    v.had = n
+}
+
+/// One told as the larger, the other as how it differs.
+priv fn parted(mut x: [f32], mut y: [f32], n: u64) {
+    let (i, none) = (0u64, all8(0.0))
+    while i < n {
+        let (m, a) = (at8(x, i), at8(y, i))
+        // Above nought both ways: the first stays; otherwise it's the other one that does.
+        let d = std.simd.f32x8.select(m > none, a, none - a)
+        let up = a > none
+        to8(mut x, i, std.simd.f32x8.select(up, m, m + d))
+        to8(mut y, i, std.simd.f32x8.select(up, m - d, m))
+        i += 8
+    }
+}
+
+/// After a jump: what was before is forgotten.
+pub fn Vorbis.reset(mut v: Vorbis) { v.had = 0 }
