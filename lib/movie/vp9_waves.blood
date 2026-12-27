@@ -120,8 +120,9 @@ priv fn Fine9.less(a: Fine9, b: Fine9) -> Fine9 { Fine9 { e: a.e - b.e, o: a.o -
 @inline(always)
 @overflow(wrap)
 priv fn Fine9.near(a: Fine9) -> simd<i16, 16> {
-    let (r, by) = (std.simd.i32x8.splat(8192), std.simd.i32x8.splat(14))
-    w_small((w_bits((a.e + r) >> by) & std.simd.u32x8.splat(0xFFFF)) | (w_bits((a.o + r) >> by) << std.simd.u32x8.splat(16)))
+    let r = std.simd.i32x8.splat(8192)
+    // Sixteen bits from the fourteenth on: down for those of the even places, up for the odd.
+    w_small((w_bits((a.e + r) >> std.simd.i32x8.splat(14)) & std.simd.u32x8.splat(0xFFFF)) | (w_bits(a.o + r) << std.simd.u32x8.splat(2)) & std.simd.u32x8.splat(0xFFFF0000))
 }
 
 @inline(always)
@@ -398,11 +399,70 @@ fn even(mut mem: movie.World, p: u64, s: u64, n: u64, dc: i64, top: i32, wide: b
     }
 }
 
+@inline(always)
+priv fn lower8(v: simd<i16, 16>) -> simd<u8, 16> {
+    let c: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut c, 0)
+    std.simd.u8x16.load(c, 0)
+}
+@inline(always)
+priv fn upper0(v: simd<u8, 16>) -> simd<i16, 16> {
+    let c: [u8; 32] = [0; 32]
+    std.simd.u8x16.store(v, mut c, 0)
+    std.simd.i16x16.load(c, 0)
+}
+/// Eight by eight without sines, most squares there are: all of it at once, nothing put down in
+/// between. `few`: only the first four rows and columns have any.
+@inline(always)
+@overflow(wrap)
+priv fn whole8(mut mem: movie.World, co: u64, p: u64, s: u64, few: bool, top: i32, wide: bool) {
+    let none = std.simd.i16x16.splat(0)
+    let v: [simd<i16, 16>; 32] = [none; 32]
+    let zero = std.simd.i16x8.splat(0)
+    for i in 0..(if few { 4u64 } else { 8 }) {
+        v[i] = upper0(b_at(mem, co + i * 64))
+        w_pa(mut mem, co + i * 64, zero)
+    }
+    let o = dct8(v, 1)
+    let r = [lower8(o[0]), lower8(o[1]), lower8(o[2]), lower8(o[3]), lower8(o[4]), lower8(o[5]), lower8(o[6]), lower8(o[7])]
+    let (a, b, c, d) = (lo_16(r[0], r[1]), hi_16(r[0], r[1]), lo_16(r[2], r[3]), hi_16(r[2], r[3]))
+    let (f, g, h, i) = (lo_16(r[4], r[5]), hi_16(r[4], r[5]), lo_16(r[6], r[7]), hi_16(r[6], r[7]))
+    let (a0, a1, b0, b1) = (lo_32(a, c), hi_32(a, c), lo_32(b, d), hi_32(b, d))
+    let (c0, c1, d0, d1) = (lo_32(f, h), hi_32(f, h), lo_32(g, i), hi_32(g, i))
+    v[0] = upper0(lo_64(a0, c0))
+    v[1] = upper0(hi_64(a0, c0))
+    v[2] = upper0(lo_64(a1, c1))
+    v[3] = upper0(hi_64(a1, c1))
+    if !few {
+        v[4] = upper0(lo_64(b0, d0))
+        v[5] = upper0(hi_64(b0, d0))
+        v[6] = upper0(lo_64(b1, d1))
+        v[7] = upper0(hi_64(b1, d1))
+    }
+    let o = dct8(v, 1)
+    for i in 0..8u64 {
+        let c: [u8; 32] = [0; 32]
+        std.simd.i16x16.store((o[i] + std.simd.i16x16.splat(16)) >> std.simd.i16x16.splat(5), mut c, 0)
+        plus8(mut mem, p + i * s, std.simd.i16x8.load(c, 0), top, wide)
+    }
+}
+@inline(never)
+priv fn few8(mut mem: movie.World, co: u64, p: u64, s: u64) { whole8(mut mem, co, p, s, true, 255, false) }
+@inline(never)
+priv fn all8(mut mem: movie.World, co: u64, p: u64, s: u64) { whole8(mut mem, co, p, s, false, 255, false) }
+@inline(never)
+priv fn any8(mut mem: movie.World, co: u64, p: u64, s: u64, few: bool, top: i32) { if few { whole8(mut mem, co, p, s, true, top, true) } else { whole8(mut mem, co, p, s, false, top, true) } }
+
 /// Adds what the numbers at `co` stand for to a square of `n` at `p`, and clears them. They lie
 /// turned: those of a row under each other, 64 bytes apart. `right`, `low`: how far they reach, in
 /// fours less one. `kind`: 1 sines going down, 2 going across. `tmp`: twice 2048 bytes.
 @overflow(wrap)
 fn add(mut mem: movie.World, co: u64, tmp: u64, p: u64, s: u64, n: u64, right: u64, low: u64, kind: u64, top: i32, wide: bool) {
+    if n == 8 && kind == 0 {
+        let few = right | low == 0
+        if wide { any8(mut mem, co, p, s, few, top) } else if few { few8(mut mem, co, p, s) } else { all8(mut mem, co, p, s) }
+        return
+    }
     let next = tmp + 2048
     waves(mut mem, co, tmp, n, right, kind & 2 != 0, true)
     if low > 3 { waves(mut mem, co + 32, tmp + 32, n, right, false, true) }
