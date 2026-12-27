@@ -1,0 +1,99 @@
+/// Pictures that move, where the cursor is: one worker takes the file apart picture by picture and
+/// keeps only the one on show. It rests while the window isn't drawn.
+namespace blood_file
+
+/// The picture that moves now. Its frames take turns under two numbers, so that the window sees
+/// each as something new.
+struct Motion { turn: u64 = 0, key: u64 = 0, ids: [u32; 2] = [0, 0], on: u64 = 0, shot: Option<Shot> = .None }
+
+/// Browsers take anything quicker for a mistake.
+const QUICKEST: u32 = 20
+const USUAL: u32 = 100
+
+/// Lets what the cursor is on move, once its first picture is there.
+fn App.set_moving(mut a: App) {
+    let key: u64 = 0
+    let path: Vec<u8> = []
+    let most = BROAD
+    if !a.reading() {
+        let p: view Pane = a.pane()
+        if p.cursor < p.len() && (a.info_on() || p.look == .Gallery || p.look == .Columns) {
+            let i = p.entry(p.cursor)
+            if real(p.folder.path) && kinds.ending(p.folder.name(i)) == b"gif" {
+                if p.look == .Gallery { most = HUGE }
+                if a.shot(p, i, most) is .Some(_) {
+                    path = p.folder.path_of(i)
+                    key = shot_key(path, p.folder.times[i], most)
+                }
+            }
+        }
+    }
+    if key == a.motion.key { return }
+    for id in a.motion.ids { if id != 0 { a.shots.gone.push(id) } }
+    a.motion = Motion { turn: a.motion.turn + 1, key }
+    if key != 0 { a.plays.push(.Play { turn: a.motion.turn, path: move path, most }) }
+}
+
+/// The next picture of what moves.
+fn App.moved(mut a: App, turn: u64, move x: thumbs.Shot) {
+    if turn != a.motion.turn { return }
+    let on = a.motion.on ^ 1
+    if a.motion.ids[on] == 0 {
+        a.motion.ids[on] = a.shots.next
+        a.shots.next += 1
+    }
+    let id = a.motion.ids[on]
+    a.motion.on = on
+    a.motion.shot = .Some(Shot { id, w: x.w, h: x.h, full_w: x.full_w, full_h: x.full_h })
+    a.shots.fresh.push((id, move x))
+}
+
+/// Shows one after another what it's told to, until something else is wanted.
+fn Desk.play(d: Desk, state: std.sync.Shared<std.sync.Mutex<host.Host>>) needs { std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    loop {
+        let next = try d.plays.recv()
+        let Ok(job) = move next else { break }
+        if job is .Play { turn, path, most } {
+            let bytes = disk.read_upto(path, 256 << 20) ?? []
+            let _ = try d.turn_over(state, turn, bytes, most)
+        }
+    }
+}
+
+/// Plays a GIF over and over. One with a single picture is over at once.
+priv fn Desk.turn_over(d: Desk, state: std.sync.Shared<std.sync.Mutex<host.Host>>, turn: u64, bytes: [u8], most: u32) -> () needs { std.sys.Clock, std.os.Libc } fails { image.Error } {
+    let caps = image.Caps { max_pixels: 50_000_000 }
+    let due = std.sys.Clock.now()
+    loop {
+        let r = image.gif_open(bytes, caps)?
+        let n: u64 = 0
+        loop {
+            let got = try image.gif_next(bytes, mut r)
+            // One that's cut short plays as far as it goes.
+            let Ok(step) = got else { break }
+            let Some(f) = step else { break }
+            n += 1
+            let (w, h) = thumbs.fit(r.frame.w, r.frame.h, most)
+            let px = if w == r.frame.w && h == r.frame.h { r.frame.pixels.clone() } else {
+                let small = image.resample(r.frame, w, h, .Box)?
+                std.mem.take(mut small.pixels)
+            }
+            // The first is on show already; whether there's a second decides about it.
+            let rest: i64 = 1
+            loop {
+                if d.stage.load(.Relaxed) != turn { return }
+                let now = std.sys.Clock.now()
+                if now < due { std.sys.Clock.sleep(std.time.nanos(std.num.min(due - now, 50_000_000))) }
+                else if host.held_up(state) {
+                    // Nobody sees it: no need to hurry.
+                    std.sys.Clock.sleep(std.time.millis(rest))
+                    rest = std.num.min(rest * 2, 200)
+                } else { break }
+            }
+            d.tell(.Moved { turn, shot: thumbs.Shot { w, h, full_w: r.frame.w, full_h: r.frame.h, px: move px } })
+            let stays = if f.delay_ms < QUICKEST { USUAL } else { f.delay_ms }
+            due = std.num.max(due + stays.to_u64() * 1_000_000, std.sys.Clock.now())
+        }
+        if n < 2 { return }
+    }
+}
