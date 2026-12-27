@@ -54,12 +54,12 @@ pub struct Front4 {
     priv job: Option<Job4>, priv head: Head, time: i64
     /// Of the pictures before, for telling the order.
     msb: i32, lsb: i32, last_num: u32, last_off: i32, last_kept: u32, all_new: bool
-    ahead: u64, used: u64
+    pub ahead: u64, used: u64
     /// Whether edges stay as they are: quicker, and good enough for tiny pictures.
     pub hasty: bool
     /// Whether the card's reader is there, and whether what's made now is for it: that changes only
     /// where nothing before is needed.
-    pub sharp: u64, pub eye: bool
+    pub sharp: u64, pub eye: bool, priv count: u64
     /// Whether the card could read this film.
     pub fits: bool
     /// Which part of the ground is ours.
@@ -70,7 +70,7 @@ pub struct Front4 {
 /// `ahead`: how many pictures there may be besides those that are kept: being made, being shown.
 pub fn Front4.new(ahead: u64) -> Front4 { Front4.lane(ahead, 0, 1) }
 /// One of several that work side by side: number `lane` of `lanes`.
-pub fn Front4.lane(ahead: u64, lane: u64, lanes: u64) -> Front4 { Front4 { ahead, used: 0, hasty: false, sharp: 0, eye: false, fits: false, lane, lanes, many: 0, seqs: Map.new(), sets: Map.new(), kept: [], waits: [], room: [], size: (0, 0, false), job: .None, head: Head {}, time: 0, msb: 0, lsb: 0, last_num: 0, last_off: 0, last_kept: 0, all_new: false, out: [], started: false } }
+pub fn Front4.lane(ahead: u64, lane: u64, lanes: u64) -> Front4 { Front4 { ahead, used: 0, hasty: false, sharp: 0, eye: false, count: 0, fits: false, lane, lanes, many: 0, seqs: Map.new(), sets: Map.new(), kept: [], waits: [], room: [], size: (0, 0, false), job: .None, head: Head {}, time: 0, msb: 0, lsb: 0, last_num: 0, last_off: 0, last_kept: 0, all_new: false, out: [], started: false } }
 
 /// One unit of the stream; a whole picture's job as soon as the next one begins.
 pub fn Front4.unit(mut f: Front4, u: [u8], time: i64, pool: Pool) -> Option<Vec<u8>> needs { Own } fails { film.Trouble } {
@@ -105,7 +105,7 @@ pub fn Front4.unit(mut f: Front4, u: [u8], time: i64, pool: Pool) -> Option<Vec<
     let lists = f.lists(h, s)
     let raw = p.raw.clone()
     let holds: Vec<u32> = []
-    for l in 0..2u64 { for r in lists[l] { if !holds.contains(r.pic.slot) { holds.push(r.pic.slot) } } }
+    if !f.eye { for l in 0..2u64 { for r in lists[l] { if !holds.contains(r.pic.slot) { holds.push(r.pic.slot) } } } }
     let missing = h.kind != I && lists[0].len() == 0
     if missing { fail film.Trouble.Broken }
     let j = std.mem.replace(mut f.job, .None)
@@ -129,7 +129,7 @@ priv fn Head.other(a: Head, b: Head) -> bool { a.num != b.num || a.set != b.set 
 pub fn Front4.flush(mut f: Front4, pool: Pool) -> Option<Vec<u8>> needs { Own } {
     let j = f.finish(pool)
     f.show_all()
-    for k in f.kept { pool.drop(k.pic.slot) }
+    for k in f.kept { f.leave(pool, k.pic) }
     f.kept = []
     f.started = false
     move j
@@ -138,10 +138,14 @@ pub fn Front4.flush(mut f: Front4, pool: Pool) -> Option<Vec<u8>> needs { Own } 
 /// Nothing more: when this is over, nobody is at work on any of its pictures.
 pub fn Front4.end(mut f: Front4, pool: Pool) needs { Own } { for p in f.room { pool.left(p.slot) } }
 
+/// What's kept is held; but the card has its own copy of what it made, and needs none of ours.
+priv fn Front4.keep(f: Front4, pool: Pool, p: Pic) needs { Own } { if !f.eye { pool.hold(p.slot) } }
+priv fn Front4.leave(f: Front4, pool: Pool, p: Pic) needs { Own } { if !f.eye { pool.drop(p.slot) } }
+
 priv fn Front4.begin(mut f: Front4, h: Head, s: Seq, time: i64, pool: Pool) needs { Own } fails { film.Trouble } {
     if h.fresh {
         f.show_all()
-        for k in f.kept { pool.drop(k.pic.slot) }
+        for k in f.kept { f.leave(pool, k.pic) }
         f.kept = []
     }
     if f.kept.len() == 0 {
@@ -151,7 +155,7 @@ priv fn Front4.begin(mut f: Front4, h: Head, s: Seq, time: i64, pool: Pool) need
     let size = (s.mw * 16, s.mh * 16, s.grey)
     if size != f.size {
         f.show_all()
-        for k in f.kept { pool.drop(k.pic.slot) }
+        for k in f.kept { f.leave(pool, k.pic) }
         f.kept = []
         f.size = size
         f.room = []
@@ -164,7 +168,7 @@ priv fn Front4.begin(mut f: Front4, h: Head, s: Seq, time: i64, pool: Pool) need
         let tries: u64 = 0
         while n != h.num && tries < s.refs {
             if (h.num + most - n) % most <= s.refs.to_u32() {
-                pool.hold(twin.pic.slot)
+                f.keep(pool, twin.pic)
                 f.slide(s, pool)
                 f.kept.push(Kept { pic: twin.pic, num: n, short: true, poc: twin.poc })
                 f.last_kept = n
@@ -179,7 +183,7 @@ priv fn Front4.begin(mut f: Front4, h: Head, s: Seq, time: i64, pool: Pool) need
     let slot: u32 = 0
     let known = false
     // As many as are kept at most, those being made and those being shown; but only when needed.
-    let full = f.room.len() >= s.room + f.ahead
+    let full = f.room.len() >= (if f.eye { (s.reorder ?? s.room) + 1 } else { s.room }) + f.ahead
     while !known {
         let got = pool.take(f.room, full)
         if got is .None {
@@ -202,11 +206,13 @@ priv fn Front4.begin(mut f: Front4, h: Head, s: Seq, time: i64, pool: Pool) need
             known = true
         } }
     }
+    f.count += 1
+    pic.mark = (f.count & 0x3FFF_FFFF).to_u32()
     pic.begin()
     f.started = true
     f.time = time
     let instead: Option<Pic> = .None
-    if f.kept.len() > 0 {
+    if f.kept.len() > 0 && !f.eye {
         instead = .Some(f.kept[f.kept.len() - 1].pic)
         pool.hold(f.kept[f.kept.len() - 1].pic.slot)
     }
@@ -344,7 +350,7 @@ priv fn Front4.slide(mut f: Front4, s: Seq, pool: Pool) needs { Own } {
             least = f.kept[i].wrap
         } }
         if at == f.kept.len() { at = 0 }
-        pool.drop(f.kept[at].pic.slot)
+        f.leave(pool, f.kept[at].pic)
         let _ = try f.kept.remove(at)
     }
 }
@@ -407,7 +413,7 @@ priv fn Front4.finish(mut f: Front4, pool: Pool) -> Option<Vec<u8>> needs { Own 
             f.last_num = 0
             f.last_off = 0
         }
-        pool.hold(job.pic.slot)
+        f.keep(pool, job.pic)
         f.kept.push(mine)
         f.last_kept = mine.num
     }
@@ -423,7 +429,7 @@ priv fn Front4.drop_where(mut f: Front4, which: |Kept| -> bool, pool: Pool) need
     let i: u64 = 0
     while i < f.kept.len() {
         if which(f.kept[i]) {
-            pool.drop(f.kept[i].pic.slot)
+            f.leave(pool, f.kept[i].pic)
             let _ = try f.kept.remove(i)
         } else { i += 1 }
     }
