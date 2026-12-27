@@ -188,27 +188,25 @@ priv fn High.sound(mut h: High, n: u64, lm: u64, from: u64, to: u64, ch: u64, sh
         h.past[c].copy_within(0, n, PAST + LAP - n)
         // One channel may be for both.
         let own = std.num.min(c, ch - 1)
-        for i in 0..n { h.x[i] = 0.0 }
-        if !silent {
+        if silent { nothing(mut h.x, 0, n) } else {
+            let (lo, hi) = (OPUS_BANDS[from] << lm, OPUS_BANDS[to] << lm)
+            nothing(mut h.x, 0, lo)
+            nothing(mut h.x, hi, n - hi)
             for i in from..to {
                 let g = std.f32.exp2(std.num.min(32.0, h.loud[own * 21 + i] + MEANS[i]))
-                for j in (OPUS_BANDS[i] << lm)..(OPUS_BANDS[i + 1] << lm) { h.x[j] = h.shaper.m[own * n + j] * g }
+                let j = OPUS_BANDS[i] << lm
+                as_loud(h.shaper.m, own * n + j, mut h.x, j, (OPUS_BANDS[i + 1] << lm) - j, g)
             }
             // Both in one, when only one is wanted.
             if ch > h.ch { for i in from..to {
                 let g = std.f32.exp2(std.num.min(32.0, h.loud[21 + i] + MEANS[i]))
-                for j in (OPUS_BANDS[i] << lm)..(OPUS_BANDS[i + 1] << lm) { h.x[j] = 0.5 * (h.x[j] + h.shaper.m[n + j] * g) }
+                for j in (OPUS_BANDS[i] << lm)..(OPUS_BANDS[i + 1] << lm) { h.x[j] = 0.5 * (h.x[j] + h.shaper.m[n + j & 4095] * g) }
             } }
         }
         for b in 0..blocks {
             let o = at + b * each
             h.waves[k].back(h.x, b, blocks, mut h.past[c], o + LAP / 2, 1.0)
-            for i in 0..(LAP / 2) {
-                let (a, d) = (h.past[c][o + i], h.past[c][o + LAP - 1 - i])
-                let (w, v) = (h.rise[i], h.rise[LAP - 1 - i])
-                h.past[c][o + i] = v * a - w * d
-                h.past[c][o + LAP - 1 - i] = w * a + v * d
-            }
+            overlaid(mut h.past[c], o, h.rise)
         }
     }
     for c in 0..h.ch {
@@ -217,6 +215,37 @@ priv fn High.sound(mut h: High, n: u64, lm: u64, from: u64, to: u64, ch: u64, sh
     }
     h.combed = if lm != 0 { comb } else { h.comb }
     h.comb = comb
+}
+
+@inline(always)
+priv fn nothing(mut x: [f32], at: u64, n: u64) { for i in at..(at + n) { x[i] = 0.0 } }
+@inline(always)
+priv fn as_loud(m: [f32; 4096], at: u64, mut x: [f32], to: u64, n: u64, g: f32) {
+    let j: u64 = 0
+    while j + 8 <= n {
+        to8(mut x, to + j, at8(m, at + j) * all8(g))
+        j += 8
+    }
+    while j < n {
+        x[to + j] = m[at + j & 4095] * g
+        j += 1
+    }
+}
+
+@inline(always)
+priv fn back4(v: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.from_array([v.lane(3), v.lane(2), v.lane(1), v.lane(0)]) }
+/// The end of the last piece and the start of this one, mirrored into each other, taken apart.
+@inline(always)
+priv fn overlaid(mut x: [f32], o: u64, rise: [f32]) {
+    let i: u64 = 0
+    while i < LAP / 2 {
+        let e = LAP - 4 - i
+        let (a, d) = (std.simd.f32x4.load_slice(x, o + i), back4(std.simd.f32x4.load_slice(x, o + e)))
+        let (w, v) = (std.simd.f32x4.load_slice(rise, i), back4(std.simd.f32x4.load_slice(rise, e)))
+        std.simd.f32x4.store_slice(v * a - w * d, mut x, o + i)
+        std.simd.f32x4.store_slice(back4(w * a + v * d), mut x, o + e)
+        i += 4
+    }
 }
 
 /// Adds what was a little before, from one way of doing so to the next.
@@ -241,16 +270,38 @@ priv fn combs(mut x: [f32], at: u64, n: u64, a: Comb, b: Comb, rise: [f32]) {
     }
 }
 
-/// High tones were made louder before they were written down.
+/// High tones were made louder before they were written down. Each point has 0.85 of the last one
+/// in it; eight are done at once, and what came before them is added.
 priv fn High.softer(mut h: High, n: u64, mut out: [f32], base: u64) {
     let at = PAST - n
-    for c in 0..h.ch {
-        let m = h.keep[c]
-        for i in 0..n {
-            let v = h.past[c][at + i] + m
-            m = 0.8500061035 * v
-            out[base + i * h.ch + c] += v / 32768.0
+    let (f1, f2, f4) = (all8(FALL), all8(FALL * FALL), all8(FALL * FALL * FALL * FALL))
+    let (falls, g) = (at8(FALLS, 0), all8(0.000030517578125))
+    let (two, a, b) = (h.ch == 2, h.keep[0], h.keep[1])
+    let i: u64 = 0
+    while i < n {
+        let v = below(at8(h.past[0], at + i), a, f1, f2, f4, falls)
+        a = v.lane(7)
+        if two {
+            let w = below(at8(h.past[1], at + i), b, f1, f2, f4, falls)
+            b = w.lane(7)
+            let o = base + 2 * i
+            let p = at8(out, o) + std.simd.f32x8.from_array([v.lane(0), w.lane(0), v.lane(1), w.lane(1), v.lane(2), w.lane(2), v.lane(3), w.lane(3)]) * g
+            to8(mut out, o, p)
+            let p = at8(out, o + 8) + std.simd.f32x8.from_array([v.lane(4), w.lane(4), v.lane(5), w.lane(5), v.lane(6), w.lane(6), v.lane(7), w.lane(7)]) * g
+            to8(mut out, o + 8, p)
+        } else {
+            let p = mad(v, g, at8(out, base + i))
+            to8(mut out, base + i, p)
         }
-        h.keep[c] = m
+        i += 8
     }
+    h.keep = [a, b]
+}
+priv const FALL: f32 = 0.8500061035
+priv const FALLS: [f32; 8] = [0.8500061035, 0.722510376, 0.6141382294, 0.5220212434, 0.4437212431, 0.3771657648, 0.3205932022, 0.2725061786]
+@inline(always)
+priv fn below(x: simd<f32, 8>, last: f32, f1: simd<f32, 8>, f2: simd<f32, 8>, f4: simd<f32, 8>, falls: simd<f32, 8>) -> simd<f32, 8> {
+    let a = mad(std.simd.f32x8.from_array([0.0, x.lane(0), x.lane(1), x.lane(2), x.lane(3), x.lane(4), x.lane(5), x.lane(6)]), f1, x)
+    let b = mad(std.simd.f32x8.from_array([0.0, 0.0, a.lane(0), a.lane(1), a.lane(2), a.lane(3), a.lane(4), a.lane(5)]), f2, a)
+    mad(all8(last), falls, mad(std.simd.f32x8.from_array([0.0, 0.0, 0.0, 0.0, b.lane(0), b.lane(1), b.lane(2), b.lane(3)]), f4, b))
 }

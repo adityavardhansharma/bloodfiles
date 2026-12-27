@@ -188,13 +188,13 @@ priv fn udiv(a: i32, b: i32) -> i32 { (a.to_u32() / b.to_u32()).to_i32() }
 
 /// What all parts of a band have in common. `m` holds the points (0), the bands so far for
 /// repeating them higher up (NORM on), and room for changing one of those (SPARE).
-struct Shaper { m: Vec<f32> = [], tmp: Vec<f32> = [], y: Vec<i32> = [], i: u64 = 0, one: u64 = 0, spread: u32 = 0, tf: i32 = 0, left: i32 = 0, seed: u32 = 0, plain: bool = false }
+struct Shaper { m: [f32; 4096] = [0.0; 4096], tmp: [f32; 256] = [0.0; 256], y: [i32; 256] = [0; 256], i: u64 = 0, one: u64 = 0, spread: u32 = 0, tf: i32 = 0, left: i32 = 0, seed: u32 = 0, plain: bool = false }
 const NORM: u64 = 1920
 const NORM_TWO: u64 = 2544
 const SPARE: u64 = 3168
 priv const NOWHERE: u64 = 0xFFFF_FFFF
 
-fn Shaper.new() -> Shaper { Shaper { m: std.Vec.filled(3168 + 192, 0.0f32), tmp: std.Vec.filled(192, 0.0f32), y: std.Vec.filled(192, 0i32) } }
+fn Shaper.new() -> Shaper { Shaper {} }
 
 @inline(always)
 @overflow(wrap)
@@ -291,9 +291,9 @@ priv fn Shaper.lone(mut s: Shaper, mut r: Range, x: u64, y: u64, out: u64) -> u3
             down = r.bits(1) == 1
             s.left -= 8
         }
-        s.m[at] = if down { -1.0 } else { 1.0 }
+        s.m[at & 4095] = if down { -1.0 } else { 1.0 }
     }
-    if out != NOWHERE { s.m[out] = s.m[x] }
+    if out != NOWHERE { s.m[out & 4095] = s.m[x & 4095] }
     1
 }
 
@@ -353,20 +353,20 @@ priv fn Shaper.piece(mut s: Shaper, mut r: Range, x: u64, n: u64, b: i32, blocks
     let mask = (1u32 << blocks) - 1
     let fill = fill & mask
     if fill == 0 {
-        for j in x..(x + n) { s.m[j] = 0.0 }
+        for j in x..(x + n) { s.m[j & 4095] = 0.0 }
         return 0
     }
     let seed = s.seed
     if low == NOWHERE {
         for j in x..(x + n) {
             seed = 1664525 * seed + 1013904223
-            s.m[j] = (seed.to_i32() >> 20).to_f32()
+            s.m[j & 4095] = (seed.to_i32() >> 20).to_f32()
         }
         fill = mask
     } else {
         for j in 0..n {
             seed = 1664525 * seed + 1013904223
-            s.m[x + j] = s.m[low + j] + (if seed & 0x8000 != 0 { 0.00390625 } else { -0.00390625 })
+            s.m[x + j & 4095] = s.m[low + j & 4095] + (if seed & 0x8000 != 0 { 0.00390625 } else { -0.00390625 })
         }
     }
     s.seed = seed
@@ -377,65 +377,71 @@ priv fn Shaper.piece(mut s: Shaper, mut r: Range, x: u64, n: u64, b: i32, blocks
 /// Makes `n` points as long as `gain` together.
 priv fn Shaper.norm(mut s: Shaper, x: u64, n: u64, gain: f32) {
     let sum: f32 = 1e-15
-    for j in x..(x + n) { sum += s.m[j] * s.m[j] }
-    let g = gain / sum.sqrt()
-    for j in x..(x + n) { s.m[j] *= g }
+    for j in x..(x + n) { sum += s.m[j & 4095] * s.m[j & 4095] }
+    larger(mut s.m, x, n, x, gain / sum.sqrt())
 }
 
+/// In how many ways: the smaller of the two says which row.
 @inline(always)
-priv fn ways(n: u64, k: u64) -> u32 { if n < k { OPUS_WAYS[OPUS_WAYS_AT[n] + k] } else { OPUS_WAYS[OPUS_WAYS_AT[k] + n] } }
+priv fn way(at: u64) -> u32 { OPUS_WAYS[at & 2047] }
+@inline(always)
+priv fn row(k: u64) -> u64 { OPUS_WAYS_AT[k & 15] }
+@inline(always)
+priv fn ways(n: u64, k: u64) -> u32 { if n < k { way(row(n) + k) } else { way(row(k) + n) } }
 
 /// Reads where `k` pulses among `n` points are, and spreads them. Which blocks got any.
 @overflow(wrap)
 priv fn Shaper.pulses(mut s: Shaper, mut r: Range, x: u64, n: u64, k: u64, blocks: u32, gain: f32) -> u32 {
     let i = r.among(ways(n, k) + ways(n, k + 1))
-    let (left, had, sum, at, all) = (n, k, 0i64, 0u64, k)
+    let (left, sum, at, all) = (n, 0i32, 0u64, k)
     let k = k
-    let out: Vec<i32> = std.mem.take(mut s.y)
     while left > 2 {
-        let v: i64 = 0
+        let (had, down, p) = (k, false, 0u32)
         if k >= left {
-            let row = OPUS_WAYS_AT[left]
-            let p = OPUS_WAYS[row + k + 1]
-            let down = i >= p
+            let from = row(left)
+            p = way(from + k + 1)
+            down = i >= p
             if down { i -= p }
-            had = k
-            if OPUS_WAYS[row + left] > i {
+            if way(from + left) > i {
                 k = left - 1
-                p = OPUS_WAYS[OPUS_WAYS_AT[k] + left]
+                p = way(row(k) + left)
                 while p > i {
                     k -= 1
-                    p = OPUS_WAYS[OPUS_WAYS_AT[k] + left]
+                    p = way(row(k) + left)
                 }
             } else {
-                p = OPUS_WAYS[row + k]
+                p = way(from + k)
                 while p > i {
                     k -= 1
-                    p = OPUS_WAYS[row + k]
+                    p = way(from + k)
                 }
             }
-            i -= p
-            v = (had - k).to_i64()
-            if down { v = -v }
         } else {
-            let p = OPUS_WAYS[OPUS_WAYS_AT[k] + left]
-            let q = OPUS_WAYS[OPUS_WAYS_AT[k + 1] + left]
-            if p <= i && i < q { i -= p } else {
-                let down = i >= q
-                if down { i -= q }
-                had = k
-                k -= 1
-                p = OPUS_WAYS[OPUS_WAYS_AT[k] + left]
-                while p > i {
-                    k -= 1
-                    p = OPUS_WAYS[OPUS_WAYS_AT[k] + left]
-                }
+            // Most points have nothing.
+            let (a, b) = (row(k), row(k + 1))
+            p = way(a + left)
+            let q = way(b + left)
+            while p <= i && i < q && left > 2 && left > k {
                 i -= p
-                v = (had - k).to_i64()
-                if down { v = -v }
+                s.y[at & 255] = 0
+                at += 1
+                left -= 1
+                p = way(a + left)
+                q = way(b + left)
+            }
+            if left <= 2 || left <= k { continue }
+            down = i >= q
+            if down { i -= q }
+            k -= 1
+            p = way(row(k) + left)
+            while p > i {
+                k -= 1
+                p = way(row(k) + left)
             }
         }
-        out[at] = v.to_i32()
+        i -= p
+        let v = (had - k).to_i32()
+        s.y[at & 255] = if down { -v } else { v }
         sum += v * v
         at += 1
         left -= 1
@@ -443,17 +449,25 @@ priv fn Shaper.pulses(mut s: Shaper, mut r: Range, x: u64, n: u64, k: u64, block
     let p = (2 * k + 1).to_u32()
     let down = i >= p
     if down { i -= p }
-    had = k
+    let had = k
     k = (i + 1 >> 1).to_u64()
     if k > 0 { i -= (2 * k - 1).to_u32() }
-    let v = (had - k).to_i64()
-    out[at] = (if down { -v } else { v }).to_i32()
+    let v = (had - k).to_i32()
+    s.y[at & 255] = if down { -v } else { v }
     sum += v * v
-    let v = k.to_i64()
-    out[at + 1] = (if i != 0 { -v } else { v }).to_i32()
+    let v = k.to_i32()
+    s.y[at + 1 & 255] = if i != 0 { -v } else { v }
     sum += v * v
     let g = gain / sum.to_f32().sqrt()
-    for j in 0..n { s.m[x + j] = out[j].to_f32() * g }
+    let j: u64 = 0
+    while j + 8 <= n {
+        to8(mut s.m, x + j, std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(s.y, j)) * all8(g))
+        j += 8
+    }
+    while j < n {
+        s.m[x + j & 4095] = s.y[j & 255].to_f32() * g
+        j += 1
+    }
     s.turn(x, n, blocks.to_u64(), all)
     let seen: u32 = 1
     if blocks > 1 {
@@ -461,11 +475,10 @@ priv fn Shaper.pulses(mut s: Shaper, mut r: Range, x: u64, n: u64, k: u64, block
         let each = n / blocks.to_u64()
         for i in 0..blocks {
             let any: i32 = 0
-            for j in 0..each { any |= out[i.to_u64() * each + j] }
+            for j in 0..each { any |= s.y[i.to_u64() * each + j & 255] }
             if any != 0 { seen |= 1u32 << i }
         }
     }
-    s.y = move out
     seen
 }
 
@@ -488,21 +501,56 @@ priv fn Shaper.turn(mut s: Shaper, x: u64, n: u64, blocks: u64, k: u64) {
         turned(mut s.m, x + i * each, each, 1, c, d)
     }
 }
-@inline
-priv fn turned(mut m: [f32], x: u64, n: u64, step: u64, c: f32, s: f32) {
+@inline(always)
+priv fn turned(mut m: [f32; 4096], x: u64, n: u64, step: u64, c: f32, s: f32) {
     if n <= step { return }
+    if step == 1 {
+        // Each leans on the one before, which stays at hand.
+        let a = m[x & 4095]
+        for i in x..(x + n - 1) {
+            let b = m[i + 1 & 4095]
+            m[i & 4095] = c * a - s * b
+            a = c * b + s * a
+        }
+        m[x + n - 1 & 4095] = a
+        if n < 3 { return }
+        let (i, b) = (x + n - 2, m[x + n - 2 & 4095])
+        while i > x {
+            i -= 1
+            let a = m[i & 4095]
+            m[i + 1 & 4095] = c * b + s * a
+            b = c * a - s * b
+        }
+        m[x & 4095] = b
+        return
+    }
     for i in x..(x + n - step) {
-        let (a, b) = (m[i], m[i + step])
-        m[i + step] = c * b + s * a
-        m[i] = c * a - s * b
+        let (a, b) = (m[i & 4095], m[i + step & 4095])
+        m[i + step & 4095] = c * b + s * a
+        m[i & 4095] = c * a - s * b
     }
     if n < 2 * step + 1 { return }
     let i = x + n - 2 * step
     while i > x {
         i -= 1
-        let (a, b) = (m[i], m[i + step])
-        m[i + step] = c * b + s * a
-        m[i] = c * a - s * b
+        let (a, b) = (m[i & 4095], m[i + step & 4095])
+        m[i + step & 4095] = c * b + s * a
+        m[i & 4095] = c * a - s * b
+    }
+}
+
+/// `n` points from `at`, `g` times as large, to `to`.
+@inline(always)
+priv fn larger(mut m: [f32; 4096], at: u64, n: u64, to: u64, g: f32) {
+    let j: u64 = 0
+    while j + 8 <= n {
+        let v = at8(m, at + j) * all8(g)
+        to8(mut m, to + j, v)
+        j += 8
+    }
+    while j < n {
+        m[to + j & 4095] = m[at + j & 4095] * g
+        j += 1
     }
 }
 
@@ -510,9 +558,9 @@ priv fn turned(mut m: [f32], x: u64, n: u64, step: u64, c: f32, s: f32) {
 priv fn Shaper.pairs(mut s: Shaper, x: u64, n: u64, step: u64) {
     for i in 0..step { for j in 0..(n >> 1) {
         let (p, q) = (x + step * 2 * j + i, x + step * (2 * j + 1) + i)
-        let (a, b) = (s.m[p] * 0.70710678, s.m[q] * 0.70710678)
-        s.m[p] = a + b
-        s.m[q] = a - b
+        let (a, b) = (s.m[p & 4095] * 0.70710678, s.m[q & 4095] * 0.70710678)
+        s.m[p & 4095] = a + b
+        s.m[q & 4095] = a - b
     } }
 }
 
@@ -522,9 +570,9 @@ priv const ORDER: [u8; 30] = [1, 0, 3, 0, 2, 1, 7, 0, 4, 3, 6, 1, 5, 2, 15, 0, 8
 priv fn Shaper.sorted(mut s: Shaper, x: u64, n: u64, step: u64, mixed: bool, apart: bool) {
     for i in 0..step {
         let to = if mixed { ORDER[step - 2 + i].to_u64() } else { i }
-        if apart { for j in 0..n { s.tmp[to * n + j] = s.m[x + j * step + i] } } else { for j in 0..n { s.tmp[j * step + i] = s.m[x + to * n + j] } }
+        if apart { for j in 0..n { s.tmp[to * n + j & 255] = s.m[x + j * step + i & 4095] } } else { for j in 0..n { s.tmp[j * step + i & 255] = s.m[x + to * n + j & 4095] } }
     }
-    for j in 0..(n * step) { s.m[x + j] = s.tmp[j] }
+    for j in 0..(n * step) { s.m[x + j & 4095] = s.tmp[j & 255] }
 }
 
 priv const WOVEN: [u8; 16] = [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3]
@@ -539,7 +587,7 @@ priv fn Shaper.band(mut s: Shaper, mut r: Range, x: u64, n: u64, b: i32, blocks:
     let more = if tf > 0 { tf.to_u32() } else { 0 }
     let low = low
     if spare && low != NOWHERE && (more > 0 || (each & 1 == 0 && tf < 0) || blocks > 1) {
-        for j in 0..n { s.m[SPARE + j] = s.m[low + j] }
+        for j in 0..n { s.m[SPARE + j & 4095] = s.m[low + j & 4095] }
         low = SPARE
     }
     let (fill, blocks) = (fill, blocks)
@@ -574,8 +622,7 @@ priv fn Shaper.band(mut s: Shaper, mut r: Range, x: u64, n: u64, b: i32, blocks:
     }
     blocks = blocks << more
     if out != NOWHERE {
-        let g = n.to_f32().sqrt()
-        for j in 0..n { s.m[out + j] = g * s.m[x + j] }
+        larger(mut s.m, x, n, out, n.to_f32().sqrt())
     }
     seen & (1u32 << blocks) - 1
 }
@@ -593,12 +640,12 @@ priv fn Shaper.both(mut s: Shaper, mut r: Range, x: u64, y: u64, n: u64, b: i32,
         let (p, q) = if c.angle > 8192 { (y, x) } else { (x, y) }
         let sign: f32 = if side != 0 && r.bits(1) == 1 { -1.0 } else { 1.0 }
         seen = s.band(mut r, p, 2, c.b - side, blocks, low, lm, out, 1.0, spare, fill)
-        s.m[q] = -(sign * s.m[p + 1])
-        s.m[q + 1] = sign * s.m[p]
+        s.m[q & 4095] = -(sign * s.m[p + 1 & 4095])
+        s.m[q + 1 & 4095] = sign * s.m[p & 4095]
         for j in 0..2u64 {
-            let (a, d) = (gm * s.m[x + j], gs * s.m[y + j])
-            s.m[x + j] = a - d
-            s.m[y + j] = a + d
+            let (a, d) = (gm * s.m[x + j & 4095], gs * s.m[y + j & 4095])
+            s.m[x + j & 4095] = a - d
+            s.m[y + j & 4095] = a + d
         }
     } else {
         let mid = std.num.max(0, std.num.min(c.b, (c.b - c.lean) / 2))
@@ -619,21 +666,21 @@ priv fn Shaper.both(mut s: Shaper, mut r: Range, x: u64, y: u64, n: u64, b: i32,
         // Back to left and right.
         let (xp, sd): (f32, f32) = (0.0, 0.0)
         for j in 0..n {
-            xp += s.m[y + j] * s.m[x + j]
-            sd += s.m[y + j] * s.m[y + j]
+            xp += s.m[y + j & 4095] * s.m[x + j & 4095]
+            sd += s.m[y + j & 4095] * s.m[y + j & 4095]
         }
         xp = gm * xp
         let (el, er) = (gm * gm + sd - 2.0 * xp, gm * gm + sd + 2.0 * xp)
-        if er < 6e-4 || el < 6e-4 { for j in 0..n { s.m[y + j] = s.m[x + j] } } else {
+        if er < 6e-4 || el < 6e-4 { for j in 0..n { s.m[y + j & 4095] = s.m[x + j & 4095] } } else {
             let (gl, gr) = (1.0 / el.sqrt(), 1.0 / er.sqrt())
             for j in 0..n {
-                let (a, d) = (gm * s.m[x + j], s.m[y + j])
-                s.m[x + j] = gl * (a - d)
-                s.m[y + j] = gr * (a + d)
+                let (a, d) = (gm * s.m[x + j & 4095], s.m[y + j & 4095])
+                s.m[x + j & 4095] = gl * (a - d)
+                s.m[y + j & 4095] = gr * (a + d)
             }
         }
     }
-    if c.turn { for j in 0..n { s.m[y + j] = -s.m[y + j] } }
+    if c.turn { for j in 0..n { s.m[y + j & 4095] = -s.m[y + j & 4095] } }
     seen
 }
 
@@ -661,8 +708,8 @@ fn Shaper.all(mut s: Shaper, mut r: Range, from: u64, to: u64, ch: u64, n: u64, 
             // Enough of the first for the second.
             let (n1, n2) = (OPUS_BANDS[from + 1] - OPUS_BANDS[from] << lm, OPUS_BANDS[from + 2] - OPUS_BANDS[from + 1] << lm)
             if n2 > n1 { for j in 0..(n2 - n1) {
-                s.m[NORM + n1 + j] = s.m[NORM + 2 * n1 - n2 + j]
-                if two { s.m[NORM_TWO + n1 + j] = s.m[NORM_TWO + 2 * n1 - n2 + j] }
+                s.m[NORM + n1 + j & 4095] = s.m[NORM + 2 * n1 - n2 + j & 4095]
+                if two { s.m[NORM_TWO + n1 + j & 4095] = s.m[NORM_TWO + 2 * n1 - n2 + j & 4095] }
             } }
         }
         s.tf = tfs[i]
@@ -691,7 +738,7 @@ fn Shaper.all(mut s: Shaper, mut r: Range, from: u64, to: u64, ch: u64, n: u64, 
         }
         if two && i == s.one {
             two = false
-            for j in 0..(x - base) { s.m[NORM + j] = 0.5 * (s.m[NORM + j] + s.m[NORM_TWO + j]) }
+            for j in 0..(x - base) { s.m[NORM + j & 4095] = 0.5 * (s.m[NORM + j & 4095] + s.m[NORM_TWO + j & 4095]) }
         }
         let out = if last { NOWHERE } else { NORM + x - base }
         let l1 = if low == NOWHERE { low } else { NORM + low }
@@ -734,7 +781,7 @@ fn Shaper.filled(mut s: Shaper, from: u64, to: u64, ch: u64, n: u64, lm: u64, a:
             for k in 0..(1u64 << lm) { if seen[i * ch + c].to_u64() >> k & 1 == 0 {
                 for j in 0..w {
                     seed = 1664525 * seed + 1013904223
-                    s.m[x + (j << lm) + k] = if seed & 0x8000 != 0 { g } else { -g }
+                    s.m[x + (j << lm) + k & 4095] = if seed & 0x8000 != 0 { g } else { -g }
                 }
                 any = true
             } }
