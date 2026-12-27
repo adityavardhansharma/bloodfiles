@@ -1,0 +1,349 @@
+/// What a layer can be, and how layers lie on each other.
+namespace collage
+
+@derive(Copy, Eq, Show)
+pub enum Blend { Normal, Multiply, Screen, Overlay, SoftLight, HardLight, Darken, Lighten, Dodge, Burn, Add, Subtract, Difference, Exclusion, Hue, Saturation, Colour, Lightness }
+
+pub const BLENDS: [(str, Blend); 18] = [
+    ("Normal", .Normal), ("Multiply", .Multiply), ("Screen", .Screen), ("Overlay", .Overlay), ("Soft light", .SoftLight), ("Hard light", .HardLight), ("Darken", .Darken), ("Lighten", .Lighten), ("Dodge", .Dodge)
+    ("Burn", .Burn), ("Add", .Add), ("Subtract", .Subtract), ("Difference", .Difference), ("Exclusion", .Exclusion), ("Hue", .Hue), ("Saturation", .Saturation), ("Colour", .Colour), ("Lightness", .Lightness)
+]
+
+pub fn blend_named(name: str) -> Option<Blend> {
+    for b in BLENDS { if std.text.ascii_lower_str(b.0).replace(" ", "-") == std.text.ascii_lower_str(name).replace(" ", "-") { return .Some(b.1) } }
+    .None
+}
+
+pub fn Blend.name(b: Blend) -> str {
+    for x in BLENDS { if x.1 == b { return x.0.clone() } }
+    ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Form { Box, Oval, Line, Arrow, Star, Polygon }
+
+/// Around its middle, turned clockwise by degrees, in points of the picture.
+@derive(Copy, Eq)
+pub struct Place { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0, pub turn: f32 = 0.0 }
+
+@derive(Eq)
+pub struct Words {
+    pub text: str = "", pub size: f32 = 64.0, pub ink: [u8; 3] = [255, 255, 255], pub font: u32 = 0
+    /// 0 left, 1 in the middle, 2 right; between lines, and between letters, in parts of its size.
+    pub align: u32 = 1, pub lines: f32 = 1.2, pub gap: f32 = 0.0
+    /// A line around the letters, and a plate under them; 0 for none.
+    pub edge: f32 = 0.0, pub edge_ink: [u8; 3] = [0, 0, 0], pub plate: f32 = 0.0, pub plate_ink: [u8; 3] = [0, 0, 0], pub shadow: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct Figure { pub form: Form = .Box, pub ink: [u8; 3] = [232, 50, 76], pub filled: bool = false, pub line: f32 = 8.0, pub round: f32 = 0.0, pub sides: u32 = 5 }
+
+@derive(Eq)
+pub enum What {
+    Paint { tiles: Tiles }
+    /// One of the pool's pictures.
+    Picture { pic: u32 }
+    Words { words: Words }
+    Figure { figure: Figure }
+    /// Changes what's under it: where its mask is, or in its place.
+    Develop { recipe: darkroom.Recipe }
+    Blur { by: f32 }
+    Squares { by: f32 }
+}
+
+@derive(Eq)
+pub struct Layer {
+    pub id: u32 = 0, pub name: str = "", pub shown: bool = true, pub alpha: f32 = 1.0, pub blend: Blend = .Normal
+    pub what: What = .Paint { tiles: Tiles {} }, pub place: Place = Place {}, pub mask: Option<Tiles> = .None
+}
+
+/// Whether it has a place of its own that it can be moved from.
+pub fn Layer.placed(l: Layer) -> bool { match l.what {
+    .Paint { .. } => false
+    .Develop { .. } => l.place.w > 0.0
+    .Blur { .. } => l.place.w > 0.0
+    .Squares { .. } => l.place.w > 0.0
+    _ => true
+} }
+
+/// Which part of the plane is looked at: it begins at `x` and `y`, and one of its points is `k` of
+/// what's drawn, which is `w` by `h`.
+@derive(Copy)
+pub struct View { pub x: f64, pub y: f64, pub k: f64, pub w: u64, pub h: u64 }
+
+fn View.at(v: View, x: f32, y: f32) -> (f32, f32) { (((x.to_f64() - v.x) * v.k).to_f32(), ((y.to_f64() - v.y) * v.k).to_f32()) }
+
+/// Colours of one layer for a part of the view.
+struct Sheet { x: u64, y: u64, w: u64, h: u64, px: Vec<u8> }
+
+/// What a place covers in the view, with `more` around it; nothing if it's outside.
+fn View.box(v: View, p: Place, more: f32) -> Option<(u64, u64, u64, u64)> {
+    let t = (p.turn.to_f64() * std.f64.PI / 180.0)
+    let (c, s) = (std.f64.cos(t).to_f32().abs(), std.f64.sin(t).to_f32().abs())
+    let (hw, hh) = ((p.w * c + p.h * s) / 2.0, (p.w * s + p.h * c) / 2.0)
+    let (x, y) = v.at(p.x, p.y)
+    let k = v.k.to_f32()
+    let (l, t, r, b) = (x - hw * k - more, y - hh * k - more, x + hw * k + more, y + hh * k + more)
+    if r <= 0.0 || b <= 0.0 || l >= v.w.to_f32() || t >= v.h.to_f32() { return .None }
+    let (l, t) = (std.num.max(l, 0.0).to_u64(), std.num.max(t, 0.0).to_u64())
+    let (r, b) = (std.num.min(r.ceil(), v.w.to_f32()).to_u64(), std.num.min(b.ceil(), v.h.to_f32()).to_u64())
+    if r <= l || b <= t { return .None }
+    .Some((l, t, r - l, b - t))
+}
+
+/// Puts the layers onto `px`, the photo as it's looked at, `v.w` by `v.h` points of four bytes.
+pub fn Pool.lay(p: Pool, layers: Vec<Layer>, fonts: Fonts, v: View, mut px: Vec<u8>) needs { std.tasks.Tasks } {
+    if v.w == 0 || v.h == 0 { return }
+    for l in layers {
+        if !l.shown || l.alpha <= 0.0 { continue }
+        match l.what {
+            .Paint { tiles } => if p.paint(tiles, v) is .Some(s) { p.over(s, l, v, .None, mut px) }
+            .Picture { pic } => if p.picture(pic, l.place, v) is .Some(s) { p.over(s, l, v, .None, mut px) }
+            .Words { words } => for s in fonts.draw(words, l.place, v) { p.over(s, l, v, .None, mut px) }
+            .Figure { figure } => if figure.draw(l.place, v) is .Some(s) { p.over(s, l, v, .None, mut px) }
+            _ => {
+                let (x, y, w, h) = if l.place.w > 0.0 { if v.box(l.place, 1.0) is .Some(b) { b } else { continue } } else { (0u64, 0u64, v.w, v.h) }
+                let part = Vec.zeroed_u8(w * h * 4)
+                for row in 0..h {
+                    let from = ((y + row) * v.w + x) * 4
+                    let _ = std.slice.copy_bytes(mut part[(row * w * 4)..((row + 1) * w * 4)], px[from..(from + w * 4)])
+                }
+                match l.what {
+                    .Develop { recipe } => {
+                        let plate = darkroom.Plate.new(w, h, move part, v.k.to_f32())
+                        plate.calm(recipe.smooth)
+                        if recipe.near() { plate.study() }
+                        let out: Vec<u8> = []
+                        plate.develop(recipe, mut out)
+                        part = move out
+                    }
+                    .Blur { by } => blurred(mut part, w, h, by * v.k.to_f32())
+                    .Squares { by } => {
+                        let (fx, fy) = (v.x + x.to_f64() / v.k, v.y + y.to_f64() / v.k)
+                        squared(mut part, w, h, std.num.max(by, 1.0).to_f64(), fx, fy, v.k)
+                    }
+                    _ => {}
+                }
+                let within: Option<Place> = if l.place.w > 0.0 { .Some(l.place) } else { .None }
+                p.over(Sheet { x, y, w, h, px: move part }, l, v, within, mut px)
+            }
+        }
+    }
+}
+
+/// Puts one sheet over the picture, as strongly as its layer, its mask and its place let it.
+priv fn Pool.over(p: Pool, s: Sheet, l: Layer, v: View, within: Option<Place>, mut px: Vec<u8>) needs { std.tasks.Tasks } {
+    let stride = v.w * 4
+    let each = darkroom.rows_at_once(v.h)
+    let mode = l.blend
+    let per = 1.0 / v.k
+    std.tasks.par_for_chunks_mut<u8>(mut px, stride * each, |i: u64, mut part: [u8]| for row in 0..(part.len() / stride) {
+        let y = i * each + row
+        if y < s.y || y >= s.y + s.h { continue }
+        let my = std.f64.floor(v.y + (y.to_f64() + 0.5) * per).to_i64()
+        let from = (y - s.y) * s.w * 4
+        for x in 0..s.w {
+            let o = from + x * 4
+            if s.px[o + 3] == 0 { continue }
+            let a = s.px[o + 3].to_f32() / 255.0 * l.alpha
+            if l.mask is .Some(m) {
+                let k = p.much(m, std.f64.floor(v.x + ((s.x + x).to_f64() + 0.5) * per).to_i64(), my)
+                if k == 0 { continue }
+                a *= k.to_f32() / 255.0
+            }
+            if within is .Some(q) { a *= inside(q, v, (s.x + x).to_f32() + 0.5, y.to_f32() + 0.5) }
+            if a <= 0.0 { continue }
+            let to = row * stride + (s.x + x) * 4
+            let under = part[to + 3].to_f32() / 255.0
+            let (cs, cb) = ([s.px[o].to_f32() / 255.0, s.px[o + 1].to_f32() / 255.0, s.px[o + 2].to_f32() / 255.0], [part[to].to_f32() / 255.0, part[to + 1].to_f32() / 255.0, part[to + 2].to_f32() / 255.0])
+            let c = if mode == .Normal { cs } else {
+                let m = mixed(mode, cb, cs)
+                // Where there's nothing under it, there's nothing to mix with.
+                [cs[0] * (1.0 - under) + m[0] * under, cs[1] * (1.0 - under) + m[1] * under, cs[2] * (1.0 - under) + m[2] * under]
+            }
+            let all = a + under * (1.0 - a)
+            let f = a / all
+            for k in 0..3u64 { part[to + k] = (std.num.clamp(cb[k] + (c[k] - cb[k]) * f, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+            part[to + 3] = (all * 255.0 + 0.5).to_u8()
+        }
+    })
+}
+
+/// How much of a point is in a turned rectangle.
+@inline
+priv fn inside(p: Place, v: View, x: f32, y: f32) -> f32 {
+    let k = v.k.to_f32()
+    let (cx, cy) = v.at(p.x, p.y)
+    let (dx, dy) = (x - cx, y - cy)
+    let (u, w) = if p.turn == 0.0 { (dx, dy) } else {
+        let t = p.turn.to_f64() * std.f64.PI / 180.0
+        let (c, s) = (std.f64.cos(t).to_f32(), std.f64.sin(t).to_f32())
+        (dx * c + dy * s, dy * c - dx * s)
+    }
+    std.num.clamp(p.w * k / 2.0 - u.abs() + 0.5, 0.0, 1.0) * std.num.clamp(p.h * k / 2.0 - w.abs() + 0.5, 0.0, 1.0)
+}
+
+@inline
+priv fn light(c: [f32; 3]) -> f32 { c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11 }
+@inline
+priv fn least(c: [f32; 3]) -> f32 { std.num.min(std.num.min(c[0], c[1]), c[2]) }
+@inline
+priv fn most(c: [f32; 3]) -> f32 { std.num.max(std.num.max(c[0], c[1]), c[2]) }
+
+priv fn with_light(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - light(c)
+    let c: [f32; 3] = [c[0] + d, c[1] + d, c[2] + d]
+    let (n, x) = (least(c), most(c))
+    let out = c
+    if n < 0.0 { for i in 0..3u64 { out[i] = l + (c[i] - l) * l / (l - n) } }
+    if x > 1.0 { for i in 0..3u64 { out[i] = l + (out[i] - l) * (1.0 - l) / (x - l) } }
+    out
+}
+
+priv fn with_strength(c: [f32; 3], s: f32) -> [f32; 3] {
+    let (n, x) = (least(c), most(c))
+    if x <= n { return [0.0, 0.0, 0.0] }
+    [(c[0] - n) * s / (x - n), (c[1] - n) * s / (x - n), (c[2] - n) * s / (x - n)]
+}
+
+/// What two colours make: `b` is under `s`.
+fn mixed(m: Blend, b: [f32; 3], s: [f32; 3]) -> [f32; 3] {
+    match m {
+        .Hue => return with_light(with_strength(s, most(b) - least(b)), light(b))
+        .Saturation => return with_light(with_strength(b, most(s) - least(s)), light(b))
+        .Colour => return with_light(s, light(b))
+        .Lightness => return with_light(b, light(s))
+        _ => {}
+    }
+    let o: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 { o[i] = one(m, b[i], s[i]) }
+    o
+}
+
+@inline
+priv fn one(m: Blend, b: f32, s: f32) -> f32 { match m {
+    .Multiply => b * s
+    .Screen => b + s - b * s
+    .Overlay => if b <= 0.5 { 2.0 * b * s } else { 1.0 - 2.0 * (1.0 - b) * (1.0 - s) }
+    .HardLight => if s <= 0.5 { 2.0 * b * s } else { 1.0 - 2.0 * (1.0 - b) * (1.0 - s) }
+    .SoftLight => if s <= 0.5 { b - (1.0 - 2.0 * s) * b * (1.0 - b) } else { b + (2.0 * s - 1.0) * ((if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { std.f32.sqrt(b) }) - b) }
+    .Darken => std.num.min(b, s)
+    .Lighten => std.num.max(b, s)
+    .Dodge => if b <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { std.num.min(b / (1.0 - s), 1.0) }
+    .Burn => if b >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - std.num.min((1.0 - b) / s, 1.0) }
+    .Add => std.num.min(b + s, 1.0)
+    .Subtract => std.num.max(b - s, 0.0)
+    .Difference => (b - s).abs()
+    .Exclusion => b + s - 2.0 * b * s
+    _ => s
+} }
+
+/// Paint as it's seen from here: every point under one of ours counts as much as it's there.
+priv fn Pool.paint(p: Pool, t: Tiles, v: View) -> Option<Sheet> needs { std.tasks.Tasks } {
+    let b = t.bounds()
+    let Some(b) = b else { return .None }
+    let place = Place { x: (b.0 + b.2).to_f32() / 2.0, y: (b.1 + b.3).to_f32() / 2.0, w: (b.2 - b.0).to_f32(), h: (b.3 - b.1).to_f32() }
+    let Some(r) = v.box(place, 1.0) else { return .None }
+    let (x0, y0, w, h) = r
+    let px = Vec.zeroed_u8(w * h * 4)
+    let per = 1.0 / v.k
+    let n = std.num.clamp(std.f64.ceil(per - 0.01).to_u64(), 1, 6)
+    let each: u64 = 16
+    std.tasks.par_for_chunks_mut<u8>(mut px, w * 4 * each, |i: u64, mut part: [u8]| for row in 0..(part.len() / (w * 4)) {
+        let y = (y0 + i * each + row).to_f64()
+        for x in 0..w {
+            let sum: [f32; 4] = [0.0; 4]
+            for j in 0..n {
+                let sy = std.f64.floor(v.y + (y + (j.to_f64() + 0.5) / n.to_f64()) * per).to_i64()
+                if sy < 0 || sy >= t.h.to_i64() { continue }
+                for k in 0..n {
+                    let sx = std.f64.floor(v.x + ((x0 + x).to_f64() + (k.to_f64() + 0.5) / n.to_f64()) * per).to_i64()
+                    if sx < 0 || sx >= t.w.to_i64() { continue }
+                    let q = t.at[sy.to_u64() / SIDE * t.cols + sx.to_u64() / SIDE].to_u64()
+                    if q == 0 { continue }
+                    let o = (sy.to_u64() % SIDE * SIDE + sx.to_u64() % SIDE) * 4
+                    let a = p.all[q][o + 3].to_f32()
+                    if a == 0.0 { continue }
+                    for c in 0..3u64 { sum[c] += p.all[q][o + c].to_f32() * a }
+                    sum[3] += a
+                }
+            }
+            if sum[3] > 0.0 {
+                let o = (row * w + x) * 4
+                for c in 0..3u64 { part[o + c] = (sum[c] / sum[3] + 0.5).to_u8() }
+                part[o + 3] = (sum[3] / (n * n).to_f32() + 0.5).to_u8()
+            }
+        }
+    })
+    .Some(Sheet { x: x0, y: y0, w, h, px: move px })
+}
+
+/// Keeps a picture, and it at half its size again and again.
+pub fn Pool.keep(mut p: Pool, move i: image.Image) -> u32 {
+    let all: Vec<image.Image> = [move i]
+    while all[all.len() - 1].w > 64 && all[all.len() - 1].h > 64 && all.len() < 8 {
+        let l: view image.Image = all[all.len() - 1]
+        let (w, h, sw) = (l.w.to_u64() / 2, l.h.to_u64() / 2, l.w.to_u64())
+        let px = Vec.zeroed_u8(w * h * 4)
+        for y in 0..h { for x in 0..w {
+            let sum: [u32; 4] = [0u32; 4]
+            for q in [(y * 2 * sw + x * 2) * 4, (y * 2 * sw + x * 2 + 1) * 4, ((y * 2 + 1) * sw + x * 2) * 4, ((y * 2 + 1) * sw + x * 2 + 1) * 4] {
+                let a = l.pixels[q + 3].to_u32()
+                for c in 0..3u64 { sum[c] += l.pixels[q + c].to_u32() * a }
+                sum[3] += a
+            }
+            if sum[3] > 0 {
+                for c in 0..3u64 { px[(y * w + x) * 4 + c] = ((sum[c] + sum[3] / 2) / sum[3]).to_u8() }
+                px[(y * w + x) * 4 + 3] = ((sum[3] + 2) / 4).to_u8()
+            }
+        } }
+        all.push(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px })
+    }
+    p.pics.push(move all)
+    (p.pics.len() - 1).to_u32()
+}
+
+priv fn Pool.picture(p: Pool, pic: u32, q: Place, v: View) -> Option<Sheet> needs { std.tasks.Tasks } {
+    if pic.to_u64() >= p.pics.len() || q.w == 0.0 || q.h == 0.0 { return .None }
+    let Some(b) = v.box(Place { x: q.x, y: q.y, w: q.w.abs(), h: q.h.abs(), turn: q.turn }, 1.0) else { return .None }
+    let (x0, y0, w, h) = b
+    let all: view Vec<image.Image> = p.pics[pic.to_u64()]
+    // The smallest that still has all that's seen.
+    let k = v.k.to_f32()
+    let n: u64 = 0
+    while n + 1 < all.len() && all[n + 1].w.to_f32() >= q.w.abs() * k * 0.999 { n += 1 }
+    let i: view image.Image = all[n]
+    let (iw, ih) = (i.w.to_f32(), i.h.to_f32())
+    let t = q.turn.to_f64() * std.f64.PI / 180.0
+    let (c, s) = (std.f64.cos(t).to_f32(), std.f64.sin(t).to_f32())
+    let (cx, cy) = v.at(q.x, q.y)
+    let (fx, fy) = (iw / (q.w * k), ih / (q.h * k))
+    let px = Vec.zeroed_u8(w * h * 4)
+    let each: u64 = 16
+    std.tasks.par_for_chunks_mut<u8>(mut px, w * 4 * each, |j: u64, mut part: [u8]| for row in 0..(part.len() / (w * 4)) {
+        let dy = (y0 + j * each + row).to_f32() + 0.5 - cy
+        for x in 0..w {
+            let dx = (x0 + x).to_f32() + 0.5 - cx
+            let (sx, sy) = ((dx * c + dy * s) * fx + iw / 2.0, (dy * c - dx * s) * fy + ih / 2.0)
+            // Its own edge is as sharp as a point.
+            let edge = std.num.clamp(std.num.min(sx, iw - sx) / fx.abs() + 0.5, 0.0, 1.0) * std.num.clamp(std.num.min(sy, ih - sy) / fy.abs() + 0.5, 0.0, 1.0)
+            if edge <= 0.0 { continue }
+            let (ux, uy) = (std.num.clamp(sx - 0.5, 0.0, iw - 1.0), std.num.clamp(sy - 0.5, 0.0, ih - 1.0))
+            let (ix, iy) = (ux.to_u64(), uy.to_u64())
+            let (wx, wy) = (ux - ix.to_f32(), uy - iy.to_f32())
+            let (jx, jy) = (std.num.min(ix + 1, i.w.to_u64() - 1), std.num.min(iy + 1, i.h.to_u64() - 1))
+            let sum: [f32; 4] = [0.0; 4]
+            for z in [(iy, ix, (1.0 - wx) * (1.0 - wy)), (iy, jx, wx * (1.0 - wy)), (jy, ix, (1.0 - wx) * wy), (jy, jx, wx * wy)] {
+                let o = (z.0 * i.w.to_u64() + z.1) * 4
+                let a = i.pixels[o + 3].to_f32() * z.2
+                for e in 0..3u64 { sum[e] += i.pixels[o + e].to_f32() * a }
+                sum[3] += a
+            }
+            if sum[3] <= 0.0 { continue }
+            let o = (row * w + x) * 4
+            for e in 0..3u64 { part[o + e] = std.num.min(sum[e] / sum[3] + 0.5, 255.0).to_u8() }
+            part[o + 3] = std.num.min(sum[3] * edge + 0.5, 255.0).to_u8()
+        }
+    })
+    .Some(Sheet { x: x0, y: y0, w, h, px: move px })
+}

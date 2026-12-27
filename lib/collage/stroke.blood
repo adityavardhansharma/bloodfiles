@@ -1,0 +1,121 @@
+/// A stroke of a brush: one even line however slowly it's drawn, with an edge as soft as wanted.
+namespace collage
+
+@derive(Copy, Eq)
+pub struct Brush { pub size: f32 = 40.0, pub hard: f32 = 0.6, pub alpha: f32 = 1.0, pub ink: [u8; 3] = [232, 50, 76], pub erase: bool = false }
+
+/// While it's being drawn: what was there before, and how much of each point it has covered.
+pub struct Stroke { pub brush: Brush, was: Tiles, pub now: Tiles, cover: Vec<Vec<u8>>, marks: Vec<bool>, pen: Option<[f32; 2]>, last: [f32; 2] }
+
+pub fn Stroke.new(brush: Brush, was: Tiles) -> Stroke {
+    let n = was.at.len()
+    let cover: Vec<Vec<u8>> = []
+    for _ in 0..n { cover.push([]) }
+    Stroke { brush, was: was.clone(), now: was.clone(), cover: move cover, marks: std.Vec.filled(n, false), pen: .None, last: [0.0, 0.0] }
+}
+
+/// On to another point. Between points it bends instead of having corners.
+pub fn Stroke.to(mut s: Stroke, x: f32, y: f32) {
+    let Some(pen) = s.pen else {
+        s.pen = .Some([x, y])
+        s.last = [x, y]
+        s.line([x, y], [x, y])
+        return
+    }
+    let mid: [f32; 2] = [(s.last[0] + x) / 2.0, (s.last[1] + y) / 2.0]
+    let long = (mid[0] - pen[0]).abs() + (mid[1] - pen[1]).abs()
+    let n = std.num.clamp((long / 6.0).to_u64(), 1, 24)
+    let from = pen
+    for i in 1..(n + 1) {
+        let t = i.to_f32() / n.to_f32()
+        let (a, b, c) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t)
+        let to: [f32; 2] = [pen[0] * a + s.last[0] * b + mid[0] * c, pen[1] * a + s.last[1] * b + mid[1] * c]
+        s.line(from, to)
+        from = to
+    }
+    s.pen = .Some(mid)
+    s.last = [x, y]
+}
+
+/// The end: up to the last point itself.
+pub fn Stroke.end(mut s: Stroke) { if s.pen is .Some(p) { s.line(p, s.last) } }
+
+/// Everything within reach of the way from `a` to `b`.
+priv fn Stroke.line(mut s: Stroke, a: [f32; 2], b: [f32; 2]) {
+    let r = std.num.max(s.brush.size / 2.0, 0.5)
+    // However hard, an edge is a point wide.
+    let soft = std.num.max(r * (1.0 - std.num.clamp(s.brush.hard, 0.0, 1.0)), 1.0)
+    let reach = r + 0.5
+    let (w, h) = (s.was.w.to_f32(), s.was.h.to_f32())
+    let (x0, y0) = (std.num.min(a[0], b[0]) - reach, std.num.min(a[1], b[1]) - reach)
+    let (x1, y1) = (std.num.max(a[0], b[0]) + reach, std.num.max(a[1], b[1]) + reach)
+    if x1 <= 0.0 || y1 <= 0.0 || x0 >= w || y0 >= h { return }
+    let (l, t) = (std.num.max(x0, 0.0).to_u64(), std.num.max(y0, 0.0).to_u64())
+    let (q, d) = (std.num.min(x1.ceil(), w).to_u64(), std.num.min(y1.ceil(), h).to_u64())
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1])
+    let long = dx * dx + dy * dy
+    let per = if long > 0.0 { 1.0 / long } else { 0.0 }
+    let cols = s.was.cols
+    for ty in (t / SIDE)..((d + SIDE - 1) / SIDE) { for tx in (l / SIDE)..((q + SIDE - 1) / SIDE) {
+        let i = ty * cols + tx
+        if s.cover[i].len() == 0 { s.cover[i] = Vec.zeroed_u8(SIDE * SIDE) }
+        let (left, top) = (tx * SIDE, ty * SIDE)
+        let any = false
+        for y in std.num.max(t, top)..std.num.min(d, top + SIDE) {
+            let py = y.to_f32() + 0.5 - a[1]
+            let row = (y - top) * SIDE
+            for x in std.num.max(l, left)..std.num.min(q, left + SIDE) {
+                let px = x.to_f32() + 0.5 - a[0]
+                let f = std.num.clamp((px * dx + py * dy) * per, 0.0, 1.0)
+                let (ex, ey) = (px - dx * f, py - dy * f)
+                let off = ex * ex + ey * ey
+                if off >= reach * reach { continue }
+                let k = std.num.clamp((reach - std.f32.sqrt(off)) / soft, 0.0, 1.0)
+                let v = ((if soft > 1.5 { k * k * (3.0 - 2.0 * k) } else { k }) * 255.0 + 0.5).to_u8()
+                if v > s.cover[i][row + x - left] {
+                    s.cover[i][row + x - left] = v
+                    any = true
+                }
+            }
+        }
+        if any { s.marks[i] = true }
+    } }
+}
+
+/// Puts what was covered since the last time onto the surface. `within`: only where that is.
+pub fn Pool.press(mut p: Pool, mut s: Stroke, within: Option<Tiles>) {
+    let deep = s.was.deep
+    let b = s.brush
+    for i in 0..s.marks.len() {
+        if !s.marks[i] { continue }
+        s.marks[i] = false
+        let was = s.was.at[i].to_u64()
+        let out = if was > 0 { p.all[was].clone() } else { Vec.zeroed_u8(SIDE * SIDE * deep) }
+        let sel: Option<u64> = if within is .Some(t) { .Some(t.at[i].to_u64()) } else { .None }
+        if sel is .Some(n) && n == 0 { continue }
+        for k in 0..(SIDE * SIDE) {
+            let c = s.cover[i][k]
+            if c == 0 { continue }
+            let a = c.to_f32() / 255.0 * b.alpha
+            if sel is .Some(n) { a *= p.all[n][k].to_f32() / 255.0 }
+            if deep == 1 {
+                let to: f32 = if b.erase { 0.0 } else { 255.0 }
+                out[k] = (out[k].to_f32() * (1.0 - a) + to * a + 0.5).to_u8()
+                continue
+            }
+            let o = k * 4
+            let under = out[o + 3].to_f32() / 255.0
+            if b.erase {
+                out[o + 3] = (under * (1.0 - a) * 255.0 + 0.5).to_u8()
+                continue
+            }
+            let all = a + under * (1.0 - a)
+            if all <= 0.0 { continue }
+            let f = a / all
+            for c in 0..3u64 { out[o + c] = (out[o + c].to_f32() * (1.0 - f) + b.ink[c].to_f32() * f + 0.5).to_u8() }
+            out[o + 3] = (all * 255.0 + 0.5).to_u8()
+        }
+        // The square is the stroke's own until it's done.
+        if s.now.at[i] != s.was.at[i] { p.all[s.now.at[i].to_u64()] = move out } else { s.now.at[i] = p.put(move out) }
+    }
+}

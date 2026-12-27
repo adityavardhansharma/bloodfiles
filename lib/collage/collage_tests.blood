@@ -1,0 +1,130 @@
+namespace collage
+
+priv fn plain(w: u64, h: u64, c: [u8; 4]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..(w * h) { for k in 0..4u64 { out.push(c[k]) } }
+    move out
+}
+
+test "a stroke leaves what was there alone" {
+    let p = Pool.new()
+    let was = Tiles.new(300, 300, 4)
+    let s = Stroke.new(Brush { size: 20.0, hard: 1.0, ink: [10, 20, 30] }, was)
+    s.to(50.0, 50.0)
+    s.to(200.0, 50.0)
+    s.end()
+    p.press(mut s, .None)
+    let first = s.now.clone()
+    assert was.empty()
+    let px = p.flat(first)
+    assert px[(50 * 300 + 125) * 4] == 10 && px[(50 * 300 + 125) * 4 + 3] == 255 && px[(80 * 300 + 125) * 4 + 3] == 0
+    // Another over it: the first can still be had.
+    let e = Stroke.new(Brush { size: 40.0, hard: 1.0, erase: true }, first)
+    e.to(125.0, 50.0)
+    p.press(mut e, .None)
+    assert p.flat(e.now)[(50 * 300 + 125) * 4 + 3] == 0
+    assert p.flat(first)[(50 * 300 + 125) * 4 + 3] == 255
+}
+
+test "strokes keep to what's selected" {
+    let p = Pool.new()
+    let m = round_line([[0.0f32, 0.0], [100.0, 0.0], [100.0, 200.0], [0.0, 200.0]], 200, 200)
+    assert m[50 * 200 + 50] == 255 && m[50 * 200 + 150] == 0
+    let sel = p.cut(m, 200, 200, 1)
+    let s = Stroke.new(Brush { size: 30.0, hard: 1.0 }, Tiles.new(200, 200, 4))
+    s.to(20.0, 50.0)
+    s.to(180.0, 50.0)
+    s.end()
+    p.press(mut s, .Some(sel))
+    let px = p.flat(s.now)
+    assert px[(50 * 200 + 60) * 4 + 3] == 255 && px[(50 * 200 + 140) * 4 + 3] == 0
+}
+
+test "layers over each other" {
+    provide { std.tasks.PoolTasks } {
+        let p = Pool.new()
+        let f = Fonts.new()
+        let v = View { x: 0.0, y: 0.0, k: 1.0, w: 40, h: 40 }
+        let l = Layer { what: .Figure { figure: Figure { ink: [128, 128, 128], filled: true } }, place: Place { x: 20.0, y: 20.0, w: 20.0, h: 20.0 }, blend: .Multiply }
+        let px = plain(40, 40, [200, 100, 50, 255])
+        p.lay([l.clone()], f, v, mut px)
+        let o: u64 = (20 * 40 + 20) * 4
+        assert px[o] == 100 && px[o + 1] == 50 && px[0] == 200
+        // Half of it, normally.
+        l.blend = .Normal
+        l.alpha = 0.5
+        let px = plain(40, 40, [200, 100, 50, 255])
+        p.lay([l.clone()], f, v, mut px)
+        assert px[o] == 164 && px[o + 3] == 255
+        // On nothing it's only itself.
+        l.alpha = 1.0
+        l.blend = .Multiply
+        let px = plain(40, 40, [0, 0, 0, 0])
+        p.lay([move l], f, v, mut px)
+        assert px[o] == 128 && px[o + 3] == 255 && px[3] == 0
+        // What's softened or in squares stays the same where it's all the same.
+        for w in [What.Blur { by: 6.0 }, What.Squares { by: 7.0 }] {
+            let px = plain(40, 40, [200, 100, 50, 255])
+            p.lay([Layer { what: w.clone() }], f, v, mut px)
+            for i in 0..40u64 { assert px[(i * 41) * 4] >= 199 && px[(i * 41) * 4] <= 201 && px[(i * 41) * 4 + 3] == 255 }
+        }
+    }
+}
+
+test "every way to mix has its white and black" {
+    for b in BLENDS { for x in [[0.0f32, 0.0, 0.0], [1.0, 1.0, 1.0], [0.2, 0.5, 0.9]] { for y in [[0.0f32, 0.0, 0.0], [1.0, 1.0, 1.0], [0.7, 0.1, 0.4]] {
+        let o = mixed(b.1, x, y)
+        for c in o { assert c >= -0.001 && c <= 1.001 }
+    } } }
+    assert blend_named("soft-light") is .Some(b) && b == .SoftLight
+}
+
+test "a spot on a slope is mended without a trace" {
+    let (w, h): (u64, u64) = (200, 160)
+    let px: Vec<u8> = []
+    for y in 0..h { for x in 0..w { for c in [x, y, (x + y) / 2, 255] { px.push(c.to_u8()) } } }
+    let good = px.clone()
+    for y in 70..80u64 { for x in 90..100u64 { for c in 0..3u64 { px[(y * w + x) * 4 + c] = 255 } } }
+    let i = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }
+    let p = Pool.new()
+    let s = Stroke.new(Brush { size: 22.0, hard: 1.0 }, Tiles.new(w, h, 1))
+    s.to(95.0, 75.0)
+    p.press(mut s, .None)
+    let Some(spot) = p.spot(s.now) else {
+        assert false
+        return
+    }
+    let bad = i.pixels.clone()
+    let t = p.mend(mut i, Tiles {}, spot, spot.like(i), true)
+    for k in 0..good.len() { assert (i.pixels[k].to_i32() - good[k].to_i32()).abs() <= 3 }
+    // And taken back.
+    let fresh = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: bad.clone() }
+    let b = Bare.new()
+    assert b.dress(p, mut fresh, t) is .Some(_)
+    assert fresh.pixels == i.pixels
+    let _ = b.dress(p, mut fresh, Tiles {})
+    assert fresh.pixels == bad
+}
+
+test "what's alike hangs together" {
+    let px = plain(50, 50, [10, 10, 10, 255])
+    for y in 0..50u64 { for c in 0..3u64 { px[(y * 50 + 25) * 4 + c] = 200 } }
+    let a = alike(px, 50, 50, 5, 5, 10.0, true)
+    assert a[10 * 50 + 10] == 255 && a[10 * 50 + 40] == 0
+    let b = alike(px, 50, 50, 5, 5, 10.0, false)
+    assert b[10 * 50 + 40] == 255 && b[10 * 50 + 25] < 200
+    let big = grown(a, 50, 50, 3.0)
+    assert big[10 * 50 + 26] == 255 && big[10 * 50 + 40] == 0
+}
+
+test "turned four times it's as before" {
+    let p = Pool.new()
+    let px = Vec.zeroed_u8(200 * 150 * 4)
+    for i in 0..px.len() { px[i] = (i * 7 % 251).to_u8() }
+    let t = p.cut(px, 200, 150, 4)
+    let q = p.turned(t, 1, false)
+    assert q.w == 150 && q.h == 200
+    let q = p.turned(p.turned(p.turned(q, 1, false), 1, false), 1, false)
+    assert p.flat(q) == px
+    assert p.flat(p.turned(p.turned(t, 0, true), 0, true)) == px
+}

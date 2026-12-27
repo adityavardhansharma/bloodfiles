@@ -1,0 +1,162 @@
+/// Shapes from how far every point is from their edge: sharp at any size and any turn.
+namespace collage
+
+/// Within the shape it's less than nothing.
+priv fn Figure.far(f: Figure, x: f32, y: f32, hw: f32, hh: f32) -> f32 { match f.form {
+    .Box => {
+        let r = std.num.min(f.round, std.num.min(hw, hh))
+        let (qx, qy) = (x.abs() - hw + r, y.abs() - hh + r)
+        let (ox, oy) = (std.num.max(qx, 0.0), std.num.max(qy, 0.0))
+        std.f32.sqrt(ox * ox + oy * oy) + std.num.min(std.num.max(qx, qy), 0.0) - r
+    }
+    .Oval => {
+        // Close enough to true where the edge is.
+        let (a, b) = (std.num.max(hw, 0.01), std.num.max(hh, 0.01))
+        let k0 = std.f32.sqrt(x / a * (x / a) + y / b * (y / b))
+        let k1 = std.f32.sqrt(x / (a * a) * (x / (a * a)) + y / (b * b) * (y / (b * b)))
+        if k1 <= 0.0 { -std.num.min(a, b) } else { k0 * (k0 - 1.0) / k1 }
+    }
+    .Line => {
+        let d = std.num.max(x.abs() - hw, 0.0)
+        std.f32.sqrt(d * d + y * y) - f.line / 2.0
+    }
+    .Arrow => {
+        // A shaft, and a head as long as it needs to be.
+        let head = std.num.min(std.num.max(f.line * 3.2, 6.0), hw * 2.0)
+        let wide = head * 0.62
+        let d = std.num.max(std.num.max(-hw - x, x - (hw - head * 0.9)), 0.0)
+        let shaft = std.f32.sqrt(d * d + y * y) - f.line / 2.0
+        let long = std.f32.sqrt(head * head + wide * wide)
+        let side = ((x - hw) * wide + y.abs() * head) / long
+        std.num.min(shaft, std.num.max(side, hw - head - x))
+    }
+    _ => {
+        let n = std.num.clamp(f.sides, 3, 24)
+        let star = f.form == .Star
+        let m = if star { n * 2 } else { n }
+        // An even polygon stretched to its place; distance to each of its sides.
+        let (inside, near) = (false, 1.0e9f32)
+        let p = corner(m - 1, m, star, hw, hh)
+        for i in 0..m {
+            let q = corner(i, m, star, hw, hh)
+            let (ex, ey, wx, wy) = (q[0] - p[0], q[1] - p[1], x - p[0], y - p[1])
+            let t = std.num.clamp((wx * ex + wy * ey) / std.num.max(ex * ex + ey * ey, 0.0001), 0.0, 1.0)
+            let (dx, dy) = (wx - ex * t, wy - ey * t)
+            near = std.num.min(near, dx * dx + dy * dy)
+            if (p[1] > y) != (q[1] > y) && x < (q[0] - p[0]) * (y - p[1]) / (q[1] - p[1]) + p[0] { inside = !inside }
+            p = q
+        }
+        if inside { -std.f32.sqrt(near) } else { std.f32.sqrt(near) }
+    }
+} }
+
+priv fn corner(i: u32, m: u32, star: bool, hw: f32, hh: f32) -> [f32; 2] {
+    let a = i.to_f64() / m.to_f64() * 2.0 * std.f64.PI
+    let r: f32 = if star && i % 2 == 1 { 0.42 } else { 1.0 }
+    [std.f64.sin(a).to_f32() * hw * r, -std.f64.cos(a).to_f32() * hh * r]
+}
+
+fn Figure.draw(f: Figure, q: Place, v: View) -> Option<Sheet> needs { std.tasks.Tasks } {
+    let k = v.k.to_f32()
+    let line = f.form == .Line || f.form == .Arrow
+    let more = if line { f.line * k * 2.2 + 2.0 } else { f.line * k + 2.0 }
+    let Some(b) = v.box(q, more) else { return .None }
+    let (x0, y0, w, h) = b
+    let t = q.turn.to_f64() * std.f64.PI / 180.0
+    let (c, s) = (std.f64.cos(t).to_f32(), std.f64.sin(t).to_f32())
+    let (cx, cy) = v.at(q.x, q.y)
+    let px = Vec.zeroed_u8(w * h * 4)
+    let each: u64 = 16
+    std.tasks.par_for_chunks_mut<u8>(mut px, w * 4 * each, |j: u64, mut part: [u8]| for row in 0..(part.len() / (w * 4)) {
+        let dy = (y0 + j * each + row).to_f32() + 0.5 - cy
+        for x in 0..w {
+            let dx = (x0 + x).to_f32() + 0.5 - cx
+            let d = f.far((dx * c + dy * s) / k, (dy * c - dx * s) / k, q.w / 2.0, q.h / 2.0)
+            // An outline lies within the edge, so that it doesn't grow with its line.
+            let d = if line || f.filled { d } else { (d + f.line / 2.0).abs() - f.line / 2.0 }
+            let a = std.num.clamp(0.5 - d * k, 0.0, 1.0)
+            if a <= 0.0 { continue }
+            let o = (row * w + x) * 4
+            for e in 0..3u64 { part[o + e] = f.ink[e] }
+            part[o + 3] = (a * 255.0 + 0.5).to_u8()
+        }
+    })
+    .Some(Sheet { x: x0, y: y0, w, h, px: move px })
+}
+
+/// Softened by averages over and over, which comes as close to the real thing as anyone can see.
+fn blurred(mut px: Vec<u8>, w: u64, h: u64, r: f32) needs { std.tasks.Tasks } {
+    if r < 0.3 || w == 0 || h == 0 { return }
+    // Three boxes wide enough for this much together.
+    let wide = std.f32.sqrt(r * r * 4.0 + 1.0)
+    let half = (wide - 1.0) / 2.0
+    for _ in 0..3u64 {
+        let a = averaged(px, w, h, half)
+        let b = averaged(a, h, w, half)
+        px = move b
+    }
+}
+
+/// Averages along the rows, and turns rows into columns on the way.
+priv fn averaged(px: [u8], w: u64, h: u64, half: f32) -> Vec<u8> needs { std.tasks.Tasks } {
+    let rows: Vec<u8> = Vec.zeroed_u8(w * h * 4)
+    let n = half.to_u64()
+    let rest = half - n.to_f32()
+    let per = 1.0 / (2.0 * half + 1.0)
+    std.tasks.par_for_chunks_mut<u8>(mut rows, w * 4 * 8, |j: u64, mut part: [u8]| for y in 0..(part.len() / (w * 4)) {
+        let from = (j * 8 + y) * w * 4
+        let row: [u8] = px[from..(from + w * 4)]
+        // Clear points don't bring their colour along.
+        let sum: [f32; 4] = [0.0; 4]
+        let last = w.to_i64() - 1
+        for i in (-n.to_i64())..(n.to_i64() + 1) { add(mut sum, row, std.num.clamp(i, 0, last).to_u64(), 1.0) }
+        for x in 0..w {
+            let e = sum
+            let (l, r) = (std.num.max(x.to_i64() - n.to_i64() - 1, 0).to_u64(), std.num.min(x.to_i64() + n.to_i64() + 1, last).to_u64())
+            add(mut e, row, l, rest)
+            add(mut e, row, r, rest)
+            let o = y * w * 4 + x * 4
+            if e[3] > 0.5 { for c in 0..3u64 { part[o + c] = std.num.clamp(e[c] / e[3] + 0.5, 0.0, 255.0).to_u8() } }
+            part[o + 3] = std.num.clamp(e[3] * per + 0.5, 0.0, 255.0).to_u8()
+            add(mut sum, row, r, 1.0)
+            add(mut sum, row, std.num.max(x.to_i64() - n.to_i64(), 0).to_u64(), -1.0)
+        }
+    })
+    let out: Vec<u8> = Vec.zeroed_u8(w * h * 4)
+    std.tasks.par_for_chunks_mut<u8>(mut out, h * 4 * 8, |j: u64, mut part: [u8]| for x in 0..(part.len() / (h * 4)) {
+        for y in 0..h { for c in 0..4u64 { part[(x * h + y) * 4 + c] = rows[(y * w + j * 8 + x) * 4 + c] } }
+    })
+    move out
+}
+
+@inline
+priv fn add(mut s: [f32; 4], row: [u8], x: u64, k: f32) {
+    let a = row[x * 4 + 3].to_f32() * k
+    for c in 0..3u64 { s[c] += row[x * 4 + c].to_f32() * a }
+    s[3] += a
+}
+
+/// Large squares of one colour, always the same ones however it's looked at.
+fn squared(mut px: Vec<u8>, w: u64, h: u64, by: f64, x: f64, y: f64, k: f64) {
+    let (first_x, first_y) = (std.f64.floor(x / by).to_i64(), std.f64.floor(y / by).to_i64())
+    let cols = (std.f64.ceil((x + w.to_f64() / k) / by).to_i64() - first_x + 1).to_u64()
+    let rows = (std.f64.ceil((y + h.to_f64() / k) / by).to_i64() - first_y + 1).to_u64()
+    let sums: Vec<[f32; 5]> = std.Vec.filled(cols * rows, [0.0f32, 0.0, 0.0, 0.0, 0.0])
+    let across: Vec<u64> = []
+    for i in 0..w { across.push(std.num.min((std.f64.floor((x + (i.to_f64() + 0.5) / k) / by).to_i64() - first_x).to_u64(), cols - 1)) }
+    for pass in 0..2u64 { for j in 0..h {
+        let row = std.num.min((std.f64.floor((y + (j.to_f64() + 0.5) / k) / by).to_i64() - first_y).to_u64(), rows - 1) * cols
+        for i in 0..w {
+            let (o, q) = ((j * w + i) * 4, row + across[i])
+            if pass == 0 {
+                let a = px[o + 3].to_f32()
+                for c in 0..3u64 { sums[q][c] += px[o + c].to_f32() * a }
+                sums[q][3] += a
+                sums[q][4] += 1.0
+            } else if sums[q][3] > 0.0 {
+                for c in 0..3u64 { px[o + c] = std.num.min(sums[q][c] / sums[q][3] + 0.5, 255.0).to_u8() }
+                px[o + 3] = std.num.min(sums[q][3] / sums[q][4] + 0.5, 255.0).to_u8()
+            }
+        }
+    } }
+}

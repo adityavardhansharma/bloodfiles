@@ -1,0 +1,230 @@
+/// Letters over a picture, drawn from their outlines at the size they're seen in.
+namespace collage
+
+/// Letters come from the first that has them.
+pub struct Fonts { pub all: Vec<type.Font>, pub names: Vec<str>, pub spare: Vec<u64> }
+
+pub fn Fonts.new() -> Fonts { Fonts { all: [], names: [], spare: [] } }
+
+priv struct Glyph { font: u64, g: u32, x: f32 }
+
+priv fn letters(text: str) -> Vec<u32> {
+    let s = std.bytes.of_str(text)
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i].to_u32()
+        let n: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        let c = match n { 1 => b, 2 => b & 31, 3 => b & 15, _ => b & 7 }
+        for k in 1..n { if i + k < s.len() { c = c << 6 | s[i + k].to_u32() & 63 } }
+        out.push(c)
+        i += n
+    }
+    out
+}
+
+/// One line, and how long it is, for letters one point high.
+priv fn Fonts.line(f: Fonts, text: str, first: u64, gap: f32) -> (Vec<Glyph>, f32) {
+    let out: Vec<Glyph> = []
+    let (x, before): (f32, Option<(u64, u32)>) = (0.0, .None)
+    for cp in letters(text) {
+        let (font, g) = (first, f.all[first].glyph(cp))
+        if g == 0 { for k in f.spare {
+            let s = f.all[k].glyph(cp)
+            if s != 0 {
+                font = k
+                g = s
+                break
+            }
+        } }
+        if before is .Some(b) { if b.0 == font { x += f.all[font].kern(b.1, g) / f.all[font].units } }
+        out.push(Glyph { font, g, x })
+        x += f.all[font].advance(g) / f.all[font].units + gap
+        before = .Some((font, g))
+    }
+    (move out, std.num.max(x - gap, 0.0))
+}
+
+/// How large some words are, in points of the picture.
+pub fn Fonts.size(f: Fonts, w: Words) -> (f32, f32) {
+    if f.all.len() == 0 { return (0.0, 0.0) }
+    let (wide, n): (f32, f32) = (0.0, 0.0)
+    for l in w.text.split("\n") {
+        let (_, long) = f.line(l, std.num.min(w.font.to_u64(), f.all.len() - 1), w.gap)
+        wide = std.num.max(wide, long)
+        n += 1.0
+    }
+    (std.num.max(wide * w.size, 1.0), n * w.lines * w.size)
+}
+
+/// The sheets of some words, the lowest first: a plate, a shadow, an edge, and the letters.
+fn Fonts.draw(f: Fonts, w: Words, q: Place, v: View) -> Vec<Sheet> needs { std.tasks.Tasks } {
+    let out: Vec<Sheet> = []
+    if f.all.len() == 0 || w.text == "" { return out }
+    let k = v.k.to_f32()
+    let first = std.num.min(w.font.to_u64(), f.all.len() - 1)
+    let (wide, high) = f.size(w)
+    if w.plate > 0.0 {
+        let pad = w.plate * w.size
+        let plate = Figure { form: .Box, ink: w.plate_ink, filled: true, round: std.num.min(w.size * 0.28, pad + high / 2.0) }
+        if plate.draw(Place { x: q.x, y: q.y, w: wide + pad * 2.0, h: high + pad * 0.9, turn: q.turn }, v) is .Some(s) { out.push(move s) }
+    }
+    let t = q.turn.to_f64() * std.f64.PI / 180.0
+    let (c, s) = (std.f64.cos(t).to_f32(), std.f64.sin(t).to_f32())
+    let (cx, cy) = v.at(q.x, q.y)
+    // Every letter's outline where it belongs in the view.
+    let all: Vec<type.Point> = []
+    let y = -high / 2.0
+    for l in w.text.split("\n") {
+        let (glyphs, long) = f.line(l, first, w.gap)
+        let x = match w.align { 0 => -wide / 2.0, 1 => -long * w.size / 2.0, _ => wide / 2.0 - long * w.size }
+        // The middle of small and large letters is the middle of the line.
+        let base = y + w.lines * w.size / 2.0 + w.size * 0.36
+        for g in glyphs {
+            let em = w.size / f.all[g.font].units
+            for p in f.all[g.font].outline(g.g) {
+                let (px, py) = (x + g.x * w.size + p.x * em, base - p.y * em)
+                all.push(type.Point { x: cx + (px * c - py * s) * k, y: -(cy + (px * s + py * c) * k), on: p.on, last: p.last })
+            }
+        }
+        y += w.lines * w.size
+    }
+    let edge = w.edge * w.size * k
+    let shade = w.shadow * w.size * k
+    let Some(d) = drawn(all, v, std.num.max(edge, shade * 2.5) + 2.0) else { return out }
+    let (x0, y0, dw, dh, cover) = move d
+    if w.shadow > 0.0 {
+        let px = coloured(cover, [0, 0, 0], 0.7)
+        blurred(mut px, dw, dh, shade)
+        let down = std.num.min((shade * 0.5).to_u64(), dh)
+        let moved = Vec.zeroed_u8(px.len())
+        let _ = std.slice.copy_bytes(mut moved[(down * dw * 4)..moved.len()], px[0..(px.len() - down * dw * 4)])
+        out.push(Sheet { x: x0, y: y0, w: dw, h: dh, px: move moved })
+    }
+    if edge > 0.05 { out.push(Sheet { x: x0, y: y0, w: dw, h: dh, px: coloured(grown(cover, dw, dh, edge), w.edge_ink, 1.0) }) }
+    out.push(Sheet { x: x0, y: y0, w: dw, h: dh, px: coloured(cover, w.ink, 1.0) })
+    out
+}
+
+priv fn coloured(cover: [u8], ink: [u8; 3], a: f32) -> Vec<u8> {
+    let px = Vec.zeroed_u8(cover.len() * 4)
+    for i in 0..cover.len() { if cover[i] > 0 {
+        for c in 0..3u64 { px[i * 4 + c] = ink[c] }
+        px[i * 4 + 3] = (cover[i].to_f32() * a + 0.5).to_u8()
+    } }
+    move px
+}
+
+/// Outlines as how much of each point they cover, only where they can be seen, with room around.
+priv fn drawn(points: Vec<type.Point>, v: View, more: f32) -> Option<(u64, u64, u64, u64, Vec<u8>)> {
+    if points.len() == 0 { return .None }
+    let (x0, y0, x1, y1): (f32, f32, f32, f32) = (1.0e9, 1.0e9, -1.0e9, -1.0e9)
+    for p in points {
+        x0 = std.num.min(x0, p.x)
+        x1 = std.num.max(x1, p.x)
+        y0 = std.num.min(y0, -p.y)
+        y1 = std.num.max(y1, -p.y)
+    }
+    let (l, t) = (std.num.max(x0 - more, 0.0).to_u64(), std.num.max(y0 - more, 0.0).to_u64())
+    let (r, b) = (std.num.clamp((x1 + more).ceil(), 0.0, v.w.to_f32()).to_u64(), std.num.clamp((y1 + more).ceil(), 0.0, v.h.to_f32()).to_u64())
+    if r <= l || b <= t { return .None }
+    let (w, h) = (r - l, b - t)
+    let cover = Vec.zeroed_u8(w * h)
+    // A letter at a time: where two touch they're both there.
+    let from: u64 = 0
+    let batch: Vec<type.Point> = []
+    for i in 0..points.len() {
+        batch.push(points[i])
+        if !points[i].last && i + 1 < points.len() { continue }
+        // Contours that belong together overlap; what's far apart is drawn apart.
+        if i + 1 < points.len() && near(batch, points, i + 1) { continue }
+        let d = type.draw(batch, 1.0, 0.0)
+        for y in 0..d.h.to_i64() {
+            let to = y + d.top.to_i64() - t.to_i64()
+            if to < 0 || to >= h.to_i64() { continue }
+            for x in 0..d.w.to_i64() {
+                let at = x + d.left.to_i64() - l.to_i64()
+                if at < 0 || at >= w.to_i64() { continue }
+                let c = d.cover[(y * d.w.to_i64() + x).to_u64()]
+                let o = to.to_u64() * w + at.to_u64()
+                if c > 0 { cover[o] = std.num.max(cover[o], c) }
+            }
+        }
+        batch = []
+        from = i + 1
+    }
+    let _ = from
+    .Some((l, t, w, h, move cover))
+}
+
+/// Whether the contour that begins at `i` lies over what's already there.
+priv fn near(a: Vec<type.Point>, all: Vec<type.Point>, i: u64) -> bool {
+    let (x0, y0, x1, y1): (f32, f32, f32, f32) = (1.0e9, 1.0e9, -1.0e9, -1.0e9)
+    for p in a {
+        x0 = std.num.min(x0, p.x)
+        x1 = std.num.max(x1, p.x)
+        y0 = std.num.min(y0, p.y)
+        y1 = std.num.max(y1, p.y)
+    }
+    let k = i
+    while k < all.len() {
+        if all[k].x >= x0 && all[k].x <= x1 && all[k].y >= y0 && all[k].y <= y1 { return true }
+        if all[k].last { return false }
+        k += 1
+    }
+    false
+}
+
+/// Everything within `r` of what's covered.
+fn grown(cover: [u8], w: u64, h: u64, r: f32) -> Vec<u8> {
+    let far: Vec<f32> = std.Vec.filled(w * h, 1.0e9f32)
+    for i in 0..cover.len() { if cover[i] > 0 {
+        // A point that's half covered has its edge in its middle.
+        let d = 1.0 - cover[i].to_f32() / 255.0
+        far[i] = d * d
+    } }
+    let row: Vec<f32> = []
+    for x in 0..w {
+        row.clear()
+        for y in 0..h { row.push(far[y * w + x]) }
+        let q = nearest(row)
+        for y in 0..h { far[y * w + x] = q[y] }
+    }
+    let out = Vec.zeroed_u8(w * h)
+    for y in 0..h {
+        let q = nearest(far[(y * w)..(y * w + w)])
+        for x in 0..w { out[y * w + x] = (std.num.clamp(r + 0.5 - std.f32.sqrt(q[x]), 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+    }
+    move out
+}
+
+/// How far it is to the nearest along a line, squared, where every place starts with a distance.
+priv fn nearest(f: [f32]) -> Vec<f32> {
+    let n = f.len()
+    let out: Vec<f32> = []
+    // The lowest of all the bowls that stand on the line.
+    let (stand, from): (Vec<u64>, Vec<f32>) = ([], [])
+    for q in 0..n {
+        if f[q] >= 1.0e8 { continue }
+        let s: f32 = -1.0e9
+        while stand.len() > 0 {
+            let p = stand[stand.len() - 1]
+            let (a, b) = (p.to_f32(), q.to_f32())
+            s = (f[q] + b * b - f[p] - a * a) / (2.0 * (b - a))
+            if s > from[from.len() - 1] { break }
+            stand.truncate(stand.len() - 1)
+            from.truncate(from.len() - 1)
+            s = -1.0e9
+        }
+        stand.push(q)
+        from.push(s)
+    }
+    if stand.len() == 0 { return std.Vec.filled(n, 1.0e9f32) }
+    let k: u64 = 0
+    for x in 0..n {
+        while k + 1 < stand.len() && from[k + 1] < x.to_f32() { k += 1 }
+        let d = x.to_f32() - stand[k].to_f32()
+        out.push(d * d + f[stand[k]])
+    }
+    move out
+}
