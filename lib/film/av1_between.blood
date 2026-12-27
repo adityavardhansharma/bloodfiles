@@ -1,0 +1,506 @@
+/// AV1's blocks that are taken from other frames: what's said about them, and what's to be done.
+namespace film
+
+/// A piece of a picture to be fetched: where it goes and where it's from.
+@derive(Copy)
+struct Piece1 {
+    /// 0 fades down into what's there, 1 to the right, 2 it's put there as it is: colour only.
+    how: u8 = 0
+    /// Its place in fours of brightness, and how many it's long.
+    x: u16 = 0
+    y: u16 = 0
+    long: u8 = 0
+    from: u8 = 0
+    mv: u32 = 0
+    filter: [u8; 2] = [0; 2]
+}
+
+/// A block that's put together from one or two pieces of other frames.
+@derive(Copy)
+struct Move1 {
+    x: u16 = 0
+    y: u16 = 0
+    wl: u8 = 0
+    hl: u8 = 0
+    colour: bool = false
+    from: [u8; 2] = [0; 2]
+    mv: [u32; 2] = [0; 2]
+    filter: [u8; 2] = [0; 2]
+    /// 0 one piece, 1 the middle of both, 2 by how far away they are, 3 a wedge, 4 by how much they
+    /// differ; with a guess: 5 fading, 6 a wedge.
+    blend: u8 = 0
+    wedge: u8 = 0
+    turned: bool = false
+    /// How much the first one counts, of sixteen.
+    share: u8 = 8
+    /// Bends: 0 no, 1 its own way, 2 as the whole picture.
+    bends: [u8; 2] = [0; 2]
+    own: [i32; 6] = [0; 6]
+    /// The pieces that belong to it: for colour, and of the blocks beside it.
+    pieces: u8 = 0
+    /// How it's half guessed, what's beside it, and how much picture there is.
+    way: u8 = 0
+    left: [bool; 2] = [false; 2]
+    up: [bool; 2] = [false; 2]
+    room: [u32; 2] = [0; 2]
+}
+
+/// An earlier frame, with all that later ones may want of it.
+struct Kept {
+    px: Frame
+    cdf: Vec<i16> = []
+    /// For each eight points: the frame it came from and the way.
+    from: Vec<u8> = []
+    mv: Vec<u32> = []
+    zones: Vec<u8> = []
+}
+
+/// What a frame is made of: the seven before it, and how things move between them.
+struct Refs1 {
+    kept: Vec<Kept> = []
+    at: [u64; 8] = [0; 8]
+    /// How much larger they are, in parts of 16384.
+    size: [[i32; 2]; 8] = [[16384; 2]; 8]
+    moved: [Bend; 8] = [Bend {}; 8]
+    good: [bool; 8] = [false; 8]
+    /// By eights of the picture: ways that pass there, and how many frames they span.
+    field: Vec<u32> = []
+    span: Vec<i8> = []
+    /// Whose zones were here before.
+    zones: Option<u64> = .None
+    /// Shapes of wedges.
+    wedges: Vec<u8> = []
+}
+
+@inline
+fn Av.has(s: Av, zone: u64, what: u64) -> bool { s.zoned && s.zones[zone].has[what] }
+
+/// Which zone, if it may be the one it was before.
+priv fn Av.zone_still(mut s: Av, mut k: Block, old: Refs1, early: bool) {
+    if !s.zoned { return }
+    let near: u8 = 7
+    if old.zones is .Some(i) {
+        let map: view Vec<u8> = old.kept[i].zones
+        for y in k.r..std.num.min(k.r + k.bh, s.rows) { for x in k.c..std.num.min(k.c + k.bw, s.cols) { near = std.num.min(near, map[y * s.mw + x]) } }
+    } else { near = 0 }
+    if !s.f.zones_told {
+        k.zone = near.to_u64()
+        return
+    }
+    if early && !s.zone_first { return }
+    if !early && k.skip {
+        s.zone(mut k)
+        return
+    }
+    if s.f.zones_before {
+        let j = (if s.up[k.c].zone_same { 1u64 } else { 0 }) + (if s.le[k.r & 31].zone_same { 1u64 } else { 0 })
+        k.zone_same = s.one(F_ZONE_SAME + j * 3, 2) == 1
+        if k.zone_same {
+            k.zone = near.to_u64()
+            return
+        }
+    }
+    s.zone(mut k)
+}
+
+/// How many of the two beside come from frames that are in `those`, a bit for each, less than, as
+/// many as or more than in `these`.
+priv fn more_of(a: Mi, b: Mi, those: u32, these: u32) -> u64 {
+    let (x, y): (u64, u64) = (0, 0)
+    for v in [a.from[0], a.from[1], b.from[0], b.from[1]] { if v > 0 {
+        if those >> v.to_u32() & 1 == 1 { x += 1 }
+        if these >> v.to_u32() & 1 == 1 { y += 1 }
+    } }
+    if x < y { 0 } else if x == y { 1 } else { 2 }
+}
+
+@inline
+priv fn is_later(v: i8) -> bool { v >= 5 }
+
+/// Everything about a block in a frame that's made of others.
+fn Av.said_between(mut s: Av, mut k: Block, old: Refs1) {
+    // Beyond the edge it's as if there were guessed ones.
+    let a = if k.up { s.mi_at(k.r - 1, k.c) } else { Mi {} }
+    let b = if k.left { s.mi_at(k.r, k.c - 1) } else { Mi {} }
+    s.zone_still(mut k, old, true)
+    let special = s.has(k.zone, 5) || s.has(k.zone, 6) || s.has(k.zone, 7)
+    if s.f.pair[1] > 0 && !special && k.wl > 2 && k.hl > 2 {
+        k.silent = s.one(F_SILENT + (a.notes & 1).to_u64() * 3 + (b.notes & 1).to_u64() * 3, 2) == 1
+    }
+    k.skip = k.silent || s.zone_first && s.has(k.zone, 6)
+    if !k.skip { k.skip = s.one(C_EMPTY + ((if k.up && s.up[k.c].skip { 1u64 } else { 0 }) + (if k.left && s.le[k.r & 31].skip { 1u64 } else { 0 })) * 3, 2) == 1 }
+    if !s.zone_first { s.zone_still(mut k, old, false) }
+    s.finer_said(mut k)
+    let (ga, gb) = (a.from[0] <= 0, b.from[0] <= 0)
+    k.copied = if k.silent { true } else if s.has(k.zone, 5) { s.zones[k.zone].by[5] != 0 } else if s.has(k.zone, 7) { true } else {
+        let j: u64 = if k.up && k.left { if ga && gb { 3 } else if ga || gb { 1 } else { 0 } } else if k.up { if ga { 2 } else { 0 } } else if k.left { if gb { 2 } else { 0 } } else { 0 }
+        s.one(F_MOVED + j * 3, 2) == 1
+    }
+    if !k.copied {
+        k.from = [0, -1]
+        s.guess_said(mut k, s.one(F_WAYS_BETWEEN + std.num.min(std.num.min(k.wl, k.hl) - 2, 3) * 14, 13))
+        return
+    }
+    s.sources(mut k, a, b)
+    let both = k.from[1] > 0
+    let w = s.near(k, old)
+    let size = BLOCKS[k.wl - 2][k.hl - 2].to_u64()
+    let how: u64 = if k.silent { 17 } else if s.has(k.zone, 6) || s.has(k.zone, 7) { 15 } else if both {
+        17 + s.one(F_TWO_WAYS + TWO_AS[(w.near_as >> 1) * 5 + std.num.min(w.new_as, 4)].to_u64() * 9, 8)
+    } else if s.one(F_NEW + w.new_as * 3, 2) == 0 { 16 } else if s.one(F_STILL + w.still_as * 3, 2) == 0 { 15 } else { 13 + s.one(F_NEAREST + w.near_as * 3, 2) }
+    k.how = how.to_u8()
+    // Which of those that were found.
+    let which: u64 = 0
+    if how == 16 || how == 24 {
+        for i in 0..2u64 { if w.n > i + 1 {
+            if s.one(F_WHICH + w.which_as(i) * 3, 2) == 0 { break }
+            which = i + 1
+        } }
+    } else if how == 14 || how == 18 || how == 21 || how == 22 {
+        which = 1
+        for i in 1..3u64 { if w.n > i + 1 {
+            if s.one(F_WHICH + w.which_as(i) * 3, 2) == 0 { break }
+            which = i + 1
+        } }
+    }
+    for i in 0..(if both { 2u64 } else { 1 }) {
+        // 13 the nearest, 14 near, 15 as the whole picture, 16 a new one.
+        let one = if how < 17 { how } else if i == 0 { [13u64, 14, 13, 16, 14, 16, 15, 16][how - 17] } else { [13u64, 14, 16, 13, 16, 14, 15, 16][how - 17] }
+        let v = if one == 15 { w.all[i] } else { w.mv[if one == 13 || one == 16 && w.n <= 1 { 0 } else { which }][i] }
+        if one == 16 {
+            let joint = s.one(F_JOINT, 4)
+            let (d, r) = (down2(v), right2(v))
+            if joint >= 2 { d += s.further(0) }
+            if joint & 1 == 1 { r += s.further(1) }
+            v = way2(d, r)
+        }
+        k.mv2[i] = v
+    }
+    let g = std.num.min(std.num.min(k.wl, k.hl) - 2, 3)
+    // Half of it may be guessed.
+    if !k.silent && s.o.half_guessed && !both && size >= 3 && size <= 9 { if s.one(F_HALF + (g - 1) * 3, 2) == 1 {
+        k.half = true
+        k.half_way = s.one(F_HALF_WAY + (g - 1) * 5, 4).to_u8()
+        k.from[1] = 0
+        k.blend = 5
+        if s.one(F_HALF_WEDGE + size * 3, 2) == 1 {
+            k.blend = 6
+            k.wedge = s.one(F_WEDGE + size * 17, 16).to_u8()
+        }
+    } }
+    s.bending(mut k, old, size)
+    // How two are mixed.
+    if both && !k.silent {
+        if s.o.masked {
+            let j = (if a.from[1] > 0 { (a.notes >> 1 & 1).to_u64() } else if a.from[0] == 7 { 3 } else { 0 }) + (if b.from[1] > 0 { (b.notes >> 1 & 1).to_u64() } else if b.from[0] == 7 { 3 } else { 0 })
+            k.masked = s.one(F_MASKED + std.num.min(j, 5) * 3, 2) == 1
+        }
+        if k.masked {
+            let shaped = size >= 3 && size <= 9 || size == 18 || size == 19
+            k.blend = if shaped { if s.one(F_BLEND + size * 3, 2) == 0 { 3u8 } else { 4 } } else { 4 }
+            if k.blend == 3 { k.wedge = s.one(F_WEDGE + size * 17, 16).to_u8() }
+            k.turned = s.b.bit(s.d) == 1
+        } else {
+            k.blend = 1
+            if s.o.by_distance {
+                let (d0, d1) = (s.o.gap(s.f.turns[k.from[0].to_u64()], s.f.turn).abs(), s.o.gap(s.f.turns[k.from[1].to_u64()], s.f.turn).abs())
+                let j: u64 = if d0 == d1 { 3 } else { 0 }
+                j += if a.from[1] > 0 { (a.notes >> 2 & 1).to_u64() } else if a.from[0] == 7 { 1 } else { 0 }
+                j += if b.from[1] > 0 { (b.notes >> 2 & 1).to_u64() } else if b.from[0] == 7 { 1 } else { 0 }
+                k.even = s.one(F_EVEN + j * 3, 2) == 1
+                if !k.even { k.blend = 2 }
+            }
+        }
+    } else if both { k.blend = 1 }
+    // How points in between are found.
+    if s.f.filter == 4 {
+        let large = k.wl > 2 && k.hl > 2
+        let needed = if k.silent || k.bends == 2 { false } else if large && how == 15 { s.f.moved[k.from[0].to_u64()].kind == 1 } else if large && how == 23 {
+            s.f.moved[k.from[0].to_u64()].kind == 1 || s.f.moved[k.from[1].to_u64()].kind == 1
+        } else { true }
+        if needed {
+            for d in 0..(if s.o.two_filters { 2u64 } else { 1 }) {
+                let (x, y): (u64, u64) = (if k.left && (b.from[0] == k.from[0] || b.from[1] == k.from[0]) { b.filter[d].to_u64() } else { 3 }, if k.up && (a.from[0] == k.from[0] || a.from[1] == k.from[0]) { a.filter[d].to_u64() } else { 3 })
+                let j = (d * 2 + (if both { 1u64 } else { 0 })) * 4 + (if x == y { x } else if x == 3 { y } else if y == 3 { x } else { 3 })
+                k.filter[d] = s.one(F_FILTER + j * 4, 3).to_u8()
+            }
+            if !s.o.two_filters { k.filter[1] = k.filter[0] }
+        }
+    } else { k.filter = [s.f.filter, s.f.filter] }
+}
+
+/// By what's told of new ways and of near ones.
+priv const TWO_AS: [u8; 15] = [0, 1, 1, 1, 1, 1, 2, 3, 4, 4, 4, 4, 5, 6, 7]
+
+/// From which frames it comes.
+priv fn Av.sources(mut s: Av, mut k: Block, a: Mi, b: Mi) {
+    if k.silent {
+        k.from = [s.f.pair[0].to_i8(), s.f.pair[1].to_i8()]
+        return
+    }
+    k.from = [1, -1]
+    if s.has(k.zone, 5) {
+        k.from[0] = s.zones[k.zone].by[5].to_i8()
+        return
+    }
+    if s.has(k.zone, 6) || s.has(k.zone, 7) { return }
+    let (a1, b1) = (a.from[1] <= 0, b.from[1] <= 0)
+    let (ga, gb) = (a.from[0] <= 0, b.from[0] <= 0)
+    let two = false
+    if s.f.two && k.wl > 2 && k.hl > 2 {
+        let (la, lb) = (is_later(a.from[0]), is_later(b.from[0]))
+        let j: u64 = if k.up && k.left {
+            if a1 && b1 { if la != lb { 1 } else { 0 } } else if a1 { if la || ga { 3 } else { 2 } } else if b1 { if lb || gb { 3 } else { 2 } } else { 4 }
+        } else if k.up { if a1 { if la { 1 } else { 0 } } else { 3 } } else if k.left { if b1 { if lb { 1 } else { 0 } } else { 3 } } else { 1 }
+        two = s.one(F_TWO + j * 3, 2) == 1
+    }
+    // Bits: 1 the last, 2 the one before it, 3 the third, 4 the best, 5 to 7 later ones.
+    let early = more_of(a, b, 0b110, 0b11000)
+    let last = more_of(a, b, 0b10, 0b100)
+    let best = more_of(a, b, 0b1000, 0b10000)
+    let far = more_of(a, b, 0b1100000, 0b10000000)
+    let next = more_of(a, b, 0b100000, 0b1000000)
+    let ahead = more_of(a, b, 0b11110, 0b11100000)
+    if !two {
+        k.from[0] = if s.one(F_FROM + ahead * 18, 2) == 1 {
+            if s.one(F_FROM + far * 18 + 3, 2) == 1 { 7i8 } else if s.one(F_FROM + next * 18 + 15, 2) == 1 { 6 } else { 5 }
+        } else if s.one(F_FROM + early * 18 + 6, 2) == 1 {
+            if s.one(F_FROM + best * 18 + 12, 2) == 1 { 4 } else { 3 }
+        } else if s.one(F_FROM + last * 18 + 9, 2) == 1 { 2 } else { 1 }
+        return
+    }
+    if s.one(F_SAME_SIDE + side_as(k, a, b) * 3, 2) == 0 {
+        k.from = if s.one(F_SAME_FROM + ahead * 9, 2) == 1 { [5i8, 7] } else if s.one(F_SAME_FROM + more_of(a, b, 0b100, 0b11000) * 9 + 3, 2) == 1 {
+            if s.one(F_SAME_FROM + best * 9 + 6, 2) == 1 { [1i8, 4] } else { [1i8, 3] }
+        } else { [1i8, 2] }
+        return
+    }
+    k.from[0] = if s.one(F_TWO_FROM + early * 9, 2) == 0 { if s.one(F_TWO_FROM + last * 9 + 3, 2) == 1 { 2i8 } else { 1 } } else if s.one(F_TWO_FROM + best * 9 + 6, 2) == 1 { 4 } else { 3 }
+    k.from[1] = if s.one(F_TWO_BACK + far * 6, 2) == 1 { 7i8 } else if s.one(F_TWO_BACK + next * 6 + 3, 2) == 1 { 6 } else { 5 }
+}
+
+/// Whether both come from the same side, by what's beside.
+priv fn side_as(k: Block, a: Mi, b: Mi) -> u64 {
+    let (ga, gb) = (a.from[0] <= 0, b.from[0] <= 0)
+    let (two_a, two_b) = (k.up && !ga && a.from[1] > 0, k.left && !gb && b.from[1] > 0)
+    let one_a = two_a && is_later(a.from[0]) == is_later(a.from[1])
+    let one_b = two_b && is_later(b.from[0]) == is_later(b.from[1])
+    if k.up && !ga && k.left && !gb {
+        let same: u64 = if is_later(a.from[0]) == is_later(b.from[0]) { 1 } else { 0 }
+        return if !two_a && !two_b { 1 + 2 * same } else if !two_a { if one_b { 3 + same } else { 1 } } else if !two_b { if one_a { 3 + same } else { 1 } } else if !one_a && !one_b { 0 } else if !one_a || !one_b { 2 } else if (a.from[0] == 5) == (b.from[0] == 5) { 4 } else { 3 }
+    }
+    if k.up && k.left { return if two_a { if one_a { 3 } else { 1 } } else if two_b { if one_b { 3 } else { 1 } } else { 2 } }
+    if two_a { if one_a { 4 } else { 0 } } else if two_b { if one_b { 4 } else { 0 } } else { 2 }
+}
+
+/// By how much a new way differs, down (0) or to the right (1).
+priv fn Av.further(mut s: Av, i: u64) -> i32 {
+    let back = s.one(F_SIGN + i * 3, 2) == 1
+    let class = s.one(F_CLASS + i * 12, 11)
+    let (d, part, fine): (i32, i32, i32) = (0, 3, 1)
+    if class == 0 {
+        d = s.one(F_LOW + i * 3, 2).to_i32()
+        if !s.f.whole { part = s.one(F_LOW_PART + (i * 2 + d.to_u64()) * 5, 4).to_i32() }
+        if s.f.eighths { fine = s.one(F_LOW_FINE + i * 3, 2).to_i32() }
+    } else {
+        for j in 0..class { d |= s.one(F_BIT + (i * 10 + j) * 3, 2).to_i32() << j.to_i32() }
+        if !s.f.whole { part = s.one(F_PART + i * 5, 4).to_i32() }
+        if s.f.eighths { fine = s.one(F_FINE + i * 3, 2).to_i32() }
+        d += 1i32 << class.to_i32()
+    }
+    let v = (d << 3 | part << 1 | fine) + 1
+    if back { 0 - v } else { v }
+}
+
+/// Whether a block is mixed with what's beside it, or bends as that does.
+priv fn Av.bending(mut s: Av, mut k: Block, old: Refs1, size: u64) {
+    if k.silent || !s.f.bends || k.wl < 3 || k.hl < 3 || k.from[1] >= 0 { return }
+    let from = k.from[0].to_u64()
+    if !s.f.whole && k.how == 15 && s.f.moved[from].kind > 1 { return }
+    if !s.beside_moved(k) { return }
+    let w = s.samples(k)
+    if s.f.whole || w.n == 0 || !s.f.warps || old.size[from][0] != 16384 || old.size[from][1] != 16384 {
+        k.bends = s.one(F_LAPS + size * 3, 2).to_u8()
+        return
+    }
+    k.bends = s.one(F_BENDS + size * 4, 3).to_u8()
+    if k.bends == 2 { if bent_as(k, w) is .Some(m) {
+        k.own = m
+        k.own_good = true
+    } }
+}
+
+@inline
+@overflow(wrap)
+priv fn both1(a: i64, b: i64) -> i64 { (a * b >> 2) + a + b }
+
+/// By how much is it divided: a shift and a factor.
+@overflow(wrap)
+priv fn dividing(d: i64) -> (i64, i64) {
+    let a = d.abs()
+    let n = 63 - a.cast_unsigned().leading_zeros().to_i64()
+    let e = a - (1i64 << n)
+    let f = if n > 8 { e + (1i64 << n - 9) >> n - 8 } else { e << 8 - n }
+    let v = (2 * 16384 * 256 + (256 + f)) / (2 * (256 + f))
+    (n + 14, if d < 0 { 0 - v } else { v })
+}
+
+@overflow(wrap)
+priv fn divided(v: i64, by: i64, shift: i64) -> i64 {
+    let x = v * by
+    if shift == 0 { return x }
+    if x < 0 { 0 - (0 - x + (1i64 << shift - 1) >> shift) } else { x + (1i64 << shift - 1) >> shift }
+}
+
+@inline
+priv fn within1(lo: i64, hi: i64, v: i64) -> i64 { std.num.max(lo, std.num.min(hi, v)) }
+
+/// How a block bends, from how those beside it moved: whatever fits them best.
+@overflow(wrap)
+priv fn bent_as(k: Block, w: Moves8) -> Option<[i32; 6]> {
+    let (a00, a01, a11, x0, x1, y0, y1): (i64, i64, i64, i64, i64, i64, i64) = (0, 0, 0, 0, 0, 0, 0)
+    let (my, mx) = ((k.r * 4 + k.bh * 2).to_i64() - 1, (k.c * 4 + k.bw * 2).to_i64() - 1)
+    let (vy, vx) = (down2(k.mv2[0]).to_i64(), right2(k.mv2[0]).to_i64())
+    for i in 0..w.n {
+        let (sy, sx) = (w.at[i][0].to_i64() - my * 8, w.at[i][1].to_i64() - mx * 8)
+        let (dy, dx) = (w.at[i][2].to_i64() - my * 8 - vy, w.at[i][3].to_i64() - mx * 8 - vx)
+        if (sx - dx).abs() >= 256 || (sy - dy).abs() >= 256 { continue }
+        a00 += both1(sx, sx) + 8
+        a01 += both1(sx, sy) + 4
+        a11 += both1(sy, sy) + 8
+        x0 += both1(sx, dx) + 8
+        x1 += both1(sy, dx) + 4
+        y0 += both1(sx, dy) + 4
+        y1 += both1(sy, dy) + 8
+    }
+    let det = a00 * a11 - a01 * a01
+    if det == 0 { return .None }
+    let (shift, by) = dividing(det)
+    shift -= 16
+    if shift < 0 {
+        by = by << 0 - shift
+        shift = 0
+    }
+    let m: [i64; 6] = [0; 6]
+    m[2] = within1(65536 - 8191, 65536 + 8191, divided(a11 * x0 - a01 * x1, by, shift))
+    m[3] = within1(-8191, 8191, divided(a00 * x1 - a01 * x0, by, shift))
+    m[4] = within1(-8191, 8191, divided(a11 * y0 - a01 * y1, by, shift))
+    m[5] = within1(65536 - 8191, 65536 + 8191, divided(a00 * y1 - a01 * y0, by, shift))
+    m[0] = within1(0 - (1i64 << 23), (1i64 << 23) - 1, vx * 8192 - (mx * (m[2] - 65536) + my * m[3]))
+    m[1] = within1(0 - (1i64 << 23), (1i64 << 23) - 1, vy * 8192 - (mx * m[4] + my * (m[5] - 65536)))
+    let out: [i32; 6] = [m[0].to_i32(), m[1].to_i32(), m[2].to_i32(), m[3].to_i32(), m[4].to_i32(), m[5].to_i32()]
+    if leans(out) is .Some(_) { .Some(out) } else { .None }
+}
+
+/// A bend as two slants, one after the other: how much more to the right a point is found for each
+/// to the right and for each down, and then the same for down. Nothing if it's too much.
+@overflow(wrap)
+fn leans(m: [i32; 6]) -> Option<[i32; 4]> {
+    if m[2] <= 0 { return .None }
+    let (shift, by) = dividing(m[2].to_i64())
+    let a = within1(-32768, 32767, m[2].to_i64() - 65536)
+    let b = within1(-32768, 32767, m[3].to_i64())
+    let c = within1(-32768, 32767, divided(m[4].to_i64() << 16, by, shift))
+    let d = within1(-32768, 32767, m[5].to_i64() - divided(m[3].to_i64() * m[4].to_i64(), by, shift) - 65536)
+    let o: [i32; 4] = [slant(a), slant(b), slant(c), slant(d)]
+    if 4 * o[0].abs() + 7 * o[1].abs() >= 65536 || 4 * o[2].abs() + 4 * o[3].abs() >= 65536 { return .None }
+    .Some(o)
+}
+
+priv fn slant(v: i64) -> i32 { rounded(v, 6).to_i32() << 6 }
+
+/// How much the first of two frames counts, of sixteen, by how far both are away.
+priv fn Av.share_of(s: Av, k: Block) -> u8 {
+    let d0 = clamp(0, 31, s.o.gap(s.f.turns[k.from[1].to_u64()], s.f.turn).abs())
+    let d1 = clamp(0, 31, s.o.gap(s.f.turns[k.from[0].to_u64()], s.f.turn).abs())
+    let nearer = d0 <= d1
+    let i: u64 = 3
+    if d0 > 0 && d1 > 0 {
+        i = 0
+        while i < 3 {
+            let far = [3i32, 5, 7][i]
+            if (if nearer { d0 * far > d1 * 2 } else { d0 * 2 < d1 * far }) { break }
+            i += 1
+        }
+    }
+    let more = [9u8, 11, 12, 13][i]
+    if nearer { 16 - more } else { more }
+}
+
+/// Writes down what's to be fetched for a block.
+fn Av.recorded(mut s: Av, k: Block, old: Refs1) {
+    let (sx, sy) = s.halves(1)
+    let m = Move1 { x: k.c.to_u16(), y: k.r.to_u16(), wl: k.wl.to_u8(), hl: k.hl.to_u8(), colour: k.colour, mv: k.mv2, filter: k.filter, blend: k.blend, wedge: k.wedge, turned: k.turned }
+    let n: u64 = if k.from[1] > 0 { 2 } else { 1 }
+    for i in 0..n {
+        let from = k.from[i].to_u64()
+        m.from[i] = from.to_u8()
+        if s.f.whole { continue }
+        if k.bends == 2 && k.own_good { m.bends[i] = 1 } else if (k.how == 15 || k.how == 23) && s.f.moved[from].kind > 1 && old.size[from][0] == 16384 && old.size[from][1] == 16384 && old.good[from] { m.bends[i] = 2 }
+    }
+    m.own = k.own
+    if k.blend == 2 { m.share = s.share_of(k) }
+    if k.half {
+        m.way = [0u8, 1, 2, 9][k.half_way.to_u64()]
+        m.left = [k.left, k.left_c]
+        m.up = [k.up, k.up_c]
+        m.room = [((s.cols - k.c) * 4).to_u32(), ((s.rows - k.r) * 4).to_u32()]
+    }
+    let many: u8 = 0
+    if k.colour && (k.bw == 1 && sx == 1 || k.bh == 1 && sy == 1) {
+        // Colour of very small blocks: each of those that share it brings its own.
+        let (x0, y0) = (if k.bw == 1 && sx == 1 { k.c - 1 } else { k.c }, if k.bh == 1 && sy == 1 { k.r - 1 } else { k.r })
+        let all = true
+        for y in y0..(k.r + 1) { for x in x0..(k.c + 1) { if !(y == k.r && x == k.c) && s.mi_at(y, x).from[0] <= 0 { all = false } } }
+        if all { for y in y0..(k.r + 1) { for x in x0..(k.c + 1) {
+            let q = if y == k.r && x == k.c { Mi { from: k.from, filter: k.filter, mv: k.mv2 } } else { s.mi_at(y, x) }
+            s.load.pieces.push(Piece1 { how: 2, x: x.to_u16(), y: y.to_u16(), from: q.from[0].to_u8(), mv: q.mv[0], filter: q.filter })
+            many += 1
+        } } }
+    }
+    if k.bends == 1 {
+        for pass in 0..2u64 {
+            if !(if pass == 0 { k.up } else { k.left }) { continue }
+            let (at, long, most) = if pass == 0 { (k.c, k.wl - 2, std.num.min(s.cols, k.c + k.bw)) } else { (k.r, k.hl - 2, std.num.min(s.rows, k.r + k.bh)) }
+            let count: u64 = 0
+            while count < std.num.min(4, long) && at < most {
+                let q = if pass == 0 { s.mi_at(k.r - 1, at | 1) } else { s.mi_at(at | 1, k.c - 1) }
+                let step = std.num.max(2, std.num.min(16, 1u64 << (if pass == 0 { q.wl } else { q.hl }).to_u64() - 2))
+                if q.from[0] > 0 {
+                    count += 1
+                    many += 1
+                    let p = Piece1 { how: pass.to_u8(), x: k.c.to_u16(), y: k.r.to_u16(), long: step.to_u8(), from: q.from[0].to_u8(), mv: q.mv[0], filter: q.filter }
+                    if pass == 0 { p.x = at.to_u16() } else { p.y = at.to_u16() }
+                    s.load.pieces.push(p)
+                }
+                at += step
+            }
+        }
+    }
+    m.pieces = many
+    s.load.moves.push(m)
+    s.load.deeds.push(Deed { what: 3 })
+}
+
+/// What a block leaves for those after it, in this frame and in later ones.
+fn Av.left_behind(mut s: Av, k: Block) {
+    let v = Mi { from: k.from, way: k.how, wl: k.wl.to_u8(), hl: k.hl.to_u8(), notes: (if k.silent { 1u8 } else { 0 }) | (if k.masked { 2u8 } else { 0 }) | (if k.even { 4u8 } else { 0 }), filter: k.filter, mv: k.mv2 }
+    for y in k.r..(k.r + k.bh) {
+        let at = (y & 63) * s.mw + k.c
+        std.slice.fill(mut s.mi[at..(at + k.bw)], v)
+    }
+    if !k.copied { return }
+    let (from, mv): (u8, u32) = (0, 0)
+    for i in 0..2u64 { if k.from[i] > 0 { if s.o.gap(s.f.turns[k.from[i].to_u64()], s.f.turn) < 0 && down2(k.mv2[i]).abs() <= 4095 && right2(k.mv2[i]).abs() <= 4095 {
+        from = k.from[i].to_u8()
+        mv = k.mv2[i]
+    } } }
+    if from == 0 { return }
+    let (x0, x1) = (k.c >> 1, std.num.min(k.c + k.bw, s.cols) >> 1)
+    if x1 <= x0 { return }
+    for y in (k.r >> 1)..(std.num.min(k.r + k.bh, s.rows) >> 1) {
+        let at = y * (s.cols >> 1)
+        std.slice.fill(mut s.went_from[(at + x0)..(at + x1)], from)
+        std.slice.fill(mut s.went[(at + x0)..(at + x1)], mv)
+    }
+}

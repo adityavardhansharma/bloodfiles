@@ -1,0 +1,402 @@
+/// Where AV1's blocks come from: guessed from what blocks beside them did, and from what was there
+/// in earlier frames.
+namespace film
+
+/// What a block of fours leaves behind in frames made of others.
+@derive(Copy)
+struct Mi {
+    /// The frames it comes from: 0 it's guessed from what's beside it, -1 there's no second one.
+    from: [i8; 2] = [0, -1]
+    way: u8 = 0
+    wl: u8 = 2
+    hl: u8 = 2
+    /// 1 it said nothing, 2 its mix has a mask, 4 it's mixed evenly.
+    notes: u8 = 0
+    filter: [u8; 2] = [0; 2]
+    mv: [u32; 2] = [0; 2]
+}
+
+/// Ways down and to the right, in eighths of a point, in one number.
+@inline(always)
+@overflow(wrap)
+fn way2(down: i32, right: i32) -> u32 { down.to_u32() << 16 | right.to_u32() & 0xFFFF }
+@inline(always)
+@overflow(wrap)
+fn down2(v: u32) -> i32 { v.to_i32() >> 16 }
+@inline(always)
+@overflow(wrap)
+fn right2(v: u32) -> i32 { v.to_i32() << 16 >> 16 }
+
+/// What was found: ways for one frame or two, the likeliest first, and what they say about what
+/// will be told.
+@derive(Copy)
+struct Near {
+    n: u64 = 0
+    mv: [[u32; 2]; 10] = [[0; 2]; 10]
+    weight: [u32; 10] = [0; 10]
+    /// How the whole picture moves there.
+    all: [u32; 2] = [0; 2]
+    new: bool = false
+    met: bool = false
+    new_as: u64 = 0
+    near_as: u64 = 0
+    still_as: u64 = 0
+}
+
+/// How many rows of fours are remembered: two of the largest squares.
+const MI_ROWS: u64 = 64
+
+@inline(always)
+fn Av.mi_at(s: Av, r: u64, c: u64) -> Mi { s.mi[(r & 63) * s.mw + c] }
+
+/// Rounded towards nothing's side.
+@inline
+fn rounded(v: i64, by: u32) -> i64 { if v < 0 { 0 - (0 - v + (1i64 << by.to_i64() - 1) >> by.to_i64()) } else { v + (1i64 << by.to_i64() - 1) >> by.to_i64() } }
+
+/// As fine as ways are in this frame.
+@inline
+fn Told1.fit(f: Told1, v: u32) -> u32 { if f.eighths { v } else { way2(f.fit1(down2(v)), f.fit1(right2(v))) } }
+
+priv fn Told1.fit1(f: Told1, v: i32) -> i32 {
+    if f.whole {
+        let a = v.abs() + 3 >> 3 << 3
+        return if v > 0 { a } else { 0 - a }
+    }
+    if v & 1 == 0 { v } else if v > 0 { v - 1 } else { v + 1 }
+}
+
+/// How the whole picture moves at a block.
+priv fn Av.with_all(s: Av, k: Block, from: i8) -> u32 {
+    if from <= 0 { return 0 }
+    let m = s.f.moved[from.to_u64()]
+    if m.kind == 0 { return 0 }
+    if m.kind == 1 { return s.f.fit(way2(m.by[0] >> 13, m.by[1] >> 13)) }
+    let (x, y) = ((k.c * 4 + k.bw * 2).to_i64() - 1, (k.r * 4 + k.bh * 2).to_i64() - 1)
+    let xc = (m.by[2] - 65536).to_i64() * x + m.by[3].to_i64() * y + m.by[0].to_i64()
+    let yc = m.by[4].to_i64() * x + (m.by[5] - 65536).to_i64() * y + m.by[1].to_i64()
+    s.f.fit(if s.f.eighths { way2(rounded(yc, 13).to_i32(), rounded(xc, 13).to_i32()) } else { way2(rounded(yc, 14).to_i32() * 2, rounded(xc, 14).to_i32() * 2) })
+}
+
+@inline
+fn is_new(way: u8) -> bool { way == 16 || way == 24 || way >= 19 && way <= 22 }
+
+/// Counts for one that's there already, or is put behind the others.
+@inline
+priv fn Near.add(mut w: Near, a: u32, b: u32, weight: u32) {
+    for i in 0..w.n { if w.mv[i][0] == a && w.mv[i][1] == b {
+        w.weight[i] += weight
+        return
+    } }
+    if w.n >= 8 { return }
+    w.mv[w.n] = [a, b]
+    w.weight[w.n] = weight
+    w.n += 1
+}
+
+/// What a block that's there says for this one.
+priv fn Av.heed(s: Av, mut w: Near, k: Block, m: Mi, weight: u32) {
+    if m.from[0] <= 0 { return }
+    if k.from[1] > 0 {
+        if m.from[0] != k.from[0] || m.from[1] != k.from[1] { return }
+        let v = m.mv
+        if m.way == 23 { for i in 0..2u64 { if s.f.moved[k.from[i].to_u64()].kind > 1 { v[i] = w.all[i] } } }
+        w.met = true
+        if is_new(m.way) { w.new = true }
+        w.add(s.f.fit(v[0]), s.f.fit(v[1]), weight)
+        return
+    }
+    for i in 0..2u64 { if m.from[i] == k.from[0] {
+        let v = m.mv[i]
+        if (m.way == 15 || m.way == 23) && m.wl > 2 && m.hl > 2 && s.f.moved[k.from[0].to_u64()].kind > 1 { v = w.all[0] }
+        w.met = true
+        if is_new(m.way) { w.new = true }
+        w.add(s.f.fit(v), 0, weight)
+    } }
+}
+
+/// Those in a row above or a column to the left, `far` away.
+priv fn Av.along(s: Av, mut w: Near, k: Block, far: u64, row: bool) {
+    let (long, at, most) = if row { (k.bw, k.c, s.cols) } else { (k.bh, k.r, s.rows) }
+    let end = std.num.min(std.num.min(long, most - at), 16)
+    let off: u64 = if far > 1 { 1 - (at & 1) } else { 0 }
+    let line = if row { k.r } else { k.c }
+    let away = if far > 1 { far - (line & 1) } else { 1 }
+    if line < (if row { s.r0 } else { s.c0 }) + away { return }
+    let line = line - away
+    let i: u64 = 0
+    while i < end {
+        let x = at + off + i
+        if x >= (if row { s.c1 } else { s.r1 }) { break }
+        let m = if row { s.mi_at(line, x) } else { s.mi_at(x, line) }
+        let len = std.num.min(long, 1u64 << (if row { m.wl } else { m.hl }).to_u64() - 2)
+        if far > 1 { len = std.num.max(len, 2) }
+        if long >= 16 { len = std.num.max(len, 4) }
+        s.heed(mut w, k, m, len.to_u32() * 2)
+        i += len
+    }
+}
+
+/// Whether what's above to the right of a block is there already.
+fn Av.beyond_right(s: Av, k: Block) -> bool {
+    let mask: u64 = if s.o.big { 31 } else { 15 }
+    k.up && k.c + k.bw < s.c1 && s.done[0][k.r & mask] >> (k.c & mask) + k.bw + 1 & 1 == 1
+}
+
+/// Where a way leads that covers `den` frames, if it's `num`.
+@inline
+fn stretched(v: u32, num: i32, den: i32) -> u32 {
+    let by = clamp(-31, 31, num).to_i64() * SHARES[std.num.min(den, 31).to_u64()].to_i64()
+    way2(clamp(-16383, 16383, rounded(down2(v).to_i64() * by, 14).to_i32()), clamp(-16383, 16383, rounded(right2(v).to_i64() * by, 14).to_i32()))
+}
+
+const SHARES: [i32; 32] = [0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092, 1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528]
+
+/// What passes through a place on its way from an earlier frame to a later one.
+priv fn Av.passing(s: Av, mut w: Near, k: Block, old: Refs1, dr: u64, dc: u64) {
+    let (r, c) = (k.r + dr | 1, k.c + dc | 1)
+    if r >= s.r1 || c >= s.c1 { return }
+    if dr == 0 && dc == 0 { w.still_as = 1 }
+    let at = (r >> 1) * (s.cols >> 1) + (c >> 1)
+    let den = old.span[at].to_i32()
+    if den == 0 { return }
+    let v = old.field[at]
+    let a = s.f.fit(stretched(v, s.o.gap(s.f.turn, s.f.turns[k.from[0].to_u64()]), den))
+    let b = if k.from[1] > 0 { s.f.fit(stretched(v, s.o.gap(s.f.turn, s.f.turns[k.from[1].to_u64()]), den)) } else { 0 }
+    if dr == 0 && dc == 0 {
+        let far = (down2(a) - down2(w.all[0])).abs() >= 16 || (right2(a) - right2(w.all[0])).abs() >= 16
+        if k.from[1] > 0 { far = far || (down2(b) - down2(w.all[1])).abs() >= 16 || (right2(b) - right2(w.all[1])).abs() >= 16 }
+        w.still_as = if far { 1 } else { 0 }
+    }
+    w.add(a, b, 2)
+}
+
+/// The heaviest first; those that weigh the same stay as they are.
+priv fn Near.sort(mut w: Near, from: u64, to: u64) {
+    let end = to
+    while end > from {
+        let last = from
+        for i in (from + 1)..end { if w.weight[i - 1] < w.weight[i] {
+            let (a, b) = (w.mv[i], w.weight[i])
+            w.mv[i] = w.mv[i - 1]
+            w.weight[i] = w.weight[i - 1]
+            w.mv[i - 1] = a
+            w.weight[i - 1] = b
+            last = i
+        } }
+        end = last
+    }
+}
+
+/// Looks for ways a block may take.
+fn Av.near(s: Av, k: Block, old: Refs1) -> Near {
+    let w = Near {}
+    w.all = [s.with_all(k, k.from[0]), if k.from[1] > 0 { s.with_all(k, k.from[1]) } else { 0 }]
+    s.along(mut w, k, 1, true)
+    let above = w.met
+    w.met = false
+    s.along(mut w, k, 1, false)
+    let left = w.met
+    w.met = false
+    if std.num.max(k.bw, k.bh) <= 16 && s.beyond_right(k) { s.heed(mut w, k, s.mi_at(k.r - 1, k.c + k.bw), 4) }
+    above = above || w.met
+    let close = (if above { 1u64 } else { 0 }) + (if left { 1u64 } else { 0 })
+    let (first, new) = (w.n, w.new)
+    for i in 0..first { w.weight[i] += 640 }
+    if s.f.field {
+        let (down, across) = (if k.bh >= 16 { 4u64 } else { 2 }, if k.bw >= 16 { 4u64 } else { 2 })
+        let y: u64 = 0
+        while y < std.num.min(k.bh, 16) {
+            let x: u64 = 0
+            while x < std.num.min(k.bw, 16) {
+                s.passing(mut w, k, old, y, x)
+                x += across
+            }
+            y += down
+        }
+        if k.bh >= 2 && k.bh < 16 && k.bw >= 2 && k.bw < 16 {
+            let (r, c) = (k.r & 15, k.c & 15)
+            // Only within the same 64.
+            if r + k.bh < 16 && c >= 2 { s.passing_left(mut w, k, old) }
+            if r + k.bh < 16 && c + k.bw < 16 { s.passing(mut w, k, old, k.bh, k.bw) }
+            if c + k.bw < 16 { s.passing(mut w, k, old, k.bh - 2, k.bw) }
+        }
+    }
+    w.met = false
+    if k.up && k.left { s.heed(mut w, k, s.mi_at(k.r - 1, k.c - 1), 4) }
+    s.along(mut w, k, 3, true)
+    above = above || w.met
+    w.met = false
+    s.along(mut w, k, 3, false)
+    left = left || w.met
+    w.met = false
+    if k.bh > 1 { s.along(mut w, k, 5, true) }
+    above = above || w.met
+    w.met = false
+    if k.bw > 1 { s.along(mut w, k, 5, false) }
+    left = left || w.met
+    let all = (if above { 1u64 } else { 0 }) + (if left { 1u64 } else { 0 })
+    w.sort(0, first)
+    w.sort(first, w.n)
+    if w.n < 2 { s.more_near(mut w, k) }
+    let n = if k.from[1] > 0 { 2u64 } else { 1 }
+    for i in 0..w.n { for j in 0..n {
+        let v = held_in([down2(w.mv[i][j]), right2(w.mv[i][j])], k, s.rows, s.cols)
+        w.mv[i][j] = way2(v[0], v[1])
+    } }
+    if close == 0 {
+        w.new_as = std.num.min(all, 1)
+        w.near_as = all
+    } else if close == 1 {
+        w.new_as = if new { 2 } else { 3 }
+        w.near_as = 2 + all
+    } else {
+        w.new_as = if new { 4 } else { 5 }
+        w.near_as = 5
+    }
+    w
+}
+
+/// The one below to the left: two fours before the block.
+priv fn Av.passing_left(s: Av, mut w: Near, k: Block, old: Refs1) {
+    if k.c < s.c0 + 2 && (k.c - 2 | 1) < s.c0 { return }
+    let q = Block { r: k.r, c: k.c - 2, wl: k.wl, hl: k.hl, bw: k.bw, bh: k.bh, up: k.up, left: k.left, from: k.from }
+    s.passing(mut w, q, old, k.bh, 0)
+}
+
+/// How likely it is that the next one is meant, by how the weights lie.
+fn Near.which_as(w: Near, i: u64) -> u64 {
+    if i + 1 >= w.n { 0 } else if w.weight[i] < 640 { 2 } else if w.weight[i + 1] < 640 { 1 } else { 0 }
+}
+
+@inline
+@overflow(wrap)
+priv fn turned2(v: u32) -> u32 { way2(0 - down2(v), 0 - right2(v)) }
+
+/// If there are fewer than two: those that come from other frames, turned if they go the other way
+/// in time; then how the whole picture moves.
+priv fn Av.more_near(s: Av, mut w: Near, k: Block) {
+    let long = std.num.min(std.num.min(std.num.min(16, k.bw), s.cols - k.c), std.num.min(std.num.min(16, k.bh), s.rows - k.r))
+    let both = k.from[1] > 0
+    let (same, other): ([[u32; 2]; 2], [[u32; 2]; 2]) = ([[0; 2]; 2], [[0; 2]; 2])
+    let (ns, no): ([u64; 2], [u64; 2]) = ([0; 2], [0; 2])
+    for pass in 0..2u64 {
+        if !(if pass == 0 { k.up } else { k.left }) { continue }
+        let i: u64 = 0
+        while i < long && w.n < 2 {
+            let m = if pass == 0 { s.mi_at(k.r - 1, k.c + i) } else { s.mi_at(k.r + i, k.c - 1) }
+            for j in 0..2u64 { if m.from[j] > 0 {
+                let from = m.from[j].to_u64()
+                if both { for l in 0..2u64 {
+                    if m.from[j] == k.from[l] && ns[l] < 2 {
+                        same[l][ns[l]] = m.mv[j]
+                        ns[l] += 1
+                    } else if no[l] < 2 {
+                        other[l][no[l]] = if s.f.after[from] != s.f.after[k.from[l].to_u64()] { turned2(m.mv[j]) } else { m.mv[j] }
+                        no[l] += 1
+                    }
+                } } else {
+                    let v = if s.f.after[from] != s.f.after[k.from[0].to_u64()] { turned2(m.mv[j]) } else { m.mv[j] }
+                    let there = false
+                    for q in 0..w.n { if w.mv[q][0] == v { there = true } }
+                    if !there {
+                        w.mv[w.n] = [v, 0]
+                        w.weight[w.n] = 2
+                        w.n += 1
+                    }
+                }
+            } }
+            i += 1u64 << (if pass == 0 { m.wl } else { m.hl }).to_u64() - 2
+        }
+    }
+    if !both {
+        for i in w.n..2u64 { w.mv[i] = [w.all[0], 0] }
+        return
+    }
+    let two: [[u32; 2]; 2] = [[w.all[0], w.all[1]], [w.all[0], w.all[1]]]
+    for l in 0..2u64 {
+        let n: u64 = 0
+        for i in 0..ns[l] {
+            two[n][l] = same[l][i]
+            n += 1
+        }
+        for i in 0..no[l] { if n < 2 {
+            two[n][l] = other[l][i]
+            n += 1
+        } }
+    }
+    if w.n == 1 {
+        w.mv[1] = if two[0][0] == w.mv[0][0] && two[0][1] == w.mv[0][1] { two[1] } else { two[0] }
+        w.weight[1] = 2
+    } else {
+        w.mv[0] = two[0]
+        w.mv[1] = two[1]
+        w.weight[0] = 2
+        w.weight[1] = 2
+    }
+    w.n = 2
+}
+
+/// Whether anything beside a block came from another frame, to be mixed in.
+fn Av.beside_moved(s: Av, k: Block) -> bool {
+    if k.up { for i in 0..steps_to(k.c, std.num.min(s.cols, k.c + k.bw), 2) { if s.mi_at(k.r - 1, k.c + i * 2 | 1).from[0] > 0 { return true } } }
+    if k.left { for i in 0..steps_to(k.r, std.num.min(s.rows, k.r + k.bh), 2) { if s.mi_at(k.r + i * 2 | 1, k.c - 1).from[0] > 0 { return true } } }
+    false
+}
+
+/// How blocks beside this one moved, to find out how it bends: where their middles were, and where
+/// they are.
+@derive(Copy)
+struct Moves8 { n: u64 = 0, seen: u64 = 0, at: [[i32; 4]; 8] = [[0; 4]; 8] }
+
+priv fn Av.sample(s: Av, mut w: Moves8, k: Block, r: u64, c: u64) {
+    if w.seen >= 8 { return }
+    let m = s.mi_at(r, c)
+    if m.from[0] != k.from[0] || m.from[1] != -1 { return }
+    let (cw, ch) = (1u64 << m.wl.to_u64() - 2, 1u64 << m.hl.to_u64() - 2)
+    let (y, x) = (((r >> m.hl.to_u64() - 2 << m.hl.to_u64() - 2) * 4 + ch * 2).to_i32() - 1, ((c >> m.wl.to_u64() - 2 << m.wl.to_u64() - 2) * 4 + cw * 2).to_i32() - 1)
+    let v = m.mv[0]
+    let good = (down2(v) - down2(k.mv2[0])).abs() + (right2(v) - right2(k.mv2[0])).abs() <= clamp(16, 112, (std.num.max(k.bw, k.bh) * 4).to_i32())
+    w.seen += 1
+    if !good && w.seen > 1 { return }
+    w.at[w.n] = [y * 8, x * 8, y * 8 + down2(v), x * 8 + right2(v)]
+    if good { w.n += 1 }
+}
+
+fn Av.samples(s: Av, k: Block) -> Moves8 {
+    let w = Moves8 {}
+    let (corner, right) = (true, true)
+    if k.up {
+        let sw = 1u64 << s.mi_at(k.r - 1, k.c).wl.to_u64() - 2
+        if k.bw <= sw {
+            let off = k.c & sw - 1
+            if off > 0 { corner = false }
+            if sw > k.bw + off { right = false }
+            s.sample(mut w, k, k.r - 1, k.c)
+        } else {
+            let i: u64 = 0
+            while i < std.num.min(k.bw, s.cols - k.c) {
+                let step = std.num.min(k.bw, 1u64 << s.mi_at(k.r - 1, k.c + i).wl.to_u64() - 2)
+                s.sample(mut w, k, k.r - 1, k.c + i)
+                i += step
+            }
+        }
+    }
+    if k.left {
+        let sh = 1u64 << s.mi_at(k.r, k.c - 1).hl.to_u64() - 2
+        if k.bh <= sh {
+            if k.r & sh - 1 > 0 { corner = false }
+            s.sample(mut w, k, k.r, k.c - 1)
+        } else {
+            let i: u64 = 0
+            while i < std.num.min(k.bh, s.rows - k.r) {
+                let step = std.num.min(k.bh, 1u64 << s.mi_at(k.r + i, k.c - 1).hl.to_u64() - 2)
+                s.sample(mut w, k, k.r + i, k.c - 1)
+                i += step
+            }
+        }
+    }
+    if corner && k.up && k.left { s.sample(mut w, k, k.r - 1, k.c - 1) }
+    if right && std.num.max(k.bw, k.bh) <= 16 && s.beyond_right(k) { s.sample(mut w, k, k.r - 1, k.c + k.bw) }
+    if w.n == 0 && w.seen > 0 { w.n = 1 }
+    w
+}
