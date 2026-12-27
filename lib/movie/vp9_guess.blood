@@ -1,0 +1,156 @@
+/// Guessing squares of a VP9 picture from what's above and to the left of them (section 8.5.1).
+/// Whatever the direction, each line is a stretch of one row of numbers, a little further on.
+namespace movie.guess9
+
+@inline(always)
+priv fn g_gb(mem: movie.World, p: u64) -> simd<i16, 16> { std.simd.i16x16.load(mem.v, p & movie.SEA) }
+@inline(always)
+priv fn g_pb(mut mem: movie.World, p: u64, v: simd<i16, 16>) { std.simd.i16x16.store(v, mut mem.v, p & movie.SEA) }
+@inline(always)
+priv fn g_get(mem: movie.World, p: u64) -> i16 { std.bytes.load_u16_le(mem.v, p & movie.SEA).to_i16() }
+@inline(always)
+priv fn g_set(mut mem: movie.World, p: u64, v: i16) { std.bytes.store_u16_le_slice(mut mem.v, p & movie.SEA, v.to_u16()) }
+@inline(always)
+priv fn g_line(mem: movie.World, p: u64, wide: bool) -> simd<i16, 16> { if wide { g_gb(mem, p) } else { std.simd.i16x16.widen_u8(std.simd.u8x16.load(mem.v, p & movie.SEA)) } }
+@inline(always)
+priv fn g_point(mem: movie.World, p: u64, wide: bool) -> i16 { if wide { g_get(mem, p) } else { mem.v[p & movie.SEA].to_i16() } }
+@inline(always)
+priv fn all(v: i16) -> simd<i16, 16> { std.simd.i16x16.splat(v) }
+
+@inline(always)
+priv fn put(mut mem: movie.World, p: u64, v: simd<i16, 16>, n: u64, wide: bool) {
+    let c: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut c, 0)
+    if wide {
+        if n >= 16 { g_pb(mut mem, p, v) } else if n == 8 { std.simd.u8x16.store(std.simd.u8x16.load(c, 0), mut mem.v, p & movie.SEA) } else { std.bytes.store_u64_le_slice(mut mem.v, p & movie.SEA, std.bytes.load_u64_le(c, 0)) }
+        return
+    }
+    let (a, b) = (std.simd.u8x16.load(c, 0), std.simd.u8x16.load(c, 16))
+    let t = std.simd.u8x16.from_array([a.lane(0), a.lane(2), a.lane(4), a.lane(6), a.lane(8), a.lane(10), a.lane(12), a.lane(14), b.lane(0), b.lane(2), b.lane(4), b.lane(6), b.lane(8), b.lane(10), b.lane(12), b.lane(14)])
+    if n >= 16 { return std.simd.u8x16.store(t, mut mem.v, p & movie.SEA) }
+    let c: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(t, mut c, 0)
+    if n == 8 { std.bytes.store_u64_le_slice(mut mem.v, p & movie.SEA, std.bytes.load_u64_le(c, 0)) } else { std.bytes.store_u32_le_slice(mut mem.v, p & movie.SEA, std.bytes.load_u32_le(c, 0)) }
+}
+
+/// What a guess is made of. `up`: where the line above lies, or 0; `left`: whether there's
+/// something on the left; `many`, `down`: how many points of them are in the picture.
+@derive(Copy)
+struct Edge9 { up: u64, left: bool, many: u64, down: u64, bits: u32 }
+
+@inline(always)
+@overflow(wrap)
+priv fn square(mut mem: movie.World, p: u64, s: u64, n: u64, way: u64, f: Edge9, room: u64, wide: bool) {
+    let u: u64 = if wide { 2 } else { 1 }
+    let mid = 128i16 << (f.bits - 8).to_i16()
+    // Above with its corner at `e`, then the column on the left at `q`.
+    let (e, q) = (room + 64, room + 320)
+    if way != 2 && way != 7 {
+        if f.up != 0 {
+            for i in 0..(n + 15 >> 4) { g_pb(mut mem, e + 2 + i * 32, g_line(mem, f.up + i * 16 * u, wide)) }
+            let last = all(g_get(mem, e + f.many * 2))
+            for i in 0..(2 * n - f.many + 32 >> 4) { g_pb(mut mem, e + 2 + f.many * 2 + i * 32, last) }
+            g_set(mut mem, e, if f.left { g_point(mem, f.up - u, wide) } else { mid + 1 })
+        } else { for i in 0..(2 * n + 32 >> 4) { g_pb(mut mem, e + i * 32, all(mid - 1)) } }
+    }
+    if way != 1 && way != 3 && way != 8 {
+        if f.left {
+            for i in 0..f.down { g_set(mut mem, q + i * 2, g_point(mem, p + i * s - u, wide)) }
+            let last = all(g_get(mem, q + f.down * 2 - 2))
+            for i in 0..(2 * n - f.down + 32 >> 4) { g_pb(mut mem, q + (f.down + i * 16) * 2, last) }
+        } else { for i in 0..(2 * n + 32 >> 4) { g_pb(mut mem, q + i * 32, all(mid + 1)) } }
+    }
+    let parts = n + 15 >> 4
+    if way == 0 {
+        let sum: u32 = 0
+        if f.left { for i in 0..n { sum += g_get(mem, q + i * 2).to_u16().to_u32() } }
+        if f.up != 0 { for i in 0..n { sum += g_get(mem, e + 2 + i * 2).to_u16().to_u32() } }
+        let k = match n { 4 => 2u32, 8 => 3, 16 => 4, _ => 5 }
+        let v = if f.left && f.up != 0 { sum + n.to_u32() >> k + 1 } else if f.left || f.up != 0 { sum + (n / 2).to_u32() >> k } else { mid.to_u16().to_u32() }
+        let v = all(v.to_u16().to_i16())
+        for y in 0..n { for i in 0..parts { put(mut mem, p + y * s + i * 16 * u, v, n, wide) } }
+        return
+    }
+    if way == 1 { return for i in 0..parts {
+        let v = g_gb(mem, e + 2 + i * 32)
+        for y in 0..n { put(mut mem, p + y * s + i * 16 * u, v, n, wide) }
+    } }
+    if way == 2 { return for y in 0..n {
+        let v = all(g_get(mem, q + y * 2))
+        for i in 0..parts { put(mut mem, p + y * s + i * 16 * u, v, n, wide) }
+    } }
+    if way == 9 {
+        let (low, high) = (all(0), all((1i32 << f.bits.to_i32()).to_i16() - 1))
+        let corner = g_get(mem, e)
+        return for i in 0..parts {
+            let v = g_gb(mem, e + 2 + i * 32)
+            for y in 0..n { put(mut mem, p + y * s + i * 16 * u, std.simd.i16x16.min(high, std.simd.i16x16.max(low, v + all(g_get(mem, q + y * 2) - corner))), n, wide) }
+        }
+    }
+    let (two, three, long) = (room + 768, room + 1024, room + 1344)
+    let (one, w2) = (all(1), all(2))
+    if way == 3 || way == 8 {
+        for i in 0..(2 * n + 15 >> 4) {
+            let (a, b, c) = (g_gb(mem, e + 2 + i * 32), g_gb(mem, e + 4 + i * 32), g_gb(mem, e + 6 + i * 32))
+            g_pb(mut mem, two + i * 32, (a + b + one) >> one)
+            g_pb(mut mem, three + i * 32, (a + b + b + c + w2) >> w2)
+        }
+        if way == 3 {
+            g_set(mut mem, three + 4 * n - 4, g_get(mem, e + 4 * n))
+            for y in 0..n { for i in 0..parts { put(mut mem, p + y * s + i * 16 * u, g_gb(mem, three + (y + i * 16) * 2), n, wide) } }
+        } else { for y in 0..n { for i in 0..parts { put(mut mem, p + y * s + i * 16 * u, g_gb(mem, (if y & 1 == 0 { two } else { three }) + (y / 2 + i * 16) * 2), n, wide) } } }
+        return
+    }
+    if way == 7 {
+        for i in 0..(n * 3 / 2) {
+            let (a, b, c) = (g_get(mem, q + i * 2), g_get(mem, q + i * 2 + 2), g_get(mem, q + i * 2 + 4))
+            g_set(mut mem, long + i * 4, a + b + 1 >> 1)
+            g_set(mut mem, long + i * 4 + 2, a + b + b + c + 2 >> 2)
+        }
+        for y in 0..n { for i in 0..parts { put(mut mem, p + y * s + i * 16 * u, g_gb(mem, long + (y * 2 + i * 16) * 2), n, wide) } }
+        return
+    }
+    // Down to the right: along the edge from the lowest on the left over the corner.
+    let r = room + 512
+    for i in 0..n { g_set(mut mem, r + (n - 1 - i) * 2, g_get(mem, q + i * 2)) }
+    for i in 0..(n + 16 >> 4) { g_pb(mut mem, r + (n + i * 16) * 2, g_gb(mem, e + i * 32)) }
+    for i in 0..(2 * n + 15 >> 4) {
+        let (a, b, c) = (g_gb(mem, r - 2 + i * 32), g_gb(mem, r + i * 32), g_gb(mem, r + 2 + i * 32))
+        g_pb(mut mem, two + i * 32, (b + c + one) >> one)
+        g_pb(mut mem, three + i * 32, (a + b + b + c + w2) >> w2)
+    }
+    if way == 4 {
+        for y in 0..n { for i in 0..parts { put(mut mem, p + y * s + i * 16 * u, g_gb(mem, three + (n - y + i * 16) * 2), n, wide) } }
+        return
+    }
+    if way == 5 {
+        // Even lines and odd ones, each with what comes in from the left before it.
+        let (even, odd) = (long, room + 64)
+        for i in 0..(n + 15 >> 4) {
+            g_pb(mut mem, even + i * 32, g_gb(mem, two + (n + i * 16) * 2))
+            g_pb(mut mem, odd + i * 32, g_gb(mem, three + (n + i * 16) * 2))
+        }
+        for k in 1..(n / 2) {
+            g_set(mut mem, even - k * 2, g_get(mem, three + (n + 1 - 2 * k) * 2))
+            g_set(mut mem, odd - k * 2, g_get(mem, three + (n - 2 * k) * 2))
+        }
+        for y in 0..n { for i in 0..parts { put(mut mem, p + y * s + i * 16 * u, g_gb(mem, (if y & 1 == 0 { even } else { odd }) + (i * 16 - y / 2) * 2), n, wide) } }
+        return
+    }
+    for i in 0..(n + 15 >> 4) { g_pb(mut mem, long + i * 32, g_gb(mem, three + (n - 1 + i * 16) * 2)) }
+    for j in 0..n {
+        // Two of a line for each step down.
+        g_set(mut mem, long - j * 4, g_get(mem, two + (n - 1 - j) * 2))
+        if j > 0 { g_set(mut mem, long - j * 4 + 2, g_get(mem, three + (n - j) * 2)) }
+    }
+    for y in 0..n { for i in 0..parts { put(mut mem, p + y * s + i * 16 * u, g_gb(mem, long + i * 32 - y * 4), n, wide) } }
+}
+
+/// `way`: 0 even, 1 down, 2 across, 3 down left, 4 to 6 down right, 7 up, 8 steep, 9 slope. `t`: a
+/// square of 4 << t. `room`: 1536 bytes to work in.
+fn guess(mut mem: movie.World, p: u64, s: u64, t: u64, way: u64, f: Edge9, room: u64, wide: bool) {
+    if wide { return far(mut mem, p, s, t, way, f, room) }
+    if t == 0 { square(mut mem, p, s, 4, way, f, room, false) } else if t == 1 { square(mut mem, p, s, 8, way, f, room, false) } else if t == 2 { square(mut mem, p, s, 16, way, f, room, false) } else { square(mut mem, p, s, 32, way, f, room, false) }
+}
+@inline(never)
+priv fn far(mut mem: movie.World, p: u64, s: u64, t: u64, way: u64, f: Edge9, room: u64) { square(mut mem, p, s, 4u64 << t, way, f, room, true) }
