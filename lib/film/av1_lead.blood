@@ -1,0 +1,395 @@
+/// AV1 for those who make several frames at the same time: one reads only the heads and says what
+/// each frame needs; whoever makes a frame gets that, and all that earlier ones left behind.
+namespace film
+
+/// Reads the heads.
+pub struct Lead1 { seq: Vec<u8> = [], o: Order = Order {}, known: bool = false, past: [Past; 8] = [Past {}; 8] }
+
+/// What's to be done for one frame.
+pub struct Plan1 {
+    /// One that's there already is shown: from which place. If `anew`, it goes into all places.
+    pub again: Option<u64> = .None
+    pub anew: bool = false
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub bits: u32 = 8
+    pub sub: [u64; 2] = [1; 2]
+    pub grey: bool = false
+    pub full: bool = false
+    pub matrix: u32 = 2
+    pub alone: bool = true
+    pub shown: bool = true
+    /// From which places it's made, and into which it goes.
+    pub used: [bool; 8] = [false; 8]
+    pub into: u32 = 0
+    /// Rows and columns of fours that something's kept for.
+    pub mw: u64 = 0
+    pub mh: u64 = 0
+    /// Noise for when it's shown.
+    pub grain: Vec<u8> = []
+    /// What its maker has to know of the frames before.
+    pub state: Vec<u8> = []
+}
+
+struct Writes { d: Vec<u8> = [] }
+fn Writes.n(mut w: Writes, v: i32) { for i in 0..4i32 { w.d.push((v >> 8 * i & 255).to_u8()) } }
+fn Writes.yes(mut w: Writes, v: bool) { w.d.push(if v { 1 } else { 0 }) }
+struct Reads { at: u64 = 0 }
+fn Reads.n(mut r: Reads, d: [u8]) -> i32 {
+    if r.at + 4 > d.len() { return 0 }
+    r.at += 4
+    std.bytes.load_u32_le(d, r.at - 4).to_i32()
+}
+fn Reads.u(mut r: Reads, d: [u8]) -> u64 { r.n(d).to_u32().to_u64() }
+fn Reads.yes(mut r: Reads, d: [u8]) -> bool {
+    r.at += 1
+    r.at <= d.len() && d[r.at - 1] == 1
+}
+
+priv fn Writes.past(mut w: Writes, p: Past) {
+    w.yes(p.there)
+    if !p.there { return }
+    for v in [p.kind.to_u64(), p.id.to_u64(), p.w, p.shown, p.h, p.cols, p.rows, p.bits.to_u64(), p.sub[0], p.sub[1]] { w.n(v.to_i32()) }
+    w.yes(p.later)
+    w.n(p.turn)
+    for v in p.turns { w.n(v) }
+    for m in p.moved {
+        w.n(m.kind.to_i32())
+        for v in m.by { w.n(v) }
+    }
+    for v in p.mores { w.n(v) }
+    for v in p.way_mores { w.n(v) }
+    for z in p.zones {
+        for v in z.has { w.yes(v) }
+        for v in z.by { w.n(v) }
+        w.yes(z.lossless)
+    }
+}
+
+priv fn Reads.past(mut r: Reads, d: [u8]) -> Past {
+    let p = Past { there: r.yes(d) }
+    if !p.there { return p }
+    p.kind = r.n(d).to_u8()
+    p.id = r.u(d).to_u32()
+    p.w = r.u(d)
+    p.shown = r.u(d)
+    p.h = r.u(d)
+    p.cols = r.u(d)
+    p.rows = r.u(d)
+    p.bits = r.u(d).to_u32()
+    p.sub = [r.u(d), r.u(d)]
+    p.later = r.yes(d)
+    p.turn = r.n(d)
+    for i in 0..8u64 { p.turns[i] = r.n(d) }
+    for i in 0..8u64 {
+        p.moved[i].kind = r.n(d).to_u8()
+        for j in 0..6u64 { p.moved[i].by[j] = r.n(d) }
+    }
+    for i in 0..8u64 { p.mores[i] = r.n(d) }
+    for i in 0..2u64 { p.way_mores[i] = r.n(d) }
+    for i in 0..8u64 {
+        for j in 0..8u64 { p.zones[i].has[j] = r.yes(d) }
+        for j in 0..8u64 { p.zones[i].by[j] = r.n(d) }
+        p.zones[i].lossless = r.yes(d)
+    }
+    p
+}
+
+priv fn Writes.grain(mut w: Writes, g: Grain1) {
+    w.n(g.seed.to_i32())
+    for t in [g.y, g.u, g.v] { for q in t { for v in q { w.d.push(v) } } }
+    for v in g.many { w.n(v.to_i32()) }
+    w.yes(g.from_y)
+    for v in [g.scale, g.lag.to_u32(), g.shift, g.less] { w.n(v.to_i32()) }
+    for v in g.by_y { w.n(v.to_i32()) }
+    for v in g.by_u { w.n(v.to_i32()) }
+    for v in g.by_v { w.n(v.to_i32()) }
+    for v in g.mix_u { w.n(v) }
+    for v in g.mix_v { w.n(v) }
+    w.yes(g.laps)
+    w.yes(g.narrow)
+}
+
+fn Reads.grain(mut r: Reads, d: [u8]) -> Grain1 {
+    let g = Grain1 { on: true, seed: r.u(d).to_u32() }
+    for t in 0..3u64 { for i in 0..16u64 { for j in 0..2u64 {
+        let v = if r.at < d.len() { d[r.at] } else { 0 }
+        r.at += 1
+        if t == 0 { g.y[i][j] = v } else if t == 1 { g.u[i][j] = v } else { g.v[i][j] = v }
+    } } }
+    for i in 0..3u64 { g.many[i] = std.num.min(r.u(d), 16) }
+    g.from_y = r.yes(d)
+    g.scale = r.u(d).to_u32()
+    g.lag = r.u(d)
+    g.shift = r.u(d).to_u32()
+    g.less = r.u(d).to_u32()
+    for i in 0..24u64 { g.by_y[i] = r.n(d).to_i8() }
+    for i in 0..25u64 { g.by_u[i] = r.n(d).to_i8() }
+    for i in 0..25u64 { g.by_v[i] = r.n(d).to_i8() }
+    for i in 0..3u64 { g.mix_u[i] = r.n(d) }
+    for i in 0..3u64 { g.mix_v[i] = r.n(d) }
+    g.laps = r.yes(d)
+    g.narrow = r.yes(d)
+    g
+}
+
+/// The frames of a packet, each with what's said before it.
+pub fn frames1(d: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let (at, from, begun): (u64, u64, bool) = (0, 0, false)
+    while at < d.len() {
+        let (first, head) = (at, d[at])
+        at += 1
+        if head & 4 != 0 { at += 1 }
+        let size = if head & 2 != 0 { leb(d, mut at) } else if at > d.len() { 0 } else { d.len() - at }
+        if at > d.len() || size > d.len() - at { break }
+        at += size
+        let kind = head >> 3 & 15
+        // Whatever isn't a part of the frame before belongs to the next.
+        if begun && (kind == 1 || kind == 2 || kind == 3 || kind == 6) {
+            out.push(d[from..first].to_vec())
+            from = first
+            begun = false
+        }
+        if kind == 3 || kind == 6 { begun = true }
+    }
+    if from < d.len() { out.push(d[from..].to_vec()) }
+    move out
+}
+
+/// What the units of one frame come to: its head read, and its tiles' places.
+priv struct Units1 { f: Option<Av> = .None, tiles: Vec<Tile1> = [], bytes: Vec<Vec<u8>> = [] }
+
+/// Reads what the stream says of itself, and one frame; without `tiles` only its head.
+priv fn units1(whole: [u8], mut seq: Vec<u8>, mut o: Order, mut known: bool, past: [Past; 8], tiles: bool) -> Units1 fails { Trouble } {
+    let out = Units1 {}
+    let out = move out
+    let at: u64 = 0
+    while at < whole.len() {
+        let head = whole[at]
+        at += 1
+        if head & 128 != 0 { break }
+        let (layer, layered) = (if at < whole.len() { whole[at] } else { 0 }, head & 4 != 0)
+        if layered { at += 1 }
+        let size = if head & 2 != 0 { leb(whole, mut at) } else if at > whole.len() { 0 } else { whole.len() - at }
+        if at > whole.len() || size > whole.len() - at { break }
+        let kind = head >> 3 & 15
+        let from = at
+        at += size
+        if kind == 1 {
+            let b = Bits { d: whole[from..at].to_vec() }
+            let b = move b
+            if (try ordered(mut b)) is .Ok(x) {
+                o = x
+                known = true
+                seq = whole[from..at].to_vec()
+            }
+            continue
+        }
+        if kind != 3 && kind != 4 && kind != 6 { continue }
+        // Only the layers that belong to the first way of watching it.
+        if layered && o.layers != 0 && !(o.layers >> (layer >> 5).to_u64() & 1 == 1 && o.layers >> 8 + (layer >> 3 & 3).to_u64() & 1 == 1) { continue }
+        if !known { fail Trouble.Broken }
+        if kind == 4 {
+            if !tiles { continue }
+            let had = std.mem.replace(mut out.f, .None)
+            if move had is .Some(f) {
+                let f = move f
+                f.d = whole[from..at].to_vec()
+                f.group(0, mut out.tiles, mut out.bytes)?
+                out.f = .Some(move f)
+            }
+            continue
+        }
+        // A head may be told twice.
+        if out.f is .Some(_) { continue }
+        let b = Bits { d: whole[from..(if tiles { at } else { std.num.min(at, from + 4096) })].to_vec() }
+        let b = move b
+        let f = Av { tools: Tools.new(), o }
+        let f = move f
+        f.header(mut b, past)?
+        if b.over() { fail Trouble.Broken }
+        if kind == 6 && tiles {
+            let from = b.at + 7 >> 3
+            f.d = std.mem.take(mut b.d)
+            f.group(from, mut out.tiles, mut out.bytes)?
+        }
+        out.f = .Some(move f)
+    }
+    move out
+}
+
+/// The next frame, as `frames1` gives them. None if there's nothing but words.
+pub fn Lead1.plan(mut l: Lead1, d: [u8]) -> Option<Plan1> fails { Trouble } {
+    let got = units1(d, mut l.seq, mut l.o, mut l.known, l.past, false)?
+    let Units1 { f, .. } = move got
+    let Some(f) = move f else { return .None }
+    let out = Plan1 {}
+    let out = move out
+    if f.f.again {
+        let p = l.past[f.f.which]
+        if !p.there { fail Trouble.Broken }
+        out.again = .Some(f.f.which)
+        out.w = p.shown
+        out.h = p.h
+        if p.kind == 0 {
+            out.anew = true
+            for i in 0..8u64 { l.past[i] = p }
+        }
+        if p.grain.on {
+            let w = Writes {}
+            let w = move w
+            w.grain(p.grain)
+            out.grain = std.mem.take(mut w.d)
+        }
+        return .Some(move out)
+    }
+    let w = Writes {}
+    let w = move w
+    w.n(l.seq.len().to_i32())
+    w.d.push_bytes(l.seq)
+    // Only those it's made of count.
+    let used: [bool; 8] = [false; 8]
+    if f.f.kind & 1 == 1 { for i in 1..8u64 { used[f.f.from[i]] = true } }
+    for i in 0..8u64 { w.past(if used[i] { l.past[i] } else { Past {} }) }
+    out.used = used
+    out.state = std.mem.take(mut w.d)
+    if f.f.grain.on && f.f.shown {
+        w.grain(f.f.grain)
+        out.grain = std.mem.take(mut w.d)
+    }
+    out.w = f.shown
+    out.h = f.h
+    out.bits = l.o.bits
+    out.sub = l.o.sub
+    out.grey = l.o.grey
+    out.full = l.o.full
+    out.matrix = l.o.matrix
+    out.alone = f.f.kind & 1 == 0
+    out.shown = f.f.shown
+    out.into = f.f.into
+    out.mw = f.cols + 31 >> 5 << 5
+    out.mh = f.rows + 31 >> 5 << 5
+    let p = Past {
+        there: true, kind: f.f.kind, later: f.f.later, id: f.f.id, w: f.w, shown: f.shown, h: f.h, cols: f.cols, rows: f.rows, bits: l.o.bits, sub: l.o.sub
+        turn: f.f.turn, turns: f.f.turns, moved: f.f.moved, mores: f.mores, way_mores: f.way_mores, zones: f.zones, grain: f.f.grain
+    }
+    for i in 0..8u64 { if f.f.into >> i.to_u32() & 1 == 1 { l.past[i] = p } }
+    .Some(move out)
+}
+
+/// How many bytes likelihoods take.
+pub const LIKELY1: u64 = 16384
+
+/// A frame that's being made.
+pub struct Task1 {
+    priv f: Av
+    priv old: Refs1
+    priv past: [Past; 8]
+    priv tiles: Vec<Tile1>
+    priv bytes: Vec<Vec<u8>>
+}
+
+/// Begins with what `Lead1` said of the frames before.
+pub fn Task1.new(state: [u8], d: [u8]) -> Task1 fails { Trouble } {
+    let r = Reads {}
+    let n = r.u(state)
+    if n > state.len() - 4 { fail Trouble.Broken }
+    let seq = state[4..(4 + n)].to_vec()
+    r.at = 4 + n
+    let past = [Past {}; 8]
+    for i in 0..8u64 {
+        past[i] = r.past(state)
+        past[i].kept = i
+    }
+    let b = Bits { d: seq.clone() }
+    let b = move b
+    let o = ordered(mut b)?
+    let known = true
+    let got = units1(d, mut seq, mut o, mut known, past, true)?
+    let Units1 { f, tiles, bytes } = move got
+    let Some(f) = move f else { fail Trouble.Broken }
+    if f.f.again || tiles.len() < (f.tile_c.len() - 1) * (f.tile_r.len() - 1) { fail Trouble.Broken }
+    let old = Refs1 {}
+    let old = move old
+    for _ in 0..8u64 { old.kept.push(Kept { px: no_frame() }) }
+    if f.f.kind & 1 == 1 { for i in 1..8u64 {
+        let p = past[f.f.from[i]]
+        old.at[i] = p.kept
+        old.size[i] = [(((p.shown << 14) + f.w / 2) / f.w).to_i32(), (((p.h << 14) + f.h / 2) / f.h).to_i32()]
+        old.moved[i] = f.f.moved[i]
+        old.good[i] = leans(f.f.moved[i].by) is .Some(_)
+    } }
+    Task1 { f: move f, old: move old, past, tiles: move tiles, bytes: move bytes }
+}
+
+fn no_frame() -> Frame { Frame { w: 0, h: 0, y: [], u: [], v: [], grey: true, bits: 8, bits_c: 8, crop: [0; 4], full: false, matrix: 2 } }
+
+/// In which place the frame lies whose likelihoods it goes on with.
+pub fn Task1.heir(t: Task1) -> Option<u64> { if t.f.f.heir < 7 { .Some(t.f.f.from[t.f.f.heir + 1]) } else { .None } }
+/// The seven places it's made from; the same one may be there several times.
+pub fn Task1.from(t: Task1) -> Option<[u64; 8]> { if t.f.f.kind & 1 == 1 { .Some(t.f.f.from) } else { .None } }
+/// Whether it wants to know how things moved in earlier ones.
+pub fn Task1.follows(t: Task1) -> bool { t.f.f.field }
+/// Whether zones go on from the one before, which has some.
+pub fn Task1.zones(t: Task1) -> bool {
+    if t.f.f.heir == 7 { return false }
+    let p = t.past[t.f.f.from[t.f.f.heir + 1]]
+    p.cols == t.f.cols && p.rows == t.f.rows
+}
+pub fn Task1.size(t: Task1) -> (u64, u64) { (t.f.cols, t.f.rows) }
+/// How many eights there are that movements are kept for, in the frame at place `i`.
+pub fn Task1.eights(t: Task1, i: u64) -> u64 { (t.past[i].cols >> 1) * (t.past[i].rows >> 1) }
+pub fn Task1.fours(t: Task1, i: u64) -> u64 { (t.past[i].cols + 31 >> 5 << 5) * (t.past[i].rows + 31 >> 5 << 5) }
+
+/// Hands over what an earlier frame left behind.
+pub fn Task1.likely(mut t: Task1, move v: Vec<i16>) {
+    let v = move v
+    v.truncate(CDF_MODES.len() + CDF_EACH + CDF_FILM.len())
+    t.f.first = move v
+    t.f.ready()
+}
+pub fn Task1.moves(mut t: Task1, i: u64, move from: Vec<u8>, move mv: Vec<u32>) {
+    t.old.kept[i].from = move from
+    t.old.kept[i].mv = move mv
+}
+pub fn Task1.zone_map(mut t: Task1, i: u64, move z: Vec<u8>) {
+    t.old.kept[i].zones = move z
+    t.old.zones = .Some(i)
+}
+pub fn Task1.picture(mut t: Task1, i: u64, move f: Frame) { t.old.kept[i].px = move f }
+
+/// What it leaves behind.
+pub struct Left1 { pub likely: Vec<i16>, pub from: Vec<u8>, pub mv: Vec<u32>, pub zones: Vec<u8> }
+
+/// Everything's there: how things moved is followed to now.
+priv fn Task1.set_out(mut t: Task1) {
+    if t.f.first.len() == 0 { t.f.ready() }
+    if t.old.wedges.len() == 0 { t.old.wedges = wedges1() }
+    if t.f.f.field { t.old.flows(t.f, t.past) }
+}
+
+/// All of it at once, however odd it is.
+pub fn Task1.slowly(mut t: Task1) -> (Frame, Left1) fails { Trouble } {
+    t.set_out()
+    let px = t.f.alone(t.tiles, t.bytes, t.old)?
+    (move px, t.leaves())
+}
+
+priv fn Task1.leaves(mut t: Task1) -> Left1 {
+    let cdf = std.mem.take(mut t.f.first)
+    calmed(mut cdf)
+    Left1 { likely: move cdf, from: std.mem.take(mut t.f.went_from), mv: std.mem.take(mut t.f.went), zones: std.mem.take(mut t.f.zone_map) }
+}
+
+/// A frame with its noise.
+pub fn noised(f: Frame, d: [u8]) -> Frame {
+    let r = Reads {}
+    grained_alone(f, r.grain(d))
+}
+
+/// Forgets all frames, but not what the stream said of itself.
+pub fn Lead1.forget(mut l: Lead1) { l.past = [Past {}; 8] }
+pub fn Task1.bits(t: Task1) -> u32 { t.f.o.bits }
+pub fn Task1.sub(t: Task1) -> [u64; 2] { t.f.o.sub }
+pub fn Task1.grey(t: Task1) -> bool { t.f.o.grey }

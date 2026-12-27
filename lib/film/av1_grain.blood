@@ -173,53 +173,80 @@ priv fn noisy(mut o: [u16], like: [i32], noise: [i32], table: [i32], by: i32, lo
     for x in 0..n { o[x] = clamp(lowest, highest, o[x].to_i32() + (table[like[x].to_u64()] * noise[x] + half >> by)).to_u16() }
 }
 
-/// The picture with its noise.
-fn grained(f: Frame, g: Grain1) -> Frame needs { std.tasks.Tasks } {
-    if !g.on { return f.clone() }
-    let bits = f.bits
-    let half = 128i32 << (bits - 8).to_i32()
+/// What's to be done to a plane: its noise, how strong it is by brightness, and how it lies.
+priv struct Noisy1 { piece: Vec<i32>, table: Vec<i32>, line: u64, wide: u64, w: u64, pw: u64, ph: u64, rows: u64, sx: u64, sy: u64, half: i32, mix: [i32; 3], lowest: i32, highest: i32, top: i32, bright: bool }
+
+/// The noise of brightness, that colours follow.
+priv fn Grain1.luma(g: Grain1, bits: u32) -> Vec<i32> {
     let own: [i8; 25] = [0; 25]
     for i in 0..24u64 { own[i] = g.by_y[i] }
-    let luma = g.piece(bits, g.seed, g.many[0] > 0, 82, 73, own, .None, [0, 0])
-    let out = Frame { w: f.w, h: f.h, y: [], u: [], v: [], grey: f.grey, bits, bits_c: f.bits_c, crop: f.crop, full: f.full, matrix: f.matrix, sub: f.sub }
+    g.piece(bits, g.seed, g.many[0] > 0, 82, 73, own, .None, [0, 0])
+}
+
+priv fn Grain1.plane(g: Grain1, f: Frame, p: u64, luma: Vec<i32>) -> Option<Noisy1> {
+    let any = g.many[p] > 0 || p > 0 && g.from_y
+    if !any { return .None }
+    let bits = f.bits
+    let half = 128i32 << (bits - 8).to_i32()
     let (w, h) = f.size()
     let (lowest, highest) = if g.narrow { (16i32 << (bits - 8).to_i32(), (if f.matrix == 0 { 235i32 } else { 240 }) << (bits - 8).to_i32()) } else { (0i32, (1i32 << bits.to_i32()) - 1) }
     let top = (1i32 << bits.to_i32()) - 1
-    for p in 0..(if f.grey { 1u64 } else { 3 }) {
-        let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (f.sub[0], f.sub[1]) }
-        let from: [u16] = if p == 0 { f.y[0..f.y.len()] } else if p == 1 { f.u[0..f.u.len()] } else { f.v[0..f.v.len()] }
-        let to = from.to_vec()
-        let any = g.many[p] > 0 || p > 0 && g.from_y
-        if any {
-            let piece = if p == 0 { luma.clone() } else { g.piece(bits, g.seed ^ (if p == 1 { 0xb524 } else { 0x49d8 }), true, if sx == 1 { 44 } else { 82 }, if sy == 1 { 38 } else { 73 }, if p == 1 { g.by_u } else { g.by_v }, if g.many[0] > 0 { .Some(luma) } else { .None }, [sx, sy]) }
-            let table = if p == 0 || g.from_y { strengths(g.y, g.many[0], bits) } else if p == 1 { strengths(g.u, g.many[1], bits) } else { strengths(g.v, g.many[2], bits) }
-            let (wide, pw, ph, rows) = (f.w >> sx, w + sx >> sx, h + sy >> sy, 32u64 >> sy)
-            let mix = if p == 1 { g.mix_u } else { g.mix_v }
-            let highest = if p == 0 && g.narrow { 235i32 << (bits - 8).to_i32() } else { highest }
-            let y: view Vec<u16> = f.y
-            std.tasks.par_for_chunks_mut(mut to, wide * rows, |n: u64, mut o: [u16]| -> () {
-                let (noise, old) = (std.Vec.filled(pw + 40, 0i32), std.Vec.filled(pw + 40, 0i32))
-                let like: Vec<i32> = std.Vec.filled(pw, 0i32)
-                for i in 0..std.num.min(rows, ph - std.num.min(n * rows, ph)) {
-                    g.line(piece, n, i, pw, sx, sy, half, mut noise)
-                    if g.laps && n > 0 && i < 2 >> sy {
-                        g.line(piece, n - 1, rows + i, pw, sx, sy, half, mut old)
-                        for x in 0..pw { noise[x] = met(old[x], noise[x], i, sy == 1, half) }
-                    }
-                    let row = i * wide
-                    if p == 0 { for x in 0..pw { like[x] = o[row + x].to_i32() } } else {
-                        let line = y[(((n * rows + i) << sy) * f.w)..(((n * rows + i) << sy) * f.w + w)]
-                        for x in 0..pw {
-                            let a = x << sx
-                            let v = if sx == 1 { line[a].to_i32() + line[std.num.min(a + 1, w - 1)].to_i32() + 1 >> 1 } else { line[a].to_i32() }
-                            like[x] = if g.from_y { v } else { clamp(0, top, (v * (mix[1] - 128) + o[row + x].to_i32() * (mix[0] - 128) >> 6) + (mix[2] - 256 << (bits - 8).to_i32())) }
-                        }
-                    }
-                    noisy(mut o[row..(row + pw)], like, noise, table, g.scale.to_i32(), lowest, highest)
-                }
-            })
+    let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (f.sub[0], f.sub[1]) }
+    let piece = if p == 0 { luma.clone() } else { g.piece(bits, g.seed ^ (if p == 1 { 0xb524 } else { 0x49d8 }), true, if sx == 1 { 44 } else { 82 }, if sy == 1 { 38 } else { 73 }, if p == 1 { g.by_u } else { g.by_v }, if g.many[0] > 0 { .Some(luma) } else { .None }, [sx, sy]) }
+    let table = if p == 0 || g.from_y { strengths(g.y, g.many[0], bits) } else if p == 1 { strengths(g.u, g.many[1], bits) } else { strengths(g.v, g.many[2], bits) }
+    let highest = if p == 0 && g.narrow { 235i32 << (bits - 8).to_i32() } else { highest }
+    .Some(Noisy1 { piece: move piece, table: move table, line: f.w, wide: f.w >> sx, w, pw: w + sx >> sx, ph: h + sy >> sy, rows: 32u64 >> sy, sx, sy, half, mix: if p == 1 { g.mix_u } else { g.mix_v }, lowest, highest, top, bright: p == 0 })
+}
+
+/// 32 rows of brightness, or as many of colour as belong to them: the `n`th strip.
+@overflow(wrap)
+priv fn Grain1.strip(g: Grain1, q: Noisy1, y: Vec<u16>, n: u64, mut o: [u16]) {
+    let Noisy1 { piece: _, table: _, line, wide, w, pw, ph, rows, sx, sy, half, mix, lowest, highest, top, bright } = q
+    let (noise, old) = (std.Vec.filled(pw + 40, 0i32), std.Vec.filled(pw + 40, 0i32))
+    let like: Vec<i32> = std.Vec.filled(pw, 0i32)
+    for i in 0..std.num.min(rows, ph - std.num.min(n * rows, ph)) {
+        g.line(q.piece, n, i, pw, sx, sy, half, mut noise)
+        if g.laps && n > 0 && i < 2 >> sy {
+            g.line(q.piece, n - 1, rows + i, pw, sx, sy, half, mut old)
+            for x in 0..pw { noise[x] = met(old[x], noise[x], i, sy == 1, half) }
         }
-        if p == 0 { out.y = move to } else if p == 1 { out.u = move to } else { out.v = move to }
+        let row = i * wide
+        if bright { for x in 0..pw { like[x] = o[row + x].to_i32() } } else {
+            let full = y[(((n * rows + i) << sy) * line)..(((n * rows + i) << sy) * line + w)]
+            for x in 0..pw {
+                let a = x << sx
+                let v = if sx == 1 { full[a].to_i32() + full[std.num.min(a + 1, w - 1)].to_i32() + 1 >> 1 } else { full[a].to_i32() }
+                like[x] = if g.from_y { v } else { clamp(0, top, (v * (mix[1] - 128) + o[row + x].to_i32() * (mix[0] - 128) >> 6) + (mix[2] - 256) * (half >> 7)) }
+            }
+        }
+        noisy(mut o[row..(row + pw)], like, noise, q.table, g.scale.to_i32(), lowest, highest)
     }
+}
+
+fn grained(f: Frame, g: Grain1) -> Frame needs { std.tasks.Tasks } {
+    if !g.on { return f.clone() }
+    let out = f.clone()
+    let luma = g.luma(f.bits)
+    let y: view Vec<u16> = f.y
+    for p in 0..(if f.grey { 1u64 } else { 3 }) { if g.plane(f, p, luma) is .Some(q) {
+        let many = q.wide * q.rows
+        if p == 0 { std.tasks.par_for_chunks_mut(mut out.y, many, |n: u64, mut o: [u16]| -> () { g.strip(q, y, n, mut o) }) } else if p == 1 { std.tasks.par_for_chunks_mut(mut out.u, many, |n: u64, mut o: [u16]| -> () { g.strip(q, y, n, mut o) }) } else { std.tasks.par_for_chunks_mut(mut out.v, many, |n: u64, mut o: [u16]| -> () { g.strip(q, y, n, mut o) }) }
+    } }
+    move out
+}
+
+/// The same without help.
+fn grained_alone(f: Frame, g: Grain1) -> Frame {
+    if !g.on { return f.clone() }
+    let out = f.clone()
+    let luma = g.luma(f.bits)
+    for p in 0..(if f.grey { 1u64 } else { 3 }) { if g.plane(f, p, luma) is .Some(q) {
+        let many = q.wide * q.rows
+        let all = if p == 0 { f.y.len() } else if p == 1 { f.u.len() } else { f.v.len() }
+        for n in 0..(all + many - 1) / many {
+            let (a, b) = (n * many, std.num.min((n + 1) * many, all))
+            if p == 0 { g.strip(q, f.y, n, mut out.y[a..b]) } else if p == 1 { g.strip(q, f.y, n, mut out.u[a..b]) } else { g.strip(q, f.y, n, mut out.v[a..b]) }
+        }
+    } }
     move out
 }

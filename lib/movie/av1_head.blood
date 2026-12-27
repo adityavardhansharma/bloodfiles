@@ -1,0 +1,151 @@
+/// The front of the AV1 decoder: it reads the heads of frames, finds room for them and says what
+/// each is made from. Everything else is done by whoever makes the frame.
+namespace movie
+
+@derive(Copy)
+priv struct Kept1 { pic: Pic, look: Look }
+
+pub struct Front1 {
+    priv lead: film.Lead1, priv refs: [Option<Kept1>; 8]
+    priv room: Vec<Pic>, priv used: u64, lane: u64, lanes: u64, many: u64, priv count: u64
+    pub ahead: u64, pub hasty: bool, pub out: Vec<Shown>
+}
+
+/// What a job of these begins with.
+const AV1: u64 = 8
+
+pub fn Front1.lane(ahead: u64, lane: u64, lanes: u64) -> Front1 { Front1 { lead: film.Lead1 {}, refs: [.None; 8], room: [], used: 0, lane, lanes, many: 0, count: 0, ahead, hasty: false, out: [] } }
+
+/// Nothing goes on from here.
+pub fn Front1.flush(mut f: Front1, pool: Pool) -> Option<Vec<u8>> needs { Own } {
+    for i in 0..8u64 {
+        if f.refs[i] is .Some(k) { pool.drop(k.pic.slot) }
+        f.refs[i] = .None
+    }
+    f.lead.forget()
+    .None
+}
+pub fn Front1.end(mut f: Front1, pool: Pool) needs { Own } { for p in f.room { pool.left(p.slot) } }
+
+/// How many bytes are kept of a frame besides its points: likelihoods, where each eight points
+/// came from and which way, and zones.
+@overflow(wrap)
+fn left_by(cols: u64, rows: u64) -> u64 { film.LIKELY1 + (cols >> 1) * (rows >> 1) * 5 + (cols + 31 >> 5 << 5) * (rows + 31 >> 5 << 5) + 256 }
+
+/// One frame.
+pub fn Front1.unit(mut f: Front1, d: [u8], time: i64, pool: Pool) -> Option<Vec<u8>> needs { Own } fails { film.Trouble } {
+    let got = f.lead.plan(d)?
+    let Some(p) = move got else { return .None }
+    let w = Words { d: Vec.with_capacity(d.len() + 8192) }
+    let w = move w
+    if p.again is .Some(i) {
+        // One that was made before.
+        let Some(k) = f.refs[i] else { return .None }
+        if p.anew { for j in 0..8u64 { if j != i {
+            pool.hold(k.pic.slot)
+            if f.refs[j] is .Some(x) { pool.drop(x.pic.slot) }
+            f.refs[j] = .Some(k)
+        } } }
+        if p.grain.len() == 0 {
+            pool.hold(k.pic.slot)
+            f.out.push(Shown { pic: k.pic, time, look: k.look })
+            return .None
+        }
+        let to = f.place(k.look, pool)?
+        pool.hold(k.pic.slot)
+        w.n(AV1)
+        w.n(2)
+        for s in [k.pic.slot, to.slot] { w.n(s.to_u64()) }
+        w.n(0)
+        w.noise(k.pic, to, p.grain, k.look)
+        pool.hold(to.slot)
+        f.out.push(Shown { pic: to, time, look: k.look })
+        let Words { d } = move w
+        return .Some(move d)
+    }
+    if p.w > 8192 || p.h > 8192 { fail film.Trouble.Unsupported }
+    let look = Look { w: p.w, h: p.h, bits: p.bits, grey: p.grey, sub: p.sub, full: p.full, matrix: p.matrix }
+    if !p.alone { for i in 0..8u64 { if p.used[i] && f.refs[i] is .None { return .None } } }
+    let pic = f.place(look, pool)?
+    // Everyone it needs stays as long as it's made.
+    let holds: Vec<u32> = [pic.slot]
+    for i in 0..8u64 { if p.used[i] { if f.refs[i] is .Some(x) { if !holds.contains(x.pic.slot) {
+        pool.hold(x.pic.slot)
+        holds.push(x.pic.slot)
+    } } } }
+    let noisy = p.shown && p.grain.len() > 0
+    let to = if noisy { f.place(look, pool)? } else { pic }
+    if noisy { holds.push(to.slot) }
+    w.n(AV1)
+    w.n(holds.len())
+    for n in holds { w.n(n.to_u64()) }
+    w.n(1)
+    w.pic(pic)
+    w.n(if f.hasty { 1 } else { 0 })
+    w.bytes(p.state)
+    for i in 0..8u64 {
+        w.n(if p.used[i] { 1 } else { 0 })
+        if p.used[i] { if f.refs[i] is .Some(x) { w.pic(x.pic) } }
+    }
+    w.bytes(d)
+    if noisy { w.noise(pic, to, p.grain, look) } else { w.n(0) }
+    let me = Kept1 { pic, look }
+    for i in 0..8u64 { if p.into >> i.to_u32() & 1 == 1 {
+        if f.refs[i] is .Some(x) { pool.drop(x.pic.slot) }
+        pool.hold(pic.slot)
+        f.refs[i] = .Some(me)
+    } }
+    if p.shown {
+        pool.hold(to.slot)
+        f.out.push(Shown { pic: to, time, look })
+    }
+    let Words { d } = move w
+    .Some(move d)
+}
+
+/// The noise a frame gets when it's shown: a picture of its own.
+priv fn Words.noise(mut w: Words, from: Pic, to: Pic, grain: [u8], l: Look) {
+    w.n(1)
+    w.pic(from)
+    w.pic(to)
+    w.bytes(grain)
+    for v in [l.bits.to_u64(), l.sub[0], l.sub[1], if l.grey { 1 } else { 0 }, l.matrix.to_u64()] { w.n(v) }
+}
+
+/// Room for a picture: one that's free, or new.
+@overflow(wrap)
+priv fn Front1.place(mut f: Front1, l: Look, pool: Pool) -> Pic needs { Own } fails { film.Trouble } {
+    let more = left_by(2 * (l.w + 7 >> 3), 2 * (l.h + 7 >> 3))
+    let kept: Vec<u32> = []
+    for k in f.refs { if k is .Some(x) { if !kept.contains(x.pic.slot) { kept.push(x.pic.slot) } } }
+    let full = f.room.len() >= kept.len() + 4 + f.ahead
+    let new = Pic.new(l.w, l.h, l.sub, l.grey, 0, 0, more, 0, 0, l.bits > 8)
+    // Only those that are large enough.
+    let fit: Vec<Pic> = []
+    for p in f.room { if p.size >= new.size { fit.push(p) } }
+    let got = pool.take(fit, full && fit.len() > kept.len() + 4)
+    let (slot, base, size): (u32, u64, u64) = (0, 0, 0)
+    if got is .Some(s) { for p in fit { if p.slot == s {
+        slot = s
+        base = p.base
+        size = p.size
+    } } } else {
+        let share = (PICS_END - PICS_AT) / f.lanes & ~0x1F_FFFFu64
+        if f.many >= PLACES / f.lanes || f.used + new.size > share { fail film.Trouble.Unsupported }
+        slot = (f.lane * (PLACES / f.lanes) + f.many).to_u32()
+        f.many += 1
+        base = pool.at - POOL_AT + PICS_AT + f.lane * share + f.used
+        // Whole large pages, all of them usable.
+        size = new.size + 0x1F_FFFF & ~0x1F_FFFFu64
+        f.used += size
+        let _ = Own.madvise(base, size, 14)
+        f.room.push(Pic { slot, base, size, done: base })
+        if pool.take([Pic { slot }], false) is .None { fail film.Trouble.Broken }
+    }
+    let p = Pic.new(l.w, l.h, l.sub, l.grey, 0, 0, more, slot, base, l.bits > 8)
+    p.size = size
+    f.count += 1
+    p.mark = (f.count & 0x3FFF_FFFF).to_u32()
+    p.begin()
+    p
+}

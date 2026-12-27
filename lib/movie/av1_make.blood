@@ -1,0 +1,178 @@
+/// Making AV1 pictures: everything's read first, as later frames want to know what's likely; then
+/// it's built and smoothed, and whoever copies from it hears how far it is.
+namespace movie
+
+struct Make1 { room: u64 }
+
+/// Where a picture keeps what later ones ask for, and its zones behind that.
+@overflow(wrap)
+priv fn moves_at(p: Pic) -> u64 { p.extra + film.LIKELY1 }
+
+@overflow(wrap)
+fn Make1.make(mut h: Make1, mut mem: World, d: [u8], pool: Pool, mine: u64) needs { std.Unsafe, Near, Own } {
+    let r = Reader { at: 8 }
+    let many = std.num.min(r.n(d), 100)
+    set_number(mine + 8, many)
+    for k in 0..many { set_number(mine + 16 + k * 8, r.n(d)) }
+    if r.n(d) == 1 {
+        let pic = r.pic(d)
+        set_number(mine, pic.done)
+        let _hasty = r.n(d) == 1
+        let state = r.span(d)
+        let old: [Pic; 8] = [Pic {}; 8]
+        for i in 0..8u64 { if r.n(d) == 1 { old[i] = r.pic(d) } }
+        let data = r.span(d)
+        if r.n(d) == 1 {
+            // Whoever waits for the one with noise hears of it if this one can't be made.
+            let ahead = Reader { at: r.at }
+            let _ = ahead.pic(d)
+            set_number(mine + 1000, ahead.pic(d).done)
+            r.at -= 8
+        } else { r.at -= 8 }
+        if (try h.frame(d[state.0..state.1], d[data.0..data.1], pic, old)) is .Err(_) { blank1(pic) }
+        give_up(pic.done)
+    }
+    if r.n(d) == 1 {
+        let (from, to) = (r.pic(d), r.pic(d))
+        set_number(mine, to.done)
+        let g = r.span(d)
+        let bits = r.n(d).to_u32()
+        let sub = [r.n(d), r.n(d)]
+        let grey = r.n(d) == 1
+        let matrix = r.n(d).to_u32()
+        let _ = from.wait(0, ALL_DONE)
+        let f = whole_of(from, bits, sub, grey, matrix)
+        put_whole(to, film.noised(f, d[g.0..g.1]))
+        to.tell(0, ALL_DONE)
+    }
+    set_number(mine + 1000, 0)
+    set_number(mine, 0)
+    for k in 0..many { pool.drop(number(mine + 16 + k * 8).to_u32()) }
+}
+
+/// Of one that can't be made nothing's left behind that could mislead others.
+priv fn blank1(p: Pic) needs { Own } { let _ = Own.put(p.extra, std.Vec.zeroed_u8(film.LIKELY1)) }
+
+/// One frame, from all that's needed.
+@overflow(wrap)
+priv fn Make1.frame(h: Make1, state: [u8], d: [u8], pic: Pic, old: [Pic; 8]) needs { std.Unsafe, Near, Own } fails { film.Trouble } {
+    let t = film.Task1.new(state, d)?
+    let t = move t
+    if t.heir() is .Some(i) {
+        let _ = old[i].wait(3, 1)
+        t.likely(shorts_at(old[i].extra, film.LIKELY1 / 2))
+    }
+    let from = t.from()
+    if from is .Some(of) {
+        if t.follows() { for i in 1..8u64 {
+            let p = old[of[i]]
+            let _ = p.wait(1, 1)
+            let n = t.eights(of[i])
+            t.moves(of[i], bytes_at(moves_at(p) + 4 * n, n), words_at(moves_at(p), n))
+        } }
+        if t.zones() { if t.heir() is .Some(i) {
+            let p = old[i]
+            let _ = p.wait(1, 1)
+            t.zone_map(i, bytes_at(moves_at(p) + 5 * t.eights(i), t.fours(i)))
+        } }
+        for i in 1..8u64 {
+            let _ = old[of[i]].wait(0, ALL_DONE)
+            t.picture(of[i], whole_of(old[of[i]], t.bits(), t.sub(), t.grey(), 2))
+        }
+    }
+    let (f, left): (film.Frame, film.Left1) = t.slowly()?
+    put_whole(pic, f)
+    leave(pic, t, left)
+}
+
+/// Puts down what later frames ask for.
+@overflow(wrap)
+priv fn leave(p: Pic, t: film.Task1, l: film.Left1) needs { std.Unsafe, Near, Own } {
+    let (cols, rows) = t.size()
+    let n = (cols >> 1) * (rows >> 1)
+    let b: Vec<u8> = Vec.with_capacity(film.LIKELY1)
+    for v in l.likely {
+        b.push((v.to_u16() & 255).to_u8())
+        b.push((v.to_u16() >> 8).to_u8())
+    }
+    let _ = Own.put(p.extra, b)
+    p.tell(3, 1)
+    let at = moves_at(p)
+    let m = std.Vec.zeroed_u8(5 * n)
+    if l.mv.len() == n { for i in 0..n { std.bytes.store_u32_le_slice(mut m, i * 4, l.mv[i]) } }
+    if l.from.len() == n { let _ = std.slice.copy_bytes(mut m[(4 * n)..(5 * n)], l.from) }
+    let _ = Own.put(at, m)
+    if l.zones.len() > 0 { let _ = Own.put(at + 5 * n, l.zones) } else { let _ = Own.put(at + 5 * n, std.Vec.zeroed_u8((cols + 31 >> 5 << 5) * (rows + 31 >> 5 << 5))) }
+    p.tell(1, ALL_DONE)
+}
+
+priv fn bytes_at(at: u64, n: u64) -> Vec<u8> needs { Own } {
+    let b = std.Vec.zeroed_u8(n)
+    Own.get(at, mut b)
+    move b
+}
+priv fn shorts_at(at: u64, n: u64) -> Vec<i16> needs { Own } {
+    let b = bytes_at(at, n * 2)
+    let out: Vec<i16> = Vec.with_capacity(n)
+    for i in 0..n { out.push(std.bytes.load_u16_le(b, i * 2).to_i16()) }
+    move out
+}
+priv fn words_at(at: u64, n: u64) -> Vec<u32> needs { Own } {
+    let b = bytes_at(at, n * 4)
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(std.bytes.load_u32_le(b, i * 4)) }
+    move out
+}
+
+/// A picture as the slow way wants it.
+@overflow(wrap)
+priv fn whole_of(p: Pic, bits: u32, sub: [u64; 2], grey: bool, matrix: u32) -> film.Frame needs { Own } {
+    let planes: [Vec<u16>; 3] = [[], [], []]
+    for c in 0..(if grey { 1u64 } else { 3 }) {
+        let (at, s, w, h) = match c { 0 => (p.y, p.ys, p.w, p.h), 1 => (p.u, p.cs, p.cw, p.ch), _ => (p.v, p.cs, p.cw, p.ch) }
+        let row = std.Vec.zeroed_u8(if p.wide { 2 * w } else { w })
+        let out: Vec<u16> = Vec.with_capacity(w * h)
+        for y in 0..h {
+            Own.get(at + y * s, mut row)
+            if p.wide { for x in 0..w { out.push(std.bytes.load_u16_le(row, 2 * x)) } } else { for x in 0..w { out.push(row[x].to_u16()) } }
+        }
+        planes[c] = move out
+    }
+    // Colour must be exactly half as wide.
+    let odd = !grey && sub[0] == 1 && p.w & 1 == 1
+    film.Frame { w: if odd { p.w + 1 } else { p.w }, h: p.h, y: if odd { wider(planes[0], p.w) } else { std.mem.take(mut planes[0]) }, u: std.mem.take(mut planes[1]), v: std.mem.take(mut planes[2]), grey, bits, bits_c: bits, crop: [0, if odd { 1 } else { 0 }, 0, 0], full: false, matrix, sub }
+}
+
+/// Lines of `w` points, with one more.
+priv fn wider(v: Vec<u16>, w: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(v.len() / w * (w + 1))
+    for y in 0..(v.len() / w) {
+        for x in 0..w { out.push(v[y * w + x]) }
+        out.push(v[y * w + w - 1])
+    }
+    move out
+}
+
+@overflow(wrap)
+priv fn put_whole(p: Pic, f: film.Frame) needs { Own } {
+    for c in 0..(if f.grey { 1u64 } else { 3 }) {
+        let (at, s, w, h) = match c { 0 => (p.y, p.ys, p.w, p.h), 1 => (p.u, p.cs, p.cw, p.ch), _ => (p.v, p.cs, p.cw, p.ch) }
+        let two: u64 = if p.wide { 2 } else { 1 }
+        let wide = if c == 0 { f.w } else { f.w >> f.sub[0] }
+        // With the edges beyond.
+        let n = (w + 2 * EDGE) * two
+        let row = std.Vec.zeroed_u8(n)
+        for y in 0..h {
+            for i in 0..(w + 2 * EDGE) {
+                let x = std.num.min(if i < EDGE { 0 } else { i - EDGE }, w - 1)
+                let k = y * wide + x
+                let v = if c == 0 { f.y[k] } else if c == 1 { f.u[k] } else { f.v[k] }
+                if two == 2 { std.bytes.store_u16_le_slice(mut row, 2 * i, v) } else { row[i] = v.to_u8() }
+            }
+            let to = at + y * s - EDGE * two
+            let _ = Own.put(to, row)
+            if y == 0 { for k in 1..(EDGE + 1) { let _ = Own.put(to - k * s, row) } }
+            if y + 1 == h { for k in 1..(EDGE + 1) { let _ = Own.put(to + k * s, row) } }
+        }
+    }
+}
