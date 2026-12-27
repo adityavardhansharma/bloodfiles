@@ -1,0 +1,559 @@
+/// Making VP9 pictures: reading a row of squares of 64, building it, smoothing it, and telling
+/// whoever copies from it. Where what's likely in the next picture depends on this one, all of it
+/// is read first, so that nobody waits for more than that.
+namespace movie
+
+/// What a maker has at hand, in its room.
+const R9_CO: u64 = 0
+const R9_TMP: u64 = 2048
+const R9_BESIDE: u64 = 8192
+const R9_BESIDE_MV: u64 = 8256
+const R9_BESIDE_SOME: u64 = 8448
+const R9_SEEN: u64 = 8576
+const R9_PROBS: u64 = 9600
+const R9_COUNTS: u64 = 12288
+const R9_WAYS: u64 = 25600
+const R9_HALF: u64 = 33792
+const R9_EDGE: u64 = 51712
+const R9_OVER: u64 = 53248
+const R9_OVER_MV: u64 = 57600
+const R9_SOME: u64 = 74240
+const R9_MASKS: u64 = 81920
+const R9_LINES: u64 = 106496
+const LINE9: u64 = 16896
+
+struct Make9 {
+    room: u64, head: Head9 = Head9 {}, d: Vec<u8> = [], p: [u8; 2048] = [0; 2048], tx: u64 = 0, both: u64 = 0
+    b: Bool9 = Bool9 {}, bools: Vec<Bool9> = [], tiles: Vec<(u64, u64)> = [], starts: Vec<bool> = [], c0: u64 = 0, c1: u64 = 0
+    cols: u64 = 0, rows: u64 = 0, span: u64 = 0, tall: u64 = 0, counts: bool = false
+    blocks: Vec<u32> = [], txs: Vec<u32> = [], nums: Vec<u32> = [], nb: u64 = 0, nt: u64 = 0, nn: u64 = 0
+    /// Where building is in the three lists.
+    ib: u64 = 0, it: u64 = 0, at: u64 = 0
+    zones: u64 = 0, old_zones: u64 = 0, mv: u64 = 0, rf: u64 = 0, old_mv: u64 = 0, old_rf: u64 = 0
+    pic: Pic = Pic {}, refs: [Pic; 3] = [Pic {}; 3], known: [u32; 3] = [0; 3], hasty: bool = false, wide: bool = false, two: u64 = 1, top: i32 = 255
+    /// How a picture of another size is walked through: how far it goes for each of ours, and the
+    /// same for a sixteenth of a point; 0 when it's as large.
+    by: [[i64; 2]; 3] = [[0; 2]; 3], ease: [u32; 64] = [0; 64]
+}
+
+@inline(always)
+priv fn k_g8(mem: World, p: u64) -> u8 { mem.v[p & SEA] }
+@inline(always)
+priv fn k_g32(mem: World, p: u64) -> u32 { std.bytes.load_u32_le(mem.v, p & SEA) }
+@inline(always)
+priv fn k_p16(mut mem: World, p: u64, v: u16) { std.bytes.store_u16_le_slice(mut mem.v, p & SEA, v) }
+@inline(always)
+priv fn k_p32(mut mem: World, p: u64, v: u32) { std.bytes.store_u32_le_slice(mut mem.v, p & SEA, v) }
+@inline(always)
+priv fn k_p64(mut mem: World, p: u64, v: u64) { std.bytes.store_u64_le_slice(mut mem.v, p & SEA, v) }
+
+@overflow(wrap)
+priv fn cleared(mut mem: World, p: u64, n: u64) {
+    let none = std.simd.i16x16.splat(0)
+    let i: u64 = 0
+    while i < n {
+        std.simd.i16x16.store(none, mut mem.v, p + i & SEA)
+        i += 32
+    }
+}
+
+/// Where a picture keeps what was likely at its end: behind its map of zones.
+@overflow(wrap)
+priv fn ways_of(p: Pic) -> u64 { p.extra + (p.w + 63 >> 6) * (p.h + 63 >> 6) * 64 + 63 & ~63u64 }
+
+/// Makes a whole picture.
+@overflow(wrap)
+fn Make9.make(mut h: Make9, mut mem: World, d: [u8], pool: Pool, mine: u64) needs { std.Unsafe, Near, Own } {
+    let r = Reader { at: 8 }
+    let pic = r.pic(d)
+    let many = std.num.min(r.n(d), 100)
+    set_number(mine + 8, many)
+    for k in 0..many { set_number(mine + 16 + k * 8, r.n(d)) }
+    set_number(mine, pic.done)
+    h.hasty = r.n(d) == 1
+    h.head = r.head9(d)
+    let old: [Option<Pic>; 6] = [.None; 6]
+    for i in 0..6u64 { if r.n(d) == 1 { old[i] = .Some(r.pic(d)) } }
+    let (a, b) = r.span(d)
+    h.d = d[a..b].to_vec()
+    h.ready(mut mem, pic, old)
+    if h.head.fresh && !h.head.calm {
+        // All of it is read, then the next may begin.
+        h.nb = 0
+        h.nt = 0
+        h.nn = 0
+        let ends: Vec<u64> = []
+        for r in 0..h.tall {
+            h.wait_rows(old, r)
+            h.read_more(mut mem, r * 8)
+            ends.push(h.nb)
+        }
+        pic.tell(1, ALL_DONE)
+        h.learn(mut mem)
+        h.publish(mut mem)
+        h.ib = 0
+        h.it = 0
+        h.at = 0
+        for r in 0..h.tall { h.row(mut mem, r, ends[r]) }
+    } else {
+        if h.head.fresh { for i in 0..P9_ALL { mem.v[h.room + R9_WAYS + h.head.to * 2048 + i & SEA] = h.p[i] } }
+        h.publish(mut mem)
+        for r in 0..h.tall {
+            h.wait_rows(old, r)
+            h.read_row(mut mem, r * 8)
+            pic.tell(1, if r + 1 == h.tall { ALL_DONE } else { (r + 1).to_u32() })
+            h.ib = 0
+            h.it = 0
+            h.at = 0
+            h.row(mut mem, r, h.nb)
+        }
+    }
+    set_number(mine, 0)
+    for k in 0..many { pool.drop(number(mine + 16 + k * 8).to_u32()) }
+}
+
+/// What the picture before knows of a row has to be known before we ask.
+@overflow(wrap)
+priv fn Make9.wait_rows(h: Make9, old: [Option<Pic>; 6], r: u64) needs { std.Unsafe, Near, Own } { for i in 4..6u64 { if old[i] is .Some(p) { let _ = p.wait(1, (r + 1).to_u32()) } } }
+
+@overflow(wrap)
+priv fn Make9.publish(h: Make9, mut mem: World) needs { std.Unsafe, Near, Own } {
+    copied(mut mem, ways_of(h.pic), h.room + R9_WAYS, 8192)
+    h.pic.tell(3, 1)
+}
+
+@overflow(wrap)
+priv fn Make9.ready(mut h: Make9, mut mem: World, pic: Pic, old: [Option<Pic>; 6]) needs { std.Unsafe, Near, Own } {
+    let s = h.head
+    h.pic = pic
+    h.cols = s.w + 7 >> 3
+    h.rows = s.h + 7 >> 3
+    h.span = s.w + 63 >> 6 << 3
+    h.tall = s.h + 63 >> 6
+    h.wide = pic.wide
+    h.two = if pic.wide { 2 } else { 1 }
+    h.top = (1i32 << s.bits.to_i32()) - 1
+    h.counts = s.fresh && !s.calm
+    h.mv = pic.mv
+    h.rf = pic.refs
+    h.zones = pic.extra
+    h.old_zones = if old[4] is .Some(p) { p.extra } else { 0 }
+    h.old_mv = 0
+    if old[5] is .Some(p) {
+        h.old_mv = p.mv
+        h.old_rf = p.refs
+    }
+    for i in 0..3u64 {
+        h.known[i] = 0
+        h.by[i] = [0; 2]
+        if old[i] is .Some(p) {
+            h.refs[i] = p
+            if p.w != s.w || p.h != s.h { h.by[i] = [((p.w << 14) / s.w).to_i64(), ((p.h << 14) / s.h).to_i64()] }
+        } else { h.refs[i] = pic }
+    }
+    // How likely everything was after the one before.
+    let ways = h.room + R9_WAYS
+    let anew = s.anew
+    if old[3] is .Some(p) {
+        let _ = p.wait(3, 1)
+        copied(mut mem, ways, ways_of(p), 8192)
+    } else { anew = 15 }
+    for k in 0..4u64 { if anew >> k.to_u32() & 1 == 1 {
+        for i in 0..311u64 { mem.v[ways + k * 2048 + i & SEA] = FIRST9[i] }
+        for i in 0..1728u64 { mem.v[ways + k * 2048 + P9_COEFS + i & SEA] = film.COEFS[i] }
+    } }
+    h.likely_now(mut mem)
+    h.spread(mut mem)
+    if h.counts { cleared(mut mem, h.room + R9_COUNTS, C9_ALL * 4) }
+    // The tiles' bytes: each but the last says how many it has.
+    h.tiles = []
+    let (n, at) = (1u64 << s.across, s.at + s.size)
+    for i in 0..(n << s.down) {
+        let end = h.d.len()
+        if i + 1 < n << s.down && at + 4 <= end {
+            let size = std.bytes.load_u32_be(h.d, at).to_u64()
+            at += 4
+            end = std.num.min(end, at + size)
+        }
+        at = std.num.min(at, end)
+        h.tiles.push((at, end))
+        at = end
+    }
+    h.bools = std.Vec.filled(n, Bool9 {})
+    h.starts = std.Vec.filled(h.span / 8 + 1, false)
+    for c in 0..n { h.starts[c * (h.span / 8) >> s.across] = true }
+    let first: u32 = if s.alone { 0 } else { 8 }
+    for c in 0..h.span { k_p32(mut mem, h.room + R9_OVER + c * 4, first) }
+    cleared(mut mem, h.room + R9_OVER_MV, h.span * 16)
+    cleared(mut mem, h.room + R9_SOME, 3 * 2112)
+    cleared(mut mem, h.room + R9_CO, 2048)
+    if h.blocks.len() == 0 {
+        h.blocks = std.Vec.filled(65536, 0u32)
+        h.txs = std.Vec.filled(65536, 0u32)
+        h.nums = std.Vec.filled(262144, 0u32)
+    }
+    for l in 0..64u64 {
+        let limit = l >> (if s.sharp > 4 { 2u64 } else if s.sharp > 0 { 1 } else { 0 })
+        if s.sharp > 0 { limit = std.num.min(limit, (9 - s.sharp).to_u64()) }
+        limit = std.num.max(limit, 1)
+        h.ease[l] = (limit | (2 * (l + 2) + limit) << 8 | (l >> 4) << 16).to_u32()
+    }
+}
+
+@inline(always)
+priv fn Make9.plane(h: Make9, p: u64) -> (u64, u64) { match p { 0 => (h.pic.y, h.pic.ys), 1 => (h.pic.u, h.pic.cs), _ => (h.pic.v, h.pic.cs) } }
+
+/// Builds a row of squares from the lists up to `end` of the blocks, smooths it and hands it out.
+@overflow(wrap)
+priv fn Make9.row(mut h: Make9, mut mem: World, r: u64, end: u64) needs { std.Unsafe, Near, Own } {
+    let smooth = h.head.level > 0 && !h.hasty
+    if smooth { cleared(mut mem, h.room + R9_MASKS, h.span / 8 * 192) }
+    while h.ib < end { h.build(mut mem, r * 8, smooth) }
+    let last = r + 1 == h.tall
+    // What the next row is guessed from: before any smoothing.
+    if !last { for p in 0..3u64 {
+        let (at, s) = h.plane(p)
+        let half: u64 = if p == 0 { 0 } else { 1 }
+        copied(mut mem, h.room + R9_LINES + p * LINE9 + 32, at + (((r + 1) * 64 >> half) - 1) * s - 32, (h.cols * 8 >> half) * h.two + 32)
+    } }
+    if smooth { for k in 0..(h.span / 8) { h.iron(mut mem, r, k) } }
+    let (a, b) = (if r == 0 { 0 } else { r * 64 - 8 }, if last { h.head.h } else { r * 64 + 56 })
+    frame(mut mem, h.pic.y, h.pic.ys, h.pic.w, h.pic.h, a, b, h.wide)
+    let (a, b) = (if r == 0 { 0 } else { r * 32 - 8 }, if last { h.pic.ch } else { r * 32 + 24 })
+    frame(mut mem, h.pic.u, h.pic.cs, h.pic.cw, h.pic.ch, a, b, h.wide)
+    frame(mut mem, h.pic.v, h.pic.cs, h.pic.cw, h.pic.ch, a, b, h.wide)
+    h.pic.tell(0, if last { ALL_DONE } else { (r * 64 + 56).to_u32() })
+}
+
+/// The next block of the list.
+@overflow(wrap)
+priv fn Make9.build(mut h: Make9, mut mem: World, r0: u64, smooth: bool) needs { std.Unsafe, Near, Own } {
+    let (w0, w1) = (h.blocks[h.ib].to_u64(), h.blocks[h.ib + 1])
+    let (c, r, wl, hl, tx) = (w0 & 0xFFF, r0 + (w0 >> 12 & 7), w0 >> 15 & 7, w0 >> 18 & 7, w0 >> 21 & 3)
+    let (skip, inner) = (w0 >> 23 & 1 == 1, w0 >> 24 & 1 == 1)
+    let small = wl == 0 || hl == 0
+    let txc = if small { 0 } else { std.num.min(tx, std.num.min(wl, hl) - 1) }
+    let (bw, bh) = (std.num.max(1u64 << wl >> 1, 1), std.num.max(1u64 << hl >> 1, 1))
+    let ways = (w1 >> 6).to_u64()
+    if inner { h.ib += 2 } else { h.bring(mut mem, r, c, wl, hl, w0) }
+    if inner || !skip { for p in 0..3u64 {
+        let half: u64 = if p == 0 { 0 } else { 1 }
+        let t = if p == 0 { tx } else { txc }
+        let nw = bw * 2 >> half
+        let (iw, ih) = (std.num.min(nw, (h.cols - c) * 2 >> half), std.num.min(bh * 2 >> half, (h.rows - r) * 2 >> half))
+        let (plane, s) = h.plane(p)
+        let (px, py) = (c * 8 >> half, r * 8 >> half)
+        let n = 1u64 << t
+        let y: u64 = 0
+        while y < ih {
+            let x: u64 = 0
+            while x < iw {
+                let (qx, qy) = (px + x * 4, py + y * 4)
+                let at = plane + qy * s + qx * h.two
+                if inner {
+                    let up = if qy == 0 { 0 } else if qy & (64 >> half) - 1 == 0 { h.room + R9_LINES + p * LINE9 + 64 + qx * h.two } else { at - s }
+                    let left = x > 0 || c & 7 != 0 || !h.starts[c >> 3]
+                    let many = std.num.min(if t == 0 && x + 1 < nw { 8 } else { n * 4 }, (iw_of(h.cols, half) - qx))
+                    let way = if p > 0 { ways >> 16 & 15 } else if small { ways >> (y * 2 + x) * 4 & 15 } else { ways & 15 }
+                    movie.guess9.guess(mut mem, at, s, t, way, movie.guess9.Edge9 { up, left, many, down: std.num.min(n * 4, iw_of(h.rows, half) - qy), bits: h.head.bits }, h.room + R9_EDGE, h.wide)
+                }
+                if !skip {
+                    let v = h.txs[h.it]
+                    h.it += 1
+                    if v & 0x3FFFFF != 0 { h.add(mut mem, at, s, t, v) }
+                }
+                x += n
+            }
+            y += n
+        }
+    } }
+    let level = (w1 & 63).to_u64()
+    if smooth && level > 0 { h.mark(mut mem, r, c, bw, bh, tx, txc, skip && !inner, level) }
+}
+@inline(always)
+priv fn iw_of(n: u64, half: u64) -> u64 { n * 8 >> half }
+
+/// Adds what the numbers of a square come to.
+@overflow(wrap)
+priv fn Make9.add(mut h: Make9, mut mem: World, at: u64, s: u64, t: u64, v: u32) {
+    let many = (v >> 11 & 0x7FF).to_u64()
+    if many == 0 { return }
+    let (from, n) = (h.at, 4u64 << t)
+    h.at += many
+    let kind = (v >> 29 & 3).to_u64()
+    if v >> 22 & 1 == 1 || h.head.lossless {
+        let co: [i32; 1024] = [0; 1024]
+        for i in from..(from + many) {
+            let w = h.nums[i]
+            let p = (w >> 22).to_u64()
+            co[(p >> 5) * n + (p & 31) & 1023] = (w << 10).to_i32() >> 10
+        }
+        movie.waves9.add_large(mut mem, mut co, at, s, n, kind, h.head.lossless, h.top, h.wide)
+        return
+    }
+    if many == 1 && h.nums[from] >> 22 == 0 && kind == 0 { return movie.waves9.even(mut mem, at, s, n, ((h.nums[from] << 10).to_i32() >> 10).to_i64(), h.top, h.wide) }
+    let co = h.room + R9_CO
+    for i in from..(from + many) {
+        let w = h.nums[i]
+        let p = (w >> 22).to_u64()
+        k_p16(mut mem, co + (p & 31) * 64 + (p >> 5) * 2, (w & 0xFFFF).to_u16())
+    }
+    movie.waves9.add(mut mem, co, h.room + R9_TMP, at, s, n, (v >> 23 & 7).to_u64(), (v >> 26 & 7).to_u64(), kind, h.top, h.wide)
+}
+
+/// Everything a block copies.
+@overflow(wrap)
+priv fn Make9.bring(mut h: Make9, mut mem: World, r: u64, c: u64, wl: u64, hl: u64, w0: u64) needs { std.Unsafe, Near, Own } {
+    let pair = w0 >> 25 & 1 == 1
+    let kind = w0 >> 26 & 3
+    let from = h.ib + 2
+    let small = wl == 0 || hl == 0
+    h.ib = from + (if small { 8u64 } else if pair { 2 } else { 1 })
+    let (bw, bh) = (4u64 << std.num.max(wl, 1), 4u64 << std.num.max(hl, 1))
+    for z in 0..(if pair { 2u64 } else { 1 }) {
+        let ref = w0 >> 28 + 2 * z & 3
+        if ref > 2 { continue }
+        let both = z == 1
+        if small {
+            let m = [h.blocks[from + z], h.blocks[from + 2 + z], h.blocks[from + 4 + z], h.blocks[from + 6 + z]]
+            let (x, y) = (c * 8, r * 8)
+            if h.by[ref][0] == 0 && wl == 1 { for i in 0..2u64 { h.piece(mut mem, 0, x, y + i * 4, 8, 4, m[i * 2], ref, kind, both, [0; 2]) } } else if h.by[ref][0] == 0 && hl == 1 { for i in 0..2u64 { h.piece(mut mem, 0, x + i * 4, y, 4, 8, m[i], ref, kind, both, [0; 2]) } } else { for i in 0..4u64 { h.piece(mut mem, 0, x + (i & 1) * 4, y + (i >> 1) * 4, 4, 4, m[i], ref, kind, both, [i & 1, i >> 1]) } }
+            let (a, b): (i32, i32) = (0, 0)
+            for v in m {
+                a += (v & 0xFFFF).to_u16().to_i16().to_i32()
+                b += (v >> 16).to_u16().to_i16().to_i32()
+            }
+            let v = fourth9(a).to_i16().to_u16().to_u32() | fourth9(b).to_i16().to_u16().to_u32() << 16
+            for p in 1..3u64 { h.piece(mut mem, p, x / 2, y / 2, 4, 4, v, ref, kind, both, [0; 2]) }
+        } else {
+            let v = h.blocks[from + z]
+            h.piece(mut mem, 0, c * 8, r * 8, bw, bh, v, ref, kind, both, [0; 2])
+            for p in 1..3u64 { h.piece(mut mem, p, c * 4, r * 4, bw / 2, bh / 2, v, ref, kind, both, [0; 2]) }
+        }
+    }
+}
+/// The middle of four, half away from nothing.
+@overflow(wrap)
+priv fn fourth9(v: i32) -> i32 { if v < 0 { (v - 2) / 4 } else { (v + 2) / 4 } }
+
+/// A piece of a plane from another picture. `part`: which quarter of eight points it is.
+@overflow(wrap)
+priv fn Make9.piece(mut h: Make9, mut mem: World, p: u64, x: u64, y: u64, w: u64, n: u64, v: u32, ref: u64, kind: u64, both: bool, part: [u64; 2]) needs { std.Unsafe, Near, Own } {
+    let o = h.refs[ref]
+    let half: u64 = if p == 0 { 0 } else { 1 }
+    let (plane, s) = h.plane(p)
+    let to = plane + y * s + x * h.two
+    let (src, os, ow, oh) = match p { 0 => (o.y, o.ys, o.w, o.h), 1 => (o.u, o.cs, o.cw, o.ch), _ => (o.v, o.cs, o.cw, o.ch) }
+    let (mx, my) = ((v & 0xFFFF).to_u16().to_i16().to_i64(), (v >> 16).to_u16().to_i16().to_i64())
+    if h.by[ref][0] != 0 { return h.stretch(mut mem, to, s, [x.to_i64(), y.to_i64()], w, n, [mx, my], ref, (src, os), [ow, oh], p, kind, both, part) }
+    // Only what's in the picture, in whole eights.
+    let w = std.num.min(w, (h.cols * 8 >> half) - x)
+    let n = std.num.min(n, (h.rows * 8 >> half) - y)
+    let (by, fx, fy) = if p == 0 { (3i64, (mx & 7).to_u64() * 2, (my & 7).to_u64() * 2) } else { (4i64, (mx & 15).to_u64(), (my & 15).to_u64()) }
+    // Beyond the edges everything's the same.
+    let qx = std.num.min(std.num.max(x.to_i64() + (mx >> by), -8 - w.to_i64()), ow.to_i64() + 4)
+    let qy = std.num.min(std.num.max(y.to_i64() + (my >> by), -8 - n.to_i64()), oh.to_i64() + 4)
+    let need = (std.num.max(qy + n.to_i64(), 0).to_u64() << half) + 17
+    let need = if need >= o.h { ALL_DONE } else { need.to_u32() }
+    if need > h.known[ref] { h.known[ref] = o.wait(0, need) }
+    movie.copy9.piece(mut mem, to, s, (src.to_i64() + qy * os.to_i64()).to_u64() + (qx * h.two.to_i64()).to_u64(), os, w, n, fx, fy, kind, h.room + R9_HALF, h.top, both, h.wide)
+}
+
+/// The same from a picture of another size, with every oddity of the first decoder.
+@overflow(wrap)
+priv fn Make9.stretch(mut h: Make9, mut mem: World, to: u64, s: u64, at: [i64; 2], w: u64, n: u64, m: [i64; 2], ref: u64, from: (u64, u64), size: [u64; 2], p: u64, kind: u64, both: bool, part: [u64; 2]) needs { std.Unsafe, Near, Own } {
+    let o = h.refs[ref]
+    if !fits9(o.w, h.head.w) || !fits9(o.h, h.head.h) { return }
+    if h.known[ref] != ALL_DONE { h.known[ref] = o.wait(0, ALL_DONE) }
+    let (all, step, begin): ([i64; 2], [i64; 2], [i64; 2]) = ([h.cols.to_i64(), h.rows.to_i64()], [0; 2], [0; 2])
+    for i in 0..2u64 {
+        let k = h.by[ref][i]
+        let (x, len) = (at[i], (if i == 0 { w } else { n }).to_i64())
+        // A quarter is held in by the whole it belongs to.
+        let (off, whole) = if p == 0 && len == 4 { (part[i].to_i64() * 4, 8i64) } else { (0i64, len) }
+        step[i] = 16 * k >> 14
+        if p == 0 {
+            let v = std.num.min(std.num.max(m[i], 0 - (x + whole - off + 4) * 8), (all[i] * 8 - x + off + 3) * 8)
+            begin[i] = (v * 2 * k >> 14) + (x * 16 * k >> 14)
+        } else {
+            let v = std.num.min(std.num.max(m[i], 0 - (x + whole + 4) * 16), (all[i] * 4 - x + 3) * 16)
+            begin[i] = (v * k >> 14) + (x * 16 * k >> 14 & ~15i64) + (x * 32 * k >> 14 & 15)
+        }
+    }
+    let (src, os) = from
+    movie.copy9.stretched(mut mem, to, s, src, os, size[0], size[1], begin[0], begin[1], step[0], step[1], w, n, kind, h.room + R9_HALF, h.top, both, h.wide)
+}
+
+/// Where the marks of a large square lie: for brightness and then colour, for upright edges and
+/// those that lie, for eight rows: which columns have an edge 16, 8 or 4 points wide, and one 4
+/// points on. Then how much each eight are smoothed.
+@inline(always)
+@overflow(wrap)
+priv fn marks_of(room: u64, k: u64) -> u64 { room + R9_MASKS + k * 192 }
+
+@inline(always)
+@overflow(wrap)
+priv fn marked(mut mem: World, m: u64, lying: u64, y: u64, v: u32) {
+    let p = m + lying * 32 + y * 4
+    k_p32(mut mem, p, k_g32(mem, p) | v)
+}
+
+/// Notes the edges of a block (as `mask_edges` of FFmpeg does, whose order of things decides what
+/// comes out).
+@overflow(wrap)
+priv fn Make9.mark(h: Make9, mut mem: World, r: u64, c: u64, bw: u64, bh: u64, tx: u64, txc: u64, still: bool, level: u64) {
+    let m = marks_of(h.room, c >> 3)
+    let (r7, c7) = (r & 7, c & 7)
+    for y in 0..bh { for x in 0..bw { mem.v[m + 128 + (r7 + y) * 8 + c7 + x & SEA] = level.to_u8() } }
+    let (w, n) = (std.num.min(h.cols - c, bw), std.num.min(h.rows - r, bh))
+    edges(mut mem, m, 0, r7, c7, w, n, 0, 0, tx, still)
+    edges(mut mem, m + 64, 1, r7, c7, w, n, if h.cols & 1 == 1 && c + bw >= h.cols { h.cols & 7 } else { 0 }, if h.rows & 1 == 1 && r + bh >= h.rows { h.rows & 7 } else { 0 }, txc, still)
+}
+
+@inline
+@overflow(wrap)
+priv fn edges(mut mem: World, m: u64, half: u64, r: u64, c: u64, w: u64, n: u64, over: u64, under: u64, tx: u64, still: bool) {
+    let (w, n) = (w, n)
+    if tx == 0 && half == 1 {
+        if n == 1 {
+            if r & 1 == 1 { return }
+            if under == 0 { n += 1 }
+        }
+        if w == 1 {
+            if c & 1 == 1 { return }
+            if over == 0 { w += 1 }
+        }
+    }
+    let t = 1u32 << c.to_u32()
+    let cols = (t << w.to_u32()) - t
+    let less = (t << (w - 1).to_u32()) - t
+    let (each8, every): (u32, u64) = if half == 0 { (0x11, 3) } else { (1, 7) }
+    if tx == 0 && !still {
+        let eight = cols & each8
+        for y in r..(r + n) {
+            marked(mut mem, m, 0, y, eight << 8 | (cols - eight) << 16 | (if half == 0 { cols << 24 } else { 0 }))
+            let kind: u32 = if y & every != 0 { 16 } else { 8 }
+            marked(mut mem, m, 1, y, (if half == 1 && over & 1 == 1 && y & 1 == 1 { less } else { cols }) << kind | (if half == 0 { cols << 24 } else { 0 }))
+        }
+        return
+    }
+    if still {
+        if tx > 0 {
+            marked(mut mem, m, 1, r, cols << (if tx == 1 || n == half { 8u32 } else { 0 }))
+            for y in r..(r + n) { marked(mut mem, m, 0, y, t << (if tx == 1 || w == half { 8u32 } else { 0 })) }
+        } else {
+            for y in r..(r + n) { marked(mut mem, m, 0, y, if t & each8 != 0 { t << 8 } else { t << 16 }) }
+            marked(mut mem, m, 1, r, cols << (if r & every != 0 { 16u32 } else { 8 }))
+        }
+        return
+    }
+    let kind: u32 = if tx == 1 { 8 } else { 0 }
+    let l = tx + half - 1
+    let grid = [0xFFu32, 0x55, 0x11, 1][l]
+    let row = cols & grid
+    if half == 1 && tx > 1 && w & 1 == 1 {
+        let far = less & grid
+        for y in r..(r + n) { marked(mut mem, m, 0, y, far | (row - far) << 8) }
+    } else { for y in r..(r + n) { marked(mut mem, m, 0, y, row << kind) } }
+    let step = 1u64 << l
+    if half == 1 && tx > 1 && n & 1 == 1 {
+        let y = r
+        while y < n + r - 1 {
+            marked(mut mem, m, 1, y, cols)
+            y += step
+        }
+        if y - r == n - 1 { marked(mut mem, m, 1, y, cols << 8) }
+    } else {
+        let y = r
+        while y < r + n {
+            marked(mut mem, m, 1, y, cols << kind)
+            y += step
+        }
+    }
+}
+
+/// One of two times eight points: what's said of them.
+@inline(always)
+@overflow(wrap)
+priv fn Make9.limits(h: Make9, mem: World, mut e: movie.ease9.Ease9, i: u64, wide: u32, level: u64) {
+    if wide == 0 { return }
+    let v = h.ease[k_g8(mem, level).to_u64() & 63]
+    e.wide[i & 1] = wide
+    e.limit[i & 1] = (v & 255).to_i32()
+    e.sum[i & 1] = (v >> 8 & 255).to_i32()
+    e.rough[i & 1] = (v >> 16).to_i32()
+}
+@inline(always)
+@overflow(wrap)
+priv fn wide_of(m: u32, x: u64) -> u32 {
+    let v = m >> x.to_u32()
+    if v & 1 != 0 { 16 } else if v & 0x100 != 0 { 8 } else if v & 0x10000 != 0 { 4 } else { 0 }
+}
+
+/// Smooths a large square: brightness, then both colours; upright edges first.
+@overflow(wrap)
+priv fn Make9.iron(h: Make9, mut mem: World, r: u64, k: u64) {
+    let m = marks_of(h.room, k)
+    let up = (h.head.bits - 8).to_i32()
+    for p in 0..3u64 {
+        let half: u64 = if p == 0 { 0 } else { 1 }
+        let (plane, s) = h.plane(p)
+        let to = plane + (r * 64 >> half) * s + (k * 64 >> half) * h.two
+        let q = m + half * 64
+        // How far apart rows of marks and levels are, and points between bits.
+        let (step, apart) = (1u64 << half, (8u64 >> half) * h.two)
+        let y: u64 = 0
+        while y < 8 {
+            let (a, b) = (k_g32(mem, q + y * 4), k_g32(mem, q + (y + step) * 4))
+            let any = a | b
+            any = (any | any >> 8 | any >> 16 | any >> 24) & 255
+            let at = to + (y * 8 >> half) * s
+            while any != 0 {
+                let x = any.trailing_zeros().to_u64()
+                any &= any - 1
+                let level = m + 128 + y * 8 + (if half == 1 { x & ~1u64 } else { x })
+                if x > 0 || k > 0 {
+                    let (i, j) = (wide_of(a, x), wide_of(b, x))
+                    if i | j != 0 {
+                        let e = movie.ease9.Ease9 { up }
+                        h.limits(mem, mut e, 0, i, level)
+                        h.limits(mem, mut e, 1, j, level + 8 * step)
+                        movie.ease9.standing(mut mem, at + x * apart, s, e, h.wide)
+                    }
+                }
+                if half == 0 && (a | b) >> 24 + x.to_u32() & 1 != 0 {
+                    let e = movie.ease9.Ease9 { up }
+                    h.limits(mem, mut e, 0, if a >> 24 + x.to_u32() & 1 != 0 { 4 } else { 0 }, level)
+                    h.limits(mem, mut e, 1, if b >> 24 + x.to_u32() & 1 != 0 { 4 } else { 0 }, level + 8)
+                    movie.ease9.standing(mut mem, at + x * apart + 4 * h.two, s, e, h.wide)
+                }
+            }
+            y += 2 * step
+        }
+        for y in 0..8u64 {
+            let a = k_g32(mem, q + 32 + y * 4)
+            if a == 0 { continue }
+            let at = to + (y * 8 >> half) * s
+            let level = m + 128 + (if half == 1 { y & ~1u64 } else { y }) * 8
+            let x: u64 = 0
+            while x < 8 {
+                if y > 0 || r > 0 {
+                    let (i, j) = (wide_of(a, x), wide_of(a, x + step))
+                    if i | j != 0 {
+                        let e = movie.ease9.Ease9 { up }
+                        h.limits(mem, mut e, 0, i, level + x)
+                        h.limits(mem, mut e, 1, j, level + x + step)
+                        movie.ease9.lying(mut mem, at + x * apart, s, e, h.wide)
+                    }
+                }
+                if half == 0 && a >> 24 + x.to_u32() & 3 != 0 {
+                    let e = movie.ease9.Ease9 { up }
+                    h.limits(mem, mut e, 0, if a >> 24 + x.to_u32() & 1 != 0 { 4 } else { 0 }, level + x)
+                    h.limits(mem, mut e, 1, if a >> 25 + x.to_u32() & 1 != 0 { 4 } else { 0 }, level + x + 1)
+                    movie.ease9.lying(mut mem, at + x * apart + 4 * s, s, e, h.wide)
+                }
+                x += 2 * step
+            }
+        }
+    }
+}
