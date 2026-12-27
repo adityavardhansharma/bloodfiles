@@ -1,6 +1,6 @@
 # How fast it is
 
-Measured from 23 to 26 December 2026 on one laptop: Ryzen 9 4900HS, 16 GB, Hyprland 0.57, btrfs. Medians.
+Measured from 23 to 27 December 2026 on one laptop: Ryzen 9 4900HS, 16 GB, Hyprland 0.57, btrfs. Medians.
 "Recorded" is EchoFiles' own benchmark on the same laptop (its `bench/` folder); Nautilus was 50.2 then
 and is 51.1 now. Milliseconds unless it says otherwise.
 
@@ -179,6 +179,41 @@ something to be compared with.
 
 Making a GIF from a film takes 0.57 s here and 7.7 s with ffmpeg's palettes, closer to the film.
 A 12 megapixel JPEG is written in about 6 ms, at ffmpeg's quality or better for the same size.
+
+### Playing a film, next to mpv
+
+Processor time while a film plays in a window, in percent of one core, and memory. mpv both ways:
+with the graphics card's decoder and without.
+
+| | here | mpv, card | mpv, no card |
+|---|--:|--:|--:|
+| VP9, 1080p, 60 a second | 6.6 %, 236 MB | 15.2 %, 314 MB | 79.6 %, 404 MB |
+| H.265, 10 bit | 6.6–7 %, 207 MB | 15.6 %, 338 MB | 87.6 %, 568 MB |
+| H.264 with sound | 9.8 %, 185 MB | | |
+
+The card decodes films here too, asked directly through the driver. Without it, our own H.264
+needs about 13 % more processor cycles than ffmpeg's.
+
+### Sound
+
+Billions of processor cycles for a whole file, ffmpeg held to one thread. Fewer is better.
+
+| | here | ffmpeg |
+|---|--:|--:|
+| Opus | 2.06 | 2.74 |
+| AAC | 0.70 | 1.14 |
+| HE-AAC, 7 minutes | 1.63 | 2.18 |
+| HE-AAC v2, 7 minutes | 1.34 | 2.17 |
+| Vorbis | 0.87 | 1.36 |
+| MP3 | 1.25 | 1.49 |
+| MP2 | 0.76 | 1.21 |
+| FLAC | 0.94 | 1.88 |
+| ALAC | 2.72 | 3.63 |
+| Dolby Digital | 0.79 | 1.12 |
+| Dolby Digital Plus, 7.1 | 1.73 | 1.92 |
+
+HE-AAC differs from ffmpeg's by less than one part in a million. That was checked on eight files
+made with Fraunhofer's encoder; none of them used phases or 34 bands, which are written but untested.
 
 ## Storage
 

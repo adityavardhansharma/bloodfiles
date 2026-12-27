@@ -75,7 +75,11 @@ Marked `+` are things the old programs can't do.
 - [x] `+` A code viewer: 147 languages, an outline, folds, guides, a map, go to a line, the same word marked, colours shown as colours, the source of pages and drawings; `efblood show`
 - [x] `+` What files say about themselves: singer, camera, place, font; `efblood about`
 - [x] Decoders of our own or Blood's: PNG, JPEG, WebP, GIF, BMP, TIFF, SVG, AVIF, HEIC, H.264, H.265, VP9, AV1; raw photos through the picture inside them. Not: interlaced H.264, tiled H.265, MPEG-1/2, DivX, WMV, WOFF2, film grain
-- [ ] `+` Playing sound and films: H.264 with sound, captions and tracks play in a window of their own; more to come
+- [x] `+` A player: H.264, H.265, VP9 and AV1 pictures, through the graphics card where it can; captions, tracks, speed. Not yet: AV1 with movement on our own decoder, captions made of pictures (PGS)
+- [x] `+` Sound: AAC, HE-AAC with both its versions, MP3, MP2, Opus, Vorbis, FLAC, ALAC, Dolby Digital and Plus
+- [x] `+` `efblood watch`: a film for programs that can't watch one, with times, scenes and what's said
+- [x] `+` A picture editor with layers, masks, brushes, text, curves and an unlimited history; all of it in `efblood edit` as well
+- [x] `+` Letters that join, stack or run from right to left (Arabic, Hebrew, Indian scripts, Thai) in names, documents, code and on pictures. Not yet: Sinhala, Khmer, Burmese, Tibetan
 - [x] `+` GIFs move in the preview and are made from films; `efblood convert film.mp4 gif`
 - [x] `+` Pictures into other kinds, by right click and with `efblood convert`
 
