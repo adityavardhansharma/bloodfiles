@@ -1,0 +1,97 @@
+/// Calling into a library that may not be there. Blood hands functions to C but doesn't call an
+/// address it was given; thirty instructions of our own do.
+namespace gpu
+
+pub shareable extern service Far {
+    fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn munmap(at: u64, len: u64) -> i32 = "munmap";
+    fn mprotect(at: u64, len: u64, prot: i32) -> i32 = "mprotect";
+    fn put(to: u64, from: [u8]) -> u64 = "memmove";
+    fn get(from: u64, mut to: [u8]) = "bcopy";
+    fn dlopen(name: u64, how: i32) -> u64 = "dlopen";
+    fn dlsym(lib: u64, name: u64) -> u64 = "dlsym";
+    fn ioctl(fd: i32, what: u64, arg: u64) -> i32 = "ioctl";
+    fn fcntl(fd: i32, what: i32, arg: i64) -> i32 = "fcntl";
+    fn open(name: u64, how: i32) -> i32 = "open";
+    fn close(fd: i32) -> i32 = "close";
+    /// Calls `f` with two addresses.
+    fn bsearch(key: u64, base: u64, n: u64, size: u64, f: std.ffi.CFn<u64>) -> u64 = "bsearch";
+}
+
+/// Memory of our own for what the driver reads and writes: one page of code, one for a call, and
+/// the rest is given out piece by piece.
+@derive(Copy)
+struct Desk { at: u64, room: u64 }
+
+const DESK: u64 = 1 << 20
+
+fn word(at: u64) -> u64 needs { Far } {
+    let b: [u8; 8] = [0; 8]
+    Far.get(at, mut b)
+    std.bytes.load_u64_le(b, 0)
+}
+fn half(at: u64) -> u32 needs { Far } {
+    let b: [u8; 4] = [0; 4]
+    Far.get(at, mut b)
+    std.bytes.load_u32_le(b, 0)
+}
+fn put64(at: u64, v: u64) needs { Far } {
+    let b: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut b, 0, v)
+    let _ = Far.put(at, b)
+}
+fn put32(at: u64, v: u32) needs { Far } {
+    let b: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut b, 0, v)
+    let _ = Far.put(at, b)
+}
+
+/// What stands on the page of code. It's called with where a call is written down: the function,
+/// up to fourteen words for it, and room for what it answers. Six go where the first six go, and
+/// eight on the stack, whether they're wanted or not.
+priv const CODE: [u8; 128] = [
+    0xF3, 0x0F, 0x1E, 0xFA, 0x53, 0x48, 0x89, 0xFB, 0x48, 0x83, 0xEC, 0x40
+    0x48, 0x8B, 0x43, 0x38, 0x48, 0x89, 0x44, 0x24, 0x00, 0x48, 0x8B, 0x43, 0x40, 0x48, 0x89, 0x44, 0x24, 0x08
+    0x48, 0x8B, 0x43, 0x48, 0x48, 0x89, 0x44, 0x24, 0x10, 0x48, 0x8B, 0x43, 0x50, 0x48, 0x89, 0x44, 0x24, 0x18
+    0x48, 0x8B, 0x43, 0x58, 0x48, 0x89, 0x44, 0x24, 0x20, 0x48, 0x8B, 0x43, 0x60, 0x48, 0x89, 0x44, 0x24, 0x28
+    0x48, 0x8B, 0x7B, 0x08, 0x48, 0x8B, 0x73, 0x10, 0x48, 0x8B, 0x53, 0x18, 0x48, 0x8B, 0x4B, 0x20, 0x4C, 0x8B, 0x43, 0x28, 0x4C, 0x8B, 0x4B, 0x30
+    0x31, 0xC0, 0xFF, 0x13, 0x48, 0x89, 0x43, 0x78, 0x31, 0xC0, 0x48, 0x83, 0xC4, 0x40, 0x5B, 0xC3
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+]
+
+fn Desk.new() -> Option<Desk> needs { Far } {
+    let at = Far.mmap(0, DESK, 3, 0x22, -1, 0)
+    if at == 0 || at > 0xFFFF_FFFF_FFFF_0000 { return .None }
+    let _ = Far.put(at, CODE)
+    if Far.mprotect(at, 4096, 5) != 0 { return .None }
+    .Some(Desk { at, room: at + 8192 })
+}
+
+/// Room for `n` bytes, all nothing, for as long as the desk is there.
+fn Desk.lay(mut d: Desk, n: u64) -> u64 needs { Far } {
+    let at = d.room
+    d.room = at + n + 15 & ~15u64
+    assert d.room <= d.at + DESK
+    // It may have been used for something before.
+    let _ = Far.put(at, std.Vec.zeroed_u8(n))
+    at
+}
+
+/// A name as C has them.
+fn Desk.name(mut d: Desk, s: str) -> u64 needs { Far } {
+    let at = d.lay(s.len() + 1)
+    let _ = Far.put(at, std.bytes.of_str(s))
+    at
+}
+
+/// Calls the function at `f` and gives what it answers. At most twelve words.
+fn Desk.call(d: Desk, f: u64, args: [u64]) -> u64 needs { Far, std.Unsafe } {
+    let c: [u8; 128] = [0; 128]
+    std.bytes.store_u64_le_slice(mut c, 0, f)
+    for i in 0..std.num.min(args.len(), 12) { std.bytes.store_u64_le_slice(mut c, 8 + i * 8, args[i]) }
+    let at = d.at + 4096
+    let _ = Far.put(at, c)
+    let _ = Far.bsearch(at, at, 1, 1, std.ffi.CFn.from_raw<u64>(d.at))
+    word(at + 120)
+}

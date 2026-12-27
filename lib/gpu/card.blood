@@ -1,0 +1,411 @@
+/// The card itself: finding it, memory it shares with us, programs on it, and work for them.
+namespace gpu
+
+/// Which functions of the driver we call.
+priv const NAMES: [str; 34] = [
+    "vkCreateInstance", "vkEnumeratePhysicalDevices", "vkGetPhysicalDeviceProperties", "vkGetPhysicalDeviceQueueFamilyProperties"
+    "vkGetPhysicalDeviceMemoryProperties", "vkCreateDevice", "vkGetDeviceQueue", "vkCreateBuffer"
+    "vkGetBufferMemoryRequirements", "vkAllocateMemory", "vkBindBufferMemory", "vkMapMemory"
+    "vkCreateDescriptorSetLayout", "vkCreatePipelineLayout", "vkCreateShaderModule", "vkCreateComputePipelines"
+    "vkCreateDescriptorPool", "vkAllocateDescriptorSets", "vkUpdateDescriptorSets", "vkCreateCommandPool"
+    "vkAllocateCommandBuffers", "vkBeginCommandBuffer", "vkEndCommandBuffer", "vkCmdBindPipeline"
+    "vkCmdBindDescriptorSets", "vkCmdPushConstants", "vkCmdDispatch", "vkCmdPipelineBarrier"
+    "vkCreateFence", "vkQueueSubmit", "vkWaitForFences", "vkResetFences"
+    "vkDestroyBuffer", "vkFreeMemory"
+]
+priv const CREATE_INSTANCE: u64 = 0
+priv const ENUMERATE: u64 = 1
+priv const PROPERTIES: u64 = 2
+priv const QUEUES: u64 = 3
+priv const MEMORIES: u64 = 4
+priv const CREATE_DEVICE: u64 = 5
+priv const GET_QUEUE: u64 = 6
+priv const CREATE_BUFFER: u64 = 7
+priv const REQUIREMENTS: u64 = 8
+priv const ALLOCATE: u64 = 9
+priv const BIND: u64 = 10
+priv const MAP: u64 = 11
+priv const SET_LAYOUT: u64 = 12
+priv const LAYOUT: u64 = 13
+priv const MODULE: u64 = 14
+priv const PIPELINES: u64 = 15
+priv const POOL: u64 = 16
+priv const SETS: u64 = 17
+priv const UPDATE: u64 = 18
+priv const COMMAND_POOL: u64 = 19
+priv const COMMANDS: u64 = 20
+priv const BEGIN: u64 = 21
+priv const END: u64 = 22
+priv const BIND_PIPELINE: u64 = 23
+priv const BIND_SETS: u64 = 24
+priv const PUSH_WORDS: u64 = 25
+priv const DISPATCH: u64 = 26
+priv const BARRIER: u64 = 27
+priv const FENCE: u64 = 28
+priv const SUBMIT: u64 = 29
+priv const WAIT: u64 = 30
+priv const RESET: u64 = 31
+priv const DROP_BUFFER: u64 = 32
+priv const FREE_MEMORY: u64 = 33
+
+/// How many pieces of memory a program sees.
+pub const SEES: u64 = 4
+
+/// A piece of memory the card reads and writes; `at`: where it lies for us, 0 when that's not known.
+@derive(Copy)
+pub struct Piece { buffer: u64, memory: u64, pub size: u64, pub at: u64 }
+
+pub struct Card {
+    desk: Desk, f: [u64; 34]
+    device: u64, queue: u64, family: u32
+    /// For each kind of memory what it can do.
+    kinds: Vec<u32>
+    layout: u64, set_layout: u64, set: u64, commands: u64, fence: u64
+    /// Which pieces the programs see now.
+    seen: [u64; 4]
+    pub name: str, dma: i32
+    /// Where what's said again and again is written down.
+    note: u64
+}
+
+/// The card, or nothing when there's none that can do what we need. One that's part of the
+/// processor is best: it reads our memory without anything being copied.
+pub fn Card.open() -> Option<Card> needs { Far, std.Unsafe } {
+    let desk = Desk.new()?
+    let lib = Far.dlopen(desk.name("libvulkan.so.1"), 2)
+    if lib == 0 { return .None }
+    let c = Card { desk, f: [0; 34], device: 0, queue: 0, family: 0, kinds: [], layout: 0, set_layout: 0, set: 0, commands: 0, fence: 0, seen: [0; 4], name: "", dma: -1, note: 0 }
+    for i in 0..NAMES.len() {
+        let n = c.desk.name(NAMES[i])
+        c.f[i] = Far.dlsym(lib, n)
+        if c.f[i] == 0 { return .None }
+    }
+    c.note = c.desk.lay(4096)
+    // The instance.
+    let app = c.desk.lay(48)
+    put32(app + 44, 0x402000)
+    let make = c.desk.lay(64)
+    put32(make, 1)
+    put64(make + 24, app)
+    let out = c.desk.lay(16)
+    if c.does(CREATE_INSTANCE, [make, 0, out]) != 0 { return .None }
+    let instance = word(out)
+    let (count, list) = (c.desk.lay(8), c.desk.lay(128))
+    put32(count, 16)
+    let _ = c.does(ENUMERATE, [instance, count, list])
+    let props = c.desk.lay(2048)
+    let (best, rank): (u64, u32) = (0, 0)
+    for i in 0..std.num.min(half(count), 16) {
+        let p = word(list + i.to_u64() * 8)
+        let _ = c.does(PROPERTIES, [p, props])
+        let r: u32 = match half(props + 16) { 1 => 3, 2 => 2, 3 => 1, _ => 0 }
+        if half(props) >= 0x402000 && r > rank {
+            best = p
+            rank = r
+            let name: [u8; 256] = [0; 256]
+            Far.get(props + 20, mut name)
+            c.name = std.text.from_utf8_lossy(name[0..std.bytes.find_byte(name, 0, 256, 0)])
+        }
+    }
+    if best == 0 { return .None }
+    // Its queues: one for nothing but such work when there is one, so that the screen doesn't wait.
+    put32(count, 16)
+    let queues = c.desk.lay(24 * 16)
+    let _ = c.does(QUEUES, [best, count, queues])
+    let found: Option<u32> = .None
+    for i in 0..half(count) {
+        let can = half(queues + i.to_u64() * 24)
+        if can & 2 == 0 { continue }
+        if found is .None || can & 1 == 0 { found = .Some(i) }
+    }
+    c.family = found?
+    let mem = c.desk.lay(1024)
+    let _ = c.does(MEMORIES, [best, mem])
+    for i in 0..std.num.min(half(mem), 32) { c.kinds.push(half(mem + 4 + i.to_u64() * 8)) }
+    // The device.
+    let (one, q) = (c.desk.lay(8), c.desk.lay(40))
+    put32(one, std.f32.to_bits(1.0))
+    put32(q, 2)
+    put32(q + 20, c.family)
+    put32(q + 24, 1)
+    put64(q + 32, one)
+    let exts = c.desk.lay(16)
+    put64(exts, c.desk.name("VK_KHR_external_memory_fd"))
+    put64(exts + 8, c.desk.name("VK_EXT_external_memory_dma_buf"))
+    let d = c.desk.lay(72)
+    put32(d, 3)
+    put32(d + 20, 1)
+    put64(d + 24, q)
+    put32(d + 48, 2)
+    put64(d + 56, exts)
+    if c.does(CREATE_DEVICE, [best, d, 0, out]) != 0 { return .None }
+    c.device = word(out)
+    let _ = c.does(GET_QUEUE, [c.device, c.family.to_u64(), 0, out])
+    c.queue = word(out)
+    if !c.prepare() { return .None }
+    c.dma = Far.open(c.desk.name("/dev/udmabuf"), 0x80002)
+    .Some(move c)
+}
+
+priv fn Card.does(c: Card, what: u64, args: [u64]) -> i32 needs { Far, std.Unsafe } { (c.desk.call(c.f[what], args) & 0xFFFF_FFFF).to_u32().to_i32() }
+
+/// What all programs have in common: what they see, and what comes along with a call.
+priv fn Card.prepare(mut c: Card) -> bool needs { Far, std.Unsafe } {
+    let out = c.desk.lay(16)
+    let binds = c.desk.lay(24 * SEES)
+    for i in 0..SEES {
+        put32(binds + i * 24, i.to_u32())
+        put32(binds + i * 24 + 4, 7)
+        put32(binds + i * 24 + 8, 1)
+        put32(binds + i * 24 + 12, 32)
+    }
+    let m = c.desk.lay(32)
+    put32(m, 32)
+    put32(m + 20, SEES.to_u32())
+    put64(m + 24, binds)
+    if c.does(SET_LAYOUT, [c.device, m, 0, out]) != 0 { return false }
+    c.set_layout = word(out)
+    let (sets, range, l) = (c.desk.lay(8), c.desk.lay(16), c.desk.lay(48))
+    put64(sets, c.set_layout)
+    put32(range, 32)
+    put32(range + 8, GIVES * 4)
+    put32(l, 30)
+    put32(l + 20, 1)
+    put64(l + 24, sets)
+    put32(l + 32, 1)
+    put64(l + 40, range)
+    if c.does(LAYOUT, [c.device, l, 0, out]) != 0 { return false }
+    c.layout = word(out)
+    let (size, p) = (c.desk.lay(8), c.desk.lay(40))
+    put32(size, 7)
+    put32(size + 4, SEES.to_u32())
+    put32(p, 33)
+    put32(p + 20, 1)
+    put32(p + 24, 1)
+    put64(p + 32, size)
+    if c.does(POOL, [c.device, p, 0, out]) != 0 { return false }
+    let a = c.desk.lay(40)
+    put32(a, 34)
+    put64(a + 16, word(out))
+    put32(a + 24, 1)
+    put64(a + 32, sets)
+    if c.does(SETS, [c.device, a, out]) != 0 { return false }
+    c.set = word(out)
+    let k = c.desk.lay(24)
+    put32(k, 39)
+    // Written anew each time, and soon thrown away.
+    put32(k + 16, 3)
+    put32(k + 20, c.family)
+    if c.does(COMMAND_POOL, [c.device, k, 0, out]) != 0 { return false }
+    let b = c.desk.lay(32)
+    put32(b, 40)
+    put64(b + 16, word(out))
+    put32(b + 28, 1)
+    if c.does(COMMANDS, [c.device, b, out]) != 0 { return false }
+    c.commands = word(out)
+    let g = c.desk.lay(24)
+    put32(g, 8)
+    if c.does(FENCE, [c.device, g, 0, out]) != 0 { return false }
+    c.fence = word(out)
+    true
+}
+
+/// The best kind of memory among `of` that can do `must`, and `rather` if possible.
+priv fn Card.kind(c: Card, of: u32, must: u32, rather: u32) -> Option<u32> {
+    let got: Option<u32> = .None
+    for i in 0..c.kinds.len() {
+        if of >> i.to_u32() & 1 == 0 || c.kinds[i] & must != must { continue }
+        if c.kinds[i] & rather == rather { return .Some(i.to_u32()) }
+        if got is .None { got = .Some(i.to_u32()) }
+    }
+    got
+}
+
+/// Memory for the card alone, or with `ours` also for us.
+pub fn Card.room(mut c: Card, size: u64, ours: bool) -> Option<Piece> needs { Far, std.Unsafe } {
+    let mark = c.desk.room
+    let got = c.piece(size, ours, -1)
+    c.desk.room = mark
+    got
+}
+
+/// Memory that lies in a file of ours, made with `ALLOW_SEALING` and sealed against shrinking: the
+/// card works right there. `from` and `size` in whole pages.
+pub fn Card.share(mut c: Card, file: i32, from: u64, size: u64) -> Option<Piece> needs { Far, std.Unsafe } {
+    if c.dma < 0 { return .None }
+    let mark = c.desk.room
+    let ask = c.desk.lay(24)
+    put32(ask, file.to_u32())
+    // Not for programs we start.
+    put32(ask + 4, 1)
+    put64(ask + 8, from)
+    put64(ask + 16, size)
+    let fd = Far.ioctl(c.dma, 0x40187542, ask)
+    let got: Option<Piece> = if fd < 0 { .None } else { c.piece(size, false, fd) }
+    if got is .None && fd >= 0 { let _ = Far.close(fd) }
+    c.desk.room = mark
+    got
+}
+
+/// `fd`: the memory that's there already, which then belongs to the driver; or -1.
+priv fn Card.piece(mut c: Card, size: u64, ours: bool, fd: i32) -> Option<Piece> needs { Far, std.Unsafe } {
+    let (b, out, outer) = (c.desk.lay(56), c.desk.lay(16), c.desk.lay(24))
+    put32(b, 12)
+    if fd >= 0 {
+        put32(outer, 1000072000)
+        put32(outer + 16, 0x200)
+        put64(b + 8, outer)
+    }
+    put64(b + 24, size)
+    // To store in and to copy from and to.
+    put32(b + 32, 0x23)
+    if c.does(CREATE_BUFFER, [c.device, b, 0, out]) != 0 { return .None }
+    let buffer = word(out)
+    let need = c.desk.lay(24)
+    let _ = c.does(REQUIREMENTS, [c.device, buffer, need])
+    let kind = if fd >= 0 { c.kind(half(need + 16), 0, 6) } else if ours { c.kind(half(need + 16), 6, 7) } else { c.kind(half(need + 16), 1, 1) }
+    let (a, given) = (c.desk.lay(32), c.desk.lay(24))
+    put32(a, 5)
+    if fd >= 0 {
+        put32(given, 1000074000)
+        put32(given + 16, 0x200)
+        put32(given + 20, fd.to_u32())
+        put64(a + 8, given)
+    }
+    put64(a + 16, if fd >= 0 { size } else { word(need) })
+    put32(a + 24, kind ?? 0)
+    if kind is .None || c.does(ALLOCATE, [c.device, a, 0, out]) != 0 {
+        let _ = c.does(DROP_BUFFER, [c.device, buffer, 0])
+        return .None
+    }
+    let memory = word(out)
+    let p = Piece { buffer, memory, size, at: 0 }
+    if c.does(BIND, [c.device, buffer, memory, 0]) != 0 {
+        // The file went to the driver with the memory.
+        c.drop(p)
+        return .None
+    }
+    if ours {
+        if c.does(MAP, [c.device, memory, 0, 0xFFFF_FFFF_FFFF_FFFF, 0, out]) != 0 {
+            c.drop(p)
+            return .None
+        }
+        p.at = word(out)
+    }
+    .Some(p)
+}
+
+/// Gives it back; no work may be under way.
+pub fn Card.drop(mut c: Card, p: Piece) needs { Far, std.Unsafe } {
+    for i in 0..SEES { if c.seen[i] == p.buffer { c.seen[i] = 0 } }
+    let _ = c.does(DROP_BUFFER, [c.device, p.buffer, 0])
+    let _ = c.does(FREE_MEMORY, [c.device, p.memory, 0])
+}
+
+/// Makes a program ready to run.
+pub fn Card.learn(mut c: Card, s: Shade) -> Option<u64> needs { Far, std.Unsafe } {
+    let mark = c.desk.room
+    let w = s.words()
+    let d = std.bytes.Bytes.with_capacity(w.len() * 4)
+    for x in w { d.push_u32_le(x) }
+    let code = c.desk.lay(w.len() * 4)
+    let _ = Far.put(code, d.view_of())
+    let (m, out) = (c.desk.lay(40), c.desk.lay(16))
+    put32(m, 16)
+    put64(m + 24, w.len() * 4)
+    put64(m + 32, code)
+    if c.does(MODULE, [c.device, m, 0, out]) != 0 { return .None }
+    // sType, pNext, flags, then the one stage, the layout and what it comes from.
+    let p = c.desk.lay(96)
+    put32(p, 29)
+    put32(p + 24, 18)
+    put32(p + 24 + 20, 32)
+    put64(p + 24 + 24, word(out))
+    put64(p + 24 + 32, c.desk.name("main"))
+    put64(p + 72, c.layout)
+    put32(p + 88, 0xFFFF_FFFF)
+    if c.does(PIPELINES, [c.device, 0, 1, p, 0, out]) != 0 { return .None }
+    let got = word(out)
+    c.desk.room = mark
+    .Some(got)
+}
+
+/// Puts a word into memory both see.
+pub fn Piece.set(p: Piece, i: u64, d: [u8]) needs { Far } { if p.at != 0 && i * 4 + d.len() <= p.size { let _ = Far.put(p.at + i * 4, d) } }
+
+/// What programs see from now on.
+pub fn Card.see(mut c: Card, what: [Piece; 4]) needs { Far, std.Unsafe } {
+    let now = [what[0].buffer, what[1].buffer, what[2].buffer, what[3].buffer]
+    if now == c.seen { return }
+    c.seen = now
+    let (writes, infos) = (c.note, c.note + 1024)
+    for i in 0..SEES {
+        put64(infos + i * 24, now[i])
+        put64(infos + i * 24 + 8, 0)
+        put64(infos + i * 24 + 16, 0xFFFF_FFFF_FFFF_FFFF)
+        let w = writes + i * 64
+        put64(w, 35)
+        put64(w + 8, 0)
+        put64(w + 16, c.set)
+        put64(w + 24, i)
+        put32(w + 32, 1)
+        put32(w + 36, 7)
+        put64(w + 40, 0)
+        put64(w + 48, infos + i * 24)
+        put64(w + 56, 0)
+    }
+    let _ = c.does(UPDATE, [c.device, SEES, writes, 0, 0])
+}
+
+/// Begins to write down work.
+pub fn Card.begin(mut c: Card) needs { Far, std.Unsafe } {
+    let b = c.note + 1280
+    put64(b, 42)
+    put64(b + 8, 0)
+    put64(b + 16, 1)
+    put64(b + 24, 0)
+    let _ = c.does(BEGIN, [c.commands, b])
+    put64(c.note + 1408, c.set)
+    let _ = c.does(BIND_SETS, [c.commands, 1, c.layout, 0, 1, c.note + 1408, 0, 0])
+}
+
+/// A program runs with these words in `x` by `y` groups.
+pub fn Card.run(mut c: Card, what: u64, with: [u32; 32], x: u32, y: u32) needs { Far, std.Unsafe } {
+    let b: [u8; 128] = [0; 128]
+    for i in 0..32u64 { std.bytes.store_u32_le_slice(mut b, i * 4, with[i]) }
+    let _ = Far.put(c.note + 1536, b)
+    let _ = c.does(BIND_PIPELINE, [c.commands, 1, what])
+    let _ = c.does(PUSH_WORDS, [c.commands, c.layout, 32, 0, 128, c.note + 1536])
+    let _ = c.does(DISPATCH, [c.commands, x.to_u64(), y.to_u64(), 1])
+}
+
+/// What's written so far is there before what follows reads it.
+pub fn Card.then(mut c: Card) needs { Far, std.Unsafe } {
+    let m = c.note + 1792
+    put64(m, 46)
+    put64(m + 8, 0)
+    put32(m + 16, 0x40)
+    put32(m + 20, 0x60)
+    let _ = c.does(BARRIER, [c.commands, 0x800, 0x800, 0, 1, m, 0, 0, 0, 0])
+}
+
+/// Does what was written down and waits until it's done; false when the card is lost.
+pub fn Card.go(mut c: Card) -> bool needs { Far, std.Unsafe } {
+    let m = c.note + 1792
+    put64(m, 46)
+    put64(m + 8, 0)
+    put32(m + 16, 0x40)
+    put32(m + 20, 0x2000)
+    let _ = c.does(BARRIER, [c.commands, 0x800, 0x4000, 0, 1, m, 0, 0, 0, 0])
+    if c.does(END, [c.commands]) != 0 { return false }
+    let (s, list, f) = (c.note + 1920, c.note + 2048, c.note + 2056)
+    put64(list, c.commands)
+    put64(f, c.fence)
+    for i in 0..9u64 { put64(s + i * 8, 0) }
+    put64(s, 4)
+    put32(s + 40, 1)
+    put64(s + 48, list)
+    if c.does(SUBMIT, [c.queue, 1, s, c.fence]) != 0 { return false }
+    if c.does(WAIT, [c.device, 1, f, 1, 2_000_000_000]) != 0 { return false }
+    c.does(RESET, [c.device, 1, f]) == 0
+}
