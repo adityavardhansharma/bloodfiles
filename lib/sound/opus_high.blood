@@ -1,0 +1,256 @@
+/// The part of Opus for music and for high tones (CELT; RFC 6716, section 4.3): how loud each of 21
+/// bands is, their shapes, and from there back to sound at 48000 points a second.
+namespace sound
+
+priv const MEANS: [f32; 21] = [6.4375, 6.25, 5.75, 5.3125, 5.0625, 4.8125, 4.5, 4.375, 4.875, 4.6875, 4.5625, 4.4375, 4.875, 4.625, 4.3125, 4.5, 4.375, 4.625, 4.75, 4.4375, 3.75]
+priv const TFS: [[i32; 8]; 4] = [[0, -1, 0, -1, 0, -1, 0, -1], [0, -1, 0, -2, 1, 0, 1, -1], [0, -2, 0, -3, 2, 0, 1, -1], [0, -2, 0, -3, 3, 0, 1, -1]]
+priv const TILTS: [u8; 11] = [126, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0]
+priv const SPREADS: [u8; 4] = [25, 23, 2, 0]
+priv const TAPS: [u8; 3] = [2, 1, 0]
+priv const COMBS: [[f32; 3]; 3] = [[0.306640625, 0.2170410156, 0.1296386719], [0.4638671875, 0.2680664062, 0.0], [0.7998046875, 0.1000976562, 0.0]]
+/// How much of each channel's past is kept, and by how much pieces overlap.
+const PAST: u64 = 2048
+const LAP: u64 = 120
+
+/// What makes a tone's repeats clearer: how far back, how much, how smooth.
+@derive(Copy)
+priv struct Comb { back: u64 = 0, gain: f32 = 0.0, taps: u64 = 0 }
+
+pub struct High {
+    /// Channels that come out.
+    ch: u64, past: [Vec<f32>; 2], shaper: Shaper, waves: Vec<Wave>, rise: Vec<f32>, x: Vec<f32>
+    loud: Vec<f32>, old: Vec<f32>, older: Vec<f32>, keep: [f32; 2], seed: u32, comb: Comb, combed: Comb
+}
+
+fn High.new(ch: u64) -> High {
+    let h = High { ch, past: [std.Vec.filled(PAST + LAP, 0.0f32), std.Vec.filled(PAST + LAP, 0.0f32)], shaper: Shaper.new(), waves: [], rise: [], x: std.Vec.filled(960, 0.0f32), loud: [], old: [], older: [], keep: [0.0; 2], seed: 0, comb: Comb {}, combed: Comb {} }
+    for lm in 0..4u64 { h.waves.push(Wave.new(240u64 << lm)) }
+    for i in 0..LAP {
+        let a = std.f64.sin(0.5 * std.f64.PI * (i.to_f64() + 0.5) / LAP.to_f64())
+        h.rise.push(std.f64.sin(0.5 * std.f64.PI * a * a).to_f32())
+    }
+    h.reset()
+    move h
+}
+
+fn High.reset(mut h: High) {
+    for c in 0..2u64 { h.past[c] = std.Vec.filled(PAST + LAP, 0.0f32) }
+    h.loud = std.Vec.filled(42, 0.0f32)
+    h.old = std.Vec.filled(42, -28.0f32)
+    h.older = std.Vec.filled(42, -28.0f32)
+    h.keep = [0.0; 2]
+    h.seed = 0
+    h.comb = Comb {}
+    h.combed = Comb {}
+}
+
+/// Reads how loud the bands are, roughly: each compared with before and with the one below.
+@overflow(wrap)
+priv fn High.rough(mut h: High, mut r: Range, from: u64, to: u64, anew: bool, ch: u64, lm: u64) {
+    let (by, fall): (f32, f32) = if anew { (0.0, 0.149993896484375) } else { ([0.8984375f32, 0.796875, 0.6484375, 0.5][lm], [0.920013427734375f32, 0.67999267578125, 0.3699951171875, 0.20001220703125][lm]) }
+    let table = lm * 84 + (if anew { 42 } else { 0 })
+    let budget = r.size.to_i32() * 8
+    let below: [f32; 2] = [0.0; 2]
+    for i in from..to { for c in 0..ch {
+        let left = budget - r.told()
+        let q = if left >= 15 {
+            let k = table + 2 * std.num.min(i, 20)
+            r.near(OPUS_LOUD[k].to_u32() << 7, OPUS_LOUD[k + 1].to_u32() << 6)
+        } else if left >= 2 {
+            let v = r.pick(TAPS, 0, 2)
+            v >> 1 ^ -(v & 1)
+        } else if left >= 1 { if r.bit(1) { -1 } else { 0 } } else { -1 }
+        let q = q.to_f32()
+        let k = c * 21 + i
+        h.loud[k] = by * std.num.max(-9.0, h.loud[k]) + below[c] + q
+        below[c] = below[c] + q - fall * q
+    } }
+}
+
+/// One piece of `n` points, its bits still in `r`: bands `from` to `to`, `ch` channels. What comes
+/// out is added to what `out` has from `base` on, `h.ch` channels in turn, from -1 to 1.
+@overflow(wrap)
+fn High.piece(mut h: High, mut r: Range, n: u64, from: u64, to: u64, ch: u64, mut out: [f32], base: u64) {
+    let lm: u64 = match n { 120 => 0, 240 => 1, 480 => 2, _ => 3 }
+    let l = lm.to_i32()
+    if ch == 1 { for i in 0..21u64 { h.loud[i] = std.num.max(h.loud[i], h.loud[21 + i]) } }
+    let all = r.size.to_i32() * 8
+    let told = r.told()
+    let silent = if told >= all { true } else if told == 1 { r.bit(15) } else { false }
+    if silent {
+        r.used += all - r.told()
+        told = all
+    }
+    let comb = Comb {}
+    if from == 0 && told + 16 <= all {
+        if r.bit(1) {
+            let octave = r.among(6)
+            comb.back = ((16u32 << octave) + r.bits(4 + octave) - 1).to_u64()
+            let g = r.bits(3)
+            if r.told() + 2 <= all { comb.taps = r.pick(TAPS, 0, 2).to_u64() }
+            comb.gain = 0.09375 * (g + 1).to_f32()
+        }
+        told = r.told()
+    }
+    let short = false
+    if lm > 0 && told + 3 <= all {
+        short = r.bit(3)
+        told = r.told()
+    }
+    let anew = told + 3 <= all && r.bit(3)
+    h.rough(mut r, from, to, anew, ch, lm)
+    // Finer in pitch or in time.
+    let tfs: [i32; 21] = [0; 21]
+    let (budget, told) = (all, r.told())
+    let cost = if short { 2i32 } else { 4 }
+    let ask = lm > 0 && told + cost + 1 <= budget
+    if ask { budget -= 1 }
+    let (now, any) = (false, false)
+    for i in from..to {
+        if told + cost <= budget {
+            if r.bit(cost.to_u32()) { now = !now }
+            told = r.told()
+            any = any || now
+        }
+        tfs[i] = if now { 1 } else { 0 }
+        cost = if short { 4 } else { 5 }
+    }
+    let row = TFS[lm]
+    let (k, a) = (if short { 4u64 } else { 0 }, if any { 1u64 } else { 0 })
+    let pick: u64 = if ask && row[k + a] != row[k + 2 + a] && r.bit(1) { 2 } else { 0 }
+    for i in from..to { tfs[i] = row[k + pick + tfs[i].to_u64()] }
+    h.shaper.spread = if r.told() + 4 <= all { r.pick(SPREADS, 0, 5).to_u32() } else { 2 }
+    let (caps, extra): ([i32; 21], [i32; 21]) = ([0; 21], [0; 21])
+    let c = ch.to_i32()
+    for i in 0..21u64 { caps[i] = (OPUS_CAPS[21 * (2 * lm + ch - 1) + i] + 64) * c * ((OPUS_BANDS[i + 1] - OPUS_BANDS[i]).to_i32() << l) >> 2 }
+    let (cost, room, told) = (6i32, all << 3, r.eighths())
+    for i in from..to {
+        let w = c * (OPUS_BANDS[i + 1] - OPUS_BANDS[i]).to_i32() << l
+        let by = std.num.min(w << 3, std.num.max(48, w))
+        let (k, boost) = (cost, 0i32)
+        while told + (k << 3) < room && boost < caps[i] {
+            let more = r.bit(k.to_u32())
+            told = r.eighths()
+            if !more { break }
+            boost += by
+            room -= by
+            k = 1
+        }
+        extra[i] = boost
+        if boost > 0 { cost = std.num.max(2, cost - 1) }
+    }
+    let tilt = if told + 48 <= room { r.pick(TILTS, 0, 7) } else { 5 }
+    let bits = (all << 3) - r.eighths() - 1
+    let fill = if short && lm >= 2 && bits >= l + 2 << 3 { 8i32 } else { 0 }
+    let s = shares(mut r, from, to, extra, caps, tilt, bits - fill, c, l)
+    for i in from..to { if s.fine[i] > 0 { for k in 0..ch {
+        let v = r.bits(s.fine[i].to_u32())
+        h.loud[k * 21 + i] += (v.to_f32() + 0.5) / (1u32 << s.fine[i].to_u32()).to_f32() - 0.5
+    } } }
+    let seen: [u8; 42] = [0; 42]
+    h.shaper.seed = h.seed
+    h.shaper.plain = h.ch == 1
+    h.shaper.all(mut r, from, to, ch, n, short, s, tfs, (all << 3) - fill, lm, mut seen)
+    let filled = fill > 0 && r.bits(1) == 1
+    let left = all - r.told()
+    for late in [false, true] { for i in from..to {
+        if left < c { break }
+        if s.fine[i] >= MOST_FINE || s.late[i] != late { continue }
+        for k in 0..ch {
+            let v = r.bits(1)
+            h.loud[k * 21 + i] += (v.to_f32() - 0.5) / (2u32 << s.fine[i].to_u32()).to_f32()
+            left -= 1
+        }
+    } }
+    if filled { h.shaper.filled(from, to, ch, n, lm, s, seen, h.loud, h.old, h.older) }
+    if silent { for i in 0..(ch * 21) { h.loud[i] = -28.0 } }
+    h.sound(n, lm, from, to, ch, short, silent, comb)
+    if ch == 1 { for i in 0..21u64 { h.loud[21 + i] = h.loud[i] } }
+    for i in 0..42u64 { if short { h.old[i] = std.num.min(h.old[i], h.loud[i]) } else {
+        h.older[i] = h.old[i]
+        h.old[i] = h.loud[i]
+    } }
+    for i in 0..21u64 { if i < from || i >= to { for k in [i, 21 + i] {
+        h.loud[k] = 0.0
+        h.old[k] = -28.0
+        h.older[k] = -28.0
+    } } }
+    h.seed = r.all
+    h.softer(n, mut out, base)
+}
+
+/// From bands to sound, laid over the end of what was before.
+priv fn High.sound(mut h: High, n: u64, lm: u64, from: u64, to: u64, ch: u64, short: bool, silent: bool, comb: Comb) {
+    let (blocks, each) = if short { (1u64 << lm, 120u64) } else { (1u64, n) }
+    let k = if short { 0 } else { lm }
+    let at = PAST - n
+    for c in 0..h.ch {
+        h.past[c].copy_within(0, n, PAST + LAP - n)
+        // One channel may be for both.
+        let own = std.num.min(c, ch - 1)
+        for i in 0..n { h.x[i] = 0.0 }
+        if !silent {
+            for i in from..to {
+                let g = std.f32.exp2(std.num.min(32.0, h.loud[own * 21 + i] + MEANS[i]))
+                for j in (OPUS_BANDS[i] << lm)..(OPUS_BANDS[i + 1] << lm) { h.x[j] = h.shaper.m[own * n + j] * g }
+            }
+            // Both in one, when only one is wanted.
+            if ch > h.ch { for i in from..to {
+                let g = std.f32.exp2(std.num.min(32.0, h.loud[21 + i] + MEANS[i]))
+                for j in (OPUS_BANDS[i] << lm)..(OPUS_BANDS[i + 1] << lm) { h.x[j] = 0.5 * (h.x[j] + h.shaper.m[n + j] * g) }
+            } }
+        }
+        for b in 0..blocks {
+            let o = at + b * each
+            h.waves[k].back(h.x, b, blocks, mut h.past[c], o + LAP / 2, 1.0)
+            for i in 0..(LAP / 2) {
+                let (a, d) = (h.past[c][o + i], h.past[c][o + LAP - 1 - i])
+                let (w, v) = (h.rise[i], h.rise[LAP - 1 - i])
+                h.past[c][o + i] = v * a - w * d
+                h.past[c][o + LAP - 1 - i] = w * a + v * d
+            }
+        }
+    }
+    for c in 0..h.ch {
+        combs(mut h.past[c], at, 120, h.combed, h.comb, h.rise)
+        if lm != 0 { combs(mut h.past[c], at + 120, n - 120, h.comb, comb, h.rise) }
+    }
+    h.combed = if lm != 0 { comb } else { h.comb }
+    h.comb = comb
+}
+
+/// Adds what was a little before, from one way of doing so to the next.
+priv fn combs(mut x: [f32], at: u64, n: u64, a: Comb, b: Comb, rise: [f32]) {
+    if a.gain == 0.0 && b.gain == 0.0 { return }
+    let (ta, tb) = (std.num.max(a.back, 15), std.num.max(b.back, 15))
+    let (p, q) = (COMBS[a.taps], COMBS[b.taps])
+    let (a0, a1, a2, b0, b1, b2) = (a.gain * p[0], a.gain * p[1], a.gain * p[2], b.gain * q[0], b.gain * q[1], b.gain * q[2])
+    let i = at
+    if a.gain != b.gain || ta != tb || a.taps != b.taps { while i < at + LAP {
+        let f = rise[i - at] * rise[i - at]
+        let e = 1.0 - f
+        let (s, t) = (i - ta, i - tb)
+        x[i] = x[i] + e * a0 * x[s] + e * a1 * (x[s + 1] + x[s - 1]) + e * a2 * (x[s + 2] + x[s - 2]) + f * b0 * x[t] + f * b1 * (x[t + 1] + x[t - 1]) + f * b2 * (x[t + 2] + x[t - 2])
+        i += 1
+    } }
+    if b.gain == 0.0 { return }
+    while i < at + n {
+        let t = i - tb
+        x[i] = x[i] + b0 * x[t] + b1 * (x[t + 1] + x[t - 1]) + b2 * (x[t + 2] + x[t - 2])
+        i += 1
+    }
+}
+
+/// High tones were made louder before they were written down.
+priv fn High.softer(mut h: High, n: u64, mut out: [f32], base: u64) {
+    let at = PAST - n
+    for c in 0..h.ch {
+        let m = h.keep[c]
+        for i in 0..n {
+            let v = h.past[c][at + i] + m
+            m = 0.8500061035 * v
+            out[base + i * h.ch + c] += v / 32768.0
+        }
+        h.keep[c] = m
+    }
+}

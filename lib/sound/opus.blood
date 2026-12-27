@@ -1,0 +1,318 @@
+/// Opus (RFC 6716, 7845, 8251): speech, music and both in one, always 48000 points a second.
+namespace sound
+
+pub enum OpusErr { Broken, Unsupported }
+
+@derive(Eq, Copy)
+priv enum Manner { None, Low, Both, High }
+
+/// One or two channels of it. `last` is what came out last, for what has to be made up.
+priv struct Pair { ch: u64, low: Low, high: High, was: Manner = .None, extra: bool = false, last: Vec<f32>, lost: u64 = 0, sum: u32 = 0 }
+
+pub struct Opus { pub channels: u32, skip: u64, left: u64, gain: f32, pairs: Vec<Pair>, from: Vec<u64>, part: Vec<f32>, pub sum: u32 }
+
+priv fn Pair.new(ch: u64) -> Pair { Pair { ch, low: Low.new(ch), high: High.new(ch), last: std.Vec.filled(LAST * ch, 0.0f32) } }
+
+/// From what's written before the sound (`OpusHead`); nothing there means `channels`.
+pub fn Opus.new(d: [u8], channels: u32) -> Opus fails { OpusErr } {
+    let o = Opus { channels, skip: 0, left: 0, gain: 1.0, pairs: [], from: [], part: [], sum: 0 }
+    if d.len() < 19 {
+        if channels == 0 || channels > 2 { fail .Unsupported }
+        o.pairs.push(Pair.new(channels.to_u64()))
+        return move o
+    }
+    let ch = d[9].to_u64()
+    if ch == 0 { fail .Broken }
+    o.channels = ch.to_u32()
+    o.skip = d[10].to_u64() | d[11].to_u64() << 8
+    o.left = o.skip
+    let g = (d[16].to_u32() | d[17].to_u32() << 8).to_i32()
+    if g >= 32768 { g -= 65536 }
+    o.gain = std.f64.pow(10.0, g.to_f64() / 5120.0).to_f32()
+    if d[18] == 0 {
+        if ch > 2 { fail .Broken }
+        o.pairs.push(Pair.new(ch))
+        return move o
+    }
+    if d.len() < 21 + ch { fail .Broken }
+    let (all, twos) = (d[19].to_u64(), d[20].to_u64())
+    if all == 0 || twos > all || ch > 8 { fail .Unsupported }
+    for i in 0..all { o.pairs.push(Pair.new(if i < twos { 2 } else { 1 })) }
+    // Written as Vorbis orders them, wanted as everyone else does.
+    let order: [u8; 8] = if d[18] != 1 { [0, 1, 2, 3, 4, 5, 6, 7] } else { match ch { 3 => [0, 2, 1, 3, 4, 5, 6, 7], 5 => [0, 2, 1, 3, 4, 5, 6, 7], 6 => [0, 2, 1, 5, 3, 4, 6, 7], 7 => [0, 2, 1, 6, 5, 3, 4, 7], 8 => [0, 2, 1, 7, 5, 6, 3, 4], _ => [0, 1, 2, 3, 4, 5, 6, 7] } }
+    for i in 0..ch {
+        let k = d[21 + order[i].to_u64()].to_u64()
+        // Which pair, and which of its two; 255 is nothing at all.
+        let place = if k == 255 { 255u64 } else if k < 2 * twos { k } else { 2 * twos + 2 * (k - 2 * twos) }
+        if k != 255 && k >= all + twos { fail .Broken }
+        o.from.push(place)
+    }
+    move o
+}
+
+pub fn Opus.reset(mut o: Opus) {
+    for i in 0..o.pairs.len() { o.pairs[i] = Pair.new(o.pairs[i].ch) }
+    o.left = 0
+}
+
+/// A packet's sound is added to `out`.
+pub fn Opus.packet(mut o: Opus, d: [u8], mut out: Vec<f32>) -> () fails { OpusErr } {
+    let base = out.len()
+    let (many, ch) = (o.pairs.len(), o.channels.to_u64())
+    o.sum = 0
+    if o.from.is_empty() {
+        let _ = o.pairs[0].packet(d, false, mut out)?
+        o.sum = o.pairs[0].sum
+    } else {
+        let (at, n) = (0u64, 0u64)
+        for i in 0..many {
+            if at > d.len() { fail .Broken }
+            o.part.clear()
+            at += o.pairs[i].packet(d[at..], i + 1 < many, mut o.part)?
+            let two = o.pairs[i].ch
+            let k = o.part.len() / two
+            if i == 0 {
+                n = k
+                out.reserve(n * ch)
+                for _ in 0..(n * ch) { out.push(0.0) }
+            } else if k != n { fail .Broken }
+            for c in 0..ch { if o.from[c] / 2 == i && o.from[c] != 255 {
+                let (to, s) = (base + c, o.from[c] % 2)
+                for j in 0..n { out[to + j * ch] = o.part[j * two + s] }
+            } }
+        }
+    }
+    if o.gain != 1.0 { for i in base..out.len() { out[i] *= o.gain } }
+    if o.left > 0 {
+        let n = std.num.min(o.left, (out.len() - base) / ch)
+        o.left -= n
+        let all = out.len()
+        out.copy_within(base, base + n * ch, all - base - n * ch)
+        out.truncate(all - n * ch)
+    }
+}
+
+/// A length of one or two bytes, and how many it took.
+priv fn length(d: [u8], at: u64) -> (u64, u64) fails { OpusErr } {
+    if at >= d.len() { fail .Broken }
+    let a = d[at].to_u64()
+    if a < 252 { return (a, 1) }
+    if at + 1 >= d.len() { fail .Broken }
+    (a + 4 * d[at + 1].to_u64(), 2)
+}
+
+/// `bound`: says itself how long it is. How many bytes it took.
+priv fn Pair.packet(mut p: Pair, d: [u8], bound: bool, mut out: Vec<f32>) -> u64 fails { OpusErr } {
+    if d.is_empty() { fail .Broken }
+    let kind = (d[0] >> 3).to_u64()
+    let two: u64 = if d[0] & 4 != 0 { 2 } else { 1 }
+    let n: u64 = if kind < 12 { [480u64, 960, 1920, 2880][kind & 3] } else if kind < 16 { 480 << (kind & 1) } else { 120 << (kind & 3) }
+    let (at, end) = (1u64, d.len())
+    let sizes: Vec<u64> = []
+    match d[0] & 3 {
+        0 => sizes.push(if bound {
+            let (v, k) = length(d, at)?
+            at += k
+            v
+        } else { end - at })
+        1 => {
+            let v = if bound {
+                let (v, k) = length(d, at)?
+                at += k
+                v
+            } else {
+                if (end - at) % 2 != 0 { fail .Broken }
+                (end - at) / 2
+            }
+            sizes.push(v)
+            sizes.push(v)
+        }
+        2 => {
+            let (a, k) = length(d, at)?
+            at += k
+            sizes.push(a)
+            if bound {
+                let (b, k) = length(d, at)?
+                at += k
+                sizes.push(b)
+            } else {
+                if at + a > end { fail .Broken }
+                sizes.push(end - at - a)
+            }
+        }
+        _ => {
+            if at >= end { fail .Broken }
+            let m = d[at]
+            at += 1
+            let many = (m & 63).to_u64()
+            if many == 0 || many * n > 5760 { fail .Broken }
+            let pad: u64 = 0
+            if m & 64 != 0 { loop {
+                if at >= end { fail .Broken }
+                let v = d[at].to_u64()
+                at += 1
+                pad += if v == 255 { 254 } else { v }
+                if v != 255 { break }
+            } }
+            if pad > end - at { fail .Broken }
+            if m & 128 != 0 {
+                let sum: u64 = 0
+                for _ in 1..many {
+                    let (v, k) = length(d, at)?
+                    at += k
+                    sum += v
+                    sizes.push(v)
+                }
+                if bound {
+                    let (v, k) = length(d, at)?
+                    at += k
+                    sizes.push(v)
+                } else {
+                    if at + sum + pad > end { fail .Broken }
+                    sizes.push(end - at - sum - pad)
+                }
+            } else {
+                let v = if bound {
+                    let (v, k) = length(d, at)?
+                    at += k
+                    v
+                } else {
+                    if (end - at - pad) % many != 0 { fail .Broken }
+                    (end - at - pad) / many
+                }
+                for _ in 0..many { sizes.push(v) }
+            }
+            end -= pad
+        }
+    }
+    let manner: Manner = if kind < 12 { .Low } else if kind < 16 { .Both } else { .High }
+    let top: u64 = if kind < 4 { 13 } else if kind < 12 { 17 } else if kind < 14 { 19 } else if kind < 16 { 21 } else { [13u64, 17, 19, 21][(kind >> 2) & 3] }
+    let khz: u64 = if kind < 4 { 8 } else if kind < 8 { 12 } else { 16 }
+    for i in 0..sizes.len() {
+        let v = sizes[i]
+        if at + v > end || v > 1275 { fail .Broken }
+        p.frame(d[at..(at + v)], manner, n, top, khz, two, mut out)
+        at += v
+    }
+    if bound { at } else { d.len() }
+}
+
+/// How much of what came out is kept.
+const LAST: u64 = 1440
+
+/// `n` points nobody has: what came last goes on, softer and softer.
+priv fn Pair.made(mut p: Pair, n: u64) -> Vec<f32> {
+    let ch = p.ch
+    let out: Vec<f32> = std.Vec.filled(n * ch, 0.0f32)
+    if p.lost > 4800 { return move out }
+    // The step after which it's most like itself.
+    let (best, step) = (0.0f32, 480u64)
+    for t in 100..960u64 {
+        let (s, e) = (0.0f32, 1.0e-9f32)
+        let i = LAST - 480
+        while i < LAST {
+            let (a, b) = (p.last[i * ch], p.last[(i - t) * ch])
+            s += a * b
+            e += b * b
+            i += 2
+        }
+        if s > 0.0 && s * s / e > best {
+            best = s * s / e
+            step = t
+        }
+    }
+    for i in 0..n {
+        let by = std.num.max(0.0, 1.0 - (p.lost + i).to_f32() / 4800.0)
+        for c in 0..ch { out[i * ch + c] = by * (if i < step { p.last[(LAST - step + i) * ch + c] } else { out[(i - step) * ch + c] }) }
+    }
+    move out
+}
+
+/// From one to the other in 120 points, laid down in `x`.
+priv fn over(a: [f32], at: u64, mut x: [f32], to: u64, ch: u64, rise: [f32], back: bool) {
+    for i in 0..LAP {
+        let w = rise[i] * rise[i]
+        for c in 0..ch {
+            let (old, new) = (a[at + i * ch + c], x[to + i * ch + c])
+            x[to + i * ch + c] = if back { old * w + new * (1.0 - w) } else { new * w + old * (1.0 - w) }
+        }
+    }
+}
+
+priv fn Pair.frame(mut p: Pair, d: [u8], manner: Manner, n: u64, top: u64, khz: u64, two: u64, mut out: Vec<f32>) {
+    let (ch, base) = (p.ch, out.len())
+    out.reserve(n * ch)
+    for _ in 0..(n * ch) { out.push(0.0) }
+    if d.len() <= 1 {
+        let x = p.made(n)
+        for i in 0..x.len() { out[base + i] = x[i] }
+        p.sum = 0
+        p.lost += n
+        p.kept(out, base, n)
+        return
+    }
+    let r = Range.new(d)
+    let was = p.was
+    let jump = was != .None && ((manner == .High && was != .High && !p.extra) || (manner != .High && was == .High))
+    let (more, first, len, sum) = (0u64, false, d.len(), 0u32)
+    if manner != .High {
+        if was == .High { p.low.reset() }
+        p.low.packet(mut r, n / 48, khz, two, mut out, base)
+        if r.told() + 17 + (if manner == .Both { 20 } else { 0 }) <= 8 * len.to_i32() {
+            if manner == .Low || r.bit(12) {
+                first = r.bit(1)
+                more = if manner == .Both { r.among(256).to_u64() + 2 } else { len - (r.told() + 7 >> 3).to_u64() }
+                if more > len || (len - more).to_i32() * 8 < r.told() { more = 0 } else {
+                    len -= more
+                    r.size = len
+                }
+            }
+        }
+    }
+    let odd: Vec<f32> = []
+    if more > 0 { odd = std.Vec.filled(240 * ch, 0.0f32) }
+    let gone = if jump && more == 0 { p.made(240) } else { [] }
+    if more > 0 && first {
+        let q = Range.new(d[len..(len + more)])
+        p.high.piece(mut q, 240, 0, top, two, mut odd, 0)
+        sum = q.all
+    }
+    if manner != .Low {
+        if manner != was && was != .None && !p.extra { p.high.reset() }
+        p.high.piece(mut r, n, if manner == .Both { 17 } else { 0 }, top, two, mut out, base)
+    } else if was == .Both && !(more > 0 && first && p.extra) {
+        let q = Range.new(b"\xff\xff")
+        p.high.piece(mut q, 120, 0, top, two, mut out, base)
+    }
+    if more > 0 && !first {
+        p.high.reset()
+        let q = Range.new(d[len..(len + more)])
+        p.high.piece(mut q, 240, 0, top, two, mut odd, 0)
+        sum = q.all
+        over(odd, 120 * ch, mut out, base + (n - 120) * ch, ch, p.high.rise, true)
+    }
+    if more > 0 && first && (was != .Low || p.extra) {
+        for i in 0..(120 * ch) { out[base + i] = odd[i] }
+        over(odd, 120 * ch, mut out, base + 120 * ch, ch, p.high.rise, false)
+    }
+    if gone.len() > 0 {
+        if n >= 240 {
+            for i in 0..(120 * ch) { out[base + i] = gone[i] }
+            over(gone, 120 * ch, mut out, base + 120 * ch, ch, p.high.rise, false)
+        } else { over(gone, 0, mut out, base, ch, p.high.rise, false) }
+    }
+    p.sum = r.all ^ sum
+    p.was = manner
+    p.extra = more > 0 && !first
+    p.lost = 0
+    p.kept(out, base, n)
+}
+
+/// Remembers the end of what came out.
+priv fn Pair.kept(mut p: Pair, out: [f32], base: u64, n: u64) {
+    let (all, new) = (LAST * p.ch, n * p.ch)
+    if new >= all { for i in 0..all { p.last[i] = out[base + new - all + i] } } else {
+        for i in 0..(all - new) { p.last[i] = p.last[i + new] }
+        for i in 0..new { p.last[all - new + i] = out[base + i] }
+    }
+}

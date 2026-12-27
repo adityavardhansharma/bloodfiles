@@ -1,0 +1,159 @@
+/// How Opus writes its numbers: from the front as shares of a range that gets ever finer, and from
+/// the back as plain bits (RFC 6716, section 4.1).
+namespace sound
+
+struct Range { d: Vec<u8> = [], size: u64 = 0, at: u64 = 0, back: u64 = 0, wait: u64 = 0, waits: u64 = 0, used: i32 = 0, all: u32 = 0, now: u32 = 0, rest: u32 = 0, part: u32 = 0 }
+
+@overflow(wrap)
+fn Range.new(d: [u8]) -> Range {
+    let r = Range { d: d.to_vec(), size: d.len(), used: 9, all: 128 }
+    r.rest = r.front()
+    r.now = 127 - (r.rest >> 1)
+    r.finer()
+    move r
+}
+
+@inline(always)
+fn Range.front(mut r: Range) -> u32 {
+    if r.at >= r.size { return 0 }
+    r.at += 1
+    r.d[r.at - 1].to_u32()
+}
+
+/// Reads on when the range has become too small.
+@inline(always)
+@overflow(wrap)
+fn Range.finer(mut r: Range) {
+    while r.all <= 0x80_0000 {
+        r.used += 8
+        r.all = r.all << 8
+        let was = r.rest
+        r.rest = r.front()
+        r.now = (r.now << 8) + (255 & ~((was << 8 | r.rest) >> 1)) & 0x7FFF_FFFF
+    }
+}
+
+/// How many bits were used so far: whole ones, or eighths.
+@inline(always)
+fn Range.told(r: Range) -> i32 { r.used - (32 - r.all.leading_zeros().to_i32()) }
+@overflow(wrap)
+fn Range.eighths(r: Range) -> i32 {
+    let l = 32 - r.all.leading_zeros()
+    let v = r.all >> (l - 16)
+    let b = (v >> 12) - 8
+    if v > OPUS_STEPS[b.to_u64()] { b += 1 }
+    r.used * 8 - (l * 8 + b).to_i32()
+}
+priv const OPUS_STEPS: [u32; 8] = [35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535]
+
+/// Where in `all` shares the next number lies; `take` then says which shares it was.
+@inline(always)
+@overflow(wrap)
+fn Range.share(mut r: Range, all: u32) -> u32 {
+    r.part = r.all / all
+    let s = r.now / r.part
+    all - std.num.min(s + 1, all)
+}
+@inline(always)
+@overflow(wrap)
+fn Range.take(mut r: Range, from: u32, to: u32, all: u32) {
+    let s = r.part * (all - to)
+    r.now -= s
+    r.all = if from > 0 { r.part * (to - from) } else { r.all - s }
+    r.finer()
+}
+
+/// One of two, the second of which comes once in 2^n.
+@inline(always)
+@overflow(wrap)
+fn Range.bit(mut r: Range, n: u32) -> bool {
+    let s = r.all >> n
+    let yes = r.now < s
+    if !yes { r.now -= s }
+    r.all = if yes { s } else { r.all - s }
+    r.finer()
+    yes
+}
+
+/// One of several, whose shares are in `t` from `at` on: what's left of 2^n behind each.
+@inline(always)
+@overflow(wrap)
+fn Range.pick(mut r: Range, t: [u8], at: u64, n: u32) -> i32 {
+    let part = r.all >> n
+    let (s, k) = (r.all, at)
+    let was = s
+    loop {
+        was = s
+        s = part * t[k].to_u32()
+        if r.now >= s { break }
+        k += 1
+    }
+    r.now -= s
+    r.all = was - s
+    r.finer()
+    (k - at).to_i32()
+}
+
+/// One of `n`, all as likely.
+@overflow(wrap)
+fn Range.among(mut r: Range, n: u32) -> u32 {
+    let last = n - 1
+    let bits = 32 - last.leading_zeros()
+    if bits <= 8 {
+        let s = r.share(n)
+        r.take(s, s + 1, n)
+        return s
+    }
+    let more = bits - 8
+    let few = (last >> more) + 1
+    let s = r.share(few)
+    r.take(s, s + 1, few)
+    std.num.min(s << more | r.bits(more), last)
+}
+
+/// Plain bits, from the end.
+@inline
+@overflow(wrap)
+fn Range.bits(mut r: Range, n: u32) -> u32 {
+    while r.waits < n.to_u64() {
+        let b: u64 = 0
+        if r.back < r.size {
+            r.back += 1
+            b = r.d[r.size - r.back].to_u64()
+        }
+        r.wait |= b << r.waits
+        r.waits += 8
+    }
+    let v = r.wait & (1u64 << n.to_u64()) - 1
+    r.wait = r.wait >> n.to_u64()
+    r.waits -= n.to_u64()
+    r.used += n.to_i32()
+    v.to_u32()
+}
+
+/// A number near nought: how likely that is, and how fast the others get rarer.
+@overflow(wrap)
+fn Range.near(mut r: Range, zero: u32, fall: u32) -> i32 {
+    r.part = r.all >> 15
+    let at = 32768 - std.num.min(r.now / r.part + 1, 32768u32)
+    let (v, from, s) = (0i32, 0u32, zero)
+    if at >= s {
+        v = 1
+        from = s
+        s = ((32768 - 32 - s) * (16384 - fall) >> 15) + 1
+        while s > 1 && at >= from + 2 * s {
+            s *= 2
+            from += s
+            s = ((s - 2) * fall >> 15) + 1
+            v += 1
+        }
+        if s <= 1 {
+            let more = at - from >> 1
+            v += more.to_i32()
+            from += 2 * more
+        }
+        if at < from + s { v = -v } else { from += s }
+    }
+    r.take(from, std.num.min(from + s, 32768), 32768)
+    v
+}
