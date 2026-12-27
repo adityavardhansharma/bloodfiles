@@ -1,0 +1,470 @@
+/// MP3: MPEG-1, 2 and 2.5, layer III.
+namespace sound
+
+priv const MORE: [u8; 22] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0]
+priv const SIZES: [[u8; 16]; 2] = [[0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4], [0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3]]
+priv const BRATES: [[u16; 16]; 2] = [[0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0], [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]]
+priv const RATES3: [u32; 9] = [44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000]
+
+/// What the four bytes in front of a frame say.
+@derive(Copy)
+pub struct Mp3Head { pub rate: u32, pub channels: u32, pub bytes: u64, pub points: u64, pub bits: u32, index: u64, half: bool, mode: u32, extra: u32, checked: bool }
+
+pub fn mp3_head(d: [u8], at: u64) -> Option<Mp3Head> {
+    if at + 4 > d.len() || d[at] != 0xFF || d[at + 1] & 0xE0 != 0xE0 { return .None }
+    let (b1, b2, b3) = (d[at + 1], d[at + 2], d[at + 3])
+    let version = b1 >> 3 & 3
+    if version == 1 || b1 >> 1 & 3 != 1 || b2 >> 4 == 15 || b2 >> 4 == 0 || b2 >> 2 & 3 == 3 { return .None }
+    let half = version != 3
+    let index = (b2 >> 2 & 3).to_u64() + (match version { 3 => 0u64, 2 => 3, _ => 6 })
+    let bits = BRATES[if half { 1u64 } else { 0 }][(b2 >> 4).to_u64()].to_u32() * 1000
+    let rate = RATES3[index]
+    .Some(Mp3Head { rate, channels: if b3 >> 6 == 3 { 1 } else { 2 }, bytes: ((if half { 72u32 } else { 144 }) * bits / rate + (b2 >> 1 & 1).to_u32()).to_u64(), points: if half { 576 } else { 1152 }, bits, index, half, mode: (b3 >> 6).to_u32(), extra: (b3 >> 4 & 3).to_u32(), checked: b1 & 1 == 0 })
+}
+
+/// Half a frame of one channel.
+@derive(Copy)
+priv struct Grain {
+    bits: u64 = 0, large: u64 = 0, gain: i32 = 0, pack: u32 = 0, kind: u32 = 0, mixed: bool = false, tables: [u32; 3] = [0; 3], less: [i32; 3] = [0; 3]
+    ends: [u64; 3] = [0; 3], more: bool = false, coarse: i32 = 0, quad: u64 = 0
+    step: [u8; 40] = [0; 40], bands: u64 = 0, short_from: u64 = 0
+    /// Where the last number that isn't nothing is.
+    last: u64 = 0
+}
+
+pub struct Mp3 {
+    pub rate: u32 = 0, pub channels: u32 = 0
+    pairs: Vec<Codes>, quads: Vec<Codes>, power: Vec<f32>, long: Wave, short: Wave, windows: [Vec<f32>; 4], window: Vec<f32>
+    kept: Vec<u8> = [], over: [Vec<f32>; 2], v: [Vec<f32>; 2], at: [u64; 2] = [0; 2], step: [[u8; 40]; 2] = [[0; 40]; 2]
+    x: [Vec<f32>; 2], cos: Vec<f32>
+}
+
+pub fn Mp3.new() -> Mp3 {
+    let m = Mp3 { pairs: [], quads: [], power: [], long: Wave.new(36), short: Wave.new(12), windows: [[], [], [], []], window: std.Vec.filled(512, 0.0f32), over: [std.Vec.filled(576, 0.0f32), std.Vec.filled(576, 0.0f32)], v: [std.Vec.filled(1024, 0.0f32), std.Vec.filled(1024, 0.0f32)], x: [std.Vec.filled(576, 0.0f32), std.Vec.filled(576, 0.0f32)], cos: std.Vec.filled(32, 0.0f32) }
+    for i in 0..15u64 { m.pairs.push(Codes.new(MP3_CODES[MP3_FROM[i]..MP3_FROM[i + 1]], MP3_BITS[MP3_FROM[i]..MP3_FROM[i + 1]], 9)) }
+    for i in 0..2u64 { m.quads.push(Codes.new(MP3_QUADS[(i * 16)..(i * 16 + 16)], MP3_QUAD_BITS[(i * 16)..(i * 16 + 16)], 6)) }
+    for i in 0..8207u64 { m.power.push(std.f64.pow(i.to_f64(), 4.0 / 3.0).to_f32()) }
+    let p = std.f64.PI
+    for i in 0..36u64 {
+        let l = std.f64.sin(p / 36.0 * (i.to_f64() + 0.5)).to_f32()
+        m.windows[0].push(l)
+        m.windows[1].push(if i < 18 { l } else if i < 24 { 1.0 } else if i < 30 { std.f64.sin(p / 12.0 * ((i - 18).to_f64() + 0.5)).to_f32() } else { 0.0 })
+        m.windows[3].push(if i < 6 { 0.0 } else if i < 12 { std.f64.sin(p / 12.0 * ((i - 6).to_f64() + 0.5)).to_f32() } else if i < 18 { 1.0 } else { l })
+        if i < 12 { m.windows[2].push(std.f64.sin(p / 12.0 * (i.to_f64() + 0.5)).to_f32()) }
+    }
+    for i in 0..257u64 {
+        let v = MP3_WINDOW[i].to_f32() / 65536.0
+        m.window[i] = v
+        if i > 0 { m.window[512 - i] = if i % 64 != 0 { 0.0 - v } else { v } }
+    }
+    // For turning 32 bands to points: half over cosines, for halves of halves.
+    let n: u64 = 32
+    while n > 1 {
+        for i in 0..(n / 2) { m.cos[n / 2 + i] = (0.5 / std.f64.cos(p * (i.to_f64() + 0.5) / n.to_f64())).to_f32() }
+        n /= 2
+    }
+    move m
+}
+
+pub fn Mp3.reset(mut m: Mp3) {
+    m.kept = []
+    for c in 0..2u64 {
+        for i in 0..576u64 { m.over[c][i] = 0.0 }
+        for i in 0..1024u64 { m.v[c][i] = 0.0 }
+    }
+}
+
+/// One frame: its sound is added, both channels in turn.
+pub fn Mp3.packet(mut m: Mp3, d: [u8], mut out: Vec<f32>) fails { Trouble } {
+    let Some(h) = mp3_head(d, 0) else { fail Trouble.Broken }
+    m.rate = h.rate
+    m.channels = h.channels
+    let ch = h.channels.to_u64()
+    let halves: u64 = if h.half { 1 } else { 2 }
+    let t = Taps.new(d)
+    t.at = if h.checked { 48 } else { 32 }
+    let back = t.n(if h.half { 8 } else { 9 }).to_u64()
+    t.at += if h.half { ch } else if ch == 2 { 3 } else { 5 }
+    let same: [u32; 2] = [0; 2]
+    if !h.half { for c in 0..ch { same[c] = t.n(4) } }
+    let g: [[Grain; 2]; 2] = [[Grain {}; 2]; 2]
+    for k in 0..halves { for c in 0..ch {
+        let x = Grain { bits: t.n(12).to_u64(), large: std.num.min(t.n(9).to_u64(), 288), gain: t.n(8).to_i32() }
+        x.pack = t.n(if h.half { 9 } else { 4 })
+        if t.bit() {
+            x.kind = t.n(2)
+            x.mixed = t.bit()
+            x.tables = [t.n(5), t.n(5), 0]
+            for i in 0..3u64 { x.less[i] = t.n(3).to_i32() }
+            let first: u64 = if x.kind == 2 { if h.index == 8 { 72 } else { 36 } } else if h.index <= 2 { 36 } else if h.index == 8 { 108 } else { 54 }
+            x.ends = [first, 576, 576]
+        } else {
+            for i in 0..3u64 { x.tables[i] = t.n(5) }
+            let (a, b) = (t.n(4).to_u64(), t.n(3).to_u64())
+            x.ends = [long_at(h.index, a + 1), long_at(h.index, std.num.min(a + b + 2, 22)), 576]
+        }
+        if !h.half { x.more = t.bit() }
+        x.coarse = t.n(1).to_i32()
+        x.quad = t.n(1).to_u64()
+        if x.kind == 2 {
+            x.bands = if x.mixed { if h.index <= 2 { 8 } else { 6 } } else { 0 }
+            x.short_from = if x.mixed { 3 } else { 0 }
+        } else {
+            x.bands = 22
+            x.short_from = 13
+        }
+        g[k][c] = x
+    } }
+    if t.over() { fail Trouble.Broken }
+    // The numbers may begin in frames before.
+    let own = d[(t.at / 8)..d.len()]
+    let had = m.kept.len()
+    let all: Vec<u8> = []
+    let known = had >= back
+    if known { all.push_bytes(m.kept[(had - back)..had]) }
+    all.push_bytes(own)
+    m.kept = if all.len() > 511 { all[(all.len() - 511)..all.len()].to_vec() } else { all.clone() }
+    let base = out.len()
+    for _ in 0..(h.points * ch) { out.push(0.0) }
+    if !known { return }
+    let t = Taps.new(all)
+    let at: u64 = 0
+    for k in 0..halves {
+        for c in 0..ch {
+            t.at = at
+            at += g[k][c].bits
+            if at > t.end { return }
+            let x = g[k][c]
+            if h.half { half_steps(mut t, mut x, h.extra & 1 == 1 && h.mode == 1 && c == 1) } else { m.steps(mut t, mut x, k, c, same[c]) }
+            m.numbers(mut t, mut x, c, h.index, at)
+            g[k][c] = x
+        }
+        if ch == 2 && h.mode == 1 && h.extra != 0 { m.stereo(g[k][0], g[k][1], h) }
+        for c in 0..ch { m.sound(c, g[k][c], h.index, mut out, base + k * 576 * ch + c, ch) }
+    }
+}
+
+priv fn long_at(index: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(b, 22) { n += MP3_LONG[index * 22 + i].to_u64() }
+    std.num.min(n, 576)
+}
+
+/// How loud each band is, MPEG-1.
+priv fn Mp3.steps(mut m: Mp3, mut t: Taps, mut x: Grain, k: u64, c: u64, same: u32) {
+    let (a, b) = (SIZES[0][x.pack.to_u64()].to_u64(), SIZES[1][x.pack.to_u64()].to_u64())
+    let s: [u8; 40] = [0; 40]
+    if x.kind == 2 {
+        let n: u64 = if x.mixed { 17 } else { 18 }
+        for i in 0..n { s[i] = t.n(a).to_u8() }
+        for i in n..(n + 18) { s[i] = t.n(b).to_u8() }
+    } else {
+        let ends: [u64; 5] = [0, 6, 11, 16, 21]
+        for part in 0..4u64 {
+            let old = k == 1 && same >> (3 - part).to_u32() & 1 == 1
+            for i in ends[part]..ends[part + 1] { s[i] = if old { m.step[c][i] } else { t.n(if part < 2 { a } else { b }).to_u8() } }
+        }
+    }
+    m.step[c] = s
+    x.step = s
+}
+
+/// The same for half the rate.
+priv fn half_steps(mut t: Taps, mut x: Grain, side: bool) {
+    let p = x.pack
+    let (len, table): ([u32; 4], u64) = ([0; 4], 0)
+    if side {
+        p >>= 1
+        if p < 180 {
+            len = [p / 36, p / 6 % 6, p % 6, 0]
+            table = 3
+        } else if p < 244 {
+            p -= 180
+            len = [p / 16, p / 4 % 4, p % 4, 0]
+            table = 4
+        } else {
+            p -= 244
+            len = [p / 3, p % 3, 0, 0]
+            table = 5
+        }
+    } else if p < 400 {
+        len = [p / 80, p / 16 % 5, p / 4 % 4, p % 4]
+    } else if p < 500 {
+        p -= 400
+        len = [p / 20, p / 4 % 5, p % 4, 0]
+        table = 1
+    } else {
+        p -= 500
+        len = [p / 3, p % 3, 0, 0]
+        table = 2
+        x.more = true
+    }
+    let which: u64 = if x.kind == 2 { if x.mixed { 2 } else { 1 } } else { 0 }
+    let i: u64 = 0
+    for k in 0..4u64 { for _ in 0..MP3_PARTS[table * 12 + which * 4 + k] {
+        x.step[i] = t.n(len[k].to_u64()).to_u8()
+        i += 1
+    } }
+}
+
+/// The numbers of half a frame, already as loud as they are.
+@overflow(wrap)
+priv fn Mp3.numbers(mut m: Mp3, mut t: Taps, mut x: Grain, c: u64, index: u64, end: u64) {
+    let raw: [i32; 580] = [0; 580]
+    let i: u64 = 0
+    let from: u64 = 0
+    for r in 0..3u64 {
+        let to = std.num.min(x.ends[r], x.large * 2)
+        let (table, wide) = (MP3_KINDS[x.tables[r].to_u64() * 2].to_u64(), MP3_KINDS[x.tables[r].to_u64() * 2 + 1].to_u64())
+        i = std.num.max(from, i)
+        if table == 0 {
+            i = std.num.max(to, i)
+            continue
+        }
+        let first = MP3_FROM[table - 1]
+        while i + 1 < 576 && i < to {
+            let v = MP3_PAIRS[first + t.code(m.pairs[table - 1]).to_u64() % (MP3_FROM[table] - first)]
+            let (a, b) = ((v >> 4).to_i32(), (v & 15).to_i32())
+            if a != 0 {
+                if a == 15 { a += t.n(wide).to_i32() }
+                if t.bit() { a = 0 - a }
+            }
+            if b != 0 {
+                if b == 15 { b += t.n(wide).to_i32() }
+                if t.bit() { b = 0 - b }
+            }
+            if t.at > end { break }
+            raw[i] = a
+            raw[i + 1] = b
+            i += 2
+        }
+        from = to
+    }
+    // Small ones by fours, up to where the bits end.
+    while i + 4 <= 576 && t.at < end {
+        let v = t.code(m.quads[x.quad])
+        let q: [i32; 4] = [0; 4]
+        for k in 0..4u64 { if v >> (3 - k).to_u32() & 1 == 1 { q[k] = if t.bit() { -1 } else { 1 } } }
+        if t.at > end { break }
+        for k in 0..4u64 { raw[i + k] = q[k] }
+        i += 4
+    }
+    x.last = i
+    let out = std.mem.take(mut m.x[c])
+    let quarter = (x.gain - 210).to_f32() / 4.0
+    let by: f32 = if x.coarse == 1 { 1.0 } else { 0.5 }
+    let p: u64 = 0
+    for b in 0..x.bands {
+        let n = MP3_LONG[index * 22 + b].to_u64()
+        let s = x.step[b].to_f32() + (if x.more { MORE[b].to_f32() } else { 0.0 })
+        let e = std.f32.exp2(quarter - by * s)
+        for j in p..std.num.min(p + n, 576) { out[j] = m.sized(raw[j], e) }
+        p += n
+    }
+    let k = x.bands
+    for b in x.short_from..13 {
+        let n = MP3_SHORT[index * 13 + b].to_u64()
+        for w in 0..3u64 {
+            let e = std.f32.exp2(quarter - 2.0 * x.less[w].to_f32() - by * x.step[k].to_f32())
+            if p + n > 576 { break }
+            for j in p..(p + n) { out[j] = m.sized(raw[j], e) }
+            p += n
+            k += 1
+        }
+    }
+    m.x[c] = move out
+}
+
+@inline(always)
+priv fn Mp3.sized(m: Mp3, v: i32, e: f32) -> f32 { if v == 0 { 0.0 } else if v > 0 { m.power[std.num.min(v, 8206).to_u64()] * e } else { 0.0 - m.power[std.num.min(0 - v, 8206).to_u64()] * e } }
+
+/// Two channels told as sum and difference, or as one and where it is.
+priv fn Mp3.stereo(mut m: Mp3, a: Grain, b: Grain, h: Mp3Head) {
+    let (l, r) = (std.mem.take(mut m.x[0]), std.mem.take(mut m.x[1]))
+    let mid = h.extra & 2 != 0
+    let half = std.f32.sqrt(0.5)
+    if h.extra & 1 == 0 {
+        for i in 0..576u64 {
+            let (x, y) = (l[i], r[i])
+            l[i] = (x + y) * half
+            r[i] = (x - y) * half
+        }
+        m.x[0] = move l
+        m.x[1] = move r
+        return
+    }
+    let top: u32 = if h.half { 16 } else { 7 }
+    // From the top: while the second channel has nothing, its place is told in the loudness.
+    let end: u64 = 576
+    let found: [bool; 3] = [false; 3]
+    let k = b.bands + (13 - b.short_from) * 3
+    for i in 0..(13 - b.short_from) {
+        let band = 12 - i
+        if band != 11 { k -= 3 }
+        let n = MP3_SHORT[h.index * 13 + band].to_u64()
+        for w in 0..3u64 {
+            let w = 2 - w
+            let from = if end >= n { end - n } else { 0 }
+            for j in from..end { if r[j] != 0.0 { found[w] = true } }
+            placed(mut l, mut r, from, end, found[w], b.step[std.num.min(k + w, 39)].to_u32(), top, h, b.pack, mid, half)
+            end = from
+        }
+    }
+    let some = found[0] || found[1] || found[2]
+    for i in 0..b.bands {
+        let band = b.bands - 1 - i
+        let n = MP3_LONG[h.index * 22 + band].to_u64()
+        let from = if end >= n { end - n } else { 0 }
+        for j in from..end { if r[j] != 0.0 { some = true } }
+        placed(mut l, mut r, from, end, some, b.step[if band == 21 { 20 } else { band }].to_u32(), top, h, b.pack, mid, half)
+        end = from
+    }
+    let _ = a
+    m.x[0] = move l
+    m.x[1] = move r
+}
+
+priv fn placed(mut l: Vec<f32>, mut r: Vec<f32>, from: u64, to: u64, found: bool, place: u32, top: u32, h: Mp3Head, pack: u32, mid: bool, half: f32) {
+    if !found && place < top {
+        let (a, b): (f32, f32) = (1.0, 1.0)
+        if h.half {
+            let io = std.f32.exp2(if pack & 1 == 1 { -0.5 } else { -0.25 })
+            let by = std.f32.pow(io, ((place + 1) / 2).to_f32())
+            if place & 1 == 1 { a = by } else { b = by }
+        } else if place == 6 { b = 0.0 } else {
+            let t = std.f64.tan(place.to_f64() * std.f64.PI / 12.0).to_f32()
+            a = t / (1.0 + t)
+            b = 1.0 / (1.0 + t)
+        }
+        for j in from..to {
+            let x = l[j]
+            l[j] = x * a
+            r[j] = x * b
+        }
+    } else if mid { for j in from..to {
+        let (x, y) = (l[j], r[j])
+        l[j] = (x + y) * half
+        r[j] = (x - y) * half
+    } }
+}
+
+priv const ALIAS: [f64; 8] = [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037]
+
+/// From numbers to sound: short blocks in order, bands kept apart, turned and put together.
+priv fn Mp3.sound(mut m: Mp3, c: u64, g: Grain, index: u64, mut out: Vec<f32>, base: u64, ch: u64) {
+    let x = std.mem.take(mut m.x[c])
+    if g.kind == 2 {
+        let p: u64 = 0
+        for b in 0..g.bands { p += MP3_LONG[index * 22 + b].to_u64() }
+        let t: [f32; 576] = [0.0; 576]
+        for b in g.short_from..13 {
+            let n = MP3_SHORT[index * 13 + b].to_u64()
+            if p + 3 * n > 576 { break }
+            for j in 0..n { for w in 0..3u64 { t[3 * j + w] = x[p + w * n + j] } }
+            for j in 0..(3 * n) { x[p + j] = t[j] }
+            p += 3 * n
+        }
+    }
+    let edges: u64 = if g.kind == 2 { if g.mixed { 1 } else { 0 } } else { 31 }
+    for i in 0..8u64 {
+        let s = std.f64.sqrt(1.0 + ALIAS[i] * ALIAS[i])
+        let (cs, ca) = ((1.0 / s).to_f32(), (ALIAS[i] / s).to_f32())
+        for e in 0..edges {
+            let (p, q) = (e * 18 + 17 - i, e * 18 + 18 + i)
+            let (u, l) = (x[p], x[q])
+            x[p] = u * cs - l * ca
+            x[q] = l * cs + u * ca
+        }
+    }
+    let t: [f32; 18] = [0.0; 18]
+    let turned = std.Vec.filled(576, 0.0f32)
+    for b in 0..32u64 {
+        let kind = if g.kind == 2 && g.mixed && b < 2 { 0u64 } else { g.kind.to_u64() }
+        let y: [f32; 36] = [0.0; 36]
+        if kind == 2 {
+            let w = m.windows[2].view_of()
+            for k in 0..3u64 {
+                m.short.back(x, b * 18 + k, 3, mut t, 0, 1.0)
+                for i in 0..3u64 {
+                    y[6 + 6 * k + i] -= t[2 - i] * w[i]
+                    y[9 + 6 * k + i] += t[i] * w[3 + i]
+                    y[12 + 6 * k + i] += t[3 + i] * w[6 + i]
+                    y[15 + 6 * k + i] += t[5 - i] * w[9 + i]
+                }
+            }
+        } else {
+            m.long.back(x, b * 18, 1, mut t, 0, 1.0)
+            let w = m.windows[kind].view_of()
+            for i in 0..9u64 {
+                y[i] = 0.0 - t[8 - i] * w[i]
+                y[9 + i] = t[i] * w[9 + i]
+                y[18 + i] = t[9 + i] * w[18 + i]
+                y[27 + i] = t[17 - i] * w[27 + i]
+            }
+        }
+        for i in 0..18u64 {
+            let v = y[i] + m.over[c][b * 18 + i]
+            m.over[c][b * 18 + i] = y[18 + i]
+            turned[i * 32 + b] = if b & 1 == 1 && i & 1 == 1 { 0.0 - v } else { v }
+        }
+    }
+    m.x[c] = move x
+    let v = std.mem.take(mut m.v[c])
+    for i in 0..18u64 {
+        // 32 bands to 32 points, over the last sixteen turns.
+        let s: [f32; 32] = [0.0; 32]
+        for b in 0..32u64 { s[b] = turned[i * 32 + b] }
+        cosines(mut s, m.cos)
+        m.at[c] = (m.at[c] + 1024 - 64) % 1024
+        let at = m.at[c]
+        for j in 0..16u64 {
+            v[at + j] = s[16 + j]
+            v[at + 17 + j] = 0.0 - s[31 - j]
+            v[at + 48 + j] = 0.0 - s[j]
+        }
+        v[at + 16] = 0.0
+        v[at + 32] = 0.0 - s[16]
+        for j in 33..48u64 { v[at + j] = 0.0 - s[48 - j] }
+        for j in 0..32u64 {
+            let sum: f32 = 0.0
+            for k in 0..8u64 { sum += v[(at + k * 128 + j) & 1023] * m.window[k * 64 + j] + v[(at + k * 128 + 96 + j) & 1023] * m.window[k * 64 + 32 + j] }
+            out[base + (i * 32 + j) * ch] = sum
+        }
+    }
+    m.v[c] = move v
+}
+
+/// s[m] = sum of s[k] cos(m (2k + 1) pi / 64), by halves (Lee's way).
+priv fn cosines(mut s: [f32; 32], by: [f32]) {
+    let t: [f32; 32] = [0.0; 32]
+    let n: u64 = 32
+    while n > 1 {
+        let h = n / 2
+        let at: u64 = 0
+        while at < 32 {
+            for i in 0..h {
+                let (a, b) = (s[at + i], s[at + n - 1 - i])
+                t[at + i] = a + b
+                t[at + h + i] = (a - b) * by[h + i]
+            }
+            at += n
+        }
+        s = t
+        n = h
+    }
+    // Back together: the evens as they are, the odds each with the next.
+    n = 2
+    while n <= 32 {
+        let h = n / 2
+        let at: u64 = 0
+        while at < 32 {
+            for i in 0..h {
+                t[at + 2 * i] = s[at + i]
+                t[at + 2 * i + 1] = s[at + h + i] + (if i + 1 < h { s[at + h + i + 1] } else { 0.0 })
+            }
+            at += n
+        }
+        s = t
+        n *= 2
+    }
+}
