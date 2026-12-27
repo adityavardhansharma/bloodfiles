@@ -1,0 +1,285 @@
+/// Films of halves made calm. What a camera took in halves, fifty or sixty of them a second, shows
+/// combs wherever something moves when two of them are put on the screen at once. Here each half
+/// becomes a whole picture: what stands still keeps every line, and where something moves the
+/// missing lines are worked out from those above and below and from the halves before and after
+/// (Weston's filter with bounds from what's around, as others do it too; not a bit differs from
+/// ffmpeg's `bwdif`).
+namespace movie
+
+const CALM: u64 = 12
+
+/// What's done about halves: nothing, one picture for every two of them, or one for each.
+@derive(Copy, Eq)
+pub enum Halves { Woven, Once, Each }
+
+struct Calm { how: Halves, rooms: Rooms, past: Option<Shown> = .None, now: Option<Shown> = .None, long: i64 = 0 }
+
+/// Whether films of this kind may be made of halves.
+@inline(always)
+fn may_comb(s: Sort) -> bool { s == .Old || s == .Two || s == .Three }
+
+pub fn Front.halves(mut f: Front, how: Halves) { f.calm.how = how }
+
+/// The pictures that are to be shown next, without combs. `jobs`: what's to be made for that, after
+/// all that was given out before. `end`: no others follow. Each belongs to whoever gets it.
+pub fn Front.calmed(mut f: Front, pool: Pool, mut jobs: Vec<Vec<u8>>, end: bool) -> Vec<Shown> needs { Own } {
+    let all = f.taken()
+    let out: Vec<Shown> = []
+    if f.calm.how == .Woven || !may_comb(f.sort) {
+        // It may have been asked for until now.
+        if f.calm.now is .Some(c) { out.push(c) }
+        f.calm.now = .None
+        f.calm.keep(pool, .None)
+        for x in all { out.push(x) }
+        return move out
+    }
+    for x in all {
+        if f.calm.now is .None && x.look.laced % 3 == 0 {
+            // Nothing waits for it.
+            f.calm.keep(pool, .None)
+            out.push(x)
+            continue
+        }
+        if f.calm.now is .Some(c) { if x.time > c.time { f.calm.long = x.time - c.time } }
+        f.calm.next(pool, .Some(x), mut out, mut jobs)
+    }
+    if end {
+        f.calm.next(pool, .None, mut out, mut jobs)
+        f.calm.keep(pool, .None)
+    }
+    move out
+}
+
+/// Lets go of all that isn't shown yet: something else comes.
+pub fn Front.forget(mut f: Front, pool: Pool) needs { Own } {
+    for x in f.taken() { pool.drop(x.pic.slot) }
+    f.calm.rest(pool)
+}
+
+/// Lets go of all it has.
+fn Calm.rest(mut c: Calm, pool: Pool) needs { Own } {
+    if c.now is .Some(x) { pool.drop(x.pic.slot) }
+    c.now = .None
+    c.keep(pool, .None)
+}
+
+priv fn Calm.keep(mut c: Calm, pool: Pool, x: Option<Shown>) needs { Own } {
+    if c.past is .Some(p) { pool.drop(p.pic.slot) }
+    c.past = x
+}
+
+/// Whether it lies in memory as `b` does.
+priv fn laid_like(o: Option<Shown>, b: Pic) -> bool {
+    let Some(x) = o else { return false }
+    let a = x.pic
+    a.w == b.w && a.h == b.h && a.wide == b.wide && a.ys == b.ys && a.cs == b.cs
+}
+
+priv fn stretched(o: Option<Shown>) -> bool { if o is .Some(x) { x.look.laced == 3 } else { false } }
+
+/// The one at hand goes out, now that it's known what follows it.
+@overflow(wrap)
+priv fn Calm.next(mut c: Calm, pool: Pool, x: Option<Shown>, mut out: Vec<Shown>, mut jobs: Vec<Vec<u8>>) needs { Own } {
+    let was = c.now
+    c.now = x
+    let Some(n) = was else { return }
+    let l = n.look
+    // Beside a whole one that's shown for longer, it's another that was only said to be of halves.
+    if l.laced % 3 == 0 || stretched(c.past) || stretched(x) {
+        pool.hold(n.pic.slot)
+        out.push(n)
+    } else {
+        let quiet = l
+        quiet.laced = 0
+        for second in 0..(if c.how == .Each { 2u64 } else { 1 }) {
+            // What's made here must go out before anyone can be waited for.
+            let place = try c.rooms.place(Pic.new(n.pic.w, n.pic.h, l.sub, l.grey, 0, 0, 0, 0, 0, n.pic.wide), if out.len() == 0 { 12 } else { 400 }, pool)
+            let Ok(to) = place else {
+                // There's no room: rather combs than nothing.
+                if second == 0 {
+                    pool.hold(n.pic.slot)
+                    out.push(n)
+                }
+                break
+            }
+            let before = if laid_like(c.past, n.pic) { c.past ?? n } else { n }
+            let after = if laid_like(x, n.pic) { x ?? n } else { n }
+            let w = Words { d: [] }
+            w.n(CALM)
+            w.pic(to)
+            for p in [before, n, after] {
+                pool.hold(p.pic.slot)
+                w.pic(p.pic)
+            }
+            // At the very beginning and end there's nothing on one side.
+            let alone = second == 0 && c.past is .None || second == 1 && x is .None
+            for v in [second, if l.laced == 1 { 1 } else { 0 }, if alone { 1 } else { 0 }, l.w, l.h, l.crop[0], l.crop[1], l.crop[2], l.crop[3], l.sub[0], l.sub[1], if l.grey { 1 } else { 0 }, l.bits.to_u64()] { w.n(v) }
+            let Words { d } = move w
+            jobs.push(move d)
+            out.push(Shown { pic: to, time: n.time + (if second == 1 { c.long / 2 } else { 0 }), look: quiet })
+        }
+    }
+    c.keep(pool, .Some(n))
+}
+
+@inline(always)
+priv fn c_sure(mem: World, at: u64, wide: bool) -> simd<i16, 16> { if wide { std.simd.i16x16.load(mem.v, at) } else { std.simd.i16x16.widen_u8(std.simd.u8x16.load(mem.v, at)) } }
+@inline(always)
+priv fn c_pairs(v: simd<i16, 16>) -> simd<u32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+@inline(always)
+priv fn c_small(v: simd<u32, 8>) -> simd<i16, 16> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+@inline(always)
+priv fn c_bits(v: simd<i32, 8>) -> simd<u32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(v, mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+/// Two numbers over and over.
+@inline(always)
+@overflow(wrap)
+priv fn c_two(a: i16, b: i16) -> simd<i16, 16> { c_small(std.simd.u32x8.splat(a.to_u16().to_u32() | b.to_u16().to_u32() << 16)) }
+/// Every other point of two, side by side.
+@inline(always)
+@overflow(wrap)
+priv fn c_even(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { c_small((c_pairs(a) & std.simd.u32x8.splat(0xFFFF)) | (c_pairs(b) << std.simd.u32x8.splat(16))) }
+@inline(always)
+@overflow(wrap)
+priv fn c_odd(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { c_small((c_pairs(a) >> std.simd.u32x8.splat(16)) | (c_pairs(b) & std.simd.u32x8.splat(0xFFFF0000))) }
+@inline(always)
+@overflow(wrap)
+priv fn c_zip(e: simd<i32, 8>, o: simd<i32, 8>) -> simd<i16, 16> { c_small((c_bits(e) & std.simd.u32x8.splat(0xFFFF)) | (c_bits(o) << std.simd.u32x8.splat(16))) }
+@inline(always)
+@overflow(wrap)
+priv fn c_apart(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(a - b, b - a) }
+
+/// Where the lines are that one that's missing is made from: of the halves before and after it
+/// that have it, of the whole pictures before and after, and of its own.
+@derive(Copy)
+priv struct Around { p: u64, q: u64, before: u64, at: u64, after: u64, up: u64, down: u64, up3: u64, down3: u64, step: u64 }
+
+/// `way`: 0 with everything, 1 near an edge, 2 at one, 3 from its own half alone.
+@inline(always)
+@overflow(wrap)
+priv fn c_line(mut mem: World, to: u64, a: Around, n: u64, wide: bool, way: u64, high: i16) {
+    let one = std.simd.i16x16.splat(1)
+    let (s2, s4) = (2 * a.step, 4 * a.step)
+    let far = std.simd.i32x8.splat(13)
+    let i: u64 = 0
+    while i < n {
+        let (cp, ep) = (a.up + i & SEA, a.down + i & SEA)
+        let (c, e) = (c_sure(mem, cp, wide), c_sure(mem, ep, wide))
+        let near = c + e
+        let v = near >> one
+        if way == 3 {
+            let far3 = c_sure(mem, a.up3 + i & SEA, wide) + c_sure(mem, a.down3 + i & SEA, wide)
+            let k = c_two(5077, -981)
+            v = c_zip(std.simd.i16x16.madd(c_even(near, far3), k) >> far, std.simd.i16x16.madd(c_odd(near, far3), k) >> far)
+        } else {
+            let (p, q) = (c_sure(mem, a.p + i & SEA, wide), c_sure(mem, a.q + i & SEA, wide))
+            let d = p + q >> one
+            // How much changes here, there, and from line to line.
+            let moved = c_apart(p, q)
+            let t1 = c_apart(c_sure(mem, a.before - a.at + a.up + i & SEA, wide), c) + c_apart(c_sure(mem, a.before - a.at + a.down + i & SEA, wide), e) >> one
+            let t2 = c_apart(c_sure(mem, a.after - a.at + a.up + i & SEA, wide), c) + c_apart(c_sure(mem, a.after - a.at + a.down + i & SEA, wide), e) >> one
+            let much = std.simd.i16x16.max(moved >> one, std.simd.i16x16.max(t1, t2))
+            // Nothing moves: it's as it was.
+            let still = much == std.simd.i16x16.splat(0)
+            if std.simd.boolx16.all(still) {
+                c_lay(mut mem, to + i, d, wide)
+                i += if wide { 32 } else { 16 }
+                continue
+            }
+            let (p2, q2) = (c_sure(mem, a.p + i - s2 & SEA, wide) + c_sure(mem, a.q + i - s2 & SEA, wide), c_sure(mem, a.p + i + s2 & SEA, wide) + c_sure(mem, a.q + i + s2 & SEA, wide))
+            if way < 2 {
+                let (b, f) = ((p2 >> one) - c, (q2 >> one) - e)
+                let (dc, de) = (d - c, d - e)
+                let most = std.simd.i16x16.max(std.simd.i16x16.max(de, dc), std.simd.i16x16.min(b, f))
+                let least = std.simd.i16x16.min(std.simd.i16x16.min(de, dc), std.simd.i16x16.max(b, f))
+                much = std.simd.i16x16.max(std.simd.i16x16.max(much, least), std.simd.i16x16.splat(0) - most)
+            }
+            if way == 0 {
+                let far3 = c_sure(mem, a.up3 + i & SEA, wide) + c_sure(mem, a.down3 + i & SEA, wide)
+                let k = c_two(5077, -981)
+                let plain = c_zip(std.simd.i16x16.madd(c_even(near, far3), k) >> far, std.simd.i16x16.madd(c_odd(near, far3), k) >> far)
+                let edgy = c_apart(c, e) > moved
+                if std.simd.boolx16.any(edgy) {
+                    let far4 = c_sure(mem, a.p + i - s4 & SEA, wide) + c_sure(mem, a.q + i - s4 & SEA, wide) + c_sure(mem, a.p + i + s4 & SEA, wide) + c_sure(mem, a.q + i + s4 & SEA, wide)
+                    let (k0, k1, l) = (c_two(5570, -3801), c_two(1016, 0), c_two(4309, -213))
+                    let two = std.simd.i32x8.splat(2)
+                    let (both, sum2) = (p + q, p2 + q2)
+                    let x = (std.simd.i16x16.madd(c_even(both, sum2), k0) + std.simd.i16x16.madd(c_even(far4, far4), k1) >> two) + std.simd.i16x16.madd(c_even(near, far3), l) >> far
+                    let y = (std.simd.i16x16.madd(c_odd(both, sum2), k0) + std.simd.i16x16.madd(c_odd(far4, far4), k1) >> two) + std.simd.i16x16.madd(c_odd(near, far3), l) >> far
+                    plain = std.simd.i16x16.select(edgy, c_zip(x, y), plain)
+                }
+                v = plain
+            }
+            v = std.simd.i16x16.max(std.simd.i16x16.min(v, d + much), d - much)
+            v = std.simd.i16x16.select(still, d, v)
+        }
+        v = std.simd.i16x16.max(std.simd.i16x16.min(v, std.simd.i16x16.splat(high)), std.simd.i16x16.splat(0))
+        c_lay(mut mem, to + i, v, wide)
+        i += if wide { 32 } else { 16 }
+    }
+}
+@inline(always)
+priv fn c_lay(mut mem: World, to: u64, v: simd<i16, 16>, wide: bool) { if wide { std.simd.i16x16.store(v, mut mem.v, to & SEA) } else {
+    let c: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut c, 0)
+    let (a, b) = (std.simd.u8x16.load(c, 0), std.simd.u8x16.load(c, 16))
+    std.simd.u8x16.store(std.simd.u8x16.from_array([a.lane(0), a.lane(2), a.lane(4), a.lane(6), a.lane(8), a.lane(10), a.lane(12), a.lane(14), b.lane(0), b.lane(2), b.lane(4), b.lane(6), b.lane(8), b.lane(10), b.lane(12), b.lane(14)]), mut mem.v, to & SEA)
+} }
+priv fn c_line8(mut mem: World, to: u64, a: Around, n: u64, way: u64) { match way {
+    0 => c_line(mut mem, to, a, n, false, 0, 255)
+    1 => c_line(mut mem, to, a, n, false, 1, 255)
+    2 => c_line(mut mem, to, a, n, false, 2, 255)
+    _ => c_line(mut mem, to, a, n, false, 3, 255)
+} }
+priv fn c_line16(mut mem: World, to: u64, a: Around, n: u64, way: u64, high: i16) { match way {
+    0 => c_line(mut mem, to, a, n, true, 0, high)
+    1 => c_line(mut mem, to, a, n, true, 1, high)
+    2 => c_line(mut mem, to, a, n, true, 2, high)
+    _ => c_line(mut mem, to, a, n, true, 3, high)
+} }
+
+/// Makes one whole picture out of a half.
+@overflow(wrap)
+fn calm(mut mem: World, d: [u8], pool: Pool) needs { std.Unsafe, Near, Own } {
+    let r = Reader { at: 8 }
+    let (to, past, now, next) = (r.pic(d), r.pic(d), r.pic(d), r.pic(d))
+    let (second, top, alone) = (r.n(d), r.n(d), r.n(d) == 1)
+    let l = Look { w: r.n(d), h: r.n(d), crop: [r.n(d), r.n(d), r.n(d), r.n(d)], sub: [r.n(d), r.n(d)], grey: r.n(d) == 1, bits: r.n(d).to_u32() }
+    for p in [past, now, next] { let _ = p.wait(0, ALL_DONE) }
+    let two: u64 = if now.wide { 2 } else { 1 }
+    let high = ((1u32 << l.bits) - 1).to_i16()
+    // The lines this half doesn't have are those with this number's last bit.
+    let missing = if top == 1 { 1 - second } else { second }
+    for k in 0..(if l.grey { 1u64 } else { 3 }) {
+        let (o, a, b, c, step) = match k { 0 => (to.y, past.y, now.y, next.y, now.ys), 1 => (to.u, past.u, now.u, next.u, now.cs), _ => (to.v, past.v, now.v, next.v, now.cs) }
+        let sub = if k == 0 { [0u64, 0u64] } else { l.sub }
+        let off = (l.crop[2] >> sub[1]) * step + (l.crop[0] >> sub[0]) * two
+        let (w, h) = (l.w - l.crop[0] - l.crop[1] + sub[0] >> sub[0], l.h - l.crop[2] - l.crop[3] + sub[1] >> sub[1])
+        for y in 0..h {
+            let at = off + y * step
+            if y & 1 != missing || h < 8 {
+                s_copied(mut mem, o + at, b + at, w * two)
+                continue
+            }
+            let (up, down) = (if y > 0 { at - step } else { at + step }, if y + 1 < h { at + step } else { at - step })
+            let (up3, down3) = (if y > 2 { at - 3 * step } else { at + step }, if y + 3 < h { at + 3 * step } else { at - step })
+            let way: u64 = if alone { 3 } else if y < 2 || y + 3 > h { 2 } else if y < 4 || y + 5 > h { 1 } else { 0 }
+            let from = Around { p: (if second == 0 { a } else { b }) + at, q: (if second == 0 { b } else { c }) + at, before: a, at: b, after: c, up: b + up, down: b + down, up3: b + up3, down3: b + down3, step }
+            if now.wide { c_line16(mut mem, o + at, from, w * 2, way, high) } else { c_line8(mut mem, o + at, from, w, way) }
+        }
+    }
+    to.tell(1, ALL_DONE)
+    to.tell(0, ALL_DONE)
+    for p in [past, now, next] { pool.drop(p.slot) }
+}
