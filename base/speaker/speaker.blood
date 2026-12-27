@@ -1,0 +1,271 @@
+/// The native protocol of PulseAudio, which PipeWire speaks as well: tagged values over a Unix
+/// socket, and sound beside them.
+namespace speaker
+
+pub struct Speaker {
+    sock: i32
+    pub rate: u32, pub channels: u32
+    inbox: Vec<u8>, tag: u32
+    /// The stream's number, and how many bytes of sound the desktop waits for.
+    stream: u32, wants: i64
+    /// Bytes given out so far, and how many of them came before the last jump.
+    given: i64, base: i64
+    /// How many were heard by when, as far as was last told.
+    heard: i64, at: u64, asked: u64, moving: bool
+    pub paused: bool, pub dead: bool
+}
+
+priv const NOBODY: u32 = 0xFFFFFFFF
+
+priv struct Say { d: Vec<u8> }
+@overflow(wrap)
+priv fn be32(mut d: Vec<u8>, v: u32) { for i in 0..4u32 { d.push((v >> (24 - 8 * i)).to_u8()) } }
+priv fn Say.new(what: u32, tag: u32) -> Say {
+    let s = Say { d: std.Vec.zeroed_u8(20) }
+    s.u(what)
+    s.u(tag)
+    move s
+}
+priv fn Say.u(mut s: Say, v: u32) {
+    s.d.push(0x4C)
+    be32(mut s.d, v)
+}
+priv fn Say.yes(mut s: Say, v: bool) { s.d.push(if v { 0x31 } else { 0x30 }) }
+priv fn Say.word(mut s: Say, v: [u8]) {
+    s.d.push(0x74)
+    s.d.push_bytes(v)
+    s.d.push(0)
+}
+priv fn Say.raw(mut s: Say, v: [u8]) {
+    s.d.push(0x78)
+    be32(mut s.d, v.len().to_u32())
+    s.d.push_bytes(v)
+}
+/// Names and what they stand for.
+priv fn Say.about(mut s: Say, all: [(str, str)]) {
+    s.d.push(0x50)
+    for a in all {
+        let v: Vec<u8> = []
+        v.push_bytes(std.bytes.of_str(a.1))
+        v.push(0)
+        s.word(std.bytes.of_str(a.0))
+        s.u(v.len().to_u32())
+        s.raw(v)
+    }
+    s.d.push(0x4E)
+}
+
+priv fn Speaker.send(mut p: Speaker, move s: Say) needs { ipc.Messages } {
+    let Say { d } = move s
+    let n = d.len().to_u32() - 20
+    let head: Vec<u8> = []
+    be32(mut head, n)
+    be32(mut head, NOBODY)
+    for i in 0..8u64 { d[i] = head[i] }
+    p.out(d)
+}
+
+priv fn Speaker.out(mut p: Speaker, d: [u8]) needs { ipc.Messages } {
+    let at: u64 = 0
+    while at < d.len() && !p.dead {
+        let sent = try ipc.send(p.sock, d[at..d.len()], [], 0)
+        match sent {
+        .Ok(n) => { at += n }
+        .Err(e) => { if e.code != std.os.EINTR { p.dead = true } }
+        }
+    }
+}
+
+/// `at`: the socket; `cookie`: 256 bytes that show we may. Channels in the order front left, front
+/// right, middle, low, back, side. Starts silent and waiting.
+pub fn Speaker.open(at: str, cookie: [u8], name: str, what: str, rate: u32, channels: u32) -> Option<Speaker> needs { ipc.Messages, std.os.Libc } {
+    if channels == 0 || channels > 8 { return .None }
+    let sock = std.os.into_raw((try std.os.unix_connect(at)).ok()?)
+    let p = Speaker { sock, rate, channels, inbox: [], tag: 0, stream: NOBODY, wants: 0, given: 0, base: 0, heard: 0, at: 0, asked: 0, moving: false, paused: true, dead: false }
+    let s = Say.new(8, 0)
+    s.u(32)
+    let c = cookie.to_vec()
+    while c.len() < 256 { c.push(0) }
+    s.raw(c[0..256])
+    p.send(move s)
+    let s = Say.new(9, 1)
+    s.about([("application.name", name.clone()), ("application.id", "blood_file"), ("application.icon_name", "blood_file")])
+    p.send(move s)
+    let s = Say.new(3, 2)
+    // Numbers of 32 bits with a point, smallest byte first.
+    s.d.push(0x61)
+    s.d.push(5)
+    s.d.push(channels.to_u8())
+    be32(mut s.d, rate)
+    s.d.push(0x6D)
+    s.d.push(channels.to_u8())
+    let map: [u8; 8] = match channels { 1 => [0, 0, 0, 0, 0, 0, 0, 0], 2 => [1, 2, 0, 0, 0, 0, 0, 0], 3 => [1, 2, 3, 0, 0, 0, 0, 0], 4 => [1, 2, 5, 6, 0, 0, 0, 0], 5 => [1, 2, 3, 5, 6, 0, 0, 0], 6 => [1, 2, 3, 7, 5, 6, 0, 0], 7 => [1, 2, 3, 7, 4, 10, 11, 0], _ => [1, 2, 3, 7, 5, 6, 10, 11] }
+    for i in 0..channels.to_u64() { s.d.push(map[i]) }
+    s.u(NOBODY)
+    s.d.push(0x4E)
+    let second = rate * channels * 4
+    s.u(second)
+    s.yes(true)
+    // A fifth of a second at hand: nothing is heard of a short wait, and jumps are still quick.
+    s.u(second / 5)
+    s.u(second / 20)
+    s.u(second / 50)
+    s.u(0)
+    s.d.push(0x76)
+    s.d.push(channels.to_u8())
+    for _ in 0..channels { be32(mut s.d, 0x10000) }
+    for _ in 0..7u64 { s.yes(false) }
+    s.yes(false)
+    s.yes(true)
+    s.about([("media.name", what.clone()), ("media.role", "video")])
+    // Volume isn't set by us, requests as they come, not silent, and the rest as usual.
+    for _ in 0..7u64 { s.yes(false) }
+    s.d.push(0x42)
+    s.d.push(0)
+    p.send(move s)
+    while !p.dead && p.stream == NOBODY { p.wait(2000) }
+    if p.dead {
+        p.close()
+        return .None
+    }
+    .Some(move p)
+}
+
+pub fn Speaker.close(mut p: Speaker) needs { std.os.Libc } {
+    if p.sock >= 0 { std.os.close_quiet(std.os.from_raw(p.sock)) }
+    p.sock = -1
+    p.dead = true
+}
+
+/// What to wait on for news.
+pub fn Speaker.sock(p: Speaker) -> i32 { p.sock }
+
+priv fn Speaker.wait(mut p: Speaker, ms: i32) needs { ipc.Messages, std.os.Libc } {
+    let b = std.os.poll_batch(p.sock, 1)
+    let n = (try std.os.Libc.poll(mut b, std.ffi.CNfds.from_u64(1), ms)).ok() ?? 0
+    if n <= 0 { p.dead = true } else { p.news() }
+}
+
+priv const NOT_WAITING: i32 = 0x40
+
+/// Takes in whatever was said, without waiting.
+pub fn Speaker.news(mut p: Speaker) needs { ipc.Messages } {
+    let buf = std.Vec.zeroed_u8(8192)
+    let files: Vec<i32> = []
+    while !p.dead {
+        let got = try ipc.receive(p.sock, mut buf, mut files, NOT_WAITING)
+        match got {
+        .Ok(n) => {
+            if n == 0 { p.dead = true }
+            p.inbox.push_bytes(buf[0..n])
+        }
+        .Err(e) => {
+            if e.code == std.os.EINTR { continue }
+            if e.code != std.os.EAGAIN { p.dead = true }
+            break
+        }
+        }
+    }
+    let at: u64 = 0
+    while at + 20 <= p.inbox.len() {
+        let n = std.bytes.load_u32_be(p.inbox, at).to_u64()
+        if n > 1 << 24 {
+            p.dead = true
+            return
+        }
+        if at + 20 + n > p.inbox.len() { break }
+        if std.bytes.load_u32_be(p.inbox, at + 4) == NOBODY {
+            let d = p.inbox[(at + 20)..(at + 20 + n)].to_vec()
+            p.told(d)
+        }
+        at += 20 + n
+    }
+    p.inbox = p.inbox[at..p.inbox.len()].to_vec()
+}
+
+/// A value of 32 bits behind its mark.
+priv fn u32_at(d: [u8], at: u64) -> u32 { if at + 5 <= d.len() { std.bytes.load_u32_be(d, at + 1) } else { 0 } }
+priv fn u64_at(d: [u8], at: u64) -> u64 { if at + 9 <= d.len() { std.bytes.load_u64_be(d, at + 1) } else { 0 } }
+
+priv fn Speaker.told(mut p: Speaker, d: [u8]) {
+    let (what, tag) = (u32_at(d, 0), u32_at(d, 5))
+    if what == 61 { if u32_at(d, 10) == p.stream { p.wants += u32_at(d, 15).to_i64() } } else if what == 64 { p.dead = true } else if what == 0 { if tag <= 2 { p.dead = true } } else if what == 2 && tag == 2 {
+        p.stream = u32_at(d, 10)
+        p.wants += u32_at(d, 20).to_i64()
+    } else if what == 2 && tag >= 0x10000 && tag & 0xFFFF == p.tag & 0xFFFF {
+        // How long sound takes from here to the ear, and which byte is being read.
+        let late = u64_at(d, 10)
+        let playing = d.len() > 28 && d[28] == 0x31
+        let read = u64_at(d, 29 + 18 + 9).to_i64()
+        p.heard = read - (late.to_f64() * p.second() / 1000000.0).to_i64()
+        p.at = p.asked
+        p.moving = playing
+        p.asked = 0
+    }
+}
+
+priv fn Speaker.second(p: Speaker) -> f64 { (p.rate * p.channels * 4).to_f64() }
+
+/// How many numbers may be given now, for all channels together.
+pub fn Speaker.room(p: Speaker) -> u64 { if p.wants > 0 { p.wants.to_u64() / (4 * p.channels.to_u64()) * p.channels.to_u64() } else { 0 } }
+
+/// Sound for the ear: numbers for all channels in turn.
+pub fn Speaker.give(mut p: Speaker, x: [f32]) needs { ipc.Messages } {
+    let at: u64 = 0
+    while at < x.len() {
+        let n = std.num.min(x.len() - at, 12288 / p.channels.to_u64() * p.channels.to_u64())
+        let d = std.Vec.zeroed_u8(20 + n * 4)
+        std.bytes.store_u32_be_slice(mut d, 0, (n * 4).to_u32())
+        std.bytes.store_u32_be_slice(mut d, 4, p.stream)
+        for i in 0..n { std.bytes.store_u32_le_slice(mut d, 20 + i * 4, std.f32.to_bits(x[at + i])) }
+        p.out(d)
+        p.given += (n * 4).to_i64()
+        p.wants -= (n * 4).to_i64()
+        at += n
+    }
+}
+
+/// Stops or goes on; what was given stays.
+pub fn Speaker.pause(mut p: Speaker, stop: bool) needs { ipc.Messages } {
+    if p.paused == stop { return }
+    p.paused = stop
+    let s = Say.new(41, 3)
+    s.u(p.stream)
+    s.yes(stop)
+    p.send(move s)
+    p.moving = false
+    p.asked = 0
+}
+
+/// Forgets what wasn't heard yet: before a jump.
+pub fn Speaker.drop(mut p: Speaker) needs { ipc.Messages } {
+    let s = Say.new(42, 4)
+    s.u(p.stream)
+    p.send(move s)
+    p.base = p.given
+    p.heard = p.given
+    p.moving = false
+    p.tag += 1
+    p.asked = 0
+}
+
+/// Asks where it is. To be done a few times a second.
+pub fn Speaker.ask(mut p: Speaker, now: u64) needs { ipc.Messages } {
+    if p.asked != 0 && now - p.asked < 1_000_000_000 { return }
+    p.asked = now
+    let s = Say.new(14, 0x10000 + (p.tag & 0xFFFF))
+    s.u(p.stream)
+    s.d.push(0x54)
+    be32(mut s.d, 0)
+    be32(mut s.d, 0)
+    p.send(move s)
+}
+
+/// Millionths of a second heard since the last jump; nothing before anything is.
+pub fn Speaker.heard(p: Speaker, now: u64) -> Option<i64> {
+    if p.at == 0 { return .None }
+    let more = if p.moving && !p.paused && now > p.at { std.num.min(now - p.at, 2_000_000_000).to_f64() / 1000.0 } else { 0.0 }
+    let t = (p.heard - p.base).to_f64() * 1000000.0 / p.second() + more
+    // Never more than was given.
+    .Some(std.num.min(t.to_i64(), ((p.given - p.base).to_f64() * 1000000.0 / p.second()).to_i64()))
+}
