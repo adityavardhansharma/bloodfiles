@@ -98,24 +98,6 @@ priv struct Held { n: u64, time: i64, ring: u64 }
 /// `base`: what no bell has rung with before. `first`, `at`: its first bell and sheet.
 priv struct Hanging { all: std.VecDeque<Held>, turn: u64, base: u64, first: u64, at: u64 }
 
-/// Whether a unit is a piece of a picture made from ones before and after it: hardly ever needed
-/// by others.
-priv fn between_others(u: [u8]) -> bool {
-    if u.len() < 4 || u[0] & 31 != 1 { return false }
-    if u[0] >> 5 & 3 == 0 { return true }
-    // Two numbers, each with as many zeros before it as it has bits behind its first.
-    let bits = u[1].to_u32() << 16 | u[2].to_u32() << 8 | u[3].to_u32()
-    let (at, kind): (u32, u32) = (0, 0)
-    for _ in 0..2 {
-        let zeros: u32 = 0
-        while at + zeros < 23 && bits >> (23 - at - zeros) & 1 == 0 { zeros += 1 }
-        if at + zeros * 2 >= 23 { return false }
-        kind = (bits >> (23 - at - zeros * 2) & ((1u32 << (zeros + 1)) - 1)) - 1
-        at += zeros * 2 + 1
-    }
-    kind % 5 == 1
-}
-
 /// All lanes at once.
 priv fn conduct(track: u64, spans: Vec<Span>, how: Frame, next: std.sync.Channel<(u64, u64)>, jobs: movie.Queue, pool: movie.Pool, sheets: movie.Canvases, lanes: u64, ahead: u64, out: std.sync.Channel<Option<Got>>) needs { tape.Source, movie.Own, std.sys.Clock, std.tasks.Tasks } {
     scope {
@@ -130,15 +112,16 @@ priv fn reads(track: u64, spans: Vec<Span>, how: Frame, next: std.sync.Channel<(
     if move got is .Ok(x) {
         let t = move x
         t.only(track)
-        let f = movie.Front4.lane(ahead, lane, lanes)
-        let (first, wide) = movie.setup(t.tracks[track].setup)
+        let new = t.tracks[track].code == .H265
+        let f = movie.Front.lane(new, t.tracks[track].setup, ahead, lane, lanes)
+        let (first, wide) = movie.setup(t.tracks[track].setup, new)
         let one = (how.w * how.h * 4 + 4095) & ~4095u64
         let room = std.num.clamp(sheets.room / lanes / one, 1, HELD)
         let h = Hanging { all: std.VecDeque.new(), turn: 0, base: (std.sys.Clock.now() >> 10) + 1, first: lane * HELD, at: sheets.room / lanes / 4096 * 4096 * lane }
         let spare: i64 = if t.tracks[track].fps > 0.0 { (2500000.0 / t.tracks[track].fps).to_i64() } else { 200_000 }
         while (try next.recv()) is .Ok((which, n)) {
             let s: view Span = spans[which]
-            f.hasty = s.rough
+            f.hasty(s.rough)
             let _ = t.seek(s.from)
             for u in first { if (try f.unit(u, 0, pool)) is .Ok(j) { if j is .Some(job) { jobs.push(job) } } }
             let i: u64 = 0
@@ -151,15 +134,15 @@ priv fn reads(track: u64, spans: Vec<Span>, how: Frame, next: std.sync.Channel<(
                     // Pictures are stored before some that are shown earlier: a few more, then it's enough.
                     if p.time > s.to { after += 1 }
                     if after > 20 || p.key && p.time > s.to { end = true } else { for u in movie.pieces(p.d, wide) {
-                        if s.rough && between_others(u) { continue }
+                        if s.rough && f.between(u) { continue }
                         // Nobody needs this one, and it isn't about to be shown.
-                        if !s.rough && u.len() > 0 && u[0] & 31 == 1 && u[0] >> 5 & 3 == 0 && i < s.wants.len() && p.time + spare < s.wants[i] { continue }
+                        if !s.rough && f.alone(u) && i < s.wants.len() && p.time + spare < s.wants[i] { continue }
                         let j = try f.unit(u, p.time, pool)
                         if move j is .Ok(k) { if move k is .Some(job) { jobs.push(job) } }
                     } }
                 }
                 if end { if f.flush(pool) is .Some(j) { jobs.push(j) } }
-                let ready = std.mem.take(mut f.out)
+                let ready = f.taken()
                 for x in ready {
                     // The one that's on the screen at that moment: the last that begins by then.
                     while i < s.wants.len() && x.time > s.wants[i] {
@@ -179,8 +162,7 @@ priv fn reads(track: u64, spans: Vec<Span>, how: Frame, next: std.sync.Channel<(
             if before is .Some(b) { pool.drop(b.pic.slot) }
             // What's left over belongs to nobody.
             if f.flush(pool) is .Some(j) { jobs.push(j) }
-            for x in f.out { pool.drop(x.pic.slot) }
-            f.out = []
+            for x in f.taken() { pool.drop(x.pic.slot) }
         }
         while h.all.len() > 0 { hand(mut h, how, one, room, sheets, out) }
         f.end(pool)
