@@ -9,12 +9,15 @@ const H264: u64 = 4
 pub const MAKER: str = "--makes-pictures"
 
 /// Makers at work.
-pub struct Crew { pub jobs: Queue, pub pool: Pool, ground: Ground, me: Vec<u8>, hands: Vec<std.sys.ReadPipeChild> }
+pub struct Crew { pub jobs: Queue, card: Queue, pub pool: Pool, ground: Ground, me: Vec<u8>, hands: Vec<std.sys.ReadPipeChild>
+    /// Who paints with the graphics card, when somebody does.
+    lens: Vec<std.sys.ReadPipeChild>
+}
 
 /// `me`: where this program lies. `fd`: a new file in memory.
 pub fn Crew.new(n: u64, me: [u8], fd: i32) -> Option<Crew> needs { Own, std.sys.Process } {
     let Some(ground) = Ground.new(fd) else { return .None }
-    let c = Crew { jobs: Queue { at: ground.at + QUEUE_AT }, pool: Pool { at: ground.at + POOL_AT }, ground, me: me.to_vec(), hands: [] }
+    let c = Crew { jobs: Queue.usual(ground.at), card: Queue.card(ground.at), pool: Pool { at: ground.at + POOL_AT }, ground, me: me.to_vec(), hands: [], lens: [] }
     for i in 0..n { if c.hire(i) is .Some(h) { c.hands.push(move h) } }
     if c.hands.len() == 0 {
         c.end()
@@ -65,8 +68,32 @@ priv fn Crew.hire(c: Crew, i: u64) -> Option<std.sys.ReadPipeChild> needs { Own,
     (try std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })).ok()
 }
 
+/// Has the graphics card paint, if there's one that can: it takes over once it's ready.
+pub fn Crew.with_card(mut c: Crew) needs { Own, std.sys.Process } {
+    let mine = c.ground.at + HANDS_AT + CARD * 1024
+    for k in 0..6u64 { set_number(mine + k * 8, 0) }
+    if c.lens.len() == 0 && c.hire(CARD) is .Some(h) { c.lens.push(move h) }
+}
+
+/// Gives a job of `Want.job` to whoever paints best.
+pub fn Crew.paint(c: Crew, d: [u8]) needs { Own } { if c.lens.len() > 0 && number(c.ground.at + HANDS_AT + CARD * 1024 + 40) == 1 { c.card.push(d) } else { c.jobs.push(d) } }
+
+/// Whether the card is painting.
+pub fn Crew.carded(c: Crew) -> bool needs { Own } { c.lens.len() > 0 && number(c.ground.at + HANDS_AT + CARD * 1024 + 40) == 1 }
+
 /// Looks whether anyone fell over a broken stream, and puts another in their place.
 pub fn Crew.mend(mut c: Crew) needs { Own, std.sys.Process } {
+    if c.lens.len() > 0 && Own.waitpid(c.lens[0].pid().to_i32(), 0, 1) > 0 {
+        // The card is lost, or there never was one: what waited for it is painted by the others.
+        let mine = c.ground.at + HANDS_AT + CARD * 1024
+        set_number(mine + 40, 0)
+        if number(mine + 24) != 0 { c.pool.drop((number(mine + 24) - 1).to_u32()) }
+        set_number(mine + 24, 0)
+        let d: Vec<u8> = []
+        while c.card.waits() { if c.card.take(mut d) { c.jobs.push(d) } }
+        let gone = std.mem.take(mut c.lens)
+        for h in move gone { let _ = try h.close() }
+    }
     for i in 0..c.hands.len() {
         if Own.waitpid(c.hands[i].pid().to_i32(), 0, 1) <= 0 { continue }
         let at = c.ground.at + HANDS_AT + i * 1024
@@ -86,8 +113,10 @@ pub fn Crew.mend(mut c: Crew) needs { Own, std.sys.Process } {
 /// Everything asked for is made, then they go.
 pub fn Crew.end(move c: Crew) needs { Own, std.sys.Process } {
     c.jobs.end()
+    c.card.end()
     c.pool.end()
-    let Crew { hands, ground, .. } = move c
+    let Crew { hands, lens, ground, .. } = move c
+    for h in move lens { let _ = try h.close() }
     for h in move hands { let _ = try h.close() }
     ground.free()
 }
@@ -101,6 +130,8 @@ pub fn maker(words: [str]) -> u8 needs { std.Unsafe, Near, Own, std.os.Libc } {
     let Some(g) = Ground.join((try std.num.parse_u64(words[0])).ok() ?? 0, words[1], words[2]) else { return 3 }
     let i = (try std.num.parse_u64(words[3])).ok() ?? 0
     if i >= 64 { return 4 }
+    // The card has to know which file it is.
+    if i == CARD { set_number(g.at + HANDS_AT + CARD * 1024 + 32, std.num.max((try std.os.Libc.open("/proc/${words[1]}/fd/${words[2]}", 0x80002, 0)).ok() ?? -1, 0).to_u64()) }
     let _ = Own.bsearch(g.at + WORLD_AT, g.at + i, 1, 1, provide { Works } { Works.at() })
     0
 }
@@ -111,12 +142,12 @@ priv shareable extern service Works { @c_symbol("movie_works") fn at() -> std.ff
 /// which of the makers this is.
 @c_fn("movie_works")
 priv fn works(mut mem: World, who: u64) -> i32 {
-    provide { std.Unsafe, Near, Own } { work(mut mem, who - who % 64, who % 64) }
+    if who % 64 == CARD { provide { std.Unsafe, Near, Own, gpu.Far } { with_card(mut mem, who - CARD) } } else { provide { std.Unsafe, Near, Own } { work(mut mem, who - who % 64, who % 64) } }
     0
 }
 
 priv fn work(mut mem: World, ground: u64, i: u64) needs { std.Unsafe, Near, Own } {
-    let (jobs, pool) = (Queue { at: ground + QUEUE_AT }, Pool { at: ground + POOL_AT })
+    let (jobs, pool) = (Queue.usual(ground), Pool { at: ground + POOL_AT })
     let mine = ground + HANDS_AT + i * 1024
     let four = Make4 { room: ground + WORLD_AT + i * ROOM }
     for k in 0..(LINES / 8) { p64(mut mem, four.room + k * 8, 0) }
