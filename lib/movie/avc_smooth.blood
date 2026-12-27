@@ -11,6 +11,8 @@ priv fn s_g8(mem: World, p: u64) -> u8 {
     mem.v[p & SEA]
 }
 @inline(always)
+priv fn s_g16(mem: World, p: u64) -> u16 { std.bytes.load_u16_le(mem.v, p & SEA) }
+@inline(always)
 priv fn s_g32(mem: World, p: u64) -> u32 {
     std.bytes.load_u32_le(mem.v, p & SEA)
 }
@@ -197,53 +199,6 @@ fn Make4.parted(h: Make4, mem: World, x: u64, y: u64, x2: u64, y2: u64) -> bool 
     (far_apart(v0, w0) || far_apart(v1, w1)) && (far_apart(v0, w1) || far_apart(v1, w0))
 }
 
-/// Movements of four squares along an edge.
-@inline(always)
-@overflow(wrap)
-priv fn moves(mem: World, p: u64, d: u64) -> simd<i16, 8> {
-    if d == 4 { return s_ga(mem, p) }
-    let b: [u8; 16] = [0; 16]
-    std.simd.u32x4.store(std.simd.u32x4.from_array([s_g32(mem, p), s_g32(mem, p + d), s_g32(mem, p + 2 * d), s_g32(mem, p + 3 * d)]), mut b, 0)
-    std.simd.i16x8.load(b, 0)
-}
-
-/// A bit for each square whose movement is four quarters or more from the other's.
-@inline(always)
-@overflow(wrap)
-priv fn strayed(a: simd<i16, 8>, b: simd<i16, 8>) -> u32 {
-    let d = a - b
-    let m = std.simd.boolx8.bitmask(std.simd.i16x8.max(d, std.simd.i16x8.splat(0) - d) > std.simd.i16x8.splat(3))
-    let m = m | m >> 1
-    m & 1 | m >> 1 & 2 | m >> 2 & 4 | m >> 3 & 8
-}
-
-/// Which of the four squares along an edge, from (x, y) on, were copied from elsewhere than
-/// those before it.
-@overflow(wrap)
-priv fn Make4.moved_apart(h: Make4, mem: World, x: u64, y: u64, way: u64) -> u32 {
-    let n = h.mw * h.mh
-    let w = h.mw * 4
-    let (x2, y2) = if way == 0 { (x - 1, y) } else { (x, y - 1) }
-    let i = h.pic.ids + (y >> 1) * h.mw * 2 + (x >> 1)
-    let j = h.pic.ids + (y2 >> 1) * h.mw * 2 + (x2 >> 1)
-    let next = if way == 0 { h.mw * 2 } else { 1 }
-    let (a0, a1, b0, b1) = (s_g8(mem, i), s_g8(mem, i + n * 4), s_g8(mem, j), s_g8(mem, j + n * 4))
-    let (c0, c1, d0, d1) = (s_g8(mem, i + next), s_g8(mem, i + n * 4 + next), s_g8(mem, j + next), s_g8(mem, j + n * 4 + next))
-    // Nearly always both sides have the same pictures in the same order, and two different ones.
-    if a0 == b0 && a1 == b1 && c0 == d0 && c1 == d1 && a0 != a1 && c0 != c1 {
-        let (p, q, d) = (h.pic.mv + (y * w + x) * 4, h.pic.mv + (y2 * w + x2) * 4, if way == 0 { w * 4 } else { 4 })
-        let (s0, s1) = ((if a0 == 255 { 0u32 } else { 3 }) | (if c0 == 255 { 0 } else { 12 }), (if a1 == 255 { 0u32 } else { 3 }) | (if c1 == 255 { 0 } else { 12 }))
-        let m = if s0 == 0 { 0 } else { strayed(moves(mem, p, d), moves(mem, q, d)) & s0 }
-        return if s1 == 0 { m } else { m | strayed(moves(mem, p + n * 64, d), moves(mem, q + n * 64, d)) & s1 }
-    }
-    let m: u32 = 0
-    for k in 0..4u64 {
-        let far = if way == 0 { h.parted(mem, x, y + k, x2, y2 + k) } else { h.parted(mem, x + k, y, x2 + k, y2) }
-        if far { m |= 1u32 << k.to_u32() }
-    }
-    m
-}
-
 /// Copies `n` bytes, 32 at a time: both ends have room for more.
 @inline(always)
 @overflow(wrap)
@@ -283,42 +238,144 @@ fn Make4.row(mut h: Make4, mut mem: World, my: u64) needs { std.Unsafe, Near, Ow
     h.pic.tell(0, if end { ALL_DONE } else { lines.to_u32() })
 }
 
+/// Bits for squares, four to a row: those of one column side by side.
+@inline(always)
+@overflow(wrap)
+priv fn column(v: u32, e: u64) -> u32 { (v >> e.to_u32() & 0x1111) * 0x1248 >> 12 & 15 }
+
 @overflow(wrap)
 fn Make4.iron(mut h: Make4, mut mem: World, at: u64, mx: u64, my: u64) {
     let mode = h.heads[h.of[at].to_u64() - 1].0
     let kind = h.kind[at]
-    for way in 0..2u64 {
-        let other = if way == 0 { at - 1 } else { at - h.mw }
-        let first = (if way == 0 { mx > 0 } else { my > 0 }) && h.of[other] != 0 && (mode != 2 || h.of[other] == h.of[at])
-        for e in 0..4u64 {
-            if e == 0 && !first { continue }
-            if e > 0 && kind & EVEN != 0 { break }
-            if e & 1 == 1 && h.t8[at] { continue }
-            let near = if e == 0 { other } else { at }
-            // How strongly each quarter of the edge is smoothed.
-            let s: [u8; 4] = [0; 4]
-            let hard = false
-            if (kind | h.kind[near]) & INTRA != 0 {
-                hard = e == 0
-                s = [3; 4]
-            } else {
-                let (mine, theirs) = (h.any[at].to_u32(), h.any[near].to_u32())
-                // Which quarters have numbers on either side.
-                let some = if way == 0 { let v = mine >> e.to_u32() | theirs >> (if e == 0 { 3u32 } else { e.to_u32() - 1 })
-                    v & 1 | v >> 3 & 2 | v >> 6 & 4 | v >> 9 & 8 } else { (mine >> (4 * e).to_u32() | theirs >> (if e == 0 { 12u32 } else { (4 * e - 4).to_u32() })) & 15 }
-                let moved = if some == 15 { 0u32 } else { h.moved_apart(mem, mx * 4 + (if way == 0 { e } else { 0 }), my * 4 + (if way == 0 { 0 } else { e }), way) }
-                for i in 0..4u32 { s[i.to_u64()] = if some >> i & 1 == 1 { 2 } else { (moved >> i & 1).to_u8() } }
-                if some | moved == 0 { continue }
-            }
-            if h.pic.wide { h.edge(mut mem, at, near, mx, my, way, e, s, hard) } else { h.edge8(mut mem, at, near, mx, my, way, e, s, hard) }
-        }
+    let (left, up) = (at - 1, at - h.mw)
+    let first_l = mx > 0 && h.of[left] != 0 && (mode != 2 || h.of[left] == h.of[at])
+    let first_u = my > 0 && h.of[up] != 0 && (mode != 2 || h.of[up] == h.of[at])
+    // Where edges may be: a bit for the square behind each, in standing ones and in lying ones.
+    let (inside_v, inside_h): (u32, u32) = if kind & EVEN != 0 { (0, 0) } else if h.t8[at] { (0x4444, 0x0F00) } else { (0xEEEE, 0xFFF0) }
+    if kind & INTRA != 0 {
+        for e in 0..4u64 { if e == 0 && first_l || inside_v >> e.to_u32() & 1 == 1 { h.edge_of(mut mem, at, if e == 0 { left } else { at }, mx, my, 0, e, [0, 0, 15], e == 0) } }
+        for e in 0..4u64 { if e == 0 && first_u || inside_h >> (4 * e).to_u32() & 1 == 1 { h.edge_of(mut mem, at, if e == 0 { up } else { at }, mx, my, 1, e, [0, 0, 15], e == 0) } }
+        return
     }
+    let mine = h.any[at].to_u32()
+    // Where there are numbers on either side, and where it's yet to be seen whether both sides
+    // were copied from the same place.
+    let (some_v, some_h) = ((mine | mine << 1) & inside_v, (mine | mine << 4) & inside_h)
+    let (hard_l, hard_u) = (first_l && h.kind[left] & INTRA != 0, first_u && h.kind[up] & INTRA != 0)
+    let (ask_v, ask_h) = (inside_v, inside_h)
+    if first_l && !hard_l {
+        some_v |= (mine | h.any[left].to_u32() >> 3) & 0x1111
+        ask_v |= 0x1111
+    }
+    if first_u && !hard_u {
+        some_h |= (mine | h.any[up].to_u32() >> 12) & 15
+        ask_h |= 15
+    }
+    let (ask_v, ask_h) = (ask_v & ~some_v, ask_h & ~some_h)
+    let (far_v, far_h): (u32, u32) = (0, 0)
+    if ask_v | ask_h != 0 {
+        let even_l = kind & EVEN != 0 && first_l && h.kind[left] & EVEN != 0
+        let even_u = kind & EVEN != 0 && first_u && h.kind[up] & EVEN != 0
+        let (v, w) = h.strayed_from(mem, mx, my, ask_v, ask_h, even_l, even_u)
+        far_v = v & ask_v
+        far_h = w & ask_h
+    }
+    if hard_l { h.edge_of(mut mem, at, left, mx, my, 0, 0, [0, 0, 15], true) }
+    if some_v | far_v != 0 { for e in 0..4u64 {
+        let (a, b) = (column(far_v, e), column(some_v, e))
+        if a | b != 0 { h.edge_of(mut mem, at, if e == 0 { left } else { at }, mx, my, 0, e, [a, b, 0], false) }
+    } }
+    if hard_u { h.edge_of(mut mem, at, up, mx, my, 1, 0, [0, 0, 15], true) }
+    if some_h | far_h != 0 { for e in 0..4u64 {
+        let (a, b) = (far_h >> (4 * e).to_u32() & 15, some_h >> (4 * e).to_u32() & 15)
+        if a | b != 0 { h.edge_of(mut mem, at, if e == 0 { up } else { at }, mx, my, 1, e, [a, b, 0], false) }
+    } }
 }
 
-/// One edge of a block, brightness and colour; `s`: how strongly each quarter of it.
+/// `s`: which quarters are smoothed a little, more, and much.
+@inline(always)
+priv fn Make4.edge_of(mut h: Make4, mut mem: World, at: u64, near: u64, mx: u64, my: u64, way: u64, e: u64, s: [u32; 3], hard: bool) { if h.pic.wide { h.edge(mut mem, at, near, mx, my, way, e, s, hard) } else { h.edge8(mut mem, at, near, mx, my, way, e, s, hard) } }
+
+/// Four movements against four: a bit for each that's four quarters or more from the other.
+@inline(always)
+@overflow(wrap)
+priv fn strayed4(mem: World, p: u64, q: u64) -> u32 {
+    let d = s_ga(mem, p) - s_ga(mem, q)
+    let near = std.simd.i16x8.min(std.simd.i16x8.splat(3), std.simd.i16x8.max(std.simd.i16x8.splat(-3), d))
+    let (a, b): ([u8; 16], [u8; 16]) = ([0; 16], [0; 16])
+    std.simd.i16x8.store(d, mut a, 0)
+    std.simd.i16x8.store(near, mut b, 0)
+    std.simd.boolx4.bitmask(std.simd.u32x4.load(a, 0) == std.simd.u32x4.load(b, 0)) ^ 15
+}
+
+/// For each square whether it was copied from elsewhere than the one to its left, and than the
+/// one above. `v` and `w`: of which that's asked. `even_l`, `even_u`: whether this block and the
+/// one there are of one piece.
+@overflow(wrap)
+priv fn Make4.strayed_from(h: Make4, mem: World, mx: u64, my: u64, v: u32, w: u32, even_l: bool, even_u: bool) -> (u32, u32) {
+    let up = h.mw * 2
+    let row = h.mw * 16
+    let i = h.pic.ids + my * 4 * h.mw + mx * 2
+    let (far_v, far_h): (u32, u32) = (0, 0)
+    // Nearly always all of them have the same pictures in the same order, two different ones.
+    let all = true
+    let has: [bool; 2] = [false; 2]
+    let one: [u8; 2] = [0; 2]
+    for l in 0..2u64 {
+        let k = i + l * h.n4
+        let (a, b) = (s_g16(mem, k), s_g16(mem, k + up))
+        let c = a & 255
+        let x = c * 257
+        let odd = (a ^ x) | (b ^ x)
+        if v & 0x1111 != 0 { odd |= (s_g8(mem, k - 1).to_u16() ^ c) | (s_g8(mem, k + up - 1).to_u16() ^ c) }
+        if w & 15 != 0 { odd |= s_g16(mem, k - up) ^ x }
+        if odd != 0 { all = false }
+        has[l] = c != 255
+        one[l] = c.to_u8()
+    }
+    if all && one[0] != one[1] {
+        for l in 0..2u64 {
+            if !has[l] { continue }
+            let p = h.pic.mv + (my * h.mw * 4 + mx) * 16 + l * h.n64
+            if even_l { if v != 0 && far_apart(s_g32(mem, p), s_g32(mem, p - 4)) { far_v = 0xFFFF } } else if v != 0 { for y in 0..4u64 { far_v |= strayed4(mem, p + y * row, p + y * row - 4) << (4 * y).to_u32() } }
+            if even_u { if w != 0 && far_apart(s_g32(mem, p), s_g32(mem, p - row)) { far_h = 0xFFFF } } else {
+                if w & 15 != 0 { far_h |= strayed4(mem, p, p - row) }
+                if w > 15 { for y in 1..4u64 { far_h |= strayed4(mem, p + y * row, p + y * row - row) << (4 * y).to_u32() } }
+            }
+        }
+        return (far_v, far_h)
+    }
+    let (x, y) = (mx * 4, my * 4)
+    for k in 0..16u64 {
+        let (i, j) = (x + k % 4, y + k / 4)
+        if v >> k.to_u32() & 1 == 1 && h.parted(mem, i, j, i - 1, j) { far_v |= 1u32 << k.to_u32() }
+        if w >> k.to_u32() & 1 == 1 && h.parted(mem, i, j, i, j - 1) { far_h |= 1u32 << k.to_u32() }
+    }
+    (far_v, far_h)
+}
+
+/// How strongly each quarter is smoothed: 0 to 3.
+@inline(always)
+@overflow(wrap)
+priv fn strengths(s: [u32; 3]) -> [u8; 4] {
+    let r: [u8; 4] = [0; 4]
+    for i in 0..4u64 { for k in 0..3u64 { if s[k] >> i.to_u32() & 1 == 1 { r[i] = (k + 1).to_u8() } } }
+    r
+}
+/// A byte of ones for each of four bits.
+@inline(always)
+@overflow(wrap)
+priv fn bytes4(v: u32) -> u32 { (v * 0x204081 & 0x1010101) * 255 }
+/// How much may change, a byte for each quarter.
+@inline(always)
+@overflow(wrap)
+priv fn firmness(s: [u32; 3], f: [u8; 3]) -> u32 { bytes4(s[0]) & f[0].to_u32() * 0x1010101 | bytes4(s[1]) & f[1].to_u32() * 0x1010101 | bytes4(s[2]) & f[2].to_u32() * 0x1010101 }
+
+/// One edge of a block, brightness and colour; `s`: which quarters of it a little, more, much.
 @inline(never)
 @overflow(wrap)
-priv fn Make4.edge(mut h: Make4, mut mem: World, at: u64, near: u64, mx: u64, my: u64, way: u64, e: u64, s: [u8; 4], hard: bool) {
+priv fn Make4.edge(mut h: Make4, mut mem: World, at: u64, near: u64, mx: u64, my: u64, way: u64, e: u64, s: [u32; 3], hard: bool) {
+    let s = strengths(s)
     let (_, al, be, cb, cr) = h.heads[h.of[at].to_u64() - 1]
     let least = 0 - 6 * (h.seq.bdc.to_i32() - 8)
     let (ys, cs) = (h.ys, h.cs)
@@ -384,7 +441,7 @@ priv fn Make4.edge(mut h: Make4, mut mem: World, at: u64, near: u64, mx: u64, my
 /// The same for points of a byte.
 @inline(never)
 @overflow(wrap)
-priv fn Make4.edge8(mut h: Make4, mut mem: World, at: u64, near: u64, mx: u64, my: u64, way: u64, e: u64, s: [u8; 4], hard: bool) {
+priv fn Make4.edge8(mut h: Make4, mut mem: World, at: u64, near: u64, mx: u64, my: u64, way: u64, e: u64, s: [u32; 3], hard: bool) {
     let (_, al, be, cb, cr) = h.heads[h.of[at].to_u64() - 1]
     let (ys, cs) = (h.ys, h.cs)
     let (qa, qb) = (h.qp[at].to_i32(), h.qp[near].to_i32())
@@ -392,11 +449,9 @@ priv fn Make4.edge8(mut h: Make4, mut mem: World, at: u64, near: u64, mx: u64, m
     let (ia, ib) = (film.clamp(0, 51, q + al).to_u64(), film.clamp(0, 51, q + be).to_u64())
     let (a, b) = (ALPHA[ia], BETA[ib])
     // Which quarters are touched: a byte for each.
-    let live: u32 = 0
-    for i in 0..4u64 { if s[i] > 0 { live |= 0xFFu32 << (8 * i).to_u32() } }
+    let live = bytes4(s[0] | s[1] | s[2])
     if a != 0 && b != 0 {
-        let f: u32 = 0
-        for i in 0..4u64 { if s[i] > 0 { f |= FIRM[ia][(s[i] - 1).to_u64()].to_u32() << (8 * i).to_u32() } }
+        let f = firmness(s, FIRM[ia])
         let ease = movie.smoothing.Ease8 { a: a - 1, b: b - 1, firm: spread4(f), live: spread4(live) }
         let p = h.y + my * 16 * ys + mx * 16
         if way == 1 { movie.smoothing.lying8(mut mem, p + e * 4 * ys, ys, ease, hard) } else { movie.smoothing.standing8(mut mem, p + e * 4, ys, ease, hard) }
@@ -411,11 +466,9 @@ priv fn Make4.edge8(mut h: Make4, mut mem: World, at: u64, near: u64, mx: u64, m
         let (x, y) = (ALPHA[ia], BETA[ib])
         if x == 0 || y == 0 { continue }
         on[c] = live
-        for i in 0..8u64 {
-            a[c * 8 + i] = x - 1
-            b[c * 8 + i] = y - 1
-        }
-        for i in 0..4u64 { if s[i] > 0 { f[c] |= FIRM[ia][(s[i] - 1).to_u64()].to_u32() << (8 * i).to_u32() } }
+        std.bytes.store_u64_le_slice(mut a, c * 8, (x - 1).to_u64() * 0x101010101010101)
+        std.bytes.store_u64_le_slice(mut b, c * 8, (y - 1).to_u64() * 0x101010101010101)
+        f[c] = firmness(s, FIRM[ia])
     }
     if on[0] | on[1] == 0 { return }
     let two = std.simd.u8x16.from_array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7])
