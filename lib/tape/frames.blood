@@ -167,7 +167,12 @@ priv fn Tape.begin(mut t: Tape) needs { Source } {
             if flags & 4 != 0 { k += 100 }
             if flags & 8 != 0 { k += 4 }
             let long = millionths((many * h.points).to_i64(), h.rate.to_u64())
-            if flags & 4 != 0 && many > 0 { for i in 0..100u64 { t.cues.push((long * i.to_i64() / 100, t.first + bytes * d[table + i].to_u64() / 256)) } }
+            // Where all are as long nobody needs a table, and its steps are coarse. Of the others all
+            // are counted, once somebody jumps.
+            if name == b"Xing" {
+                t.vague = bytes < 1 << 28
+                if flags & 4 != 0 && many > 0 && !t.vague { for i in 0..100u64 { t.cues.push((long * i.to_i64() / 100, t.first + bytes * d[table + i].to_u64() / 256)) } }
+            }
             // The maker's delay and the reader's own.
             let v = be(d, k + 21, 3)
             if v >> 12 > 0 { c.skip = millionths((v >> 12).to_i64() + 529, h.rate.to_u64()) }
@@ -190,23 +195,32 @@ priv fn Tape.begin(mut t: Tape) needs { Source } {
             if !x.part { seen += 1 }
         }
         if most > least + 1 && t.bare != .Dolby && bytes < 1 << 27 {
-            // They differ: all are counted, and every 128th is remembered for jumps.
-            let at = t.first
-            while at + 16 <= end {
-                let w = t.bytes(at, 16)
-                let Some(x) = head(t.bare, w, 0, 0) else { break }
-                if many % 128 == 0 { t.cues.push((millionths((many * h.points).to_i64(), h.rate.to_u64()), at)) }
-                at += x.size
-                many += 1
-            }
+            many = t.count_all()
         } else if size > 0 { many = std.num.max((end - t.first) * seen / size, 1) }
     }
-    if t.cues.len() == 0 { t.cues.push((0, t.first)) }
+    if t.cues.len() == 0 && !t.counted { t.cues.push((0, t.first)) }
     t.each = h.points
     t.long = millionths((many * h.points).to_i64(), h.rate.to_u64())
     if t.long > 0 { c.bits = (bytes.to_f64() * 8000000.0 / t.long.to_f64()).to_u64() }
     t.tracks.push(move c)
     t.at = t.first
+}
+
+/// They differ: all are counted, and every 128th is remembered for jumps. Gives how many.
+priv fn Tape.count_all(mut t: Tape) -> u64 needs { Source } {
+    t.vague = false
+    t.counted = true
+    t.cues.clear()
+    let (at, many) = (t.first, 0u64)
+    while at + 16 <= t.stop {
+        let w = t.bytes(at, 16)
+        let Some(x) = head(t.bare, w, 0, 0) else { break }
+        if many % 128 == 0 { t.cues.push((many.to_i64(), at)) }
+        at += x.size
+        many += 1
+    }
+    if many == 0 { t.cues.push((0, t.first)) }
+    many
 }
 
 priv fn Tape.flac_file(mut t: Tape, from: u64) -> bool needs { Source } {
@@ -444,6 +458,22 @@ fn Tape.frame_seek(mut t: Tape, time: i64) -> i64 needs { Source } {
     }
     // The others are counted from the start when that's near, else it's a good guess.
     let frame = point / t.each
+    if t.vague { let _ = t.count_all() }
+    if t.counted {
+        // On from the one that's remembered; its number is known.
+        let k = std.num.min(frame / 128, t.cues.len() - 1)
+        t.at = t.cues[k].1
+        let i = k * 128
+        while i < frame {
+            let w = t.bytes(t.at, 16)
+            let Some(x) = head(t.bare, w, 0, 0) else { break }
+            if t.at + x.size >= t.stop { break }
+            t.at += x.size
+            i += 1
+        }
+        t.count = i * t.each
+        return millionths(t.count.to_i64(), rate)
+    }
     let start = millionths((frame * t.each).to_i64(), rate)
     let (k, n) = (0u64, t.cues.len())
     while k + 1 < n && t.cues[k + 1].0 <= start { k += 1 }
@@ -460,6 +490,8 @@ fn Tape.frame_seek(mut t: Tape, time: i64) -> i64 needs { Source } {
             t.at += i
             break
         } } }
+        // Which one it is, by where it lies: that's sure when all are as long.
+        if till > from && end > at { frame = ((from.to_f64() + (t.at.to_f64() - at.to_f64()) / (end - at).to_f64() * (till - from).to_f64()) * rate.to_f64() / 1000000.0 / t.each.to_f64() + 0.5).to_u64() }
     }
     t.count = frame * t.each
     millionths(t.count.to_i64(), rate)
