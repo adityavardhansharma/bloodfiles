@@ -1,0 +1,352 @@
+/// Everything below a folder, with what it takes. Read by all cores at once: each keeps what it
+/// finds, and folders get their numbers as they're found, so that what's in one always has higher
+/// numbers than it, and adding up is a single walk backwards.
+namespace stock
+
+/// One file. Its name lies in the `names` of its part.
+@derive(Copy)
+pub struct File {
+    pub name: u32
+    pub len: u16
+    pub bits: u16
+    /// Seconds since 1970: changed, and read.
+    pub changed: u32
+    pub read: u32
+    pub owner: u32
+    /// The folder it's in.
+    pub up: u32
+    /// How much is in it, and how much of the disk it takes.
+    pub size: u64
+    pub held: u64
+}
+
+/// Another name of a file that's counted elsewhere: it takes nothing.
+pub const AGAIN: u16 = 1
+pub const LINK: u16 = 2
+pub const RUNS: u16 = 4
+pub const ODD: u16 = 8
+
+/// A folder. All but `own` and `own_held` are of everything in it, however deep.
+@derive(Copy)
+pub struct Dir {
+    pub up: u32
+    /// Where its name and its files are: which part, and from where.
+    pub part: u32
+    pub name: u32
+    pub len: u32
+    pub files_in: u32
+    pub first: u32
+    pub count: u32
+    /// The folders in it: `subs` of them from number `sub` on.
+    pub sub: u32
+    pub subs: u32
+    pub owner: u32
+    pub files: u32
+    pub dirs: u32
+    /// When anything in it changed last.
+    pub changed: u32
+    pub flags: u32
+    pub size: u64
+    pub held: u64
+    pub own: u64
+    pub own_held: u64
+}
+
+/// It couldn't be read; it's another drive, and wasn't; it's marked as a cache.
+pub const SHUT: u32 = 1
+pub const ELSEWHERE: u32 = 2
+pub const TAGGED: u32 = 4
+
+pub struct Part {
+    pub names: Vec<u8>
+    pub files: Vec<File>
+    /// Folders found here, with their numbers.
+    kids: Vec<(u32, Dir)>
+    /// Those read here: number, first file, how many, first folder, how many, flags.
+    done: Vec<(u32, u32, u32, u32, u32, u32)>
+    /// Files with several names: which drive, which file, where it is in `files`.
+    many: Vec<(u64, u64, u32)>
+}
+
+pub struct Survey {
+    pub root: Vec<u8>
+    pub parts: Vec<Part>
+    pub dirs: Vec<Dir>
+    /// How many folders wouldn't open.
+    pub shut: u64
+}
+
+/// How far a survey is, for whoever waits; and how to stop it.
+pub struct Gauge {
+    pub files: std.sync.Atomic<u64>
+    pub bytes: std.sync.Atomic<u64>
+    pub stop: std.sync.Atomic<bool>
+}
+
+pub fn Gauge.new() -> Gauge { Gauge { files: std.sync.Atomic.new<u64>(0), bytes: std.sync.Atomic.new<u64>(0), stop: std.sync.Atomic.new<bool>(false) } }
+
+/// What a survey takes in.
+pub struct How {
+    /// Goes on into other drives that are mounted below.
+    pub across: bool = false
+    /// Folders with these names are left out.
+    pub skip: Vec<Vec<u8>> = []
+}
+
+/// A folder to read. Its path has a NUL after it.
+struct Todo { path: std.bytes.Bytes, leaf: u64, id: u32, pin: Option<std.os.DirPin> }
+
+struct Crew {
+    given: std.sync.Channel<Todo>
+    unread: std.sync.Atomic<u64>
+    idle: std.sync.Atomic<u32>
+    next: std.sync.Atomic<u32>
+}
+
+const MASK: u32 = 0x3 | 0x4 | 0x8 | 0x20 | 0x40 | 0x100 | 0x200 | 0x400
+/// Not to follow links nor to start what's mounted on demand, and to be content with what a server
+/// said last.
+const HOW: i32 = 0x100 | 0x800 | 0x4000
+const MOUNTED: u64 = 0x2000
+
+priv fn seconds(t: i64) -> u32 { std.num.min(std.num.max(t, 0), 0xFFFF_FFFF).to_u32() }
+
+/// Surveys the folder at `root`.
+pub fn survey(root: [u8], how: How, g: Gauge) -> Survey needs { std.os.Libc, std.tasks.Tasks } {
+    let width = std.os.cpu_count()
+    let limit = std.os.nofile_soft_limit()
+    let budget = std.num.min(if limit > 64 { (limit - 64) / (width * 2) } else { 0 }, 32).to_u32()
+    let c = Crew { given: std.sync.Channel.unbounded<Todo>(), unread: std.sync.Atomic.new<u64>(1), idle: std.sync.Atomic.new<u32>(0), next: std.sync.Atomic.new<u32>(1) }
+    let p = std.bytes.Bytes.with_capacity(root.len() + 1)
+    p.push_bytes(root)
+    p.push_byte(0)
+    let _ = c.given.send(Todo { path: move p, leaf: 0, id: 0, pin: .None })
+    let parts = std.tasks.run_workers<Part>(width, |_i: u64| -> Part { dig(how, budget, c, g) })
+    let Crew { given, unread, idle, next } = move c
+    std.sync.Channel.release(move given)
+    let _ = std.sync.Atomic.into_inner(move unread)
+    let _ = std.sync.Atomic.into_inner(move idle)
+    let n = std.sync.Atomic.into_inner(move next).to_u64()
+    let none = Dir { up: 0, part: 0, name: 0, len: 0, files_in: 0, first: 0, count: 0, sub: 0, subs: 0, owner: 0, files: 0, dirs: 0, changed: 0, flags: 0, size: 0, held: 0, own: 0, own_held: 0 }
+    let s = Survey { root: root.to_vec(), parts: [], dirs: Vec.filled(n, none), shut: 0 }
+    if disk.lstat(root) is .Some(m) {
+        s.dirs[0].owner = m.uid
+        s.dirs[0].changed = seconds(m.mtime)
+    }
+    once(mut parts)
+    for i in 0..parts.len() { for k in parts[i].kids {
+        s.dirs[k.0.to_u64()] = k.1
+        s.dirs[k.0.to_u64()].part = i.to_u32()
+    } }
+    for i in 0..parts.len() {
+        for d in parts[i].done {
+            let x = s.dirs[d.0.to_u64()]
+            x.files_in = i.to_u32()
+            x.first = d.1
+            x.count = d.2
+            x.sub = d.3
+            x.subs = d.4
+            x.flags |= d.5
+            if d.5 & SHUT != 0 { s.shut += 1 }
+            for k in d.1.to_u64()..(d.1.to_u64() + d.2.to_u64()) {
+                let f = parts[i].files[k]
+                x.own += f.size
+                x.own_held += f.held
+                x.changed = std.num.max(x.changed, f.changed)
+            }
+            x.files = d.2
+            s.dirs[d.0.to_u64()] = x
+        }
+        parts[i].kids = []
+        parts[i].done = []
+        parts[i].many = []
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let d = s.dirs[i]
+        d.size += d.own
+        d.held += d.own_held
+        s.dirs[i] = d
+        if i == 0 { break }
+        let up = d.up.to_u64()
+        s.dirs[up].size += d.size
+        s.dirs[up].held += d.held
+        s.dirs[up].files += d.files
+        s.dirs[up].dirs += d.dirs + 1
+        s.dirs[up].changed = std.num.max(s.dirs[up].changed, d.changed)
+    }
+    s.parts = move parts
+    s
+}
+
+/// A file with several names counts under the first of them only.
+priv fn once(mut parts: Vec<Part>) {
+    let all: Vec<(u64, u64, u32, u32)> = []
+    for i in 0..parts.len() { for m in parts[i].many { all.push((m.0, m.1, i.to_u32(), m.2)) } }
+    all.sort_unstable_by(|a: (u64, u64, u32, u32), b: (u64, u64, u32, u32)| -> std.Ordering {
+        if a.0 != b.0 { return a.0.cmp(b.0) }
+        if a.1 != b.1 { return a.1.cmp(b.1) }
+        if a.2 != b.2 { a.2.cmp(b.2) } else { a.3.cmp(b.3) }
+    })
+    for i in 1..std.num.max(all.len(), 1) {
+        if all[i].0 != all[i - 1].0 || all[i].1 != all[i - 1].1 { continue }
+        let (p, f) = (all[i].2.to_u64(), all[i].3.to_u64())
+        parts[p].files[f].size = 0
+        parts[p].files[f].held = 0
+        parts[p].files[f].bits |= AGAIN
+    }
+}
+
+priv fn give(mut left: std.VecDeque<Todo>, pins: std.os.DirPinPool, c: Crew) needs { std.os.Libc } {
+    for _i in 0..(left.len() + 1) / 2 {
+        let j = left.pop_front()
+        let Some(t) = move j else { break }
+        let t = move t
+        if t.pin is .Some(pin) { pins.release(pin) }
+        t.pin = .None
+        let _ = c.given.send(move t)
+    }
+}
+
+/// Reads folders until none are left anywhere.
+priv fn dig(how: How, budget: u32, c: Crew, g: Gauge) -> Part needs { std.os.Libc } {
+    let out = Part { names: [], files: [], kids: [], done: [], many: [] }
+    let pins = std.os.DirPinPool.new(budget)
+    let left: std.VecDeque<Todo> = std.VecDeque.new()
+    let buf = std.bytes.Bytes.new()
+    let stx = std.os.zero_statx()
+    let fresh: Vec<Todo> = []
+    loop {
+        let job = left.pop_back()
+        if job is .None {
+            c.idle.fetch_add(1, .Relaxed)
+            job = (try c.given.recv()).ok()
+            c.idle.fetch_sub(1, .Relaxed)
+        }
+        let Some(t) = move job else { break }
+        let t = move t
+        if g.stop.load(.Relaxed) {
+            if t.pin is .Some(pin) { pins.release(pin) }
+        } else {
+            fold(how, t, mut out, pins, mut buf, mut stx, mut fresh, c, g)
+        }
+        let more = fresh.len()
+        for x in move std.mem.take(mut fresh) { left.push_back(move x) }
+        if more > 0 { let _ = c.unread.fetch_add(more - 1, .AcqRel) } else if c.unread.fetch_sub(1, .AcqRel) == 1 { c.given.close() }
+        if left.len() > 1 && c.idle.load(.Relaxed) > 0 { give(mut left, pins, c) }
+    }
+    pins.close()
+    out
+}
+
+/// Reads one folder. The folders in it go into `fresh`.
+priv fn fold(how: How, t: Todo, mut out: Part, pins: std.os.DirPinPool, mut buf: std.bytes.Bytes, mut stx: std.os.StatxBuf, mut fresh: Vec<Todo>, c: Crew, g: Gauge) needs { std.os.Libc } {
+    let here = t.path.view_range(0, t.path.len() - 1)
+    let opened = if t.pin is .Some(pin) {
+        let o = try pins.open_dir_at_nofollow_in(pin, t.path, t.leaf, here.len() - t.leaf)
+        pins.release(pin)
+        o
+    } else { try std.os.DirFd.open_path_bytes(here, t.id == 0) }
+    let Ok(dir) = move opened else {
+        out.done.push((t.id, out.files.len().to_u32(), 0, 0, 0, SHUT))
+        return
+    }
+    let first = out.files.len()
+    let (bytes, flags) = (0u64, 0u32)
+    let cur = std.os.DirCursor.new()
+    // Folders are numbered together at the end, when it's known how many there are.
+    let kids = out.kids.len()
+    loop {
+        let more = try cur.read_chunk(dir, mut buf, 65536)
+        if !(more is .Ok(true)) { break }
+        let n = cur.chunk_bytes()
+        let at: u64 = 0
+        while at + 20 <= n {
+            let d = buf.view_range(at, n)
+            let size = d[16].to_u64() | d[17].to_u64() << 8
+            if size < 20 || size > d.len() { break }
+            let from = at + 19
+            let to = std.num.max(size - 8, 19)
+            while to < size - 1 && d[to] != 0 { to += 1 }
+            let len = to - 19
+            at += size
+            let name = d[19..to]
+            if name[0] == '.' && (len == 1 || len == 2 && name[1] == '.') { continue }
+            let folder = d[18] == 4
+            if folder && out_of(how, name) { continue }
+            if (try dir.statx_in(buf, from, len, HOW, MASK, mut stx)) is .Err(_) { continue }
+            let name = buf.view_range(from, from + len)
+            let mode = stx.mode.to_u32()
+            let held = stx.blocks * 512
+            let lies = out.names.len().to_u32()
+            out.names.push_bytes(name)
+            if mode & 0o170000 == 0o040000 {
+                let away = stx.attributes & MOUNTED != 0 && !how.across
+                out.kids.push((0, Dir { up: t.id, part: 0, name: lies, len: len.to_u32(), files_in: 0, first: 0, count: 0, sub: 0, subs: 0, owner: stx.uid, files: 0, dirs: 0, changed: seconds(stx.mtime_sec), flags: if away { ELSEWHERE } else { 0 }, size: 0, held: if away { 0 } else { held }, own: 0, own_held: 0 }))
+                continue
+            }
+            if len == 12 && name == b"CACHEDIR.TAG" { flags |= TAGGED }
+            let bits: u16 = match mode & 0o170000 { 0o100000 => if mode & 0o111 != 0 { RUNS } else { 0 }, 0o120000 => LINK, _ => ODD }
+            if stx.nlink > 1 { out.many.push((stx.dev_major.to_u64() << 32 | stx.dev_minor.to_u64(), stx.ino, out.files.len().to_u32())) }
+            out.files.push(File { name: lies, len: len.to_u16(), bits, changed: seconds(stx.mtime_sec), read: seconds(stx.atime_sec), owner: stx.uid, up: t.id, size: stx.size, held })
+            bytes += held
+        }
+    }
+    let subs = out.kids.len() - kids
+    let sub = if subs > 0 { c.next.fetch_add(subs.to_u32(), .Relaxed) } else { 0 }
+    let count = out.files.len() - first
+    out.done.push((t.id, first.to_u32(), count.to_u32(), sub, subs.to_u32(), flags))
+    let _ = g.files.fetch_add(count, .Relaxed)
+    let _ = g.bytes.fetch_add(bytes, .Relaxed)
+    for i in 0..subs {
+        let id = sub + i.to_u32()
+        out.kids[kids + i].0 = id
+        let k = out.kids[kids + i].1
+        if k.flags & ELSEWHERE != 0 { continue }
+        let name = out.names.view_range(k.name.to_u64(), (k.name + k.len).to_u64())
+        let p = std.bytes.Bytes.with_capacity(here.len() + name.len() + 2)
+        p.push_bytes(here)
+        if here[here.len() - 1] != '/' { p.push_byte('/') }
+        let leaf = p.len()
+        p.push_bytes(name)
+        p.push_byte(0)
+        fresh.push(Todo { path: move p, leaf, id, pin: .None })
+    }
+    if fresh.len() > 0 {
+        let pin = pins.pin_or_close(move dir, fresh.len().to_u32())
+        for i in 0..fresh.len() { fresh[i].pin = pin }
+    } else { dir.close_quiet() }
+}
+
+priv fn out_of(how: How, name: [u8]) -> bool {
+    for s in how.skip { if s.view_of() == name { return true } }
+    false
+}
+
+pub fn Survey.name(s: Survey, id: u64) -> [u8] {
+    if id == 0 { return disk.name_of(s.root) }
+    let d = s.dirs[id]
+    s.parts[d.part.to_u64()].names.view_range(d.name.to_u64(), (d.name + d.len).to_u64())
+}
+
+pub fn Survey.path(s: Survey, id: u64) -> Vec<u8> {
+    let ups: Vec<u64> = []
+    let i = id
+    while i != 0 {
+        ups.push(i)
+        i = s.dirs[i].up.to_u64()
+    }
+    let out = s.root.clone()
+    let k = ups.len()
+    while k > 0 {
+        k -= 1
+        if out.len() == 0 || out[out.len() - 1] != '/' { out.push('/') }
+        out.push_bytes(s.name(ups[k]))
+    }
+    out
+}
+
+pub fn Part.name(p: Part, f: File) -> [u8] { p.names.view_range(f.name.to_u64(), f.name.to_u64() + f.len.to_u64()) }
+
+pub fn Survey.file_path(s: Survey, part: u64, f: File) -> Vec<u8> { disk.join(s.path(f.up.to_u64()), s.parts[part].name(f)) }
