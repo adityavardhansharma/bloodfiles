@@ -1,0 +1,79 @@
+namespace tape
+
+priv const SET4: [u8; 27] = [0x67, 0x64, 0x00, 0x1e, 0xac, 0xd9, 0x40, 0xa0, 0x2f, 0xf9, 0x70, 0x11, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x32, 0x0f, 0x16, 0x2d, 0x96, 0]
+priv const SET5: [u8; 42] = [0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3f, 0xa0, 0x05, 0x02, 0x01, 0x69, 0x65, 0x95, 0x9a, 0x49, 0x32, 0xbc, 0x05, 0xa0, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x03, 0x03, 0x21]
+
+/// Bytes at hand.
+priv layer Handy(d: Vec<u8>): Source {
+    fn read(at: u64, n: u64) -> Vec<u8> { if at >= d.len() { [] } else { d[at..std.num.min(at.wrapping_add(n), d.len())].to_vec() } }
+    fn long() -> u64 { d.len() }
+}
+
+test "how large pictures are" {
+    let a = look4(SET4[0..26])
+    assert a.w == 640 && a.h == 360
+    let b = look5(SET5)
+    assert b.w == 640 && b.h == 360
+}
+
+test "marks become lengths" {
+    // The first unit is told once more, the second is of no use, the third a whole picture.
+    let d: Vec<u8> = [0, 0, 0, 1]
+    d.push_bytes(SET4[0..26])
+    d.push_bytes([0u8, 0, 0, 1, 9, 0x10, 0, 0, 1, 0x65])
+    for i in 0..100u64 { d.push((i + 1).to_u8()) }
+    let sets: Vec<Vec<u8>> = []
+    let (out, key) = prefixed(d, .H264, mut sets)
+    assert key
+    assert sets.len() == 1
+    assert out.len() == 4 + 26 + 4 + 101
+    assert be(out, 0, 4) == 26
+    assert be(out, 30, 4) == 101
+    assert out[34] == 0x65
+}
+
+/// One page: whose, how far it goes, and its packets, none longer than 254.
+priv fn leaf_of(flags: u8, grain: u64, all: Vec<Vec<u8>>, mut out: Vec<u8>) {
+    out.push_bytes(b"OggS")
+    out.push(0)
+    out.push(flags)
+    for i in 0..8u64 { out.push((grain >> (8 * i) & 255).to_u8()) }
+    out.push_bytes([7u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out.push(all.len().to_u8())
+    for p in all { out.push(p.len().to_u8()) }
+    for p in all { out.push_bytes(p) }
+}
+
+test "an Ogg is read, and jumped in" {
+    let d: Vec<u8> = []
+    leaf_of(2, 0, [b"OpusHead\x01\x02\x38\x01\x80\xBB\x00\x00\x00\x00\x00".to_vec()], mut d)
+    leaf_of(0, 0, [b"OpusTags\x00\x00\x00\x00\x01\x00\x00\x00\x08\x00\x00\x00title=Hi".to_vec()], mut d)
+    // Two hundred pages of ten packets with 20 ms each.
+    for i in 0..200u64 {
+        let all: Vec<Vec<u8>> = []
+        for k in 0..10u64 { all.push([0xFC, i.to_u8(), k.to_u8(), 1, 2, 3]) }
+        leaf_of(if i == 199 { 4 } else { 0 }, (i + 1) * 9600, all, mut d)
+    }
+    provide { Handy(d) } {
+        let t = open()?
+        assert t.title == "Hi"
+        assert t.tracks.len() == 1
+        assert t.tracks[0].code == .Opus
+        assert t.long == 40_000_000 - 312 * 1000000 / 48000
+        let n: u64 = 0
+        while t.packet() is .Some(p) {
+            assert p.time == n.to_i64() * 20000
+            assert p.d[1].to_u64() * 10 + p.d[2].to_u64() == n
+            n += 1
+        }
+        assert n == 2000
+        let went = t.seek(20_000_000)
+        assert went <= 20_000_000 && went > 19_000_000
+        let Some(p) = t.packet() else {
+            assert false
+            return
+        }
+        assert p.time <= 20_010_000
+        assert (p.d[1].to_i64() * 10 + p.d[2].to_i64()) * 20000 == p.time
+    }
+}
