@@ -158,8 +158,8 @@ priv fn Av1.made(mut s: Av1, move f: Av, mut out: Vec<Frame>) needs { std.tasks.
 /// Follows what moved in earlier frames to where it's now.
 fn Refs1.flows(mut old: Refs1, f: Av, past: [Past; 8]) {
     let (w, h) = (f.cols >> 1, f.rows >> 1)
-    old.field = std.Vec.filled(w * h, 0u32)
-    old.span = std.Vec.filled(w * h, 0i8)
+    if old.field.len() != w * h { old.field = std.Vec.filled(w * h, 0u32) } else { std.slice.fill(mut old.field[0..(w * h)], 0) }
+    if old.span.len() != w * h { old.span = std.Vec.filled(w * h, 0i8) } else { std.slice.fill(mut old.span[0..(w * h)], 0) }
     let turns = f.f.turns
     if past[f.f.from[1]].turns[7] != turns[4] { let _ = old.flow(f, past, 1, -1) }
     let left: u64 = 2
@@ -182,19 +182,49 @@ priv fn Refs1.flow(mut old: Refs1, f: Av, past: [Past; 8], src: u64, side: i32) 
         let d = f.o.gap(f.f.turns[src], p.turns[i])
         span[i] = if d > 0 && d <= 31 { d } else { 0 }
     }
-    for y in 0..h { for x in 0..w {
-        let from = old.kept[k].from[y * w + x].to_u64()
-        if from == 0 || span[from & 7] == 0 { continue }
-        let (v, d) = (old.kept[k].mv[y * w + x], span[from & 7])
-        let m = stretched(v, to_now * side, d)
-        let (r, c) = (y.to_i32() + side * sixty_fourth(down2(m)), x.to_i32() + side * sixty_fourth(right2(m)))
-        let (r0, c0) = ((y >> 3 << 3).to_i32(), (x >> 3 << 3).to_i32())
-        if r < 0 || c < 0 || r >= h.to_i32() || c >= w.to_i32() || r < r0 || r >= r0 + 8 || c < c0 - 8 || c >= c0 + 16 { continue }
-        let at = r.to_u64() * w + c.to_u64()
-        old.field[at] = v
-        old.span[at] = d.to_i8()
-    } }
+    let field = std.mem.take(mut old.field)
+    let spans = std.mem.take(mut old.span)
+    followed1(old.kept[k], span, to_now * side, side, w, h, mut field, mut spans)
+    old.field = move field
+    old.span = move spans
     true
+}
+
+/// Follows each way of a frame to where it is now. Most eights have none, and those that have have
+/// the one beside them more often than not.
+@overflow(wrap)
+priv fn followed1(k: Kept, span: [i32; 8], by: i32, side: i32, w: u64, h: u64, mut field: Vec<u32>, mut spans: Vec<i8>) {
+    let raw = k.raw.len() >= 4 * w * h
+    let (last, dy, dx): (u64, i64, i64) = (0, 0, 0)
+    for y in 0..h {
+        let x8: u64 = 0
+        while x8 < w {
+            let at = y * w + x8
+            let froms: u64 = 0
+            if at + 8 <= w * h { froms = std.bytes.load_u64_le(k.from, at) } else { for i in 0..(w * h - at) { froms |= k.from[at + i].to_u64() << 8 * i } }
+            if x8 + 8 > w { froms &= (1u64 << 8 * (w - x8)) - 1 }
+            while froms != 0 {
+                let i = froms.trailing_zeros() >> 3
+                let from = froms >> 8 * i & 7
+                froms &= ~(255u64 << 8 * i)
+                let d = span[from]
+                if d == 0 { continue }
+                let v = if raw { std.bytes.load_u32_le(k.raw, 4 * (at + i)) } else { k.mv[at + i] }
+                if v.to_u64() << 8 | from != last {
+                    let m = stretched(v, by, d)
+                    dy = (side * sixty_fourth(down2(m))).to_i64()
+                    dx = (side * sixty_fourth(right2(m))).to_i64()
+                    last = v.to_u64() << 8 | from
+                }
+                let (r, c) = ((y.to_i64() + dy).to_u64(), ((x8 + i).to_i64() + dx).to_u64())
+                // What's before the first is far beyond the last.
+                if r >= h || c >= w || r ^ y > 7 || c + 8 < x8 || c >= x8 + 16 { continue }
+                field[r * w + c] = v
+                spans[r * w + c] = d.to_i8()
+            }
+            x8 += 8
+        }
+    }
 }
 
 @inline
