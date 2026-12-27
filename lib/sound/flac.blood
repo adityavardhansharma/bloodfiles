@@ -1,0 +1,294 @@
+/// FLAC (RFC 9639): every number as it was, told by how far it is from what was to be expected.
+namespace sound
+
+pub struct Flac { pub rate: u32, pub channels: u32, pub bits: u32, x: [Vec<i32>; 8], line: [Vec<f32>; 2] }
+
+/// From what's in front of the frames: with or without its mark, up to the first block.
+pub fn Flac.new(d: [u8]) -> Flac fails { Trouble } {
+    let at: u64 = if d.len() >= 8 && d[0] == 102 && d[1] == 76 && d[2] == 97 && d[3] == 67 { 8 } else { 0 }
+    if d.len() < at + 34 { fail .Broken }
+    let v = std.bytes.load_u64_be(d, at + 10)
+    let f = Flac { rate: (v >> 44).to_u32(), channels: (v >> 41 & 7).to_u32() + 1, bits: (v >> 36 & 31).to_u32() + 1, x: [[], [], [], [], [], [], [], []], line: [[], []] }
+    if f.rate == 0 { fail .Broken }
+    move f
+}
+
+/// One frame's numbers as they are, before they're made into sound: how many of each channel, how
+/// many bits each has, and how many bytes the frame took.
+@overflow(wrap)
+fn Flac.frame(mut f: Flac, d: [u8]) -> (u64, u32, u64) fails { Trouble } {
+    let t = Taps.new(d)
+    if t.n(15) != 0x7FFC { fail .Broken }
+    t.at += 1
+    let (size, rate, how, deep) = (t.n(4), t.n(4), t.n(4), t.n(3))
+    t.at += 1
+    // Its number, as letters are written.
+    let first = t.n(8)
+    while first & 0x80 != 0 && first & 0x40 != 0 {
+        t.at += 8
+        first = first << 1
+    }
+    let n: u64 = match size { 0 => 0, 1 => 192, 2 | 3 | 4 | 5 => 576u64 << (size - 2).to_u64(), 6 => t.n(8).to_u64() + 1, 7 => t.n(16).to_u64() + 1, _ => 256u64 << (size - 8).to_u64() }
+    if rate == 12 { t.at += 8 } else if rate == 13 || rate == 14 { t.at += 16 }
+    let bits: u32 = match deep { 1 => 8, 2 => 12, 4 => 16, 5 => 20, 6 => 24, 7 => 32, _ => f.bits }
+    t.at += 8
+    let ch = if how < 8 { how.to_u64() + 1 } else { 2 }
+    if n == 0 || how > 10 || ch != f.channels.to_u64() || t.over() { fail .Broken }
+    for c in 0..ch {
+        if f.x[c].len() < n + 48 { f.x[c] = std.Vec.filled(n + 48, 0i32) }
+        let wide = bits + (if (how == 8 || how == 10) && c == 1 || how == 9 && c == 0 { 1u32 } else { 0 })
+        if wide > 32 { fail .Unsupported }
+        part(mut t, mut f.x[c], n, wide.to_u64())?
+    }
+    t.at = (t.at + 7 & ~7u64) + 16
+    if t.over() { fail .Broken }
+    if how >= 8 {
+        let (a, b) = (std.mem.take(mut f.x[0]), std.mem.take(mut f.x[1]))
+        let i: u64 = 0
+        while i < n {
+            let (x, y) = (std.simd.i32x8.load_slice(a, i), std.simd.i32x8.load_slice(b, i))
+            match how {
+                8 => std.simd.i32x8.store_slice(x - y, mut b, i)
+                9 => std.simd.i32x8.store_slice(x + y, mut a, i)
+                _ => {
+                    // The sum was halved; its lowest bit is the difference's.
+                    let r = x - (y >> std.simd.i32x8.splat(1))
+                    std.simd.i32x8.store_slice(r + y, mut a, i)
+                    std.simd.i32x8.store_slice(r, mut b, i)
+                }
+            }
+            i += 8
+        }
+        f.x[0] = move a
+        f.x[1] = move b
+    }
+    (n, bits, t.at / 8)
+}
+
+/// One channel of a frame.
+@overflow(wrap)
+priv fn part(mut t: Taps, mut x: Vec<i32>, n: u64, wide: u64) fails { Trouble } {
+    if t.bit() { fail .Broken }
+    let kind = t.n(6).to_u64()
+    let (lost, wide) = (0u64, wide)
+    if t.bit() {
+        let w = t.look()
+        lost = w.leading_zeros() + 1
+        t.at += lost
+        if lost >= wide { fail .Broken }
+        wide -= lost
+    }
+    if kind == 0 {
+        let v = signed(mut t, wide)
+        for i in 0..n { x[i] = v }
+    } else if kind == 1 { for i in 0..n { x[i] = signed(mut t, wide) } } else if kind >= 8 && kind <= 12 || kind >= 32 {
+        let order = if kind < 32 { kind - 8 } else { kind - 31 }
+        if order > n { fail .Broken }
+        for i in 0..order { x[i] = signed(mut t, wide) }
+        let (by, shift): ([i32; 32], i32) = ([0; 32], 0)
+        if kind >= 32 {
+            let fine = t.n(4).to_u64() + 1
+            if fine == 16 { fail .Broken }
+            shift = signed(mut t, 5)
+            if shift < 0 { fail .Broken }
+            for i in 0..order { by[i] = signed(mut t, fine) }
+        } else { match order {
+            1 => by[0] = 1
+            2 => {
+                by[0] = 2
+                by[1] = -1
+            }
+            3 => {
+                by[0] = 3
+                by[1] = -3
+                by[2] = 1
+            }
+            4 => {
+                by[0] = 4
+                by[1] = -6
+                by[2] = 4
+                by[3] = -1
+            }
+            _ => {}
+        } }
+        rests(mut t, mut x, n, order)?
+        let sum: u64 = 0
+        for i in 0..order { sum += by[i].abs().to_u64() }
+        // Whether what's expected always fits into 32 bits.
+        if order > 0 { if bits_of(sum) + wide <= 32 { if order <= 8 { short_guess(mut x, n, order, by, shift) } else { long_guess(mut x, n, order, by, shift) } } else { wide_guess(mut x, n, order, by, shift) } }
+    } else { fail .Broken }
+    if lost > 0 { for i in 0..n { x[i] = x[i] << lost.to_i32() } }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn signed(mut t: Taps, n: u64) -> i32 {
+    let v = (t.look().cast_signed() >> (64 - n).to_i64()).to_i32()
+    t.at += n
+    v
+}
+
+/// How far each is from what's expected: small ones take fewer bits.
+@overflow(wrap)
+priv fn rests(mut t: Taps, mut x: [i32], n: u64, order: u64) fails { Trouble } {
+    let how = t.n(2)
+    if how > 1 { fail .Broken }
+    let wide: u64 = if how == 0 { 4 } else { 5 }
+    let cuts = t.n(4).to_u64()
+    let each = n >> cuts
+    if each < order || each << cuts != n { fail .Broken }
+    let (i, end) = (order, 0u64)
+    let d = t.d.view_of()
+    let p = t.at
+    for _ in 0..(1u64 << cuts) {
+        end += each
+        let o = p >> 3
+        if o + 16 > d.len() { fail .Broken }
+        let k = std.bytes.load_u64_be(d, o) << (p & 7) >> (64 - wide)
+        p += wide
+        if k == (1u64 << wide) - 1 {
+            t.at = p
+            let b = t.n(5).to_u64()
+            while i < end {
+                x[i] = if b == 0 { 0 } else { signed(mut t, b) }
+                i += 1
+            }
+            p = t.at
+            if t.over() { fail .Broken }
+            continue
+        }
+        let keep = 63 - k
+        while i < end {
+            let o = p >> 3
+            if o + 8 > d.len() { fail .Broken }
+            let w = std.bytes.load_u64_be(d, o) << (p & 7)
+            // Up to three out of one look, as long as they surely were in it.
+            let z = w.leading_zeros()
+            let m = z + k + 1
+            if m > 57 {
+                // A long row of zeros.
+                let all: u64 = 0
+                loop {
+                    let o = p >> 3
+                    if o + 8 > d.len() { fail .Broken }
+                    let z = (std.bytes.load_u64_be(d, o) << (p & 7)).leading_zeros()
+                    if z < 57 {
+                        all += z
+                        p += z + 1
+                        break
+                    }
+                    all += 56
+                    p += 56
+                }
+                let low = if k == 0 { 0 } else { std.bytes.load_u64_be(d, p >> 3) << (p & 7) >> (64 - k) }
+                p += k
+                x[i] = folded(all << k | low)
+                i += 1
+                continue
+            }
+            x[i] = folded(z << k | (w << z & 0x7FFF_FFFF_FFFF_FFFF) >> keep)
+            w = w << m
+            let z = w.leading_zeros()
+            let m2 = m + z + k + 1
+            if m2 > 57 || i + 1 >= end {
+                p += m
+                i += 1
+                continue
+            }
+            x[i + 1] = folded(z << k | (w << z & 0x7FFF_FFFF_FFFF_FFFF) >> keep)
+            w = w << (z + k + 1)
+            let z = w.leading_zeros()
+            let m3 = m2 + z + k + 1
+            if m3 > 57 || i + 2 >= end {
+                p += m2
+                i += 2
+                continue
+            }
+            x[i + 2] = folded(z << k | (w << z & 0x7FFF_FFFF_FFFF_FFFF) >> keep)
+            p += m3
+            i += 3
+        }
+    }
+    t.at = p
+    if t.over() { fail .Broken }
+}
+@inline(always)
+@overflow(wrap)
+priv fn folded(v: u64) -> i32 { ((v >> 1).cast_signed() ^ -((v & 1).to_i64())).to_i32() }
+
+/// Adds what's expected from up to eight before. Each number, once known, is given to the next eight
+/// at once, so that only the very last one is waited for.
+@overflow(wrap)
+priv fn short_guess(mut x: [i32], n: u64, order: u64, by: [i32; 32], shift: i32) {
+    let c = std.simd.i32x8.load_slice(by, 0)
+    let (a, zero) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat(0))
+    for i in 0..(order - 1) { a = moved(a + c * std.simd.i32x8.splat(x[i]), zero) }
+    let (c0, last, i) = (by[0], x[order - 1], order)
+    while i < n {
+        let v = x[i] + (a.lane(0) + c0 * last >> shift)
+        x[i] = v
+        a = moved(a + c * std.simd.i32x8.splat(last), zero)
+        last = v
+        i += 1
+    }
+}
+@inline(always)
+priv fn moved(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.from_array([a.lane(1), a.lane(2), a.lane(3), a.lane(4), a.lane(5), a.lane(6), a.lane(7), b.lane(0)]) }
+
+/// The same from up to 32.
+@overflow(wrap)
+priv fn long_guess(mut x: [i32], n: u64, order: u64, by: [i32; 32], shift: i32) {
+    let zero = std.simd.i32x8.splat(0)
+    let (c0, c1, c2, c3) = (std.simd.i32x8.load_slice(by, 0), std.simd.i32x8.load_slice(by, 8), std.simd.i32x8.load_slice(by, 16), std.simd.i32x8.load_slice(by, 24))
+    let (a, b, c, d) = (zero, zero, zero, zero)
+    let (first, last) = (by[0], 0i32)
+    let far = order > 16
+    for i in 0..n {
+        let v = x[i]
+        if i >= order {
+            v += a.lane(0) + first * last >> shift
+            x[i] = v
+        }
+        let s = std.simd.i32x8.splat(last)
+        let (p, q) = (a + c0 * s, b + c1 * s)
+        a = moved(p, q)
+        if far {
+            let (r, u) = (c + c2 * s, d + c3 * s)
+            b = moved(q, r)
+            c = moved(r, u)
+            d = moved(u, zero)
+        } else { b = moved(q, zero) }
+        last = v
+    }
+}
+
+/// When the sums need more than 32 bits.
+@overflow(wrap)
+priv fn wide_guess(mut x: [i32], n: u64, order: u64, by: [i32; 32], shift: i32) {
+    for i in order..n {
+        let sum: i64 = 0
+        let p = i - order
+        for k in 0..order { sum += by[order - 1 - k & 31].to_i64() * x[p + k].to_i64() }
+        x[i] = (x[i].to_i64() + (sum >> shift.to_i64())).to_i32()
+    }
+}
+
+/// One frame's sound is added to `out`, from -1 to 1. How many bytes it took.
+pub fn Flac.packet(mut f: Flac, d: [u8], mut out: Vec<f32>) -> u64 fails { Trouble } {
+    let (n, bits, took) = f.frame(d)?
+    let ch = f.channels.to_u64()
+    let by = 1.0 / (1u64 << (bits - 1).to_u64()).to_f32()
+    let base = out.len()
+    if f.line[0].len() < n + 8 { for c in 0..2u64 { f.line[c] = std.Vec.filled(n + 8, 0.0f32) } }
+    let i: u64 = 0
+    while i < n {
+        for c in 0..std.num.min(ch, 2) { to8(mut f.line[c], i, std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(f.x[c], i)) * all8(by)) }
+        i += 8
+    }
+    if ch == 1 { for i in 0..n { out.push(f.line[0][i]) } } else if ch == 2 {
+        for _ in 0..(2 * n + 16) { out.push(0.0) }
+        twined(f.line[0], f.line[1], mut out, base, n)
+        out.truncate(base + 2 * n)
+    } else { for i in 0..n { for c in 0..ch { out.push(f.x[c][i].to_f32() * by) } } }
+    took
+}
