@@ -1,0 +1,227 @@
+/// H.264 and H.265 as streams have them: units behind marks of zeros, and everything about the
+/// pictures in the first of them. Turned into what MP4 and Matroska hold.
+namespace tape
+
+priv struct Bits { d: Vec<u8>, at: u64 = 0 }
+
+/// Without the threes that only keep marks from arising.
+priv fn Bits.of(u: [u8]) -> Bits {
+    let d = std.Vec.with_capacity<u8>(u.len())
+    let zeros: u64 = 0
+    for x in u {
+        if zeros >= 2 && x == 3 {
+            zeros = 0
+            continue
+        }
+        zeros = if x == 0 { zeros + 1 } else { 0 }
+        d.push(x)
+    }
+    Bits { d: move d }
+}
+priv fn Bits.n(mut b: Bits, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n {
+        let i = b.at / 8
+        v = v << 1 | (if i < b.d.len() { b.d[i].to_u64() >> (7 - b.at % 8) & 1 } else { 0 })
+        b.at += 1
+    }
+    v
+}
+priv fn Bits.ue(mut b: Bits) -> u64 {
+    let k: u64 = 0
+    while k < 32 && b.at < b.d.len() * 8 && b.n(1) == 0 { k += 1 }
+    (1u64 << k) - 1 + b.n(k)
+}
+
+/// How wide and high the pictures are, how they're to be shown, and whether each is one whole picture.
+@derive(Copy)
+struct Look { w: u32 = 0, h: u32 = 0, show: [u32; 2] = [0; 2], lines: bool = false, chroma: u64 = 1, deep: u64 = 0, deep_c: u64 = 0 }
+
+priv const SHAPES: [[u64; 2]; 17] = [[1, 1], [1, 1], [12, 11], [10, 11], [16, 11], [40, 33], [24, 11], [20, 11], [32, 11], [80, 33], [18, 11], [15, 11], [64, 33], [160, 99], [4, 3], [3, 2], [2, 1]]
+
+priv fn Look.shape(mut l: Look, mut b: Bits) {
+    if b.n(1) == 0 || b.n(1) == 0 { return }
+    let k = b.n(8)
+    let (x, y) = if k == 255 { (b.n(16), b.n(16)) } else if k < 17 { (SHAPES[k][0], SHAPES[k][1]) } else { (1u64, 1u64) }
+    if x > 0 && y > 0 && x != y { l.show = [(l.w.to_u64() * x / y).to_u32(), l.h] }
+}
+
+/// From the unit about a whole stretch of H.264.
+fn look4(u: [u8]) -> Look {
+    let b = Bits.of(u)
+    let l = Look {}
+    b.at = 8
+    let profile = b.n(8)
+    let _ = b.n(16)
+    let _ = b.ue()
+    if profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83 || profile == 86 || profile == 118 || profile == 128 {
+        l.chroma = b.ue()
+        if l.chroma == 3 { let _ = b.n(1) }
+        l.deep = b.ue()
+        l.deep_c = b.ue()
+        let _ = b.n(1)
+        if b.n(1) == 1 { for i in 0..(if l.chroma == 3 { 12u64 } else { 8 }) { if b.n(1) == 1 {
+            let (last, next) = (8i64, 8i64)
+            for _ in 0..(if i < 6 { 16u64 } else { 64 }) {
+                if next != 0 {
+                    let v = b.ue()
+                    next = (last + (if v % 2 == 1 { (v / 2 + 1).to_i64() } else { -(v / 2).to_i64() }) + 256) & 255
+                }
+                if next != 0 { last = next }
+            }
+        } } }
+    }
+    let _ = b.ue()
+    match b.ue() {
+        0 => { let _ = b.ue() }
+        1 => {
+            let _ = b.n(1)
+            let _ = b.ue()
+            let _ = b.ue()
+            let n = b.ue()
+            for _ in 0..std.num.min(n, 255) { let _ = b.ue() }
+        }
+        _ => {}
+    }
+    let _ = b.ue()
+    let _ = b.n(1)
+    let w = (b.ue() + 1) * 16
+    let h = (b.ue() + 1) * 16
+    if b.n(1) == 0 {
+        l.lines = true
+        h *= 2
+        let _ = b.n(1)
+    }
+    let _ = b.n(1)
+    if b.n(1) == 1 {
+        let x: u64 = if l.chroma == 1 || l.chroma == 2 { 2 } else { 1 }
+        let y: u64 = (if l.chroma == 1 { 2u64 } else { 1 }) * (if l.lines { 2 } else { 1 })
+        let (a, c) = (b.ue(), b.ue())
+        let (e, f) = (b.ue(), b.ue())
+        w = w.saturating_sub((a + c) * x)
+        h = h.saturating_sub((e + f) * y)
+    }
+    if w > 65535 || h > 65535 { return Look {} }
+    l.w = w.to_u32()
+    l.h = h.to_u32()
+    l.shape(mut b)
+    l
+}
+
+/// The same of H.265.
+fn look5(u: [u8]) -> Look {
+    let b = Bits.of(u)
+    let l = Look {}
+    b.at = 20
+    let subs = b.n(3)
+    b.at = 24 + 96
+    let have: Vec<(u64, u64)> = []
+    for _ in 0..subs { have.push((b.n(1), b.n(1))) }
+    if subs > 0 { b.at += 2 * (8 - subs) }
+    for x in have { b.at += x.0 * 88 + x.1 * 8 }
+    let _ = b.ue()
+    l.chroma = b.ue()
+    if l.chroma == 3 { let _ = b.n(1) }
+    let (w, h) = (b.ue(), b.ue())
+    if b.n(1) == 1 {
+        let (a, c) = (b.ue(), b.ue())
+        let (e, f) = (b.ue(), b.ue())
+        w = w.saturating_sub((a + c) * (if l.chroma == 1 || l.chroma == 2 { 2 } else { 1 }))
+        h = h.saturating_sub((e + f) * (if l.chroma == 1 { 2 } else { 1 }))
+    }
+    if w > 65535 || h > 65535 { return Look {} }
+    l.deep = b.ue()
+    l.deep_c = b.ue()
+    l.w = w.to_u32()
+    l.h = h.to_u32()
+    l
+}
+
+/// Where the next mark is, from `at` on, and behind it; the end twice when there's none.
+priv fn mark(d: [u8], at: u64) -> (u64, u64) {
+    let (i, n) = (at + 2, d.len())
+    let ones = std.simd.u8x32.splat(1)
+    loop {
+        // A mark ends in a one with two zeros before it: most stretches of 32 have none.
+        while i + 32 <= n {
+            let a = std.simd.u8x32.load(d, i - 2) | std.simd.u8x32.load(d, i - 1) | (std.simd.u8x32.load(d, i) ^ ones)
+            let m = std.simd.boolx32.bitmask(a == std.simd.u8x32.splat(0))
+            if m != 0 {
+                i += m.trailing_zeros().to_u64()
+                break
+            }
+            i += 32
+        }
+        if i >= n { return (n, n) }
+        if d[i] == 1 && d[i - 1] == 0 && d[i - 2] == 0 {
+            let from = i - 2
+            // Zeros before belong to nobody.
+            while from > at && d[from - 1] == 0 { from -= 1 }
+            return (from, i + 1)
+        }
+        i += 1
+    }
+}
+
+/// Every unit with how long it is in front of it, and whether one can begin with this picture. What
+/// says something about the whole goes to `sets` if there's room for it.
+fn prefixed(d: [u8], code: Code, mut sets: Vec<Vec<u8>>) -> (Vec<u8>, bool) {
+    let out = std.Vec.with_capacity<u8>(d.len() + 64)
+    let key = false
+    let (_, at) = mark(d, 0)
+    while at < d.len() {
+        let (end, next) = mark(d, at)
+        let kind = if code == .H264 { d[at] & 31 } else { d[at] >> 1 & 63 }
+        let (set, idle) = if code == .H264 { (kind == 7 || kind == 8, kind == 9 || kind == 12) } else { (kind >= 32 && kind <= 34, kind == 35 || kind == 38) }
+        if if code == .H264 { kind == 5 || kind == 7 } else { kind >= 16 && kind <= 21 } { key = true }
+        if end > at && !idle {
+            let n = end - at
+            for k in 0..4u64 { out.push((n >> (24 - 8 * k) & 255).to_u8()) }
+            out.push_bytes(d[at..end])
+            if set {
+                let had = false
+                for s in sets { if s == d[at..end] { had = true } }
+                if !had { sets.push(d[at..end].to_vec()) }
+            }
+        }
+        at = next
+    }
+    (move out, key)
+}
+
+/// What MP4 and Matroska say in front of all pictures; nothing while something is missing.
+fn setup_from(sets: Vec<Vec<u8>>, mut c: Track) -> bool {
+    let four = c.code == .H264
+    let groups: Vec<Vec<u64>> = [[], [], []]
+    for i in 0..sets.len() {
+        let k = if four { (sets[i][0] & 31).to_u64() - 6 } else { (sets[i][0] >> 1 & 63).to_u64() - 32 }
+        if k < 3 && sets[i].len() > 5 || k == 2 || k == 0 { groups[k].push(i) }
+    }
+    if groups[1].len() == 0 || groups[2].len() == 0 || !four && groups[0].len() == 0 { return false }
+    let s = sets[groups[1][0]].clone()
+    let l = if four { look4(s) } else { look5(s) }
+    if l.w == 0 || l.h == 0 { return false }
+    c.w = l.w
+    c.h = l.h
+    c.show = l.show
+    let out: Vec<u8> = []
+    if four { out.push_bytes([1u8, s[1], s[2], s[3], 0xFF]) } else {
+        let p = Bits.of(s)
+        out.push(1)
+        // Profile and level as they stand there.
+        for i in 0..12u64 { out.push(be(p.d, 3 + i, 1).to_u8()) }
+        out.push_bytes([0xF0u8, 0, 0xFC, 0xFC | (l.chroma & 3).to_u8(), 0xF8 | (l.deep & 7).to_u8(), 0xF8 | (l.deep_c & 7).to_u8(), 0, 0, 0x0F, 3])
+    }
+    for k in (if four { 1u64 } else { 0 })..3 {
+        let n = groups[k].len()
+        if four { out.push(if k == 1 { 0xE0 | n.to_u8() } else { n.to_u8() }) } else { out.push_bytes([0xA0u8 + k.to_u8(), 0, n.to_u8()]) }
+        for i in groups[k] {
+            let m = sets[i].len()
+            out.push((m >> 8 & 255).to_u8())
+            out.push((m & 255).to_u8())
+            out.push_bytes(sets[i])
+        }
+    }
+    c.setup = move out
+    true
+}

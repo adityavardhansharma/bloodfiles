@@ -1,0 +1,484 @@
+/// MPEG transport streams, as cameras, discs and television have them: small packets of all tracks
+/// mixed, each saying whose it is, and every so often what time it is.
+namespace tape
+
+priv const TICKS: u64 = 90000
+priv const ROUND: u64 = 1 << 33
+
+/// How far apart the packets are and how much there is before each, when it's such a file.
+fn stream_step(d: [u8]) -> Option<(u64, u64)> {
+    for s in [(188u64, 0u64), (192, 4), (204, 0)] {
+        let good = d.len() >= 6 * s.0
+        for k in 0..5u64 { if good && d[s.1 + k * s.0] != 0x47 { good = false } }
+        if good { return .Some(s) }
+    }
+    .None
+}
+
+/// The packet at `at` or the first behind it: where it is now in what's at hand.
+priv fn Tape.wagon(mut t: Tape, mut at: u64) -> Option<u64> needs { Source } {
+    let (step, lead) = (t.each, t.count)
+    loop {
+        if at < t.win_at || at + step > t.win_at + t.win.len() {
+            if at + step > t.size { return .None }
+            t.win = Source.read(at, t.stride)
+            t.win_at = at
+            if t.win.len() < step { return .None }
+        }
+        let i = at - t.win_at
+        if t.win[i + lead] == 0x47 && (i + lead + step >= t.win.len() || t.win[i + lead + step] == 0x47) { return .Some(i) }
+        at += 1
+    }
+}
+
+/// Whose it is, whether something begins in it, and where its bytes are.
+priv fn wagon_says(d: [u8]) -> (u64, bool, u64) {
+    let how = d[3] >> 4 & 3
+    let from: u64 = if how & 2 != 0 { 5 + d[4].to_u64() } else { 4 }
+    (be(d, 1, 2) & 0x1FFF, d[1] & 64 != 0, if how & 1 == 0 || from > 188 { 188 } else { from })
+}
+
+/// The time at `p`, in 90000ths of a second.
+priv fn moment(d: [u8], p: u64) -> u64 { (be(d, p, 1) >> 1 & 7) << 30 | be(d, p + 1, 2) >> 1 << 15 | be(d, p + 3, 2) >> 1 }
+
+/// Ticks since the beginning in millionths; the clock goes round after a day.
+priv fn Tape.since(t: Tape, ticks: u64) -> i64 {
+    let d = (ticks + ROUND - t.scale) % ROUND
+    let n = if d > ROUND / 2 { d.to_i64() - ROUND.to_i64() } else { d.to_i64() }
+    n * 100 / 9
+}
+
+/// A table that lies in one or more packets of track `id`, from `at` on.
+priv fn Tape.table(mut t: Tape, id: u64, till: u64) -> Vec<u8> needs { Source } {
+    let out: Vec<u8> = []
+    let (at, on) = (t.first, false)
+    while at < till {
+        let Some(i) = t.wagon(mut at) else { break }
+        let w = t.win[(i + t.count)..(i + t.count + 188)].to_vec()
+        let (whose, starts, from) = wagon_says(w)
+        at += t.each
+        if whose != id || from >= 188 { continue }
+        if starts {
+            on = true
+            out = []
+            from += 1 + w[from].to_u64()
+        }
+        if !on || from >= 188 { continue }
+        out.push_bytes(w[from..188])
+        if out.len() >= 3 && out.len() >= 3 + (be(out, 1, 2) & 0xFFF) { return move out }
+    }
+    []
+}
+
+fn Tape.stream(mut t: Tape, step: u64, lead: u64) needs { Source } fails { Trouble } {
+    t.kind = .Stream
+    t.shape = if lead > 0 { "M2TS" } else { "MPEG-TS" }
+    t.each = step
+    t.count = lead
+    let till = std.num.min(t.size, 32 * WINDOW)
+    let p = t.table(0, till)
+    if p.len() < 12 { fail Trouble.Broken }
+    // The first program that isn't about the network and has a table.
+    let (m, i): (Vec<u8>, u64) = ([], 8)
+    while m.len() == 0 && i + 4 <= std.num.min(p.len(), (be(p, 1, 2) & 0xFFF) + 3 - 4) {
+        if be(p, i, 2) != 0 { m = t.table(be(p, i + 2, 2) & 0x1FFF, till) }
+        i += 4
+    }
+    if m.len() < 12 { fail Trouble.Broken }
+    let disc = false
+    let q: u64 = 12
+    let end = q + (be(m, 10, 2) & 0xFFF)
+    while q + 2 <= end {
+        if be(m, q, 1) == 5 && be(m, q + 2, 4) == 0x48444D56 { disc = true }
+        q += 2 + be(m, q + 1, 1)
+    }
+    q = end
+    while q + 5 <= std.num.min(m.len(), (be(m, 1, 2) & 0xFFF) + 3 - 4) {
+        let c = Track { id: be(m, q + 1, 2) & 0x1FFF }
+        let to = q + 5 + (be(m, q + 3, 2) & 0xFFF)
+        let kind = m[q]
+        match kind {
+            0x01 | 0x02 => as_that(mut c, .Video, .Mpeg2, "MPEG-2")
+            0x10 => as_that(mut c, .Video, .Mpeg4, "MPEG-4")
+            0x1B => as_that(mut c, .Video, .H264, "H.264")
+            0x24 => as_that(mut c, .Video, .H265, "H.265")
+            0x03 | 0x04 => as_that(mut c, .Sound, .Mp3, "MP2")
+            0x0F => as_that(mut c, .Sound, .Aac, "AAC")
+            0x11 => as_that(mut c, .Sound, .Other, "AAC (LATM)")
+            0x81 => as_that(mut c, .Sound, .Ac3, "Dolby Digital")
+            0x84 | 0x87 => as_that(mut c, .Sound, .Eac3, "Dolby Digital Plus")
+            0x80 => if disc { as_that(mut c, .Sound, .Pcm, "PCM") }
+            0x82 | 0x85 | 0x86 | 0x8A => as_that(mut c, .Sound, .Other, "DTS")
+            0x83 => as_that(mut c, .Sound, if disc { .Ac3 } else { .Other }, "TrueHD")
+            0x90 => c.name = "PGS"
+            _ => {}
+        }
+        // Words on it: which language, and what the kind of number six is.
+        let k = q + 5
+        while k + 2 <= to && to <= m.len() {
+            let n = be(m, k + 1, 1)
+            match m[k] {
+                0x0A => if n >= 3 { c.lang = text(m[(k + 2)..(k + 5)]) }
+                0x6A => if kind == 6 { as_that(mut c, .Sound, .Ac3, "Dolby Digital") }
+                0x7A => if kind == 6 { as_that(mut c, .Sound, .Eac3, "Dolby Digital Plus") }
+                0x7F => if kind == 6 && c.code == .Opus && n >= 2 && m[k + 2] == 0x80 { c.channels = m[k + 3].to_u32() }
+                0x05 => if kind == 6 && n >= 4 { match std.text.from_utf8_lossy(m[(k + 2)..(k + 6)]) {
+                    "AC-3" => as_that(mut c, .Sound, .Ac3, "Dolby Digital")
+                    "EAC3" => as_that(mut c, .Sound, .Eac3, "Dolby Digital Plus")
+                    "HEVC" => as_that(mut c, .Video, .H265, "H.265")
+                    "Opus" => as_that(mut c, .Sound, .Opus, "Opus")
+                    _ => {}
+                } }
+                _ => {}
+            }
+            k += 2 + n
+        }
+        if c.code == .Opus {
+            let n = std.num.clamp(c.channels, 1, 8)
+            c.channels = n
+            c.rate = 48000
+            // As OpusHead tells it; the ways of more than two are those of Vorbis.
+            c.setup = b"OpusHead\x01".to_vec()
+            c.setup.push_bytes([n.to_u8(), 0, 0, 0x80, 0xBB, 0, 0, 0, 0, if n > 2 { 1 } else { 0 }])
+            if n > 2 {
+                let two = [0u8, 1, 1, 2, 2, 2, 3, 3][(n - 1).to_u64()]
+                c.setup.push_bytes([n.to_u8() - two, two])
+                let ways: [[u8; 8]; 6] = [[0, 2, 1, 0, 0, 0, 0, 0], [0, 1, 2, 3, 0, 0, 0, 0], [0, 4, 1, 2, 3, 0, 0, 0], [0, 4, 1, 2, 3, 5, 0, 0], [0, 4, 1, 2, 3, 5, 6, 0], [0, 6, 1, 2, 3, 4, 5, 7]]
+                c.setup.push_bytes(ways[(n - 3).to_u64()][0..n.to_u64()])
+            }
+        }
+        t.tracks.push(move c)
+        t.pages.push([])
+        t.rests.push([])
+        t.grain.push(0)
+        q = to
+    }
+    if t.tracks.len() == 0 { fail Trouble.Unknown }
+    t.acquaint(till)
+    // How long it is: the last time that's told.
+    let far = std.num.min(t.size, 4 * WINDOW)
+    let at = t.first + (t.size - far - t.first + step - 1) / step * step
+    let main = t.leader()
+    while t.wagon(mut at) is .Some(i) {
+        if t.starts(i + lead) is .Some(s) { if s.0 == t.tracks[main].id { t.long = std.num.max(t.long, t.since(s.1)) } }
+        at += step
+    }
+    if t.tracks[main].fps > 0.0 { t.long += (1000000.0 / t.tracks[main].fps).to_i64() }
+    t.at = t.first
+}
+
+priv fn as_that(mut c: Track, sort: Sort, code: Code, name: str) {
+    c.sort = sort
+    c.code = code
+    c.name = name.clone()
+}
+
+/// The track that tells the time: the pictures, unless only another is wanted.
+priv fn Tape.leader(t: Tape) -> u64 {
+    if t.alone is .Some(k) { return k }
+    if t.pictures() is .Some(k) { return k }
+    for i in 0..t.tracks.len() { if t.tracks[i].sort == .Sound { return i } }
+    0
+}
+
+/// When something with a time begins at `i`: whose, when, and whether one can begin there.
+priv fn Tape.starts(t: Tape, i: u64) -> Option<(u64, u64, bool)> {
+    let d = t.win[i..(i + 188)]
+    let (whose, starts, from) = wagon_says(d)
+    if !starts || from + 14 > 188 || be(d, from, 3) != 1 || d[from + 7] & 128 == 0 { return .None }
+    // Said outright, or there's what stands before such a picture.
+    let key = d[3] & 32 != 0 && d[4] > 0 && d[5] & 64 != 0
+    let k = from + 9 + d[from + 8].to_u64()
+    while k + 4 < 188 && !key {
+        if d[k] == 0 && d[k + 1] == 0 && d[k + 2] == 1 {
+            let u = d[k + 3]
+            for c in t.tracks { if c.id == whose { match c.code {
+                .H264 => if u & 31 == 7 || u & 31 == 5 { key = true }
+                .H265 => if u >> 1 >= 32 && u >> 1 <= 34 || u >> 1 >= 16 && u >> 1 <= 21 { key = true }
+                .Mpeg2 => if u == 0xB3 { key = true }
+                _ => {}
+            } } }
+        }
+        k += 1
+    }
+    .Some((whose, moment(d, from + 9), key))
+}
+
+/// Reads until everything about the tracks is known, and when they begin.
+priv fn Tape.acquaint(mut t: Tape, till: u64) needs { Source } {
+    let at = t.first
+    let least: Option<u64> = .None
+    let seen: Vec<u64> = []
+    // The earliest time in the first stretch.
+    while at < std.num.min(till, 8 * WINDOW) {
+        let Some(i) = t.wagon(mut at) else { break }
+        if t.starts(i + t.count) is .Some(s) { if !seen.contains(s.0) || seen.len() < 2 {
+            for c in t.tracks { if c.id == s.0 && c.sort != .Other {
+                if !seen.contains(s.0) { seen.push(s.0) }
+                least = .Some(if least is .Some(l) { if (s.1 + ROUND - l) % ROUND > ROUND / 2 { s.1 } else { l } } else { s.1 })
+            } }
+        } }
+        at += t.each
+        if seen.len() >= t.tracks.len() { break }
+    }
+    t.scale = least ?? 0
+    let times: Vec<i64> = []
+    let v = t.pictures()
+    let need = 0u64
+    for c in t.tracks { if c.sort != .Other { need += 1 } }
+    t.at = t.first
+    while t.at < till {
+        let got = t.carried()
+        let Some(p) = move got else { break }
+        if v == .Some(p.track) { times.push(p.time) }
+        let known = 0u64
+        for c in t.tracks { if c.sort == .Sound && c.rate > 0 || c.sort == .Sound && c.code == .Other || c.sort == .Video && (c.w > 0 || c.code != .H264 && c.code != .H265) { known += 1 } }
+        if (known >= need || t.at > 8 * WINDOW) && (v is .None || times.len() >= 40) { break }
+    }
+    if times.len() >= 3 { if v is .Some(k) {
+        times.sort()
+        // Those at the end may still miss some between them.
+        let gaps: Vec<i64> = []
+        for i in 1..(times.len() * 3 / 4 + 1) { if times[i] > times[i - 1] { gaps.push(times[i] - times[i - 1]) } }
+        gaps.sort()
+        if gaps.len() > 0 {
+            let g = gaps[gaps.len() / 2]
+            let sum: i64 = 0
+            let n: i64 = 0
+            for x in gaps { if x > g - 700 && x < g + 700 {
+                sum += x
+                n += 1
+            } }
+            let f = 1000000.0 * n.to_f64() / sum.to_f64()
+            // Those everybody uses, exactly.
+            for x in [23.976023976f64, 24.0, 25.0, 29.97002997, 30.0, 50.0, 59.94005994, 60.0] { if (f - x).abs() < x * 0.0004 { f = x } }
+            t.tracks[k].fps = f
+        }
+    } }
+    // Without all that's needed there's nothing to show or hear.
+    for i in 0..t.tracks.len() { if t.tracks[i].sort == .Sound && t.tracks[i].rate == 0 && t.tracks[i].code != .Other { t.tracks[i].sort = .Other } }
+    t.fresh()
+}
+
+priv fn Tape.fresh(mut t: Tape) {
+    t.found.clear()
+    for i in 0..t.pages.len() {
+        t.pages[i].clear()
+        t.rests[i].clear()
+        t.grain[i] = 0
+    }
+}
+
+/// The next packet of any track.
+fn Tape.carried(mut t: Tape) -> Option<Packet> needs { Source } { loop {
+    if t.found.pop_front() is .Some(p) { return .Some(move p) }
+    let at = t.at
+    let Some(i) = t.wagon(mut at) else {
+        // What was still under way.
+        t.at = t.size
+        for k in 0..t.tracks.len() { t.arrived(k) }
+        if t.found.len() == 0 { return .None }
+        continue
+    }
+    t.at = at + t.each
+    let i = i + t.count
+    let (whose, starts, from) = wagon_says(t.win[i..(i + 188)])
+    if from >= 188 { continue }
+    let k: u64 = 0
+    while k < t.tracks.len() && t.tracks[k].id != whose { k += 1 }
+    if k == t.tracks.len() || t.tracks[k].sort == .Other || (if t.alone is .Some(a) { a != k } else { false }) { continue }
+    if starts { t.arrived(k) } else if t.pages[k].len() == 0 { continue }
+    t.pages[k].push_bytes(t.win[(i + from)..(i + 188)])
+    // Some say how much there is: then it needn't wait for the next.
+    let n = be(t.pages[k], 4, 2)
+    if n > 0 && t.pages[k].len() >= n + 6 { t.arrived(k) }
+} }
+
+/// All of a stretch of track `k` is there.
+priv fn Tape.arrived(mut t: Tape, k: u64) {
+    let d = std.mem.take(mut t.pages[k])
+    if d.len() >= 9 && be(d, 0, 3) == 1 {
+        let from = 9 + d[8].to_u64()
+        let to = if be(d, 4, 2) > 0 { std.num.min(d.len(), be(d, 4, 2) + 6) } else { d.len() }
+        let when: Option<i64> = if d[7] & 128 != 0 && d.len() >= 14 { .Some(t.since(moment(d, 9))) } else { .None }
+        if from < to { if t.tracks[k].sort == .Video { t.picture_of(k, d[from..to], when) } else { t.sounds_of(k, d[from..to], when) } }
+    }
+    // The room is used again.
+    d.clear()
+    t.pages[k] = move d
+}
+
+priv fn Tape.picture_of(mut t: Tape, k: u64, d: [u8], when: Option<i64>) {
+    let each = if t.tracks[k].fps > 0.0 { (1000000.0 / t.tracks[k].fps).to_i64() } else { 40000 }
+    let time = when ?? t.grain[k] + each
+    t.grain[k] = time
+    if t.tracks[k].code != .H264 && t.tracks[k].code != .H265 {
+        t.found.push_back(Packet { track: k, time, long: each, key: true, d: d.to_vec() })
+        return
+    }
+    let sets: Vec<Vec<u8>> = []
+    let (out, key) = prefixed(d, t.tracks[k].code, mut sets)
+    if t.tracks[k].w == 0 && sets.len() > 0 { let _ = setup_from(sets, mut t.tracks[k]) }
+    if out.len() > 0 { t.found.push_back(Packet { track: k, time, long: each, key, d: move out }) }
+}
+
+/// Frames aren't cut where the stretches are: what's left waits for the rest of it.
+priv fn Tape.sounds_of(mut t: Tape, k: u64, d: [u8], when: Option<i64>) {
+    let code = t.tracks[k].code
+    if code == .Pcm { return t.disc_numbers(k, d, when) }
+    let w = std.mem.take(mut t.rests[k])
+    let border = w.len()
+    w.push_bytes(d)
+    let (at, told) = (0u64, when is .None)
+    if code == .Opus {
+        while at + 3 <= w.len() && be(w, at, 2) >> 5 == 0x3FF {
+            let flags = w[at + 1]
+            at += 2
+            let n: u64 = 0
+            while at < w.len() {
+                n += w[at].to_u64()
+                at += 1
+                if w[at - 1] != 255 { break }
+            }
+            if flags & 16 != 0 { at += 2 }
+            if flags & 8 != 0 { at += 2 }
+            if at + n > w.len() { break }
+            if !told {
+                t.grain[k] = when ?? 0
+                told = true
+            }
+            let long = millionths(opus_long(w[at..w.len()]), 48000)
+            t.found.push_back(Packet { track: k, time: t.grain[k], long, key: true, d: w[at..(at + n)].to_vec() })
+            t.grain[k] += long
+            at += n
+        }
+        return
+    }
+    let b = match code { .Aac => Bare.Adts, .Mp3 => Bare.Mpeg, _ => Bare.Dolby }
+    while at + 16 <= w.len() {
+        let Some(h) = head(b, w, at, 0) else {
+            at += 1
+            continue
+        }
+        let size = h.size
+        if b == .Dolby {
+            // What belongs to it: more channels of the same moment. A disc may leave them out.
+            let whole = true
+            loop {
+                if at + size + 8 > w.len() { break }
+                let Some(x) = head(b, w, at + size, 0) else { break }
+                if !x.part { break }
+                size += x.size
+            }
+            if !whole { break }
+        }
+        if at + size > w.len() { break }
+        if !told && at >= border {
+            t.grain[k] = when ?? 0
+            told = true
+        }
+        if t.tracks[k].rate == 0 {
+            t.tracks[k].rate = h.rate
+            t.tracks[k].channels = h.channels
+            if b == .Mpeg && w[at + 1] >> 1 & 3 == 1 { t.tracks[k].name = "MP3" }
+            if b == .Adts {
+                let v = (w[at + 2] >> 6).to_u64() + 1 << 11 | (w[at + 2] >> 2 & 15).to_u64() << 7 | (be(w, at + 2, 2) >> 6 & 7) << 3
+                t.tracks[k].setup = [(v >> 8).to_u8(), (v & 255).to_u8()]
+            }
+        }
+        let long = millionths(h.points.to_i64(), h.rate.to_u64())
+        // The head of AAC's frames says nothing the setup doesn't.
+        let from = if b == .Adts { at + (if w[at + 1] & 1 == 1 { 7u64 } else { 9 }) } else { at }
+        if !h.part { t.found.push_back(Packet { track: k, time: t.grain[k], long, key: true, d: w[from..(at + size)].to_vec() }) }
+        t.grain[k] += long
+        at += size
+    }
+    // The rest may begin where a time was told.
+    if !told && at >= border { t.grain[k] = when ?? 0 }
+    t.rests[k].push_bytes(w[std.num.min(at, w.len())..w.len()])
+}
+
+/// Discs have plain numbers with four bytes in front that say which.
+priv fn Tape.disc_numbers(mut t: Tape, k: u64, d: [u8], when: Option<i64>) {
+    if d.len() < 4 { return }
+    let ch = [0u32, 1, 0, 2, 3, 3, 4, 4, 5, 6, 7, 8, 0, 0, 0, 0][(d[2] >> 4).to_u64()]
+    let rate = match d[2] & 15 { 1 => 48000u32, 4 => 96000, 5 => 192000, _ => 0 }
+    let deep = (d[3] >> 6).to_u64()
+    if ch == 0 || rate == 0 || deep == 0 { return }
+    let wide: u64 = if deep == 1 { 2 } else { 3 }
+    if t.tracks[k].rate == 0 {
+        t.tracks[k].rate = rate
+        t.tracks[k].channels = ch
+        t.tracks[k].plain = Plain { bytes: wide, big: true }
+    }
+    // An odd one has an empty one beside it.
+    let (real, laid) = (ch.to_u64(), (ch + ch % 2).to_u64())
+    let out: Vec<u8> = []
+    let i: u64 = 4
+    while i + laid * wide <= d.len() {
+        for c in 0..real {
+            // The deep one stands last there, and fourth here; the sides before the back.
+            let from = if real == 6 { [0u64, 1, 2, 5, 3, 4][c] } else if real == 8 { [0u64, 1, 2, 7, 4, 5, 3, 6][c] } else { c }
+            out.push_bytes(d[(i + from * wide)..(i + (from + 1) * wide)])
+        }
+        i += laid * wide
+    }
+    let time = when ?? t.grain[k]
+    let long = millionths((out.len() / (real * wide)).to_i64(), rate.to_u64())
+    t.grain[k] = time + long
+    t.found.push_back(Packet { track: k, time, long, key: true, d: move out })
+}
+
+/// The first time told of track `id` from `at` on: where, when, and whether one can begin there.
+priv fn Tape.told(mut t: Tape, id: u64, from: u64, till: u64) -> Option<(u64, i64, bool)> needs { Source } {
+    let at = from
+    while at < till {
+        let Some(i) = t.wagon(mut at) else { return .None }
+        if t.starts(i + t.count) is .Some(s) { if s.0 == id { return .Some((at, t.since(s.1), s.2)) } }
+        at += t.each
+    }
+    .None
+}
+
+fn Tape.stream_seek(mut t: Tape, time: i64) -> i64 needs { Source } {
+    t.fresh()
+    let main = t.leader()
+    let id = t.tracks[main].id
+    let shows = t.tracks[main].sort == .Video
+    let to = std.num.max(time, 0)
+    // Halved until it's near: `a` has a time that isn't later.
+    let (a, b, was) = (t.first, t.size, 0i64)
+    let stride = t.stride
+    t.stride = 65536
+    while b > a && b - a > 262144 {
+        let m = a + (b - a) / 2 / t.each * t.each
+        let Some(p) = t.told(id, m, b) else {
+            b = m
+            continue
+        }
+        if p.1 <= to {
+            a = std.num.max(p.0, m)
+            was = p.1
+        } else { b = m }
+    }
+    t.stride = stride
+    // Then every one there; without one to begin with, further back.
+    let (from, till) = (a, std.num.min(b + 262144, t.size))
+    loop {
+        let (at, best): (u64, Option<(u64, i64)>) = (from, .None)
+        while t.told(id, at, till) is .Some(p) {
+            if (p.2 || !shows) && p.1 <= to { best = .Some((p.0, p.1)) }
+            if p.1 > to + 2_000_000 { break }
+            at = p.0 + t.each
+        }
+        if best is .Some(x) {
+            t.at = x.0
+            return x.1
+        }
+        if from == t.first { break }
+        till = from
+        from = t.first + (from - t.first).saturating_sub(4 * WINDOW) / t.each * t.each
+    }
+    t.at = t.first
+    0
+}
