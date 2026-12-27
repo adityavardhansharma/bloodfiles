@@ -1,0 +1,101 @@
+/// How loud a film is all along.
+namespace watch
+
+/// Ten steps a second, in decibels below the loudest there can be; -90 is silence.
+pub struct Heard { pub from: i64 = 0, pub db: Vec<f32> = [] }
+
+/// Listens to track `n` from one time to another; long stretches in several pieces at once.
+pub fn hear(n: u64, from: i64, to: i64) -> Heard needs { tape.Source, std.tasks.Tasks } {
+    let parts = std.num.clamp((to - from) / 20_000_000, 1, 12)
+    // Whole steps in every piece.
+    let each = ((to - from) / parts + 99_999) / 100_000 * 100_000
+    let all = Heard { from }
+    scope {
+        let hands: Vec<std.tasks.Task<Heard, std.tasks.NoError>> = []
+        for i in 0..parts { hands.push(fork { hear_part(n, from + each * i, std.num.min(from + each * (i + 1), to)) }) }
+        for h in move hands {
+            let x = std.tasks.Task.join_ok(move h)
+            for v in x.db { all.db.push(v) }
+        }
+    }
+    move all
+}
+
+priv fn hear_part(n: u64, from: i64, to: i64) -> Heard needs { tape.Source } {
+    if to <= from { return Heard {} }
+    let got = try tape.open()
+    let Ok(x) = move got else { return Heard {} }
+    let t = move x
+    if n >= t.tracks.len() { return Heard {} }
+    let Some(e) = play.Ear.new(t.tracks[n]) else { return Heard {} }
+    let e = move e
+    t.only(n)
+    let steps = std.num.max((to - from) / 100_000, 1).to_u64()
+    let (sums, counts) = (std.Vec.filled<f64>(steps, 0.0), std.Vec.filled<u64>(steps, 0))
+    let _ = t.seek(std.num.max(from - 60_000, 0))
+    let x: Vec<f32> = []
+    while t.packet() is .Some(p) {
+        if p.time > to { break }
+        x.clear()
+        e.packet(p.d, mut x)
+        if x.len() == 0 { continue }
+        let at = p.time - t.tracks[n].skip - from
+        let ch = e.channels.to_u64()
+        // Every fourth is enough to know how loud it is.
+        let i: u64 = 0
+        while i + ch <= x.len() {
+            let when = at + (i / ch).to_i64() * 1_000_000 / e.rate.to_i64()
+            if when >= 0 {
+                let k = (when / 100_000).to_u64()
+                if k < steps {
+                    let v = x[i].to_f64()
+                    sums[k] += v * v
+                    counts[k] += 1
+                }
+            }
+            i += ch * 4
+        }
+    }
+    let out = Heard { from }
+    for i in 0..steps { out.db.push(if counts[i] == 0 || sums[i] <= 0.0 { -90.0 } else { std.num.max((10.0 * (sums[i] / counts[i].to_f64()).ln() / 2.302585093).to_f32(), -90.0) }) }
+    move out
+}
+
+pub fn Heard.at(h: Heard, a: i64, b: i64) -> f32 {
+    let (sum, n): (f32, f32) = (0.0, 0.0)
+    for i in 0..h.db.len() {
+        let t = h.from + i.to_i64() * 100_000
+        if t >= a && t < b {
+            sum += h.db[i]
+            n += 1.0
+        }
+    }
+    if n == 0.0 { -90.0 } else { sum / n }
+}
+
+pub fn loud(db: f32) -> str { if db < -65.0 { "silent" } else if db < -42.0 { "very quiet" } else if db < -30.0 { "quiet" } else if db < -18.0 { "normal" } else { "loud" } }
+
+/// Moments worth telling: silences of a second and more, and where it gets loud all at once.
+pub fn Heard.events(h: Heard) -> Vec<(i64, i64, str)> {
+    let out: Vec<(i64, i64, str)> = []
+    let since: Option<u64> = .None
+    let hushed = true
+    for i in 0..h.db.len() { if h.db[i] > -62.0 { hushed = false } }
+    if hushed { return [] }
+    for i in 0..(h.db.len() + 1) {
+        let still = i < h.db.len() && h.db[i] < -62.0
+        if still { if since is .None { since = .Some(i) } } else {
+            if since is .Some(a) { if i - a >= 10 { out.push((h.from + a.to_i64() * 100_000, h.from + i.to_i64() * 100_000, "silence")) } }
+            since = .None
+        }
+        if i >= 6 && i < h.db.len() {
+            let before: f32 = 0.0
+            for k in 1..6u64 { before += std.num.max(h.db[i - k], -60.0) }
+            before /= 5.0
+            let last = if out.len() > 0 { out[out.len() - 1].1 } else { -3_000_000i64 }
+            let t = h.from + i.to_i64() * 100_000
+            if h.db[i] > -26.0 && h.db[i] - before > 16.0 && t - last > 1_000_000 { out.push((t, t, "suddenly loud")) }
+        }
+    }
+    move out
+}

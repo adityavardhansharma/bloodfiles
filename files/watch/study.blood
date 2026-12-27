@@ -1,0 +1,421 @@
+/// What happens in a film, told from small pictures of it: where it cuts, how the camera moves,
+/// what else moves, and how much changes.
+namespace watch
+
+/// A small picture's brightness and what's known about it. Movements are parts of the picture's
+/// width or height in a second.
+pub struct Look {
+    pub time: i64 = 0, w: u64 = 0, h: u64 = 0, grey: Vec<u8> = [], hist: Vec<f32> = []
+    pub light: f32 = 0.0, pub red: f32 = 0.0, pub green: f32 = 0.0, pub blue: f32 = 0.0
+    /// Against the one before: how different the points are, how different the colours.
+    pub change: f32 = 0.0, pub turned: f32 = 0.0
+    pub pan: f32 = 0.0, pub tilt: f32 = 0.0, pub zoom: f32 = 0.0
+    /// What moves otherwise than all the rest: how much of the picture, where its middle is, and
+    /// which way it goes.
+    pub busy: f32 = 0.0, pub x: f32 = 0.5, pub y: f32 = 0.5, pub dx: f32 = 0.0, pub dy: f32 = 0.0
+}
+
+pub fn Look.of(time: i64, px: [u8], w: u64, h: u64) -> Look {
+    let g = std.Vec.zeroed_u8(w * h)
+    let hist = std.Vec.filled<f32>(64, 0.0)
+    let (r, gr, b): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..(w * h) {
+        let (x, y, z) = (px[i * 4].to_u64(), px[i * 4 + 1].to_u64(), px[i * 4 + 2].to_u64())
+        g[i] = ((x * 29 + y * 150 + z * 77) >> 8).to_u8()
+        hist[(z >> 6) << 4 | (y >> 6) << 2 | x >> 6] += 1.0
+        b += x
+        gr += y
+        r += z
+    }
+    let n = (w * h).to_f32()
+    for i in 0..64u64 { hist[i] /= n }
+    let sum = 0u64
+    for i in 0..(w * h) { sum += g[i].to_u64() }
+    Look { time, w, h, grey: move g, hist: move hist, light: sum.to_f32() / n / 255.0, red: r.to_f32() / n / 255.0, green: gr.to_f32() / n / 255.0, blue: b.to_f32() / n / 255.0 }
+}
+
+@inline
+fn apart(a: u8, b: u8) -> u64 { if a > b { (a - b).to_u64() } else { (b - a).to_u64() } }
+
+const BLOCK: u64 = 16
+const REACH: i64 = 12
+
+/// How far block (`bx`, `by`) of `b` came from in `a`, in points, and how badly the best fits;
+/// nothing where there's nothing to hold on to.
+priv fn came(a: Look, b: Look, bx: u64, by: u64) -> Option<(f32, f32)> {
+    let (w, h) = (b.w.to_i64(), b.h.to_i64())
+    // Something to see in it?
+    let (lo, hi): (u8, u8) = (255, 0)
+    let edges: u64 = 0
+    for y in by..(by + BLOCK) { for x in bx..(bx + BLOCK) {
+        let v = b.grey[y * b.w + x]
+        lo = std.num.min(lo, v)
+        hi = std.num.max(hi, v)
+        if x > bx { edges += apart(v, b.grey[y * b.w + x - 1]) }
+        if y > by { edges += apart(v, b.grey[(y - 1) * b.w + x]) }
+    } }
+    if hi - lo < 14 || edges < 700 { return .None }
+    let still = off(a, b, bx, by, 0, 0)
+    let (best, at): (u64, (i64, i64)) = (still, (0i64, 0i64))
+    // Coarse steps first, then around the best.
+    let step: i64 = 3
+    for pass in 0..2 {
+        let from = at
+        let r = if pass == 0 { REACH } else { 2i64 }
+        let s = if pass == 0 { step } else { 1i64 }
+        let y = -r
+        while y <= r {
+            let x = -r
+            while x <= r {
+                let (mx, my) = (from.0 + x, from.1 + y)
+                if bx.to_i64() + mx >= 0 && by.to_i64() + my >= 0 && bx.to_i64() + mx + 16 <= w && by.to_i64() + my + 16 <= h {
+                    let d = off(a, b, bx, by, mx, my)
+                    if d < best {
+                        best = d
+                        at = (mx, my)
+                    }
+                }
+                x += s
+            }
+            y += s
+        }
+    }
+    // Far from any: something new is there.
+    if best > 256 * 14 { return .None }
+    // Hardly better than standing still counts as that.
+    if still < best + 256 { at = (0, 0) }
+    .Some(((-at.0).to_f32(), (-at.1).to_f32()))
+}
+
+@inline
+priv fn off(a: Look, b: Look, bx: u64, by: u64, mx: i64, my: i64) -> u64 {
+    let sum = std.simd.i16x16.splat(0)
+    let p = by * b.w + bx
+    let q = (by.to_i64() + my).to_u64() * b.w + (bx.to_i64() + mx).to_u64()
+    for y in 0..BLOCK {
+        let (u, v) = (std.simd.u8x16.load(a.grey, q + y * b.w), std.simd.u8x16.load(b.grey, p + y * b.w))
+        sum = std.simd.i16x16.wrapping_add(sum, std.simd.i16x16.widen_u8(std.simd.u8x16.sat_sub(u, v) | std.simd.u8x16.sat_sub(v, u)))
+    }
+    std.simd.i32x8.reduce_add(std.simd.i16x16.madd(sum, std.simd.i16x16.splat(1))).to_u64()
+}
+
+priv fn middle_of(v: Vec<f32>) -> f32 {
+    if v.len() == 0 { return 0.0 }
+    let s = v.clone()
+    std.slice.sort_f32(mut s[0..s.len()])
+    s[s.len() / 2]
+}
+
+/// What's different in a picture from the one before it.
+@derive(Copy)
+struct Moved { change: f32 = 0.0, turned: f32 = 0.0, pan: f32 = 0.0, tilt: f32 = 0.0, zoom: f32 = 0.0, busy: f32 = 0.0, x: f32 = 0.5, y: f32 = 0.5, dx: f32 = 0.0, dy: f32 = 0.0 }
+
+fn Look.moved(mut l: Look, m: Moved) {
+    l.change = m.change
+    l.turned = m.turned
+    l.pan = m.pan
+    l.tilt = m.tilt
+    l.zoom = m.zoom
+    l.busy = m.busy
+    l.x = m.x
+    l.y = m.y
+    l.dx = m.dx
+    l.dy = m.dy
+}
+
+/// Compares each with the one before it, many at once; what they were compared by is let go.
+fn compare_all(mut all: Vec<Look>) needs { std.tasks.Tasks } {
+    let n = all.len()
+    if n < 2 { return }
+    let parts = std.num.clamp(n / 8, 1, 16)
+    let got: Vec<Moved> = []
+    let seen: view Vec<Look> = all
+    scope {
+        let hands: Vec<std.tasks.Task<Vec<Moved>, std.tasks.NoError>> = []
+        for i in 0..parts { hands.push(fork { some_of(seen, 1 + (n - 1) * i / parts, 1 + (n - 1) * (i + 1) / parts) }) }
+        for h in move hands { for m in std.tasks.Task.join_ok(move h) { got.push(m) } }
+    }
+    for i in 1..n { all[i].moved(got[i - 1]) }
+    for i in 0..n { all[i].grey = [] }
+}
+priv fn some_of(all: Vec<Look>, a: u64, b: u64) -> Vec<Moved> {
+    let out: Vec<Moved> = []
+    for i in a..b { out.push(compare(all[i - 1], all[i])) }
+    move out
+}
+
+fn compare(a: Look, l: Look) -> Moved {
+    let m = Moved {}
+    differs(a, l, mut m)
+    m
+}
+
+priv fn differs(a: Look, l: Look, mut b: Moved) {
+    let n = l.w * l.h
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i + 16 <= n {
+        let (u, v) = (std.simd.u8x16.load(a.grey, i), std.simd.u8x16.load(l.grey, i))
+        sum += std.simd.i32x8.reduce_add(std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.sat_sub(u, v) | std.simd.u8x16.sat_sub(v, u)), std.simd.i16x16.splat(1))).to_u64()
+        i += 16
+    }
+    b.change = sum.to_f32() / n.to_f32() / 255.0
+    let t: f32 = 0.0
+    for i in 0..64u64 { t += (a.hist[i] - l.hist[i]).abs() }
+    b.turned = t * 0.5
+    let dt = (l.time - a.time).to_f32() / 1000000.0
+    if b.change < 0.002 || dt <= 0.0 || dt > 1.0 { return }
+    // Where each part came from. What most have in common is the camera.
+    let all: Vec<(f32, f32, f32, f32)> = []
+    let (xs, ys): (Vec<f32>, Vec<f32>) = ([], [])
+    let by: u64 = 0
+    while by + BLOCK <= l.h {
+        let bx: u64 = 0
+        while bx + BLOCK <= l.w {
+            if came(a, l, bx, by) is .Some((x, y)) {
+                all.push((bx.to_f32() + 8.0, by.to_f32() + 8.0, x, y))
+                xs.push(x)
+                ys.push(y)
+            }
+            bx += BLOCK / 2
+        }
+        by += BLOCK / 2
+    }
+    if all.len() < 6 { return }
+    let (mx, my) = (middle_of(xs), middle_of(ys))
+    // How much farther out things move apart: closer or away.
+    let (cx, cy) = (l.w.to_f32() * 0.5, l.h.to_f32() * 0.5)
+    let zs: Vec<f32> = []
+    for p in all {
+        let (ox, oy) = (p.0 - cx, p.1 - cy)
+        let r = ox * ox + oy * oy
+        if r > 400.0 { zs.push(((p.2 - mx) * ox + (p.3 - my) * oy) / r) }
+    }
+    let z = middle_of(zs)
+    let near: u64 = 0
+    let odd: Vec<(f32, f32, f32, f32)> = []
+    for p in all {
+        let (ex, ey) = (p.2 - mx - z * (p.0 - cx), p.3 - my - z * (p.1 - cy))
+        if ex.abs() + ey.abs() < 1.6 { near += 1 } else { odd.push((p.0, p.1, ex, ey)) }
+    }
+    // Only when most agree it's the camera.
+    let agree = near.to_f32() / all.len().to_f32()
+    if agree > 0.45 {
+        b.pan = mx / l.w.to_f32() / dt
+        b.tilt = my / l.h.to_f32() / dt
+        b.zoom = z / dt
+    }
+    if odd.len() > 0 {
+        let (sx, sy, sdx, sdy): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+        for p in odd {
+            sx += p.0
+            sy += p.1
+            sdx += p.2
+            sdy += p.3
+        }
+        let k = odd.len().to_f32()
+        b.busy = k / all.len().to_f32()
+        b.x = sx / k / l.w.to_f32()
+        b.y = sy / k / l.h.to_f32()
+        b.dx = sdx / k / l.w.to_f32() / dt
+        b.dy = sdy / k / l.h.to_f32() / dt
+    }
+}
+
+/// A shot: from one cut to the next, and what happens in it.
+pub struct Shot { pub from: i64 = 0, pub to: i64 = 0, pub first: u64 = 0, pub last: u64 = 0, pub how: str = "", pub moves: str = "", pub stills: Vec<(i64, i64)> = [], pub light: f32 = 0.0, pub hue: str = "", pub change: f32 = 0.0 }
+
+/// Whether it cuts between `a` and `b`, which `c` comes after.
+priv fn cuts(p: [Look], i: u64, dense: bool) -> bool {
+    let x: view Look = p[i]
+    if x.turned < 0.22 && x.change < 0.16 { return false }
+    // Something quick is quick for a while; a cut is alone.
+    let round = std.num.max(if i > 1 { p[i - 1].change } else { 0.0 }, if i + 1 < p.len() { p[i + 1].change } else { 0.0 })
+    if dense { x.turned > 0.5 || x.change > round * 2.5 && x.turned + x.change > 0.32 || x.turned > 0.3 && x.change > 0.12 && x.change > round * 1.8 } else { x.turned > 0.38 || x.turned > 0.25 && x.change > 0.17 }
+}
+
+/// The shots of what was looked at, each told in a few words. `dense`: whether it was looked at all
+/// along; `wholes`: where whole pictures are, which is where films cut.
+pub fn shots(p: [Look], from: i64, to: i64, dense: bool, wholes: [i64]) -> Vec<Shot> {
+    let out: Vec<Shot> = []
+    if p.len() == 0 { return [] }
+    let at: u64 = 0
+    let begin = from
+    let how = "begins"
+    for i in 1..(p.len() + 1) {
+        if i < p.len() && !cuts(p, i, dense) { continue }
+        let end = to
+        let next = ""
+        if i < p.len() {
+            end = p[i].time
+            for w in wholes { if w > p[i - 1].time && w <= p[i].time { end = w } }
+            next = if p[i - 1].light < 0.04 { "out of black" } else if p[i].light < 0.04 { "to black" } else { "cut" }
+        }
+        // A picture or two alone aren't a shot, but a flash.
+        if out.len() > 0 && end - begin < 120_000 && i < p.len() { continue }
+        let s = Shot { from: begin, to: end, first: at, last: i - 1, how: how.clone() }
+        s.tell(p, dense)
+        out.push(move s)
+        at = i
+        begin = end
+        how = move next
+    }
+    move out
+}
+
+fn colour_of(r: f32, g: f32, b: f32, light: f32) -> str {
+    let (hi, lo) = (std.num.max(r, std.num.max(g, b)), std.num.min(r, std.num.min(g, b)))
+    let bright = if light < 0.04 { "black" } else if light < 0.18 { "dark" } else if light < 0.4 { "dim" } else if light < 0.7 { "bright" } else { "very bright" }
+    if hi - lo < 0.06 { return if light < 0.04 { "black" } else { "$bright, little colour" } }
+    let hue = if r == hi { if g > b + (r - b) * 0.45 { "yellow" } else if b > g + (r - g) * 0.4 { "pink" } else { "red" } } else if g == hi { if b > r { "green-blue" } else { "green" } } else if r > g { "violet" } else { "blue" }
+    "$bright, mostly $hue"
+}
+
+/// Which of nine parts of the picture.
+pub fn where_is(x: f32, y: f32) -> str {
+    let col = if x < 0.36 { "left" } else if x > 0.64 { "right" } else { "" }
+    let row = if y < 0.36 { "top" } else if y > 0.64 { "bottom" } else { "" }
+    if col == "" && row == "" { "middle" } else if col == "" { move row } else if row == "" { move col } else { "$row $col" }
+}
+
+priv fn Shot.tell(mut s: Shot, p: [Look], dense: bool) {
+    let (n, pan, tilt, zoom, change, busy): (f32, f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    let (same_x, same_y, same_z): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    let (light, r, g, b): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    let seen: Vec<(f32, f32, f32)> = []
+    let (dx, dy): (f32, f32) = (0.0, 0.0)
+    for i in s.first..(s.last + 1) {
+        let x: view Look = p[i]
+        light += x.light
+        r += x.red
+        g += x.green
+        b += x.blue
+        if i == s.first || p[i].time - p[i - 1].time > 1_000_000 { continue }
+        n += 1.0
+        pan += x.pan
+        tilt += x.tilt
+        zoom += x.zoom
+        change += x.change
+        busy += x.busy
+        if x.pan.abs() > 0.004 { same_x += if x.pan > 0.0 { 1.0 } else { -1.0 } }
+        if x.tilt.abs() > 0.006 { same_y += if x.tilt > 0.0 { 1.0 } else { -1.0 } }
+        if x.zoom.abs() > 0.008 { same_z += if x.zoom > 0.0 { 1.0 } else { -1.0 } }
+        if x.busy > 0.03 {
+            seen.push((x.x, x.y, x.busy))
+            dx += x.dx * x.busy
+            dy += x.dy * x.busy
+        }
+    }
+    let k = (s.last + 1 - s.first).to_f32()
+    s.light = light / k
+    s.hue = colour_of(r / k, g / k, b / k, light / k)
+    if n == 0.0 { return }
+    s.change = change / n
+    let says: Vec<str> = []
+    let (vx, vy, vz) = (pan / n, tilt / n, zoom / n)
+    // The picture goes left when the camera goes right.
+    if vx.abs() > 0.012 && same_x.abs() > n * 0.4 { says.push("the camera pans ${if vx < 0.0 { "right" } else { "left" }} ${pace(vx.abs())}") }
+    if vy.abs() > 0.02 && same_y.abs() > n * 0.4 { says.push("the camera tilts ${if vy < 0.0 { "down" } else { "up" }} ${pace(vy.abs())}") }
+    if vz.abs() > 0.015 && same_z.abs() > n * 0.4 { says.push("${if vz > 0.0 { "it moves in closer" } else { "it moves farther away" }} ${pace(vz.abs())}") }
+    if seen.len().to_f32() > n * 0.25 && seen.len() > 1 {
+        let q = std.num.max(seen.len() / 4, 1)
+        let (a, z) = (mean_of(seen, 0, q), mean_of(seen, seen.len() - q, seen.len()))
+        let (wa, wz) = (where_is(a.0, a.1), where_is(z.0, z.1))
+        let much = busy / n
+        let what = if much > 0.45 { "much of the picture moves by itself" } else if much > 0.15 { "something large moves" } else { "something small moves" }
+        let way = if (a.0 - z.0).abs() + (a.1 - z.1).abs() > 0.22 && wa != wz { ", from the $wa to the $wz" } else { ", mostly at the ${where_is((a.0 + z.0) * 0.5, (a.1 + z.1) * 0.5)}" }
+        let (tx, ty) = (dx / seen.len().to_f32(), dy / seen.len().to_f32())
+        let dir = if (tx.abs() + ty.abs()) < 0.012 { "" } else if tx.abs() > ty.abs() { ", going ${if tx > 0.0 { "right" } else { "left" }}" } else { ", going ${if ty > 0.0 { "down" } else { "up" }}" }
+        says.push("$what$way$dir")
+    }
+    if says.len() == 0 { says.push(if s.change < 0.004 { "nothing moves" } else if s.change < 0.02 { "hardly anything moves" } else { "it changes without a clear direction" }) }
+    let all = ""
+    for i in 0..says.len() { all = if i == 0 { says[0].clone() } else { "$all; ${says[i]}" } }
+    s.moves = move all
+    // Where nothing happens for a while.
+    if !dense { return }
+    let begin = p[s.first].time
+    for i in (s.first + 1)..(s.last + 2) { if i > s.last || p[i].change > 0.004 {
+        let end = p[if i > s.last { s.last } else { i - 1 }].time
+        if end - begin > 1_500_000 && end - begin < s.to - s.from - 500_000 { s.stills.push((begin, end)) }
+        if i <= s.last { begin = p[i].time }
+    } }
+}
+
+priv fn mean_of(v: Vec<(f32, f32, f32)>, a: u64, b: u64) -> (f32, f32) {
+    let (x, y, w): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for i in a..b {
+        x += v[i].0 * v[i].2
+        y += v[i].1 * v[i].2
+        w += v[i].2
+    }
+    (x / w, y / w)
+}
+
+priv fn pace(v: f32) -> str { if v < 0.05 { "very slowly" } else if v < 0.15 { "slowly" } else if v < 0.45 { "steadily" } else { "fast" } }
+
+/// Which moments to show: `n` of them, spread by how much changes and a little by time, every shot
+/// at least once as long as there are enough.
+pub fn choose(p: [Look], s: [Shot], n: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if s.len() == 0 || n == 0 { return [] }
+    // What each shot is worth.
+    let worth: Vec<f64> = []
+    let (long, all): (f64, f64) = (0.0, 0.0)
+    for x in s {
+        long += (x.to - x.from).to_f64()
+        for i in (x.first + 1)..(x.last + 1) { all += p[i].change.to_f64() }
+    }
+    for x in s {
+        let c: f64 = 0.0
+        for i in (x.first + 1)..(x.last + 1) { c += p[i].change.to_f64() }
+        worth.push((x.to - x.from).to_f64() / std.num.max(long, 1.0) * 0.55 + c / std.num.max(all, 0.0001) * 0.45)
+    }
+    let many = std.Vec.filled<u64>(s.len(), 0)
+    if s.len() >= n {
+        // More shots than pictures: those that last or do the most.
+        for _ in 0..n {
+            let best: u64 = s.len()
+            for i in 0..s.len() { if many[i] == 0 && (best == s.len() || worth[i] > worth[best]) { best = i } }
+            if best < s.len() { many[best] = 1 }
+        }
+    } else {
+        for i in 0..s.len() { many[i] = 1 }
+        for _ in s.len()..n {
+            let best: u64 = 0
+            for i in 1..s.len() { if worth[i] / (many[i].to_f64() + 0.5) > worth[best] / (many[best].to_f64() + 0.5) { best = i } }
+            many[best] += 1
+        }
+    }
+    for i in 0..s.len() {
+        let x: view Shot = s[i]
+        let k = many[i]
+        if k == 0 { continue }
+        // Along what adds up, not along the clock.
+        let sum: Vec<(i64, f64)> = [(x.from, 0.0f64)]
+        let run: f64 = 0.0
+        let c: f64 = 0.0
+        for j in (x.first + 1)..(x.last + 1) { c += p[j].change.to_f64() }
+        let last = x.from
+        for j in (x.first + 1)..(x.last + 1) {
+            run += p[j].change.to_f64() / std.num.max(c, 0.0001) * 0.5 + (p[j].time - last).to_f64() / std.num.max(x.to - x.from, 1).to_f64() * 0.5
+            last = p[j].time
+            sum.push((p[j].time, run))
+        }
+        run += (x.to - last).to_f64() / std.num.max(x.to - x.from, 1).to_f64() * 0.5
+        sum.push((x.to, run))
+        for m in 0..k {
+            let at = run * (m.to_f64() + 0.5) / k.to_f64()
+            let t = x.from
+            for j in 1..sum.len() { if sum[j].1 >= at && sum[j - 1].1 <= at {
+                let part = (at - sum[j - 1].1) / std.num.max(sum[j].1 - sum[j - 1].1, 0.0000001)
+                t = sum[j - 1].0 + ((sum[j].0 - sum[j - 1].0).to_f64() * part).to_i64()
+                break
+            } }
+            // Not on the cut itself.
+            let edge = std.num.min((x.to - x.from) / 5, 150_000)
+            out.push(std.num.clamp(t, x.from + edge, std.num.max(x.to - edge, x.from + edge)))
+        }
+    }
+    move out
+}

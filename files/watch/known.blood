@@ -1,0 +1,140 @@
+/// All that's known about a film, or about a stretch of it.
+namespace watch
+
+pub struct Known {
+    pub name: str = "", pub title: str = "", pub shape: str = "", pub size: u64 = 0
+    pub long: i64 = 0, pub from: i64 = 0, pub to: i64 = 0, pub w: u64 = 0, pub h: u64 = 0, pub fps: f64 = 0.0, pub turn: u64 = 0
+    pub picture: Option<u64> = .None, pub code: str = "", pub missing: str = ""
+    pub sounds: Vec<str> = [], pub voices: Vec<play.Voice> = [], pub voice: str = "", pub chapters: Vec<(i64, str)> = []
+    pub wholes: Vec<i64> = [], pub looks: Vec<Look> = [], pub dense: bool = false, pub shots: Vec<Shot> = []
+    pub heard: Heard = Heard {}, pub events: Vec<(i64, i64, str)> = [], pub cues: Vec<captions.Cue> = []
+}
+
+/// What to find out. `voice`: which captions, by their language, or nothing for the first.
+pub struct Wish { pub from: i64 = 0, pub to: i64 = -1, pub study: bool = true, pub listen: bool = true, pub words: bool = true, pub voice: str = "" }
+
+/// Opens the film at `path` and finds out what's wished; what's wrong, if it can't.
+pub fn know(path: [u8], wish: Wish, mut eye: Eye, cache: [u8], mut k: Known) -> str needs { tape.Source, movie.Own, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let got = try tape.open()
+    let Ok(x) = move got else { return "it isn't a film or sound that can be read" }
+    let t = move x
+    k.name = std.text.from_utf8_lossy(disk.name_of(path))
+    k.title = t.title.clone()
+    k.shape = t.shape.clone()
+    k.long = t.long
+    if disk.stat(path) is .Some(m) { k.size = m.size }
+    for c in t.chapters { k.chapters.push((c.time, c.name.clone())) }
+    let sound: Option<u64> = .None
+    for i in 0..t.tracks.len() { if t.tracks[i].sort == .Sound {
+        let s: view tape.Track = t.tracks[i]
+        k.sounds.push("${if s.lang != "" && s.lang != "und" { "${play.language(s.lang)} " } else { "" }}${s.name}${if s.channels == 1 { " mono" } else if s.channels == 2 { " stereo" } else { " ${s.channels} channels" }}")
+        if sound is .None && play.Ear.new(s) is .Some(_) { sound = .Some(i) }
+    } }
+    if t.pictures() is .Some(n) {
+        let v: view tape.Track = t.tracks[n]
+        k.code = v.name.clone()
+        k.fps = v.fps
+        k.turn = v.turn.to_u64() / 90 % 4
+        k.w = if v.show[0] > 0 { v.show[0].to_u64() } else { v.w.to_u64() }
+        k.h = if v.show[1] > 0 { v.show[1].to_u64() } else { v.h.to_u64() }
+        if k.turn & 1 == 1 { std.mem.swap(mut k.w, mut k.h) }
+        k.wholes = t.wholes()
+        if play.can_show(v) && k.w > 0 && k.h > 0 { k.picture = .Some(n) } else { k.missing = v.name.clone() }
+    }
+    k.from = std.num.clamp(wish.from, 0, std.num.max(k.long - 1, 0))
+    k.to = if wish.to < 0 || wish.to > k.long { k.long } else { std.num.max(wish.to, k.from + 1) }
+    k.voices = play.voices(t.tracks, path)
+    let (from, to, words) = (k.from, k.to, wish.words)
+    // The one asked for, else one that's shown by itself, else the first.
+    let best: Option<play.Voice> = .None
+    for v in k.voices { if wish.voice != "" && (play.short_of(v.lang) == play.short_of(wish.voice) || v.title == wish.voice) && best is .None { best = .Some(v.clone()) } }
+    if wish.voice == "" { for v in k.voices { if best is .None && !v.forced { best = .Some(v.clone()) } } }
+    if best is .Some(v) { k.voice = if v.lang != "" { play.language(v.lang) } else if v.title != "" { v.title.clone() } else { "captions" } }
+    let picture = k.picture
+    let (cues, heard, looks, dense): (Vec<captions.Cue>, Heard, Vec<Look>, bool) = ([], Heard {}, [], false)
+    let what = Plan { track: picture ?? 0, from, to, fps: k.fps, w: k.w, h: k.h, turn: k.turn, wholes: k.wholes.clone() }
+    let deep = wish.study && picture is .Some(_)
+    let listen = wish.listen
+    // What was found out once needn't be found out again.
+    let mark = if cache.len() > 0 && deep && listen { note_at(cache, path, from, to) } else { [] }
+    let had = recall(mark, mut k)
+    if had {
+        deep = false
+        listen = false
+    }
+    scope {
+        let a = fork { spoken(best, words, from, to) }
+        let b = fork { if listen && sound is .Some(n) { hear(n, from, to) } else { Heard {} } }
+        if deep {
+            let r = survey(what, mut eye)
+            dense = r.1
+            looks = r.0
+        }
+        cues = std.tasks.Task.join_ok(move a)
+        heard = std.tasks.Task.join_ok(move b)
+    }
+    k.cues = move cues
+    if !had {
+        k.heard = move heard
+        k.dense = dense
+        k.looks = move looks
+        if mark.len() > 0 && k.looks.len() > 0 { k.note(mark) }
+    }
+    k.events = k.heard.events()
+    k.shots = shots(k.looks, from, to, k.dense, k.wholes)
+    ""
+}
+
+priv fn spoken(v: Option<play.Voice>, want: bool, from: i64, to: i64) -> Vec<captions.Cue> needs { tape.Source, std.os.Libc } {
+    if !want { return [] }
+    let Some(x) = v else { return [] }
+    let g = play.Gather.of(x, from)
+    // Until all is there, or what's asked for.
+    while !g.done && !g.beyond(to) { g.on(256) }
+    let out: Vec<captions.Cue> = []
+    for c in g.cues { if c.to > from && c.from < to { out.push(c.same()) } }
+    move out
+}
+
+struct Plan { track: u64, from: i64, to: i64, fps: f64, w: u64, h: u64, turn: u64, wholes: Vec<i64> }
+
+/// Looks through the film: all of it when that's quick, otherwise a moment after every whole
+/// picture. Whether it was all of it.
+fn survey(p: Plan, mut eye: Eye) -> (Vec<Look>, bool) needs { tape.Source, movie.Own, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let fps = if p.fps > 0.0 { p.fps } else { 30.0 }
+    let long = p.to - p.from
+    let work = long.to_f64() / 1000000.0 * fps * (p.w * p.h).to_f64() / 2073600.0
+    let keys: Vec<i64> = []
+    for k in p.wholes { if k >= p.from && k < p.to { keys.push(k) } }
+    let dense = work < 5000.0 || keys.len() < 3
+    let spans: Vec<Span> = []
+    if dense {
+        let step = std.num.max(std.num.max(long / 1200, 100_000), (1000000.0 / fps).to_i64())
+        // Cut into a few pieces, each from a whole picture on, so that a gap costs nothing.
+        let s = Span { from: p.from, to: p.to, wants: [], rough: true }
+        let t = p.from
+        while t < p.to {
+            s.wants.push(t)
+            t += step
+        }
+        spans.push(move s)
+    } else {
+        let most: u64 = 260
+        let n = std.num.min(keys.len(), most)
+        for i in 0..n {
+            let k = keys[i * keys.len() / n]
+            spans.push(Span { from: k, to: k + 330_000, wants: [k, k + 110_000, k + 220_000, k + 330_000], rough: true })
+        }
+    }
+    let (w, h): (u64, u64) = if p.w >= p.h { (160, std.num.max(160 * p.h / p.w, 32)) } else { (std.num.max(160 * p.w / p.h, 32), 160) }
+    let out: Vec<Look> = []
+    fetch(mut eye, p.track, spans, Frame { w, h, turn: p.turn }, |g: Got| {
+        let l = Look.of(g.time, g.px, w, h)
+        let n = out.len()
+        // The same picture again when nothing came since.
+        if n > 0 && out[n - 1].time >= l.time { return }
+        out.push(move l)
+    })
+    compare_all(mut out)
+    (move out, dense)
+}

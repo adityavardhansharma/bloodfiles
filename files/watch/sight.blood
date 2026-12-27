@@ -1,0 +1,183 @@
+/// Pictures out of a film at given times, made side by side.
+namespace watch
+
+/// A stretch to go through, and the times in it that are wanted, in order. `rough`: pictures no
+/// other needs are left out, which is about twice as fast.
+pub struct Span { pub from: i64, pub to: i64, pub wants: Vec<i64>, pub rough: bool = false }
+
+/// How each is painted: how large, and which part of the picture, as parts of it.
+@derive(Copy)
+pub struct Frame { pub w: u64, pub h: u64, pub x: f64 = 0.0, pub y: f64 = 0.0, pub cw: f64 = 1.0, pub ch: f64 = 1.0, pub turn: u64 = 0 }
+
+/// A picture that was wanted: which one, when it's really from, and blue, green, red and nothing
+/// for each point.
+pub struct Got { pub n: u64, pub time: i64, pub px: Vec<u8> }
+
+priv const HELD: u64 = 24
+
+/// Those who make the pictures. They stay for as long as there are questions.
+pub struct Eye { crew: movie.Crew, hands: u64 }
+
+/// `me`: this program, which is started again to make the pictures.
+pub fn Eye.open(me: [u8]) -> Option<Eye> needs { std.os.Libc, movie.Own, ipc.Messages, std.sys.Process } {
+    let hands = std.num.clamp(std.os.cpu_count(), 2, 16)
+    let Some(crew) = movie.Crew.new(hands, me, (try ipc.memory_file()).ok() ?? -1) else { return .None }
+    .Some(Eye { crew: move crew, hands })
+}
+
+pub fn Eye.close(move e: Eye) needs { movie.Own, std.sys.Process } {
+    let Eye { crew, .. } = move e
+    crew.end()
+}
+
+/// Fetches all that's wanted of track `track`; `each` gets them in order.
+fn fetch(mut eye: Eye, track: u64, spans: Vec<Span>, how: Frame, each: |Got| -> ()) needs { tape.Source, movie.Own, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let hands = eye.hands
+    let (jobs, pool, sheets) = (eye.crew.jobs, eye.crew.pool, eye.crew.canvases())
+    let out = std.sync.Channel.new<Got>(8)
+    scope {
+        let a = fork { reads(track, spans, how, jobs, pool, sheets, hands + 12, out) }
+        let last = std.sys.Clock.now()
+        loop {
+            let got = out.recv_timeout(20_000_000)
+            match move got {
+                .Ok(g) => {
+                    each(g)
+                    last = std.sys.Clock.now()
+                }
+                .Err(e) => {
+                    if e is .Closed { break }
+                    let now = std.sys.Clock.now()
+                    // Someone may have fallen over a broken picture.
+                    if now - last > 400_000_000 {
+                        eye.crew.mend()
+                        last = now
+                    }
+                }
+            }
+        }
+        std.tasks.Task.join_ok(move a)
+    }
+    std.sync.Channel.release(move out)
+}
+
+@derive(Copy)
+priv struct Held { n: u64, time: i64, ring: u64 }
+
+/// `base`: what no bell has rung with before.
+priv struct Hanging { all: std.VecDeque<Held>, turn: u64, base: u64 }
+
+/// Whether a unit is a piece of a picture made from ones before and after it: hardly ever needed
+/// by others.
+priv fn between_others(u: [u8]) -> bool {
+    if u.len() < 4 || u[0] & 31 != 1 { return false }
+    if u[0] >> 5 & 3 == 0 { return true }
+    // Two numbers, each with as many zeros before it as it has bits behind its first.
+    let bits = u[1].to_u32() << 16 | u[2].to_u32() << 8 | u[3].to_u32()
+    let (at, kind): (u32, u32) = (0, 0)
+    for _ in 0..2 {
+        let zeros: u32 = 0
+        while at + zeros < 23 && bits >> (23 - at - zeros) & 1 == 0 { zeros += 1 }
+        if at + zeros * 2 >= 23 { return false }
+        kind = (bits >> (23 - at - zeros * 2) & ((1u32 << (zeros + 1)) - 1)) - 1
+        at += zeros * 2 + 1
+    }
+    kind % 5 == 1
+}
+
+priv fn reads(track: u64, spans: Vec<Span>, how: Frame, jobs: movie.Queue, pool: movie.Pool, sheets: movie.Canvases, ahead: u64, out: std.sync.Channel<Got>) needs { tape.Source, movie.Own, std.sys.Clock } {
+    let got = try tape.open()
+    if move got is .Ok(x) {
+        let t = move x
+        t.only(track)
+        let f = movie.Front4.new(ahead)
+        let (first, wide) = movie.setup(t.tracks[track].setup)
+        let one = (how.w * how.h * 4 + 4095) & ~4095u64
+        let room = std.num.clamp(sheets.room / one, 1, HELD)
+        let h = Hanging { all: std.VecDeque.new(), turn: 0, base: (std.sys.Clock.now() >> 10) + 1 }
+        let n: u64 = 0
+        let spare: i64 = if t.tracks[track].fps > 0.0 { (2500000.0 / t.tracks[track].fps).to_i64() } else { 200_000 }
+        for s in spans {
+            let _ = t.seek(s.from)
+            for u in first { if (try f.unit(u, 0, pool)) is .Ok(j) { if j is .Some(job) { jobs.push(job) } } }
+            let i: u64 = 0
+            let before: Option<movie.Shown> = .None
+            let after: u64 = 0
+            loop {
+                let more = t.packet()
+                let end = more is .None
+                if move more is .Some(p) {
+                    // Pictures are stored before some that are shown earlier: a few more, then it's enough.
+                    if p.time > s.to { after += 1 }
+                    if after > 20 || p.key && p.time > s.to { end = true } else { for u in movie.pieces(p.d, wide) {
+                        if s.rough && between_others(u) { continue }
+                        // Nobody needs this one, and it isn't about to be shown.
+                        if !s.rough && u.len() > 0 && u[0] & 31 == 1 && u[0] >> 5 & 3 == 0 && i < s.wants.len() && p.time + spare < s.wants[i] { continue }
+                        let j = try f.unit(u, p.time, pool)
+                        if move j is .Ok(k) { if move k is .Some(job) { jobs.push(job) } }
+                    } }
+                }
+                if end { if f.flush(pool) is .Some(j) { jobs.push(j) } }
+                let ready = std.mem.take(mut f.out)
+                for x in ready {
+                    // The one that's on the screen at that moment: the last that begins by then.
+                    while i < s.wants.len() && x.time > s.wants[i] {
+                        let y = before ?? x
+                        paint(n + i, y, how, one, room, jobs, pool, sheets, mut h, out)
+                        i += 1
+                    }
+                    if before is .Some(b) { pool.drop(b.pic.slot) }
+                    before = .Some(x)
+                }
+                if end || i >= s.wants.len() { break }
+            }
+            while i < s.wants.len() {
+                if before is .Some(b) { paint(n + i, b, how, one, room, jobs, pool, sheets, mut h, out) }
+                i += 1
+            }
+            if before is .Some(b) { pool.drop(b.pic.slot) }
+            // What's left over belongs to nobody.
+            if f.flush(pool) is .Some(j) { jobs.push(j) }
+            for x in f.out { pool.drop(x.pic.slot) }
+            f.out = []
+            n += s.wants.len()
+        }
+        while h.all.len() > 0 { hand(mut h, how, one, room, sheets, out) }
+    }
+    out.close()
+}
+
+priv fn paint(n: u64, p: movie.Shown, how: Frame, one: u64, room: u64, jobs: movie.Queue, pool: movie.Pool, sheets: movie.Canvases, mut h: Hanging, out: std.sync.Channel<Got>) needs { movie.Own } {
+    if h.all.len() >= room { hand(mut h, how, one, room, sheets, out) }
+    let i = h.turn % room
+    h.turn += 1
+    pool.hold(p.pic.slot)
+    let (pw, ph) = (how.w.to_f64() / how.cw, how.h.to_f64() / how.ch)
+    jobs.push(movie.Want { to: sheets.at + i * one, step: how.w * 4, w: how.w, h: how.h, x: -(how.x * pw).to_i64(), y: -(how.y * ph).to_i64(), pw: std.num.max((pw + 0.5).to_u64(), 1), ph: std.num.max((ph + 0.5).to_u64(), 1), turn: how.turn, bell: sheets.bell(i), ring: h.base + h.turn }.job(p))
+    h.all.push_back(Held { n, time: p.time, ring: h.turn })
+}
+
+/// The oldest that's hanging goes out, when it's dry.
+priv fn hand(mut h: Hanging, how: Frame, one: u64, room: u64, sheets: movie.Canvases, out: std.sync.Channel<Got>) needs { movie.Own } {
+    let Some(x) = h.all.pop_front() else { return }
+    let i = (x.ring - 1) % room
+    let good = sheets.rang(i, h.base + x.ring, 3000)
+    if good { let _ = out.send(Got { n: x.n, time: x.time, px: sheets.look(i * one, how.w * how.h * 4) }) }
+}
+
+/// Wanted times put into stretches: those that hang on the same whole picture together.
+pub fn spans_of(times: [i64], wholes: [i64]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let last: i64 = -1
+    for t in times {
+        let k: i64 = 0
+        for i in 0..wholes.len() { if wholes[i] <= t { k = i.to_i64() + 1 } }
+        let n = out.len()
+        if n > 0 && k == last && k > 0 {
+            out[n - 1].wants.push(t)
+            out[n - 1].to = t
+        } else { out.push(Span { from: t, to: t, wants: [t] }) }
+        last = k
+    }
+    move out
+}

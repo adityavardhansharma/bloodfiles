@@ -1,0 +1,356 @@
+/// The questions that can be asked of a film, and their answers: words, and pictures that carry
+/// their number and their moment.
+namespace watch
+
+@derive(Copy, Eq)
+pub enum Ask {
+    /// All of it, or a stretch: where it cuts, what happens, and pictures of the moments that matter.
+    Whole
+    /// Single moments, as large and sharp as they are.
+    Moments
+    /// Pictures close together around one moment: how something moves.
+    Strip
+    /// Two moments side by side, with what's different marked.
+    Pair
+    /// Only what's said.
+    Words
+}
+
+pub struct Question {
+    pub ask: Ask = .Whole, pub wish: Wish = Wish {}, pub times: Vec<i64> = [], pub gap: i64 = 0
+    /// How many pictures, 0 for as many as fit; or how many tokens they may cost a model that looks.
+    pub frames: u64 = 0, pub budget: u64 = 0
+    /// The part of the picture that's wanted, as parts of it: from the left, from the top, width, height.
+    pub part: [f64; 4] = [0.0, 0.0, 1.0, 1.0], pub apart: bool = false, pub find: str = "", pub quality: u32 = 88
+}
+
+/// A picture file: its name, its bytes, and what's on it.
+pub struct Page { pub name: str, pub d: Vec<u8>, pub w: u64, pub h: u64 }
+pub struct Answer { pub text: str = "", pub data: str = "", pub pages: Vec<Page> = [], pub wrong: str = "", pub cost: u64 = 0 }
+
+const PAPER: u32 = 0x101010
+const LINE: u32 = 0xe8324c
+
+/// About what a picture of this size costs a model that looks at it.
+pub fn tokens(w: u64, h: u64) -> u64 { (w * h + 749) / 750 }
+
+/// Answers. The film must be open as the `Source`.
+pub fn answer(path: [u8], q: Question, mut eye: Eye, cache: [u8]) -> Answer needs { tape.Source, movie.Own, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let a = Answer {}
+    let k = Known {}
+    let whole = q.ask == .Whole
+    let words = whole || q.ask == .Words
+    let wish = Wish { from: q.wish.from, to: q.wish.to, study: whole && q.wish.study, listen: whole && q.wish.listen, words, voice: q.wish.voice.clone() }
+    a.wrong = know(path, wish, mut eye, cache, mut k)
+    if a.wrong != "" { return move a }
+    if q.ask == .Words {
+        a.said(k, q.find)
+        return move a
+    }
+    let Some(track) = k.picture else {
+        if !whole { a.wrong = "there are no pictures in it that can be shown${if k.missing != "" { ": it's ${k.missing}" } else { "" }}" } else {
+            a.text = "${k.head()}\n${k.story([], 60)}"
+            a.data = k.data([], [])
+        }
+        return move a
+    }
+    let pen = Pen.new()
+    match q.ask {
+        .Whole => {
+            let n = q.frames
+            let s = (k.to - k.from) / 1_000_000
+            if n == 0 { n = if s < 5 { 6 } else if s < 20 { 9 } else if s < 90 { 12 } else if s < 900 { 18 } else { 27 } }
+            let (_, _, pw, ph) = grid(k.w, k.h, 12)
+            if q.budget > 0 { n = std.num.max(q.budget / tokens(pw + 4, ph + LABEL + 4), 1) }
+            n = std.num.min(n, 400)
+            let times = choose(k.looks, k.shots, n)
+            // Looked at in steps, there's a moment close by that's quickly fetched.
+            if !k.dense { for i in 0..times.len() { times[i] = k.near(times[i]) } }
+            if k.shots.len() == 0 { for i in 0..n { times.push(k.from + (k.to - k.from) * (i * 2 + 1).to_i64() / (2 * n).to_i64()) } }
+            let shown = a.lay(k, track, times, q, pen, mut eye, false)
+            a.text = "${k.head()}${if k.from > 0 || k.to < k.long { "Here: ${clock(k.from)}–${clock(k.to)}\n" } else { "" }}${if k.shots.len() > 1 { "${k.shots.len()} shots${if k.dense { "" } else { " (looked at in steps: cuts between them may be missing)" }}\n" } else { "" }}\n${k.story(shown, 60)}"
+            a.data = k.data(shown, a.names())
+        }
+        .Moments => {
+            let shown = a.lay(k, track, q.times.clone(), q, pen, mut eye, true)
+            let out = ""
+            for p in shown { out = "$out#${p.n}  ${clock(p.time)}\n" }
+            a.text = move out
+            a.data = k.data(shown, a.names())
+        }
+        .Strip => {
+            let at = if q.times.len() > 0 { q.times[0] } else { k.from }
+            let n = if q.frames > 0 { std.num.min(q.frames, 60) } else { 9 }
+            let gap = if q.gap > 0 { q.gap } else { 100_000 }
+            let from = std.num.max(at - gap * (n / 2).to_i64(), 0)
+            let times: Vec<i64> = []
+            for i in 0..n { times.push(from + gap * i.to_i64()) }
+            let _ = a.lay(k, track, times, q, pen, mut eye, false)
+        }
+        .Pair => {
+            if q.times.len() < 2 {
+                a.wrong = "two moments are needed"
+                return move a
+            }
+            a.pair(k, track, q, pen, mut eye)
+        }
+        .Words => {}
+    }
+    if a.pages.len() == 0 && a.wrong == "" { a.wrong = "no picture could be made there" }
+    move a
+}
+
+/// The nearest moment that was looked at, in the same shot.
+fn Known.near(k: Known, t: i64) -> i64 {
+    let best = t
+    let off: i64 = 4_000_000
+    for s in k.shots { if t >= s.from && t < s.to { for i in s.first..(s.last + 1) {
+        let d = (k.looks[i].time - t).abs()
+        if d < off && k.looks[i].time > s.from + 60_000 {
+            off = d
+            best = k.looks[i].time
+        }
+    } } }
+    best
+}
+
+fn Answer.names(a: Answer) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in a.pages { out.push(p.name.clone()) }
+    move out
+}
+
+/// Only what's said; with `find` those lines it's in.
+fn Answer.said(mut a: Answer, k: Known, find: str) {
+    if k.voices.len() == 0 {
+        a.wrong = "there are no captions in it or beside it"
+        return
+    }
+    let want = low(find)
+    let (out, hits): (Vec<u8>, u64) = ([], 0)
+    let kept: Vec<captions.Cue> = []
+    for c in k.cues {
+        if want != "" && !low(c.words()).contains(want) { continue }
+        hits += 1
+        out.push_bytes(std.bytes.of_str("${clock(c.from)}–${clock(c.to)}  ${quoted(c)}\n"))
+        kept.push(c.same())
+    }
+    a.text = "${if want != "" { "“$find” is said $hits ${if hits == 1 { "time" } else { "times" }}" } else { "$hits lines" }}, ${k.voice}:\n${std.text.from_utf8_lossy(out)}"
+    let d = Known { name: k.name.clone(), title: k.title.clone(), long: k.long, from: k.from, to: k.to, w: k.w, h: k.h, fps: k.fps, code: k.code.clone(), cues: move kept }
+    a.data = d.data([], [])
+}
+priv fn low(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() { b[i] = std.text.ascii_lower(b[i]) }
+    std.text.from_utf8_lossy(b)
+}
+
+/// Makes the pictures and puts them on sheets. `large`: one to a page, as sharp as they are.
+fn Answer.lay(mut a: Answer, k: Known, track: u64, move times: Vec<i64>, q: Question, pen: Pen, mut eye: Eye, large: bool) -> Vec<Shown> needs { tape.Source, movie.Own, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let part = q.part
+    // The points there are in the wanted part.
+    let (sw, sh) = (std.num.max((k.w.to_f64() * part[2]).to_u64(), 2), std.num.max((k.h.to_f64() * part[3]).to_u64(), 2))
+    let n = times.len()
+    let (cols, rows, pw, ph) = grid(sw, sh, if large { 1 } else { std.num.max(n, 2) })
+    if large && q.times.len() > 0 {
+        // Never larger than it is, except small parts: those are easier to see large.
+        let by = std.num.min(pw.to_f64() / sw.to_f64(), if sw < 700 { 2.0 } else { 1.0 })
+        pw = std.num.max((sw.to_f64() * by).to_u64(), 2)
+        ph = std.num.max((sh.to_f64() * by).to_u64(), 2)
+    }
+    let one = large || q.apart
+    let each = if one { 1u64 } else { cols * rows }
+    let shown: Vec<Shown> = []
+    let sheet = Paper.new(1, 1, 0)
+    let (last, before): (i64, Option<Look>) = (-1, .None)
+    let small: (u64, u64) = if pw >= ph { (160, std.num.max(160 * ph / pw, 32)) } else { (std.num.max(160 * pw / ph, 32), 160) }
+    let moves = ""
+    fetch(mut eye, track, spans_of(times, k.wholes), Frame { w: pw, h: ph, x: part[0], y: part[1], cw: part[2], ch: part[3], turn: k.turn }, |g: Got| {
+        // Two times on one picture: once is enough.
+        if g.time == last && q.ask != .Strip { return }
+        let i = shown.len()
+        let on = i % each
+        if on == 0 {
+            if i > 0 { a.page(sheet, q) }
+            let left = n - std.num.min(g.n, n)
+            let here = if one { 1 } else { std.num.min(each, std.num.max(left, 1)) }
+            let wide = std.num.min(cols, here)
+            sheet = if one { Paper.new(pw, ph + LABEL, PAPER) } else { Paper.new(wide * (pw + 4) - 4, (here + cols - 1) / cols * (ph + LABEL + 4) - 4, PAPER) }
+        }
+        let (x, y) = if one { (0u64, 0u64) } else { (on % cols * (pw + 4), on / cols * (ph + LABEL + 4)) }
+        sheet.put(x, y + LABEL, g.px, pw, ph)
+        let shot: u64 = 0
+        for j in 0..k.shots.len() { if g.time >= k.shots[j].from { shot = j } }
+        let e = sheet.write(pen, x.to_f32() + 5.0, y.to_f32() + 17.0, 15.0, "#${i + 1}", 0xffffff)
+        let e = sheet.write(pen, e + 9.0, y.to_f32() + 17.0, 15.0, clock(g.time), 0xffd9a0)
+        let e = if last >= 0 && !large { sheet.write(pen, e + 9.0, y.to_f32() + 17.0, 13.0, "+${sec(g.time - last)} s", 0xa8a8a8) } else { e }
+        if k.shots.len() > 1 { let _ = sheet.write(pen, e + 9.0, y.to_f32() + 17.0, 13.0, "shot ${shot + 1}", 0xa8a8a8) }
+        if q.ask == .Strip {
+            let l = Look.of(g.time, shrink(g.px, pw, ph, small.0, small.1), small.0, small.1)
+            let what = ""
+            if before is .Some(b) {
+                l.moved(compare(b, l))
+                what = between(l)
+                if l.busy > 0.03 && l.dx.abs() + l.dy.abs() > 0.02 {
+                    let dt = (g.time - last).to_f32() / 1000000.0
+                    let (mx, my) = (x.to_f32() + l.x * pw.to_f32(), (y + LABEL).to_f32() + l.y * ph.to_f32())
+                    sheet.arrow(mx - l.dx * dt * pw.to_f32(), my - l.dy * dt * ph.to_f32(), mx, my, LINE)
+                }
+            }
+            moves = "$moves#${i + 1}  ${clock(g.time)}  ${if what == "" { "" } else { what }}\n"
+            before = .Some(move l)
+        }
+        last = g.time
+        shown.push(Shown { n: i + 1, time: g.time, shot, sheet: a.pages.len() })
+    })
+    if shown.len() > 0 { a.page(sheet, q) }
+    if q.ask == .Strip {
+        a.text = "$moves(Red arrows show what moved since the picture before, where that's clear.)\n"
+        a.data = k.data(shown, a.names())
+    }
+    move shown
+}
+
+/// What happened between two pictures close together.
+priv fn between(l: Look) -> str {
+    if l.change < 0.002 { return "the same" }
+    let says: Vec<str> = []
+    if l.pan.abs() > 0.02 { says.push("everything goes ${if l.pan > 0.0 { "right" } else { "left" }}") }
+    if l.tilt.abs() > 0.03 { says.push("everything goes ${if l.tilt > 0.0 { "down" } else { "up" }}") }
+    if l.zoom.abs() > 0.03 { says.push(if l.zoom > 0.0 { "it gets closer" } else { "it gets farther" }) }
+    if l.busy > 0.03 {
+        let (x, y) = (l.dx, l.dy)
+        let to = if x.abs() + y.abs() < 0.02 { "changes" } else if x.abs() > y.abs() * 2.0 { if x > 0.0 { "goes right" } else { "goes left" } } else if y.abs() > x.abs() * 2.0 { if y > 0.0 { "goes down" } else { "goes up" } } else { "goes ${if y > 0.0 { "down" } else { "up" }} and ${if x > 0.0 { "right" } else { "left" }}" }
+        says.push("something at the ${where_is(l.x, l.y)} $to")
+    }
+    if l.turned > 0.4 { says.push("a different picture") }
+    if says.len() == 0 { "little changes" } else { listed(says, "; ") }
+}
+
+fn Answer.page(mut a: Answer, p: Paper, q: Question) {
+    a.cost += tokens(p.w, p.h)
+    a.pages.push(Page { name: "${if q.ask == .Whole { "film" } else if q.ask == .Strip { "strip" } else if q.ask == .Pair { "pair" } else { "moment" }}-${a.pages.len() + 1}.jpg", d: p.jpeg(q.quality), w: p.w, h: p.h })
+}
+
+/// Fewer points, each the middle of those it stands for. Blue, green, red, nothing.
+fn shrink(px: [u8], w: u64, h: u64, to_w: u64, to_h: u64) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(to_w * to_h * 4)
+    for y in 0..to_h { for x in 0..to_w {
+        let (x0, x1, y0, y1) = (x * w / to_w, std.num.max((x + 1) * w / to_w, x * w / to_w + 1), y * h / to_h, std.num.max((y + 1) * h / to_h, y * h / to_h + 1))
+        let (a, b, c): (u32, u32, u32) = (0, 0, 0)
+        for j in y0..std.num.min(y1, h) { for i in x0..std.num.min(x1, w) {
+            let k = (j * w + i) * 4
+            a += px[k].to_u32()
+            b += px[k + 1].to_u32()
+            c += px[k + 2].to_u32()
+        } }
+        let n = ((std.num.min(y1, h) - y0) * (std.num.min(x1, w) - x0)).to_u32()
+        let k = (y * to_w + x) * 4
+        out[k] = (a / n).to_u8()
+        out[k + 1] = (b / n).to_u8()
+        out[k + 2] = (c / n).to_u8()
+    } }
+    move out
+}
+
+/// An arrow two points thick.
+fn Paper.arrow(mut p: Paper, x0: f32, y0: f32, x1: f32, y1: f32, c: u32) {
+    let (dx, dy) = (x1 - x0, y1 - y0)
+    let long = (dx * dx + dy * dy).sqrt()
+    if long < 9.0 { return }
+    let n = long.ceil().to_u64()
+    for i in 0..(n + 1) {
+        let t = i.to_f32() / n.to_f32()
+        p.fill((x0 + dx * t).to_i64() - 1, (y0 + dy * t).to_i64() - 1, 3, 3, c)
+    }
+    let (ux, uy) = (dx / long, dy / long)
+    let head = std.num.min(long * 0.5, 14.0)
+    for i in 0..(head.to_u64() + 1) {
+        let t = i.to_f32()
+        p.fill((x1 - ux * t - uy * t * 0.6).to_i64() - 1, (y1 - uy * t + ux * t * 0.6).to_i64() - 1, 3, 3, c)
+        p.fill((x1 - ux * t + uy * t * 0.6).to_i64() - 1, (y1 - uy * t - ux * t * 0.6).to_i64() - 1, 3, 3, c)
+    }
+}
+
+/// Two moments beside each other; boxes around what's different.
+fn Answer.pair(mut a: Answer, k: Known, track: u64, q: Question, pen: Pen, mut eye: Eye) needs { tape.Source, movie.Own, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let part = q.part
+    let (sw, sh) = (std.num.max((k.w.to_f64() * part[2]).to_u64(), 2), std.num.max((k.h.to_f64() * part[3]).to_u64(), 2))
+    let (_, _, pw, ph) = grid(sw, sh, 2)
+    let two: Vec<(i64, Vec<u8>)> = []
+    let first = q.times[0] <= q.times[1]
+    let times: Vec<i64> = if first { [q.times[0], q.times[1]] } else { [q.times[1], q.times[0]] }
+    fetch(mut eye, track, spans_of(times, k.wholes), Frame { w: pw, h: ph, x: part[0], y: part[1], cw: part[2], ch: part[3], turn: k.turn }, |g: Got| two.push((g.time, g.px.clone())))
+    if two.len() < 2 { return }
+    if !first { two.swap(0, 1) }
+    let s = Paper.new(pw * 2 + 4, ph + LABEL, PAPER)
+    for i in 0..2u64 {
+        let x = i * (pw + 4)
+        s.put(x, LABEL, two[i].1, pw, ph)
+        let e = s.write(pen, x.to_f32() + 5.0, 17.0, 15.0, if i == 0 { "before" } else { "after" }, 0xffffff)
+        let _ = s.write(pen, e + 9.0, 17.0, 15.0, clock(two[i].0), 0xffd9a0)
+    }
+    let boxes = differ(two[0].1, two[1].1, pw, ph)
+    let part_of: u64 = 0
+    let out = ""
+    for b in boxes { part_of += b.2 * b.3 }
+    let much = part_of.to_f64() / (pw * ph).to_f64()
+    if boxes.len() == 0 { out = "Nothing is different.\n" } else if much > 0.7 { out = "Nearly all of the picture is different: another shot, or the camera moved.\n" } else {
+        for i in 0..std.num.min(boxes.len(), 12) {
+            let b = boxes[i]
+            for j in 0..2u64 { s.frame((b.0 + j * (pw + 4)).to_i64(), (b.1 + LABEL).to_i64(), b.2, b.3, 2, LINE) }
+            out = "$out${i + 1}. at the ${where_is((b.0 + b.2 / 2).to_f32() / pw.to_f32(), (b.1 + b.3 / 2).to_f32() / ph.to_f32())}: ${b.2 * 100 / pw}% × ${b.3 * 100 / ph}% of the picture, from ${b.0 * 100 / pw}%,${b.1 * 100 / ph}%\n"
+        }
+        if boxes.len() > 12 { out = "$out…and ${boxes.len() - 12} smaller ones\n" }
+    }
+    a.page(s, q)
+    a.text = "Before: ${clock(two[0].0)}, after: ${clock(two[1].0)}. What's different is in red boxes:\n$out"
+    let bs: Vec<str> = []
+    for b in boxes { bs.push("[${sec((b.0 * 1000000 / pw).to_i64())},${sec((b.1 * 1000000 / ph).to_i64())},${sec((b.2 * 1000000 / pw).to_i64())},${sec((b.3 * 1000000 / ph).to_i64())}]") }
+    a.data = "{\"before\":${sec(two[0].0)},\"after\":${sec(two[1].0)},\"file\":${json(a.pages[0].name)},\"boxes\":[${listed(bs, ",")}]}"
+}
+
+/// Where two pictures of the same size differ: boxes, the largest first.
+fn differ(a: [u8], b: [u8], w: u64, h: u64) -> Vec<(u64, u64, u64, u64)> {
+    let cell: u64 = 16
+    let (cw, ch) = (w / cell, h / cell)
+    let hot = std.Vec.zeroed_u8(cw * ch)
+    for y in 0..ch { for x in 0..cw {
+        let sum: u64 = 0
+        for j in (y * cell)..((y + 1) * cell) { for i in (x * cell)..((x + 1) * cell) {
+            let k = (j * w + i) * 4
+            sum += apart(a[k], b[k]) + apart(a[k + 1], b[k + 1]) * 2 + apart(a[k + 2], b[k + 2])
+        } }
+        if sum > cell * cell * 4 * 9 { hot[y * cw + x] = 1 }
+    } }
+    let out: Vec<(u64, u64, u64, u64)> = []
+    for start in 0..(cw * ch) {
+        if hot[start] != 1 { continue }
+        hot[start] = 2
+        let todo: Vec<u64> = [start]
+        let (x0, y0, x1, y1) = (start % cw, start / cw, start % cw, start / cw)
+        let n: u64 = 0
+        while (try todo.pop()).ok() is .Some(p) {
+            let (x, y) = (p % cw, p / cw)
+            n += 1
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x)
+            y0 = std.num.min(y0, y)
+            y1 = std.num.max(y1, y)
+            // Gaps of one don't part them.
+            for j in (if y > 1 { y - 2 } else { 0 })..std.num.min(y + 3, ch) { for i in (if x > 1 { x - 2 } else { 0 })..std.num.min(x + 3, cw) { if hot[j * cw + i] == 1 {
+                hot[j * cw + i] = 2
+                todo.push(j * cw + i)
+            } } }
+        }
+        if n > 1 { out.push((x0 * cell, y0 * cell, (x1 + 1 - x0) * cell, (y1 + 1 - y0) * cell)) }
+    }
+    for i in 1..out.len() {
+        let k = i
+        while k > 0 && out[k].2 * out[k].3 > out[k - 1].2 * out[k - 1].3 {
+            out.swap(k, k - 1)
+            k -= 1
+        }
+    }
+    move out
+}
