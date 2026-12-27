@@ -1,0 +1,248 @@
+/// Whoever makes what the window shows: always the newest wish, never one that's old already.
+namespace easel
+
+/// What the window would like to see.
+pub struct Wish {
+    rev: u64 = 0, recipe: darkroom.Recipe = darkroom.Recipe {}
+    /// All of the picture with nothing cut away, to choose from.
+    whole: bool = false
+    /// Room there is, in points of the screen; how many of them one of the picture's is, 0 for as
+    /// many as fit; and what's in the middle, from 0 to 1.
+    w: u64 = 0, h: u64 = 0, zoom: f64 = 0.0, x: f64 = 0.5, y: f64 = 0.5
+    /// As it was: all of it, or only what's left of this line, from 0 to 1.
+    plain: bool = false, split: f32 = 0.0
+    looks: bool = false
+}
+
+/// What there is to see.
+pub struct Sight {
+    rev: u64 = 0, px: Vec<u8> = [], w: u64 = 0, h: u64 = 0
+    /// Where it lies in the room, and how large all of it is there.
+    x: f64 = 0.0, y: f64 = 0.0, all_w: f64 = 0.0, all_h: f64 = 0.0, zoom: f64 = 1.0
+    /// How many points there are of each amount of red, green, blue and light.
+    bars: Vec<u32> = []
+}
+
+pub struct News {
+    wish: Wish = Wish {}, quit: bool = false
+    sight: Sight = Sight {}, sights: u64 = 0
+    /// How large the picture is, once it's open; what's wrong with it.
+    full_w: u64 = 0, full_h: u64 = 0, trouble: str = "", opened: bool = false
+    /// Small ones, one for each look, side by side.
+    small: Vec<u8> = [], small_w: u64 = 0, small_h: u64 = 0, smalls: u64 = 0
+    save: Option<Vec<u8>> = .None, quality: u32 = 0, saved: Vec<u8> = [], saves: u64 = 0, failed: bool = false
+}
+
+pub struct Bench { news: std.sync.Shared<std.sync.Mutex<News>>, bell: kernel.Bell }
+
+fn Bench.tell(b: Bench, change: |mut News| -> ()) needs { std.os.Libc } {
+    std.sync.Shared.with_mutex<News, ()>(b.news, |mut n: News| change(mut n))
+    b.bell.ring()
+}
+
+/// The picture at half its size again and again; the first is as it is.
+priv struct Copies { all: Vec<image.Image>, exact: Option<image.Image>, exact_at: f64 }
+
+/// The smallest that still has all that can be seen.
+priv fn Copies.pick(c: Copies, by: f64) -> (u64, f64) {
+    let (i, k): (u64, f64) = (0, 1.0)
+    while i + 1 < c.all.len() && k * 0.5 >= by * 0.999 {
+        i += 1
+        k *= 0.5
+    }
+    (i, k)
+}
+
+fn work(b: Bench, path: [u8]) needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks, kernel.Calls } {
+    let got = try convert.read(path, 0)
+    let Ok(r) = move got else {
+        b.tell(|mut n: News| {
+            n.trouble = "It isn't a picture that can be read"
+            n.opened = true
+        })
+        return
+    }
+    let (i, _) = move r
+    let (fw, fh) = (i.w.to_u64(), i.h.to_u64())
+    let c = Copies { all: [move i], exact: .None, exact_at: 0.0 }
+    b.tell(|mut n: News| {
+        n.full_w = fw
+        n.full_h = fh
+        n.opened = true
+    })
+    let (done, looked): (u64, Option<darkroom.Recipe>) = (0, .None)
+    // The plate from before, and what it was made for.
+    let plate: Option<darkroom.Plate> = .None
+    let base: Option<darkroom.Plate> = .None
+    let (made_for, base_for): (Option<Wish>, Option<darkroom.Recipe>) = (.None, .None)
+    let out: Vec<u8> = []
+    loop {
+        let (wish, quit, save, quality) = std.sync.Shared.with_mutex<News, (Option<Wish>, bool, Option<Vec<u8>>, u32)>(b.news, |mut n: News| (if n.wish.rev != done && n.wish.w > 0 { .Some(n.wish.clone()) } else { .None }, n.quit, std.mem.replace(mut n.save, .None), n.quality))
+        if quit { return }
+        if move save is .Some(to) {
+            let r = std.sync.Shared.with_mutex<News, darkroom.Recipe>(b.news, |mut n: News| n.wish.recipe.clone())
+            let form = convert.form_of(kinds.ending(to)) ?? 0
+            let bad = convert.edit(path, to, r, convert.Want { form, quality })
+            b.tell(|mut n: News| {
+                n.saved = to.clone()
+                n.saves += 1
+                n.failed = bad != 0
+            })
+        }
+        let Some(x) = move wish else {
+            std.sys.Clock.sleep(std.time.millis(3))
+            continue
+        }
+        let x = move x
+        done = x.rev
+        // Smaller copies come with the first wish, when the window is already there.
+        while c.all.len() < 6 && c.all[c.all.len() - 1].w > 900 && c.all[c.all.len() - 1].h > 900 {
+            let l: view image.Image = c.all[c.all.len() - 1]
+            let half = halved(l)
+            c.all.push(move half)
+        }
+        let f = darkroom.Frame.of(x.recipe, fw, fh, x.whole)
+        let (tw, th) = (f.w.to_f64(), f.h.to_f64())
+        let fits = std.num.min(std.num.min(x.w.to_f64() / tw, x.h.to_f64() / th), 1.0)
+        let zoom = if x.zoom <= 0.0 { fits } else { x.zoom }
+        // Whole points of the screen, so that nothing gets blurred on the way.
+        let (all_w, all_h) = (std.num.max(std.f64.round(tw * zoom), 1.0), std.num.max(std.f64.round(th * zoom), 1.0))
+        let left = if all_w <= x.w.to_f64() { std.f64.floor((x.w.to_f64() - all_w) / 2.0) } else { std.f64.round(std.num.clamp(x.w.to_f64() / 2.0 - x.x * all_w, x.w.to_f64() - all_w, 0.0)) }
+        let top = if all_h <= x.h.to_f64() { std.f64.floor((x.h.to_f64() - all_h) / 2.0) } else { std.f64.round(std.num.clamp(x.h.to_f64() / 2.0 - x.y * all_h, x.h.to_f64() - all_h, 0.0)) }
+        let (sx, sy) = (std.num.max(-left, 0.0), std.num.max(-top, 0.0))
+        let (sw, sh) = (std.num.min(all_w - sx, x.w.to_f64()), std.num.min(all_h - sy, x.h.to_f64()))
+        let same = if made_for is .Some(m) { m.whole == x.whole && m.w == x.w && m.h == x.h && m.zoom == x.zoom && m.x == x.x && m.y == x.y && framed_alike(m.recipe, x.recipe) } else { false }
+        if !same {
+            // At a size that's looked at for longer it's made as well as can be.
+            if x.zoom <= 0.0 && zoom < 0.999 && (c.exact is .None || c.exact_at != zoom) && !x.whole {
+                let (ew, eh) = (std.num.max(std.f64.round(fw.to_f64() * zoom), 1.0), std.num.max(std.f64.round(fh.to_f64() * zoom), 1.0))
+                let (k, _) = c.pick(std.num.min(zoom * 2.0, 1.0))
+                let e = try image.resize_with_cap(c.all[k], ew.to_u32(), eh.to_u32(), 1 << 30)
+                if move e is .Ok(e) {
+                    c.exact = .Some(move e)
+                    c.exact_at = zoom
+                }
+            }
+            let part = f.part(sx / all_w * tw, sy / all_h * th, sw / all_w * tw, sh / all_h * th, sw.to_u64(), sh.to_u64())
+            let (k, by) = c.pick(zoom)
+            let p = if c.exact is .Some(e) && c.exact_at == zoom && !x.whole { darkroom.framed(e, part.on(e.w.to_f64() / fw.to_f64(), e.h.to_f64() / fh.to_f64()), zoom.to_f32()) } else { darkroom.framed(c.all[k], part.on(c.all[k].w.to_f64() / fw.to_f64(), c.all[k].h.to_f64() / fh.to_f64()), zoom.to_f32()) }
+            let _ = by
+            let p = move p
+            p.within(sx, sy, all_w, all_h)
+            p.calm(x.recipe.smooth)
+            plate = .Some(move p)
+            made_for = .Some(x.clone())
+        }
+        // How light it is around something is found out from all of it, not only from what's seen.
+        if x.recipe.near() && !(if base_for is .Some(q) { framed_alike(q, x.recipe) } else { false }) {
+            let k = std.num.min(640.0 / std.num.max(tw, th), 1.0)
+            let (bw, bh) = (std.num.max(std.f64.round(tw * k), 1.0), std.num.max(std.f64.round(th * k), 1.0))
+            let (n, _) = c.pick(k)
+            let q = darkroom.framed(c.all[n], f.part(0.0, 0.0, tw, th, bw.to_u64(), bh.to_u64()).on(c.all[n].w.to_f64() / fw.to_f64(), c.all[n].h.to_f64() / fh.to_f64()), 1.0)
+            let q = move q
+            q.study()
+            base = .Some(move q)
+            base_for = .Some(x.recipe.clone())
+        }
+        if plate is .Some(p) {
+            let bare = darkroom.Recipe {}
+            if x.recipe.near() { if base is .Some(q) { p.develop_with(x.recipe, q, mut out) } } else { p.develop(x.recipe, mut out) }
+            let bars = counted(out)
+            let was: Vec<u8> = []
+            if x.plain || x.split > 0.0 {
+                p.develop(bare, mut was)
+                // Left of the line it's as it was.
+                let to = if x.plain { p.w } else { std.num.clamp(x.split.to_f64() * all_w - sx, 0.0, p.w.to_f64()).to_u64() }
+                for y in 0..p.h { let _ = std.slice.copy_bytes(mut out[(y * p.w * 4)..((y * p.w + to) * 4)], was[(y * p.w * 4)..((y * p.w + to) * 4)]) }
+            }
+            let rev = x.rev
+            let (w, h) = (p.w, p.h)
+            let s = Sight { rev, px: std.mem.take(mut out), w, h, x: std.num.max(left, 0.0), y: std.num.max(top, 0.0), all_w, all_h, zoom, bars: move bars }
+            // What the window didn't take is used again.
+            out = std.sync.Shared.with_mutex<News, Vec<u8>>(b.news, |mut n: News| {
+                let old = std.mem.replace(mut n.sight, s.clone())
+                n.sights += 1
+                old.px.clone()
+            })
+            b.bell.ring()
+        }
+        if x.looks && !(if looked is .Some(q) { same_but_look(q, x.recipe) } else { false }) {
+            looked = .Some(x.recipe.clone())
+            b.looks(c, x.recipe, fw, fh)
+        }
+    }
+}
+
+/// Whether both keep the same part of the picture, with as much noise.
+priv fn framed_alike(a: darkroom.Recipe, b: darkroom.Recipe) -> bool { a.turn == b.turn && a.mirror == b.mirror && a.angle == b.angle && a.lean_x == b.lean_x && a.lean_y == b.lean_y && a.crop == b.crop && a.smooth == b.smooth }
+
+priv fn same_but_look(a: darkroom.Recipe, b: darkroom.Recipe) -> bool {
+    let a = a.clone()
+    a.look = b.look
+    a.amount = b.amount
+    a == b
+}
+
+/// How large the small ones are.
+const SMALL: u64 = 168
+
+/// The picture once with each look, small.
+priv fn Bench.looks(b: Bench, c: Copies, r: darkroom.Recipe, fw: u64, fh: u64) needs { std.os.Libc, std.tasks.Tasks } {
+    let f = darkroom.Frame.of(r, fw, fh, false)
+    // A square out of its middle.
+    let side = std.num.min(f.w, f.h).to_f64()
+    let n = c.all.len() - 1
+    let p = darkroom.framed(c.all[n], f.part((f.w.to_f64() - side) / 2.0, (f.h.to_f64() - side) / 2.0, side, side, SMALL, SMALL).on(c.all[n].w.to_f64() / fw.to_f64(), c.all[n].h.to_f64() / fh.to_f64()), 0.1)
+    let p = move p
+    if r.near() { p.study() }
+    let all: Vec<u8> = []
+    for i in 0..darkroom.LOOKS.len() {
+        let q = r.clone()
+        q.look = i.to_u32()
+        q.amount = 100.0
+        q.vignette = 0.0
+        q.sharpness = 0.0
+        let o: Vec<u8> = []
+        p.develop(q, mut o)
+        all.push_bytes(o)
+    }
+    b.tell(|mut m: News| {
+        m.small = all.clone()
+        m.small_w = SMALL
+        m.small_h = SMALL
+        m.smalls += 1
+    })
+}
+
+/// Every four points made one.
+priv fn halved(i: image.Image) -> image.Image needs { std.tasks.Tasks } {
+    let (w, h) = (std.num.max(i.w.to_u64() / 2, 1), std.num.max(i.h.to_u64() / 2, 1))
+    let (sw, px) = (i.w.to_u64() * 4, i.pixels.view_of())
+    let out = Vec.zeroed_u8(w * h * 4)
+    std.tasks.par_for_chunks_mut<u8>(mut out, w * 4 * 32, |k: u64, mut part: [u8]| for y in 0..(part.len() / (w * 4)) {
+        let (a, b) = ((k * 32 + y) * 2 * sw, ((k * 32 + y) * 2 + 1) * sw)
+        for x in 0..(w * 4) {
+            let j = x / 4 * 8 + x % 4
+            part[y * w * 4 + x] = ((px[a + j].to_u32() + px[a + j + 4].to_u32() + px[b + j].to_u32() + px[b + j + 4].to_u32() + 2) >> 2).to_u8()
+        }
+    })
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+}
+
+/// How often each amount of red, green, blue and light comes up; not every point is asked.
+priv fn counted(px: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.filled(1024, 0u32)
+    let step = std.num.max(px.len() / 4 / 200_000, 1) * 4
+    let i: u64 = 0
+    while i + 4 <= px.len() {
+        if px[i + 3] > 0 {
+            let (r, g, b) = (px[i].to_u64(), px[i + 1].to_u64(), px[i + 2].to_u64())
+            out[r] += 1
+            out[256 + g] += 1
+            out[512 + b] += 1
+            out[768 + (r * 77 + g * 150 + b * 29 >> 8)] += 1
+        }
+        i += step
+    }
+    move out
+}
