@@ -1,0 +1,88 @@
+/// Faster or slower with the voice as it was. Short pieces are laid over each other at another
+/// pace, each moved a little to where it goes on best from the one before.
+namespace sound
+
+pub struct Tempo {
+    speed: f64, ch: u64
+    /// Half a piece, and how far one may be moved, in steps of the sound.
+    half: u64, reach: u64, rise: Vec<f32>
+    /// What came in and isn't used up; the same for one ear, thinned out.
+    x: Vec<f32>, one: Vec<f32>
+    /// Where the next piece belongs, where the last one would go on, and its falling half.
+    at: f64, on: u64, tail: Vec<f32>, begun: bool
+}
+
+const THIN: u64 = 4
+
+pub fn Tempo.new(speed: f64, rate: u32, channels: u32) -> Tempo {
+    let half = rate.to_u64() / 50 / THIN * THIN
+    let rise: Vec<f32> = []
+    for i in 0..half {
+        let s = ((i.to_f64() + 0.5) / half.to_f64() * 1.5707963267948966).sin()
+        rise.push((s * s).to_f32())
+    }
+    Tempo { speed, ch: channels.to_u64(), half, reach: rate.to_u64() / 100 / THIN * THIN, rise: move rise, x: [], one: [], at: 0.0, on: 0, tail: [], begun: false }
+}
+
+/// Takes what comes in and adds what's to be heard to `out`.
+pub fn Tempo.pass(mut t: Tempo, x: [f32], mut out: Vec<f32>) {
+    if (t.speed - 1.0).abs() < 0.001 {
+        for v in x { out.push(v) }
+        return
+    }
+    for v in x { t.x.push(v) }
+    let (ch, half) = (t.ch, t.half)
+    let have = t.x.len() / ch
+    while t.one.len() < have / THIN {
+        let at = t.one.len() * THIN * ch
+        let s: f32 = 0.0
+        for i in 0..(THIN * ch) { s += t.x[at + i] }
+        t.one.push(s)
+    }
+    loop {
+        let want = t.at.to_u64()
+        if want + t.reach + 2 * half + THIN > have || t.on + half > have { break }
+        let from = want
+        if t.begun {
+            // The place near the wanted one that is most like what would have come next.
+            let (n, on) = (half / THIN, t.on / THIN)
+            let low = if want > t.reach { (want - t.reach) / THIN } else { 0 }
+            let best: f32 = -3.0e38
+            for k in low..((want + t.reach) / THIN) {
+                let (both, all): (f32, f32) = (0.0, 0.0001)
+                let i: u64 = 0
+                let (sb, sa) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
+                while i + 8 <= n {
+                    let a = std.simd.f32x8.load_slice(t.one, k + i)
+                    sb = std.simd.f32x8.fma(a, std.simd.f32x8.load_slice(t.one, on + i), sb)
+                    sa = std.simd.f32x8.fma(a, a, sa)
+                    i += 8
+                }
+                both = std.simd.f32x8.reduce_add(sb)
+                all += std.simd.f32x8.reduce_add(sa)
+                let like = both / all.sqrt()
+                if like > best {
+                    best = like
+                    from = k * THIN
+                }
+            }
+            for i in 0..half { for c in 0..ch { out.push(t.tail[i * ch + c] + t.x[(from + i) * ch + c] * t.rise[i]) } }
+        } else {
+            t.begun = true
+            for i in 0..(half * ch) { out.push(t.x[from * ch + i]) }
+        }
+        t.tail = []
+        for i in 0..half { for c in 0..ch { t.tail.push(t.x[(from + half + i) * ch + c] * t.rise[half - 1 - i]) } }
+        t.on = from + half
+        t.at += half.to_f64() * t.speed
+    }
+    // What nobody looks at any more goes.
+    let keep = std.num.min(t.on, if t.at > t.reach.to_f64() { t.at.to_u64() - t.reach } else { 0 })
+    let drop = std.num.min(keep, have) / 4096 * 4096
+    if drop > 0 {
+        t.x = t.x[(drop * ch)..t.x.len()].to_vec()
+        t.one = t.one[(drop / THIN)..t.one.len()].to_vec()
+        t.at -= drop.to_f64()
+        t.on -= drop
+    }
+}
