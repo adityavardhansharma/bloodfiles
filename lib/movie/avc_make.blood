@@ -38,8 +38,8 @@ struct Make4 {
     near: Vec<i32> = [], scale: Vec<i32> = [], home: Vec<i8> = []
     /// Memory of its own: numbers, half made copies, and the line above before it was smoothed.
     room: u64 = 0, line: [u64; 3] = [0; 3], room_size: u64 = 0, final: u64 = 0
-    /// The strip a row is made in, and where the planes would begin.
-    strip: u64 = 0, y: u64 = 0, u: u64 = 0, v: u64 = 0, ys: u64 = 0, cs: u64 = 0
+    /// Where the planes begin, how far lines are apart, and how many bytes a point is.
+    two: u64 = 1, y: u64 = 0, u: u64 = 0, v: u64 = 0, ys: u64 = 0, cs: u64 = 0
 }
 
 /// Where things lie in `room`.
@@ -48,8 +48,6 @@ const TALL: u64 = 1024
 const OTHER: u64 = 4096
 const TURNED: u64 = 6144
 const LINES: u64 = 8192
-/// Bytes left free beside the strip.
-const STRIP_EDGE: u64 = 64
 
 fn Make4.free(mut h: Make4) needs { Own } { if h.room != 0 { let _ = Own.munmap(h.room, h.room_size) } }
 
@@ -70,15 +68,18 @@ fn Make4.ready(mut h: Make4, pic: Pic, seq: Seq, poc: i32, holder: Option<Pic>) 
         h.far = std.Vec.filled(n, 0u8)
         h.free()
         let line = seq.mw * 32 + 256
-        h.ys = seq.mw * 32 + 2 * STRIP_EDGE + 63 & ~63u64
-        h.cs = seq.mw * 16 + 2 * STRIP_EDGE + 63 & ~63u64
-        h.room_size = LINES + 3 * line + 20 * h.ys + 24 * h.cs + 64
+        h.room_size = LINES + 3 * line
         h.room = Own.mmap(HERE + (HERE >> 1), h.room_size, 3, 0x22, -1, 0)
         assert h.room & HERE != 0 && h.room >> 47 == 0
-        h.strip = h.room + LINES + 3 * line + 63 & ~63u64
         for c in 0..3u64 { h.line[c] = h.room + LINES + c * line + 128 }
     } else { for i in 0..n { h.of[i] = 0 } }
     h.pic = pic
+    h.two = if pic.wide { 2 } else { 1 }
+    h.y = pic.y
+    h.u = pic.u
+    h.v = pic.v
+    h.ys = pic.ys
+    h.cs = pic.cs
     h.seq = seq.clone()
     h.poc = poc
     h.holder = holder
@@ -91,7 +92,6 @@ fn Make4.ready(mut h: Make4, pic: Pic, seq: Seq, poc: i32, holder: Option<Pic>) 
     h.now = 0
     h.final = 0
     h.seen_col = 0
-    h.next_row(0)
 }
 
 /// Makes a whole picture. What can't be read is taken from the one before.
@@ -211,6 +211,7 @@ fn Make4.slice(mut h: Make4, move d: Vec<u8>, first: u64) -> u64 needs { std.Uns
                 if run > 0 { run -= 1 } else { counted = false }
             }
         }
+        if h.head.kind != I && at % h.mw > 0 { h.ahead(at % h.mw, at / h.mw) }
         if skipped { h.skip(at) } else if (try h.block(at)) is .Err(_) {
             h.of[at] = 0
             return at
@@ -285,23 +286,18 @@ fn Make4.lost(mut h: Make4, at: u64) needs { std.Unsafe, Near, Own } {
     h.refs = [[-1; 40]; 2]
     h.mvs = [[0; 40]; 2]
     h.stow(mx, my, true)
-    let to = h.y + my * 16 * h.ys + mx * 32
+    // Pictures of a series are all laid out alike.
     let old: Option<Pic> = h.holder
-    if old is .Some(o) {
-        let _ = o.wait(0, ALL_DONE)
-        let two: u64 = if o.wide { 2 } else { 1 }
-        for y in 0..16u64 { pu(to + y * h.ys, gp(o.y + (my * 16 + y) * o.ys + mx * 16 * two, o.wide)) }
-        if !h.grey { for y in 0..8u64 {
-            let (k, j) = ((my * 8 + y) * h.cs + mx * 16, (my * 8 + y) * o.cs + mx * 8 * two)
-            keep(h.u + k, gp(o.u + j, o.wide), 8)
-            keep(h.v + k, gp(o.v + j, o.wide), 8)
-        } }
-    } else {
-        for y in 0..16u64 { pb(to + y * h.ys, std.simd.i16x16.splat((h.top >> 1).to_i16())) }
-        if !h.grey { for y in 0..8u64 {
-            let k = (my * 8 + y) * h.cs + mx * 16
-            pa(h.u + k, std.simd.i16x8.splat((h.top_c >> 1).to_i16()))
-            pa(h.v + k, std.simd.i16x8.splat((h.top_c >> 1).to_i16()))
+    if old is .Some(o) { let _ = o.wait(0, ALL_DONE) }
+    for c in 0..(if h.grey { 1u64 } else { 3 }) {
+        let (n, step): (u64, u64) = if c == 0 { (16, h.ys) } else { (8, h.cs) }
+        let k = my * n * step + mx * n * h.two
+        let to = (if c == 0 { h.y } else if c == 1 { h.u } else { h.v }) + k
+        for y in 0..n { for i in 0..(n * h.two / 8) {
+            let at = y * step + i * 8
+            let v: u64 = if h.pic.wide { (if c == 0 { h.top } else { h.top_c } >> 1).to_u64() * 0x1000100010001 } else { 0x7F7F7F7F7F7F7F7F }
+            if old is .Some(o) { v = g64((if c == 0 { o.y } else if c == 1 { o.u } else { o.v }) + k + at) }
+            p64(to + at, v)
         } }
     }
     if (at + 1) % h.mw == 0 { h.row(my) }
@@ -442,14 +438,14 @@ fn Make4.block(mut h: Make4, at: u64) needs { std.Unsafe, Near, Own } fails { fi
     } else { h.moved = false }
     h.qp[at] = h.last_qp.to_i8()
     let q = (h.last_qp + 6 * (h.seq.bd.to_i32() - 8)).to_u64()
-    let to = h.y + my * 16 * h.ys + mx * 32
-    let s = h.ys
+    let to = h.y + my * 16 * h.ys + mx * 16 * h.two
+    let (s, two, wide) = (h.ys, h.two, h.pic.wide)
     let ones = kind < 32
     let corner = l && a && h.of[at - h.mw - 1] == h.now && !(alone && h.kind[at - h.mw - 1] & INTRA == 0)
     let ahead = a && mx + 1 < h.mw && h.of[at - h.mw + 1] == h.now && !(alone && h.kind[at - h.mw + 1] & INTRA == 0)
-    let above = h.line[0] + mx * 32
+    let above = h.line[0] + mx * 16 * two
     if whole {
-        whole16(to, s, above, 16, ((kind - 1) % 4).to_u8(), gl, ga, corner, h.top)
+        whole16(to, s, above, 16, ((kind - 1) % 4).to_u8(), gl, ga, h.top, wide)
         let dc: [i32; 16] = [0; 16]
         let any = h.numbers(DC16, 16, if h.arith { h.dc_near(at, 0, l, a, side, up) } else { h.about(at, 0, 0, 0, l, a, side, up) })?
         if any > 0 {
@@ -469,17 +465,17 @@ fn Make4.block(mut h: Make4, at: u64) needs { std.Unsafe, Near, Own } fails { fi
             let first = dc[y * 4 + x]
             if n == 0 && first == 0 { continue }
             h.square(n, 1, q, 0)
-            add4(to + y * 4 * s + x * 8, s, h.room, first, n == 0, h.top)
+            if wide { add4(to + y * 4 * s + x * 8, s, h.room, first, n == 0, h.top) } else { add4s(to + y * 4 * s + x * 4, s, h.room, first, n == 0) }
         }
         h.any[at] = 0xFFFF
     } else if h.t8[at] {
         for i in 0..4u64 {
             let (x, y) = (i % 2 * 2, i / 2 * 2)
-            let p = to + y * 4 * s + x * 8
+            let p = to + y * 4 * s + x * 4 * two
             if ones {
                 let right = if y == 0 { if x == 0 { ga } else { ahead } } else { x == 0 }
                 let back = if x > 0 && y > 0 { true } else if x > 0 { ga } else if y > 0 { gl } else { corner }
-                small8(p, s, if y == 0 { above + x * 8 } else { p - s }, modes[y * 4 + x], x > 0 || gl, y > 0 || ga, back, right, h.top)
+                small8(p, s, if y == 0 { above + x * 4 * two } else { p - s }, modes[y * 4 + x], x > 0 || gl, y > 0 || ga, back, right, h.top, wide)
             }
             if parts >> i.to_u32() & 1 == 1 {
                 let n: u64 = 0
@@ -498,18 +494,18 @@ fn Make4.block(mut h: Make4, at: u64) needs { std.Unsafe, Near, Own } fails { fi
                 }
                 if n > 0 {
                     h.any[at] |= 0x33u16 << (y * 4 + x).to_u16()
-                    add8(p, s, h.room, h.top)
+                    if wide { add8(p, s, h.room, h.top) } else { add8s(p, s, h.room) }
                 }
             }
         }
     } else {
         for i in 0..16u64 {
             let (x, y) = spot4(i)
-            let p = to + y * 4 * s + x * 8
+            let p = to + y * 4 * s + x * 4 * two
             if ones {
                 let right = if y == 0 { if x < 3 { ga } else { ahead } } else { x != 3 && (x != 1 || y == 2) }
                 let back = if x > 0 && y > 0 { true } else if x > 0 { ga } else if y > 0 { gl } else { corner }
-                small4(p, s, if y == 0 { above + x * 8 } else { p - s }, modes[y * 4 + x], x > 0 || gl, y > 0 || ga, back, right, h.top)
+                small4(p, s, if y == 0 { above + x * 4 * two } else { p - s }, modes[y * 4 + x], x > 0 || gl, y > 0 || ga, back, right, h.top, wide)
             }
             if parts >> (i / 4).to_u32() & 1 == 1 {
                 let n = h.numbers(FOUR, 16, if h.arith { h.flags(at, 0, x, y, l, a, side, up, ones) } else { h.about(at, 0, x, y, l, a, side, up) })?
@@ -518,7 +514,7 @@ fn Make4.block(mut h: Make4, at: u64) needs { std.Unsafe, Near, Own } fails { fi
                     h.any[at] |= 1u16 << (y * 4 + x).to_u16()
                     let one = n == 1 && h.spots[0] == 0
                     h.square(n, 0, q, if ones { 0 } else { 3 })
-                    add4(p, s, h.room, 0, one, h.top)
+                    if wide { add4(p, s, h.room, 0, one, h.top) } else { add4s(p, s, h.room, 0, one) }
                 }
             }
         }
@@ -608,7 +604,7 @@ fn Make4.raw(mut h: Make4, at: u64, mx: u64, my: u64) needs { std.Unsafe, Near }
     let b = if h.arith { film.Bits { d: std.mem.take(mut h.a.d), at: h.a.byte() * 8 } } else { film.Bits { d: std.mem.take(mut h.b.d), at: h.b.at + 7 & ~7u64 } }
     for c in 0..(if h.grey { 1u64 } else { 3 }) {
         let (n, bits, p, s): (u64, u64, u64, u64) = if c == 0 { (16, h.seq.bd.to_u64(), h.y, h.ys) } else { (8, h.seq.bdc.to_u64(), if c == 1 { h.u } else { h.v }, h.cs) }
-        for y in 0..n { for x in 0..n { p16(p + (my * n + y) * s + (mx * n + x) * 2, b.n(bits).to_i16()) } }
+        for y in 0..n { for x in 0..n { if h.pic.wide { p16(p + (my * n + y) * s + (mx * n + x) * 2, b.n(bits).to_i16()) } else { p8(p + (my * n + y) * s + mx * n + x, b.n(bits).to_u8()) } } }
     }
     if h.arith {
         let from = b.at + 7 >> 3
@@ -636,7 +632,8 @@ fn Make4.square(mut h: Make4, n: u64, from: u64, q: u64, plane: u64) needs { std
     for i in 0..n {
         let at = film.ZIG4[(h.spots[i].to_u64() & 15) + from & 15].to_u64()
         let x = h.level[i] * h.small[table + at]
-        p32(h.room + ((at & 3) << 2 | at >> 2) * 4, (if q >= 24 { x << (s - 4).to_i32() } else { x + (1i32 << (3 - s).to_i32()) >> (4 - s).to_i32() }).to_u32())
+        let (k, v) = ((at & 3) << 2 | at >> 2, if q >= 24 { x << (s - 4).to_i32() } else { x + (1i32 << (3 - s).to_i32()) >> (4 - s).to_i32() })
+        if h.pic.wide { p32(h.room + k * 4, v.to_u32()) } else { p16(h.room + k * 2, v.to_i16()) }
     }
 }
 
@@ -649,17 +646,18 @@ fn Make4.eight(mut h: Make4, q: u64, from: u64, step: u64, n: u64, ones: bool) n
     for i in 0..n {
         let at = film.ZIG8[h.spots[i].to_u64() * step + from & 63].to_u64()
         let x = h.level[i] * h.large[table + at]
-        p32(h.room + ((at & 7) << 3 | at >> 3) * 4, (if q >= 36 { x << (s - 6).to_i32() } else { x + (1i32 << (5 - s).to_i32()) >> (6 - s).to_i32() }).to_u32())
+        let (k, v) = ((at & 7) << 3 | at >> 3, if q >= 36 { x << (s - 6).to_i32() } else { x + (1i32 << (5 - s).to_i32()) >> (6 - s).to_i32() })
+        if h.pic.wide { p32(h.room + k * 4, v.to_u32()) } else { p16(h.room + k * 2, v.to_i16()) }
     }
 }
 
 @overflow(wrap)
 fn Make4.colour(mut h: Make4, at: u64, mx: u64, my: u64, parts: u32, mode: u32, l: bool, a: bool, side: u64, up: u64, ones: bool, gl: bool, ga: bool, corner: bool) needs { std.Unsafe, Near } fails { film.Trouble } {
-    let s = h.cs
-    let to: [u64; 2] = [h.u + my * 8 * s + mx * 16, h.v + my * 8 * s + mx * 16]
-    if ones { for c in 0..2u64 { if mode == 0 { middles(to[c], s, h.line[c + 1] + mx * 16, gl, ga, h.top_c) } else {
+    let (s, two, wide) = (h.cs, h.two, h.pic.wide)
+    let to: [u64; 2] = [h.u + my * 8 * s + mx * 8 * two, h.v + my * 8 * s + mx * 8 * two]
+    if ones { for c in 0..2u64 { if mode == 0 { middles(to[c], s, h.line[c + 1] + mx * 8 * two, gl, ga, h.top_c, wide) } else {
         // Of colour the middle comes first, then up and down.
-        whole16(to[c], s, h.line[c + 1] + mx * 16, 8, match mode { 1 => 1, 2 => 0, _ => 3 }, gl, ga, corner, h.top_c)
+        whole16(to[c], s, h.line[c + 1] + mx * 8 * two, 8, match mode { 1 => 1, 2 => 0, _ => 3 }, gl, ga, h.top_c, wide)
     } } }
     if parts == 0 { return }
     let more = 6 * (h.seq.bdc.to_i32() - 8)
@@ -687,7 +685,7 @@ fn Make4.colour(mut h: Make4, at: u64, mx: u64, my: u64, parts: u32, mode: u32, 
         let first = dc[c * 4 + i]
         if n == 0 && first == 0 { continue }
         h.square(n, 1, q[c], c + which)
-        add4(to[c] + y * 4 * s + x * 8, s, h.room, first, n == 0, h.top_c)
+        if wide { add4(to[c] + y * 4 * s + x * 8, s, h.room, first, n == 0, h.top_c) } else { add4s(to[c] + y * 4 * s + x * 4, s, h.room, first, n == 0) }
     } }
 }
 

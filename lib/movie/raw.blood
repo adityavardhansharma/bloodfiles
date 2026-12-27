@@ -87,6 +87,8 @@ fn Ground.join(at: u64, pid: str, fd: str) -> Option<Ground> needs { Own, std.os
     let got = Own.mmap(at, GROUND, 3, 0x104001, f, 0)
     let _ = Own.close(f)
     if got != at { return .None }
+    // Large pages, for whoever touches them first: that's nearly always us.
+    let _ = Own.madvise(at + PICS_AT, GROUND - PICS_AT, 14)
     .Some(Ground { at, fd: -1 })
 }
 
@@ -158,6 +160,8 @@ struct One16 { v: i16 = 0 }
 @repr(C)
 struct One32 { v: u32 = 0 }
 @repr(C)
+struct One64 { v: u64 = 0 }
+@repr(C)
 struct Four16 { v: [i16; 4] = [0; 4] }
 @repr(C)
 struct By16 { v: [u8; 16] = [0; 16] }
@@ -165,16 +169,21 @@ struct By16 { v: [u8; 16] = [0; 16] }
 struct By32 { v: [u8; 32] = [0; 32] }
 
 pub shareable extern service Near {
+    /// Has a line of memory brought near: the compiler knows an instruction for that. To read or to
+    /// write it (1), how near (3: all the way), and that it's data.
+    fn soon(at: std.ffi.Ptr<u8>, write: i32, near: i32, data: i32) = "llvm.prefetch.p0";
     fn g8(mut to: One8, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
     fn g16(mut to: One16, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
     fn g32(mut to: One32, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
     fn g64(mut to: Four16, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
+    fn g64w(mut to: One64, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
     fn g128(mut to: By16, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
     fn g256(mut to: By32, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
     fn p8(to: std.ffi.MutPtr<u8>, from: One8, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
     fn p16(to: std.ffi.MutPtr<u8>, from: One16, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
     fn p32(to: std.ffi.MutPtr<u8>, from: One32, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
     fn p64(to: std.ffi.MutPtr<u8>, from: Four16, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
+    fn p64w(to: std.ffi.MutPtr<u8>, from: One64, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
     fn p128(to: std.ffi.MutPtr<u8>, from: By16, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
     fn p256(to: std.ffi.MutPtr<u8>, from: By32, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
 }
@@ -190,6 +199,10 @@ fn g8(p: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(sure(p)).rea
 fn g16(p: u64) -> i16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i16>(sure(p)).read() }
 @inline(always)
 fn g32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(sure(p)).read() }
+@inline(always)
+fn g64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(sure(p)).read() }
+@inline(always)
+fn p64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(sure(p)).write(v) }
 @inline(always)
 fn p8(p: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(sure(p)).write(v) }
 @inline(always)
@@ -371,22 +384,14 @@ fn put16(p: u64, v: simd<u8, 16>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw
 @inline(always)
 fn g8x16(p: u64) -> simd<u8, 16> needs { std.Unsafe } { std.simd.u8x16.from_array(std.ffi.Ptr.from_raw<[u8; 16]>(sure(p)).read()) }
 
-/// Lines `from` to `to` of a plane are done: out of the strip they were made in, where `strip`
-/// would be the plane's beginning, into the picture, edges and all.
+/// Lines `from` to `to` of the plane at `at` are done: around the picture everything's as at its
+/// edge.
 @overflow(wrap)
-fn settle(at: u64, step: u64, strip: u64, ss: u64, w: u64, h: u64, from: u64, to: u64, wide: bool) needs { std.Unsafe, Near } {
+fn frame(at: u64, step: u64, w: u64, h: u64, from: u64, to: u64, wide: bool) needs { std.Unsafe, Near } {
     let two: u64 = if wide { 2 } else { 1 }
-    let low = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 128, 128, 128, 128, 128, 128, 128, 128])
-    let high = std.simd.u8x16.from_array([128, 128, 128, 128, 128, 128, 128, 128, 0, 2, 4, 6, 8, 10, 12, 14])
     for y in from..to {
-        let (l, m) = (at + y * step, strip + y * ss)
-        let i: u64 = 0
-        if wide { copied(l, m, w * 2) } else { while i < w {
-            r_put16(l + i, std.simd.u8x16.swizzle(r_g8x16(m + i * 2), low) | std.simd.u8x16.swizzle(r_g8x16(m + i * 2 + 16), high))
-            i += 16
-        } }
-        let (a, b) = (r_g16(m), r_g16(m + w * 2 - 2))
-        let (a, b) = if wide { (std.simd.i16x16.splat(a), std.simd.i16x16.splat(b)) } else { (std.simd.i16x16.splat(a * 257), std.simd.i16x16.splat(b * 257)) }
+        let l = at + y * step
+        let (a, b) = if wide { (std.simd.i16x16.splat(r_g16(l)), std.simd.i16x16.splat(r_g16(l + w * 2 - 2))) } else { (std.simd.i16x16.splat((r_g16(l) & 255) * 257), std.simd.i16x16.splat((r_g16(l + w - 2) >> 8 & 255) * 257)) }
         for i in 0..(EDGE * two / 32) {
             r_pb(l - EDGE * two + i * 32, a)
             r_pb(l + w * two + i * 32, b)
