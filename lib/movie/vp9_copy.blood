@@ -65,78 +65,148 @@ priv fn c_put(mut mem: movie.World, p: u64, v: simd<i16, 16>, n: u64, both: bool
     if n == 8 { std.bytes.store_u64_le_slice(mut mem.v, p & movie.SEA, std.bytes.load_u64_le(c, 0)) } else { std.bytes.store_u32_le_slice(mut mem.v, p & movie.SEA, std.bytes.load_u32_le(c, 0)) }
 }
 
-/// Eight neighbours, `u` apart, by how much each counts. Of points of one byte: what doesn't fit
-/// sixteen bits runs over, and comes back once the middle of what's possible is taken off.
+/// A line that's surely in the `World`.
+@inline(always)
+priv fn c_sure(mem: movie.World, at: u64, wide: bool) -> simd<i16, 16> { if wide { std.simd.i16x16.load(mem.v, at) } else { std.simd.i16x16.widen_u8(std.simd.u8x16.load(mem.v, at)) } }
+/// Eight neighbours, `u` apart from `q` on, by how much each counts. Of points of one byte: all but
+/// the nearest that counts most fit sixteen bits, and with that one it stops at the most. `way`:
+/// 0 the middle four alone; 1 the outermost are -1 and both sides are alike, or 2 only the second
+/// and the seventh are; 3 the outermost are -1; 4 anything.
 @inline(always)
 @overflow(wrap)
-priv fn eight(mem: movie.World, p: u64, u: u64, k: [simd<i16, 16>; 8], from_half: bool, sides: bool, ones: bool) -> simd<i16, 16> {
-    let sum = c_line(mem, p - u, from_half) * k[2] + c_line(mem, p, from_half) * k[3] + c_line(mem, p + u, from_half) * k[4] + c_line(mem, p + 2 * u, from_half) * k[5]
-    if ones { sum = sum - c_line(mem, p - 3 * u, from_half) + c_line(mem, p - 2 * u, from_half) * k[1] + c_line(mem, p + 3 * u, from_half) * k[6] - c_line(mem, p + 4 * u, from_half) } else if sides { sum = sum + c_line(mem, p - 3 * u, from_half) * k[0] + c_line(mem, p - 2 * u, from_half) * k[1] + c_line(mem, p + 3 * u, from_half) * k[6] + c_line(mem, p + 4 * u, from_half) * k[7] }
-    let v = ((sum + all9(64 - 16384)) >> all9(7)) + all9(128)
-    std.simd.i16x16.min(all9(255), std.simd.i16x16.max(all9(0), v))
+priv fn eight(mem: movie.World, q: u64, u: u64, k: [simd<i16, 16>; 8], big: u64, from_half: bool, way: u64) -> simd<i16, 16> {
+    let most = c_sure(mem, q + (big & 7) * u, from_half) * k[3]
+    let rest = c_sure(mem, q + (7 - big & 7) * u, from_half) * k[4]
+    let (c, d) = (c_sure(mem, q + 2 * u, from_half), c_sure(mem, q + 5 * u, from_half))
+    let sum = rest + all9(64) + (if way == 1 { (c + d) * k[2] } else { c * k[2] + d * k[5] })
+    if way > 0 {
+        let (b, e) = (c_sure(mem, q + u, from_half), c_sure(mem, q + 6 * u, from_half))
+        sum = sum + (if way < 3 { (b + e) * k[1] } else { b * k[1] + e * k[6] })
+        let (a, f) = (c_sure(mem, q, from_half), c_sure(mem, q + 7 * u, from_half))
+        sum = if way < 4 { sum - a - f } else { sum + a * k[0] + f * k[7] }
+    }
+    std.simd.i16x16.max(all9(0), std.simd.i16x16.sat_add(sum, most) >> all9(7))
+}
+/// Which way it goes with these.
+@inline(always)
+priv fn way_of(k: [i16; 8]) -> u64 { if k[0] | k[1] | k[6] | k[7] == 0 { 0 } else if k[0] == -1 && k[7] == -1 { if k[1] != k[6] { 3 } else if k[2] == k[5] && k[3] == k[4] { 1 } else { 2 } } else { 4 } }
+/// Sixteenth `f`, as eight times sixteen, the nearer of the middle two first; and which that is.
+@inline(always)
+priv fn spread9(k: [i16; 8]) -> ([simd<i16, 16>; 8], u64) {
+    let v: [simd<i16, 16>; 8] = [std.simd.i16x16.splat(0); 8]
+    for i in 0..8u64 { v[i] = std.simd.i16x16.splat(k[i]) }
+    if k[3] >= k[4] { (v, 3) } else {
+        v[3] = std.simd.i16x16.splat(k[4])
+        v[4] = std.simd.i16x16.splat(k[3])
+        (v, 4)
+    }
+}
+
+/// From lines `s` apart to lines `ts` apart, `n` wide, those that count `u` apart.
+@inline(always)
+@overflow(wrap)
+priv fn lines(mut mem: movie.World, t: u64, ts: u64, p: u64, s: u64, u: u64, h: u64, n: u64, k: [simd<i16, 16>; 8], big: u64, way: u64, from_half: bool, to_half: bool, both: bool) {
+    let u = if u == 1 || u == 32 { u } else { u & movie.STEP }
+    let (q, t) = (p - 3 * u, t)
+    for _ in 0..h {
+        let v = eight(mem, q & movie.SEA, u, k, big, from_half, way)
+        if to_half { c_pb(mut mem, t, v) } else { c_put(mut mem, t, v, n, both, false) }
+        q += s
+        t += ts
+    }
+}
+@inline(always)
+priv fn ways(mut mem: movie.World, t: u64, ts: u64, p: u64, s: u64, u: u64, h: u64, n: u64, k: [simd<i16, 16>; 8], big: u64, way: u64, from_half: bool, to_half: bool, both: bool) {
+    match way {
+        0 => lines(mut mem, t, ts, p, s, u, h, n, k, big, 0, from_half, to_half, both)
+        1 => lines(mut mem, t, ts, p, s, u, h, n, k, big, 1, from_half, to_half, both)
+        2 => lines(mut mem, t, ts, p, s, u, h, n, k, big, 2, from_half, to_half, both)
+        3 => lines(mut mem, t, ts, p, s, u, h, n, k, big, 3, from_half, to_half, both)
+        _ => lines(mut mem, t, ts, p, s, u, h, n, k, big, 4, from_half, to_half, both)
+    }
+}
+/// All columns, across (`u` 1) or down.
+@inline(always)
+@overflow(wrap)
+priv fn columns(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, u: u64, w: u64, h: u64, f: u64, both: bool) {
+    let k = movie.TAPS9[f & 63]
+    let way = way_of(k)
+    let (v, big) = spread9(k)
+    let x: u64 = 0
+    while x + 16 <= w {
+        ways(mut mem, to + x, ts, from + x, s, u, h, 16, v, big, way, false, false, both)
+        x += 16
+    }
+    if w - x >= 8 {
+        ways(mut mem, to + x, ts, from + x, s, u, h, 8, v, big, way, false, false, both)
+        x += 8
+    }
+    if x < w { ways(mut mem, to + x, ts, from + x, s, u, h, 4, v, big, way, false, false, both) }
+}
+@inline(never)
+priv fn across8(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64, h: u64, f: u64) { columns(mut mem, to, ts, from, s, 1, w, h, f, false) }
+@inline(never)
+priv fn down8(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64, h: u64, f: u64) { columns(mut mem, to, ts, from, s, s, w, h, f, false) }
+/// Across, then down.
+@inline(always)
+@overflow(wrap)
+priv fn twice(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64, h: u64, fx: u64, fy: u64, half: u64, both: bool) {
+    let (kx, ky) = (movie.TAPS9[fx & 63], movie.TAPS9[fy & 63])
+    let (wx, wy) = (way_of(kx), way_of(ky))
+    let (vx, bx) = spread9(kx)
+    let (vy, by) = spread9(ky)
+    let x: u64 = 0
+    while x < w {
+        ways(mut mem, half, 32, from + x - 3 * s, s, 1, h + 7, 16, vx, bx, wx, false, true, false)
+        let n: u64 = if w - x >= 16 { 16 } else if w - x >= 8 { 8 } else { 4 }
+        ways(mut mem, to + x, ts, half + 96, 32, 32, h, n, vy, by, wy, true, false, both)
+        x += n
+    }
 }
 /// The same of points of two bytes, with sums of 32 bits. `k`: how much each counts, in pairs.
 @inline(always)
 @overflow(wrap)
 priv fn across_far(mem: movie.World, p: u64, k: [simd<i16, 16>; 4], top: simd<i16, 16>) -> simd<i16, 16> {
     let (r, by) = (std.simd.i32x8.splat(64), std.simd.i32x8.splat(7))
-    let e = std.simd.i16x16.madd(c_gb(mem, p - 6), k[0]) + std.simd.i16x16.madd(c_gb(mem, p - 2), k[1]) + std.simd.i16x16.madd(c_gb(mem, p + 2), k[2]) + std.simd.i16x16.madd(c_gb(mem, p + 6), k[3])
-    let o = std.simd.i16x16.madd(c_gb(mem, p - 4), k[0]) + std.simd.i16x16.madd(c_gb(mem, p), k[1]) + std.simd.i16x16.madd(c_gb(mem, p + 4), k[2]) + std.simd.i16x16.madd(c_gb(mem, p + 8), k[3])
+    let q = p - 6 & movie.SEA
+    let e = std.simd.i16x16.madd(c_sure(mem, q, true), k[0]) + std.simd.i16x16.madd(c_sure(mem, q + 4, true), k[1]) + std.simd.i16x16.madd(c_sure(mem, q + 8, true), k[2]) + std.simd.i16x16.madd(c_sure(mem, q + 12, true), k[3])
+    let o = std.simd.i16x16.madd(c_sure(mem, q + 2, true), k[0]) + std.simd.i16x16.madd(c_sure(mem, q + 6, true), k[1]) + std.simd.i16x16.madd(c_sure(mem, q + 10, true), k[2]) + std.simd.i16x16.madd(c_sure(mem, q + 14, true), k[3])
     std.simd.i16x16.min(top, std.simd.i16x16.max(all9(0), c_zip((e + r) >> by, (o + r) >> by)))
 }
 @inline(always)
 @overflow(wrap)
 priv fn down_far(mem: movie.World, p: u64, s: u64, k: [simd<i16, 16>; 4], top: simd<i16, 16>) -> simd<i16, 16> {
     let (r, by) = (std.simd.i32x8.splat(64), std.simd.i32x8.splat(7))
-    let (a, b, c, d) = (c_gb(mem, p - 3 * s), c_gb(mem, p - 2 * s), c_gb(mem, p - s), c_gb(mem, p))
-    let (e, f, g, h) = (c_gb(mem, p + s), c_gb(mem, p + 2 * s), c_gb(mem, p + 3 * s), c_gb(mem, p + 4 * s))
+    let s = s & movie.STEP
+    let q = p - 3 * s & movie.SEA
+    let (a, b, c, d) = (c_sure(mem, q, true), c_sure(mem, q + s, true), c_sure(mem, q + 2 * s, true), c_sure(mem, q + 3 * s, true))
+    let (e, f, g, h) = (c_sure(mem, q + 4 * s, true), c_sure(mem, q + 5 * s, true), c_sure(mem, q + 6 * s, true), c_sure(mem, q + 7 * s, true))
     let x = std.simd.i16x16.madd(c_even(a, b), k[0]) + std.simd.i16x16.madd(c_even(c, d), k[1]) + std.simd.i16x16.madd(c_even(e, f), k[2]) + std.simd.i16x16.madd(c_even(g, h), k[3])
     let y = std.simd.i16x16.madd(c_odd(a, b), k[0]) + std.simd.i16x16.madd(c_odd(c, d), k[1]) + std.simd.i16x16.madd(c_odd(e, f), k[2]) + std.simd.i16x16.madd(c_odd(g, h), k[3])
     std.simd.i16x16.min(top, std.simd.i16x16.max(all9(0), c_zip((x + r) >> by, (y + r) >> by)))
 }
 
-/// A piece of a plane, `w` by `h`: `fx`, `fy` sixteenths, of `kind`. `half` has room for seven
-/// lines more. `both`: the middle with what's there.
+/// A piece of a plane of two bytes a point, `w` by `h`: `fx`, `fy` sixteenths, of `kind`. `half`
+/// has room for seven lines more. `both`: the middle with what's there.
 @inline(always)
 @overflow(wrap)
-priv fn fetched(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64, h: u64, fx: u64, fy: u64, kind: u64, half: u64, top: i32, both: bool, wide: bool) {
-    let u: u64 = if wide { 2 } else { 1 }
+priv fn fetched(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64, h: u64, fx: u64, fy: u64, kind: u64, half: u64, top: i32, both: bool) {
     let (kx, ky) = (movie.TAPS9[(kind * 16 + fx) & 63], movie.TAPS9[(kind * 16 + fy) & 63])
-    let none = all9(0)
-    let limit = all9(top)
-    // Only the four nearest count with the simplest kind, and nearly nothing else.
-    let (sx, sy) = (kx[0] | kx[1] | kx[6] | kx[7] != 0, ky[0] | ky[1] | ky[6] | ky[7] != 0)
-    let (a, b): ([simd<i16, 16>; 8], [simd<i16, 16>; 8]) = ([none; 8], [none; 8])
+    let (none, limit) = (all9(0), all9(top))
     let (c, d): ([simd<i16, 16>; 4], [simd<i16, 16>; 4]) = ([none; 4], [none; 4])
-    if wide { for i in 0..4u64 {
+    for i in 0..4u64 {
         c[i] = c_two(kx[2 * i], kx[2 * i + 1])
         d[i] = c_two(ky[2 * i], ky[2 * i + 1])
-    } } else { for i in 0..8u64 {
-        a[i] = std.simd.i16x16.splat(kx[i])
-        b[i] = std.simd.i16x16.splat(ky[i])
-    } }
-    let (one_x, one_y) = (kx[0] == -1 && kx[7] == -1, ky[0] == -1 && ky[7] == -1)
+    }
     let x: u64 = 0
     while x < w {
         let n: u64 = if w - x >= 16 { 16 } else if w - x >= 8 { 8 } else { 4 }
-        let (p, t) = (from + x * u, to + x * u)
+        let (p, t) = (from + x * 2, to + x * 2)
         x += n
-        if fy == 0 || fx == 0 {
-            if wide {
-                if fy == 0 { for y in 0..h { c_put(mut mem, t + y * ts, across_far(mem, p + y * s, c, limit), n, both, true) } } else { for y in 0..h { c_put(mut mem, t + y * ts, down_far(mem, p + y * s, s, d, limit), n, both, true) } }
-                continue
-            }
-            let (k, step, some, ones) = if fy == 0 { (a, 1u64, sx, one_x) } else { (b, s, sy, one_y) }
-            if ones { for y in 0..h { c_put(mut mem, t + y * ts, eight(mem, p + y * s, step, k, false, true, true), n, both, false) } } else if some { for y in 0..h { c_put(mut mem, t + y * ts, eight(mem, p + y * s, step, k, false, true, false), n, both, false) } } else { for y in 0..h { c_put(mut mem, t + y * ts, eight(mem, p + y * s, step, k, false, false, false), n, both, false) } }
-            continue
-        }
-        let q = p - 3 * s
-        if wide {
+        if fy == 0 { for y in 0..h { c_put(mut mem, t + y * ts, across_far(mem, p + y * s, c, limit), n, both, true) } } else if fx == 0 { for y in 0..h { c_put(mut mem, t + y * ts, down_far(mem, p + y * s, s, d, limit), n, both, true) } } else {
+            let q = p - 3 * s
             for y in 0..(h + 7) { c_pb(mut mem, half + y * 32, across_far(mem, q + y * s, c, limit)) }
             for y in 0..h { c_put(mut mem, t + y * ts, down_far(mem, half + (y + 3) * 32, 32, d, limit), n, both, true) }
-        } else {
-            if one_x { for y in 0..(h + 7) { c_pb(mut mem, half + y * 32, eight(mem, q + y * s, 1, a, false, true, true)) } } else if sx { for y in 0..(h + 7) { c_pb(mut mem, half + y * 32, eight(mem, q + y * s, 1, a, false, true, false)) } } else { for y in 0..(h + 7) { c_pb(mut mem, half + y * 32, eight(mem, q + y * s, 1, a, false, false, false)) } }
-            if one_y { for y in 0..h { c_put(mut mem, t + y * ts, eight(mem, half + (y + 3) * 32, 32, b, true, true, true), n, both, false) } } else if sy { for y in 0..h { c_put(mut mem, t + y * ts, eight(mem, half + (y + 3) * 32, 32, b, true, true, false), n, both, false) } } else { for y in 0..h { c_put(mut mem, t + y * ts, eight(mem, half + (y + 3) * 32, 32, b, true, false, false), n, both, false) } }
         }
     }
 }
@@ -191,13 +261,18 @@ priv fn plain(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64,
 }
 
 @inline(never)
-priv fn one8(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64, h: u64, fx: u64, fy: u64, kind: u64, half: u64) { fetched(mut mem, to, ts, from, s, w, h, fx, fy, kind, half, 255, false, false) }
+priv fn twice8(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64, h: u64, fx: u64, fy: u64, half: u64) { twice(mut mem, to, ts, from, s, w, h, fx, fy, half, false) }
 @inline(never)
-priv fn two8(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64, h: u64, fx: u64, fy: u64, kind: u64, half: u64) { fetched(mut mem, to, ts, from, s, w, h, fx, fy, kind, half, 255, true, false) }
+priv fn middle8(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64, h: u64, fx: u64, fy: u64, half: u64) { if fy & 15 == 0 { columns(mut mem, to, ts, from, s, 1, w, h, fx, true) } else if fx & 15 == 0 { columns(mut mem, to, ts, from, s, s, w, h, fy, true) } else { twice(mut mem, to, ts, from, s, w, h, fx, fy, half, true) } }
 @inline(never)
-priv fn any16(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64, h: u64, fx: u64, fy: u64, kind: u64, half: u64, top: i32, both: bool) { fetched(mut mem, to, ts, from, s, w, h, fx, fy, kind, half, top, both, true) }
+priv fn any16(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64, h: u64, fx: u64, fy: u64, kind: u64, half: u64, top: i32, both: bool) { fetched(mut mem, to, ts, from, s, w, h, fx, fy, kind, half, top, both) }
 
-fn piece(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64, h: u64, fx: u64, fy: u64, kind: u64, half: u64, top: i32, both: bool, wide: bool) { if fx | fy == 0 { if wide { plain(mut mem, to, ts, from, s, w, h, both, true) } else { plain(mut mem, to, ts, from, s, w, h, both, false) } } else if wide { any16(mut mem, to, ts, from, s, w, h, fx, fy, kind, half, top, both) } else if both { two8(mut mem, to, ts, from, s, w, h, fx, fy, kind, half) } else { one8(mut mem, to, ts, from, s, w, h, fx, fy, kind, half) } }
+fn piece(mut mem: movie.World, to: u64, ts: u64, from: u64, s: u64, w: u64, h: u64, fx: u64, fy: u64, kind: u64, half: u64, top: i32, both: bool, wide: bool) {
+    if fx | fy == 0 { return if wide { plain(mut mem, to, ts, from, s, w, h, both, true) } else { plain(mut mem, to, ts, from, s, w, h, both, false) } }
+    if wide { return any16(mut mem, to, ts, from, s, w, h, fx, fy, kind, half, top, both) }
+    let k = kind * 16
+    if both { middle8(mut mem, to, ts, from, s, w, h, k + fx, k + fy, half) } else if fy == 0 { across8(mut mem, to, ts, from, s, w, h, k + fx) } else if fx == 0 { down8(mut mem, to, ts, from, s, w, h, k + fy) } else { twice8(mut mem, to, ts, from, s, w, h, k + fx, k + fy, half) }
+}
 
 @inline(always)
 priv fn point(mem: movie.World, p: u64, wide: bool) -> i32 { if wide { std.bytes.load_u16_le(mem.v, p & movie.SEA).to_i32() } else { mem.v[p & movie.SEA].to_i32() } }
