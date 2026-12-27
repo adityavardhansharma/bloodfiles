@@ -23,6 +23,8 @@ pub shareable extern service Own {
     fn close(fd: i32) -> i32 = "close";
     fn getpid() -> i32 = "getpid";
     fn waitpid(pid: i32, how: u64, options: i32) -> i32 = "waitpid";
+    /// Hands the first two on to the function: how a place in memory becomes something of Blood's.
+    fn bsearch(key: u64, base: u64, n: u64, size: u64, f: std.ffi.CFn<u64>) -> u64 = "bsearch";
     fn prctl(what: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
 }
 
@@ -52,7 +54,12 @@ const JOBS_AT: u64 = 1 << 20
 const JOB_ROOM: u64 = 1 << 26
 /// Between the jobs and the pictures: what goes to the screen.
 const CANVAS_AT: u64 = 0x20200000
-const PICS_AT: u64 = 1 << 30
+const CANVAS_END: u64 = 1 << 30
+/// Where the `World` begins that makers are handed: first what each has at hand, then pictures.
+const WORLD_AT: u64 = 1 << 31
+const ROOM: u64 = 1 << 18
+const PICS_AT: u64 = (1 << 31) + (1 << 24)
+const PICS_END: u64 = 1 << 32
 const GROUND: u64 = 1 << 36
 /// Where nothing else is put by itself.
 const FIRST_GROUND: u64 = 1 << 44
@@ -88,7 +95,7 @@ fn Ground.join(at: u64, pid: str, fd: str) -> Option<Ground> needs { Own, std.os
     let _ = Own.close(f)
     if got != at { return .None }
     // Large pages, for whoever touches them first: that's nearly always us.
-    let _ = Own.madvise(at + PICS_AT, GROUND - PICS_AT, 14)
+    let _ = Own.madvise(at + PICS_AT, PICS_END - PICS_AT, 14)
     .Some(Ground { at, fd: -1 })
 }
 
@@ -145,11 +152,19 @@ pub fn Queue.end(q: Queue) needs { Own } {
     let _ = Own.pthread_mutex_unlock(q.at)
 }
 
-/// All memory that's read and written this way lies where this bit of the address is set. Saying
-/// so once more changes nothing, but shows that it isn't nowhere, which each reading would ask.
+/// The memory pictures lie in, and what makers have at hand: all of it as one thing that's handed
+/// on, two thousand million bytes and a little more. A place in it is an address of which only the
+/// lower part counts, since it begins where the lower part of addresses does: nothing can lie
+/// outside, so nothing has to be asked, and each reading is one instruction. (Pointers from
+/// `std.ffi` are calls in most places.)
+@repr(C)
+pub struct World { v: [u8; 0x80000040] }
+
+const SEA: u64 = 0x7FFFFFFF
+
+/// All memory that's read by pointers lies where this bit of the address is set. Saying so once
+/// more changes nothing, but shows that it isn't nowhere, which each reading would ask.
 pub const HERE: u64 = 1 << 44
-@inline(always)
-fn sure(p: u64) -> u64 { p | HERE }
 
 /// So few bytes that copying them is a single instruction, and is compiled to that everywhere:
 /// reading through `std.ffi.Ptr` is a call in some places, which costs more than all the rest.
@@ -181,53 +196,28 @@ pub shareable extern service Near {
     fn soon(at: std.ffi.Ptr<u8>, write: i32, near: i32, data: i32) = "llvm.prefetch.p0";
 }
 
+/// A counter that others change at the same time.
 @inline(always)
-fn ours(p: u64) -> std.ffi.Ptr<u8> needs { std.Unsafe, Near } { std.ffi.Ptr.from_raw<u8>(sure(p)) }
+priv fn seen(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p | HERE).read() }
 @inline(always)
-fn ourm(p: u64) -> std.ffi.MutPtr<u8> needs { std.Unsafe, Near } { std.ffi.MutPtr.from_raw<u8>(sure(p)) }
+priv fn show(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p | HERE).write(v) }
 
 @inline(always)
-fn g8(p: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(sure(p)).read() }
+fn gb(mem: World, p: u64) -> simd<i16, 16> { std.simd.i16x16.load(mem.v, p & SEA) }
 @inline(always)
-fn g16(p: u64) -> i16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i16>(sure(p)).read() }
+fn gu(mem: World, p: u64) -> simd<u16, 16> { std.simd.u16x16.load(mem.v, p & SEA) }
 @inline(always)
-fn g32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(sure(p)).read() }
+fn pu(mut mem: World, p: u64, v: simd<u16, 16>) { std.simd.u16x16.store(v, mut mem.v, p & SEA) }
 @inline(always)
-fn g64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(sure(p)).read() }
+fn g64(mem: World, p: u64) -> u64 { std.bytes.load_u64_le(mem.v, p & SEA) }
 @inline(always)
-fn p64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(sure(p)).write(v) }
+fn p64(mut mem: World, p: u64, v: u64) { std.bytes.store_u64_le_slice(mut mem.v, p & SEA, v) }
 @inline(always)
-fn p8(p: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(sure(p)).write(v) }
+fn p8(mut mem: World, p: u64, v: u8) { mem.v[p & SEA] = v }
 @inline(always)
-fn p16(p: u64, v: i16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i16>(sure(p)).write(v) }
+fn p16(mut mem: World, p: u64, v: i16) { std.bytes.store_u16_le_slice(mut mem.v, p & SEA, v.to_u16()) }
 @inline(always)
-fn p32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(sure(p)).write(v) }
-
-/// Eight and sixteen points, four and eight wide numbers; none need to lie even.
-@inline(always)
-fn ga(p: u64) -> simd<i16, 8> needs { std.Unsafe } { std.simd.i16x8.from_array(std.ffi.Ptr.from_raw<[i16; 8]>(sure(p)).read()) }
-@inline(always)
-fn pa(p: u64, v: simd<i16, 8>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[i16; 8]>(sure(p)).write(v.to_array()) }
-@inline(always)
-fn gb(p: u64) -> simd<i16, 16> needs { std.Unsafe } { std.simd.i16x16.from_array(std.ffi.Ptr.from_raw<[i16; 16]>(sure(p)).read()) }
-@inline(always)
-fn pb(p: u64, v: simd<i16, 16>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[i16; 16]>(sure(p)).write(v.to_array()) }
-@inline(always)
-fn gu(p: u64) -> simd<u16, 16> needs { std.Unsafe } { std.simd.u16x16.from_array(std.ffi.Ptr.from_raw<[u16; 16]>(sure(p)).read()) }
-@inline(always)
-fn pu(p: u64, v: simd<u16, 16>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[u16; 16]>(sure(p)).write(v.to_array()) }
-@inline(always)
-fn gc(p: u64) -> simd<u32, 4> needs { std.Unsafe } { std.simd.u32x4.from_array(std.ffi.Ptr.from_raw<[u32; 4]>(sure(p)).read()) }
-@inline(always)
-fn pc(p: u64, v: simd<u32, 4>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[u32; 4]>(sure(p)).write(v.to_array()) }
-@inline(always)
-fn gd(p: u64) -> simd<i32, 8> needs { std.Unsafe } { std.simd.i32x8.from_array(std.ffi.Ptr.from_raw<[i32; 8]>(sure(p)).read()) }
-@inline(always)
-fn pd(p: u64, v: simd<i32, 8>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[i32; 8]>(sure(p)).write(v.to_array()) }
-@inline(always)
-fn ge(p: u64) -> simd<i32, 4> needs { std.Unsafe } { std.simd.i32x4.from_array(std.ffi.Ptr.from_raw<[i32; 4]>(sure(p)).read()) }
-@inline(always)
-fn pe(p: u64, v: simd<i32, 4>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[i32; 4]>(sure(p)).write(v.to_array()) }
+fn p32(mut mem: World, p: u64, v: u32) { std.bytes.store_u32_le_slice(mut mem.v, p & SEA, v) }
 
 /// Points beyond the edges, so that copying never has to ask where they are.
 pub const EDGE: u64 = 96
@@ -308,15 +298,15 @@ fn give_up(done: u64) needs { Own } {
 fn Pic.tell(p: Pic, which: u64, n: u32) needs { std.Unsafe, Near, Own } {
     let at = p.done + which * 64
     std.sync.fence(.SeqCst)
-    p32(at, n)
+    show(at, n)
     std.sync.fence(.SeqCst)
-    let want = g32(at + 8)
+    let want = seen(at + 8)
     if want != 0 && n >= want {
-        p32(at + 8, 0)
+        show(at + 8, 0)
         let _ = Own.futex(202, at, 1, 0x7FFF_FFFF, 0, 0, 0)
     }
-    if which == 0 && n == ALL_DONE && g32(p.done + 136) != 0 {
-        p32(p.done + 128, 1)
+    if which == 0 && n == ALL_DONE && seen(p.done + 136) != 0 {
+        show(p.done + 128, 1)
         let _ = Own.futex(202, p.done + 128, 1, 0x7FFF_FFFF, 0, 0, 0)
     }
 }
@@ -326,16 +316,16 @@ fn Pic.wait(p: Pic, which: u64, n: u32) -> u32 needs { std.Unsafe, Near, Own } {
     let at = p.done + which * 64
     let tries: u32 = 0
     loop {
-        let v = g32(at)
+        let v = seen(at)
         std.sync.fence(.SeqCst)
         if v >= n { return v }
         tries += 1
         if tries < 300 { continue }
-        let want = g32(at + 8)
-        if want == 0 || want > n { p32(at + 8, n) }
+        let want = seen(at + 8)
+        if want == 0 || want > n { show(at + 8, n) }
         std.sync.fence(.SeqCst)
         // Someone else's wish may have taken the place of ours: after 2 ms we look again.
-        if g32(at) == v {
+        if seen(at) == v {
             set_number(at + 16, 0)
             set_number(at + 24, 2_000_000)
             let _ = Own.futex(202, at, 0, v.to_u64(), at + 16, 0, 0)
@@ -345,69 +335,57 @@ fn Pic.wait(p: Pic, which: u64, n: u32) -> u32 needs { std.Unsafe, Near, Own } {
 
 /// Ours alone: only what's in the same file is sure to be compiled into the place it's used.
 @inline(always)
-priv fn r_g16(p: u64) -> i16 needs { std.Unsafe, Near } {
-    let b = std.ffi.Ptr.from_raw<One16>(p | HERE).read()
-    b.v
+priv fn r_g16(mem: World, p: u64) -> i16 {
+    std.bytes.load_u16_le(mem.v, p & SEA).to_i16()
 }
 @inline(always)
-priv fn r_gb(p: u64) -> simd<i16, 16> needs { std.Unsafe, Near } {
-    let b = std.ffi.Ptr.from_raw<By32>(p | HERE).read()
-    std.simd.i16x16.load(b.v, 0)
+priv fn r_gb(mem: World, p: u64) -> simd<i16, 16> {
+    std.simd.i16x16.load(mem.v, p & SEA)
 }
 @inline(always)
-priv fn r_pb(p: u64, v: simd<i16, 16>) needs { std.Unsafe, Near } {
-    let b = By32 {}
-    std.simd.i16x16.store(v, mut b.v, 0)
-    std.ffi.MutPtr.from_raw<By32>(p | HERE).write(b)
+priv fn r_pb(mut mem: World, p: u64, v: simd<i16, 16>) {
+    std.simd.i16x16.store(v, mut mem.v, p & SEA)
 }
 @inline(always)
-priv fn r_g8x16(p: u64) -> simd<u8, 16> needs { std.Unsafe, Near } {
-    let b = std.ffi.Ptr.from_raw<By16>(p | HERE).read()
-    std.simd.u8x16.load(b.v, 0)
+priv fn r_g8x16(mem: World, p: u64) -> simd<u8, 16> {
+    std.simd.u8x16.load(mem.v, p & SEA)
 }
 @inline(always)
-priv fn r_put16(p: u64, v: simd<u8, 16>) needs { std.Unsafe, Near } {
-    let b = By16 {}
-    std.simd.u8x16.store(v, mut b.v, 0)
-    std.ffi.MutPtr.from_raw<By16>(p | HERE).write(b)
+priv fn r_put16(mut mem: World, p: u64, v: simd<u8, 16>) {
+    std.simd.u8x16.store(v, mut mem.v, p & SEA)
 }
 
 /// Copies `n` bytes, 32 at a time: both ends have room for more.
 @inline
 @overflow(wrap)
-fn copied(to: u64, from: u64, n: u64) needs { std.Unsafe, Near } {
+fn copied(mut mem: World, to: u64, from: u64, n: u64) {
     let i: u64 = 0
     while i < n {
-        r_pb(to + i, r_gb(from + i))
+        r_pb(mut mem, to + i, r_gb(mem, from + i))
         i += 32
     }
 }
 
 /// Sixteen points of a picture, of one byte or two each.
 @inline(always)
-fn gp(p: u64, wide: bool) -> simd<u16, 16> needs { std.Unsafe } { if wide { gu(p) } else { bare(std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(std.ffi.Ptr.from_raw<[u8; 16]>(sure(p)).read()))) } }
-
-@inline(always)
-fn put16(p: u64, v: simd<u8, 16>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<[u8; 16]>(sure(p)).write(v.to_array()) }
-@inline(always)
-fn g8x16(p: u64) -> simd<u8, 16> needs { std.Unsafe } { std.simd.u8x16.from_array(std.ffi.Ptr.from_raw<[u8; 16]>(sure(p)).read()) }
+fn gp(mem: World, p: u64, wide: bool) -> simd<u16, 16> { if wide { gu(mem, p) } else { bare(std.simd.i16x16.widen_u8(std.simd.u8x16.load(mem.v, p & SEA))) } }
 
 /// Lines `from` to `to` of the plane at `at` are done: around the picture everything's as at its
 /// edge.
 @overflow(wrap)
-fn frame(at: u64, step: u64, w: u64, h: u64, from: u64, to: u64, wide: bool) needs { std.Unsafe, Near } {
+fn frame(mut mem: World, at: u64, step: u64, w: u64, h: u64, from: u64, to: u64, wide: bool) {
     let two: u64 = if wide { 2 } else { 1 }
     for y in from..to {
         let l = at + y * step
-        let (a, b) = if wide { (std.simd.i16x16.splat(r_g16(l)), std.simd.i16x16.splat(r_g16(l + w * 2 - 2))) } else { (std.simd.i16x16.splat((r_g16(l) & 255) * 257), std.simd.i16x16.splat((r_g16(l + w - 2) >> 8 & 255) * 257)) }
+        let (a, b) = if wide { (std.simd.i16x16.splat(r_g16(mem, l)), std.simd.i16x16.splat(r_g16(mem, l + w * 2 - 2))) } else { (std.simd.i16x16.splat((r_g16(mem, l) & 255) * 257), std.simd.i16x16.splat((r_g16(mem, l + w - 2) >> 8 & 255) * 257)) }
         for i in 0..(EDGE * two / 32) {
-            r_pb(l - EDGE * two + i * 32, a)
-            r_pb(l + w * two + i * 32, b)
+            r_pb(mut mem, l - EDGE * two + i * 32, a)
+            r_pb(mut mem, l + w * two + i * 32, b)
         }
     }
     let (all, first) = ((w + 2 * EDGE) * two, at - EDGE * two)
-    if from == 0 && to > 0 { for y in 1..(EDGE + 1) { copied(first - y * step, first, all) } }
-    if to == h && to > from { for y in 0..EDGE { copied(first + (h + y) * step, first + (h - 1) * step, all) } }
+    if from == 0 && to > 0 { for y in 1..(EDGE + 1) { copied(mut mem, first - y * step, first, all) } }
+    if to == h && to > from { for y in 0..EDGE { copied(mut mem, first + (h + y) * step, first + (h - 1) * step, all) } }
 }
 
 /// Writes numbers and bytes one after another, and reads them back.
