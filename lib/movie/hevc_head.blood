@@ -1,0 +1,525 @@
+/// What stands before the blocks of an H.265 picture (ITU-T H.265, section 7.3).
+namespace movie
+
+/// A set of earlier pictures that are still needed: how far each is in time, and whether the
+/// picture at hand uses it itself. First those before, nearest first, then those after.
+@derive(Copy)
+struct Past { before: u64 = 0, after: u64 = 0, far: [i32; 32] = [0; 32], used: [bool; 32] = [false; 32] }
+
+struct Seq5 {
+    grey: bool = false, w: u64 = 0, h: u64 = 0, crop: [u64; 4] = [0; 4], bd: u32 = 8, bdc: u32 = 8, poc_bits: u64 = 4
+    /// Pictures kept at most, and how many may be out of order.
+    room: u64 = 1, reorder: u64 = 0, late: u64 = 0
+    min_cb: u32 = 3, ctb: u32 = 4, min_tb: u32 = 2, max_tb: u32 = 5, deep_inter: u32 = 0, deep: u32 = 0
+    scaled: bool = false, lists: Option<Scales5> = .None, amp: bool = false, sao: bool = false
+    pcm: bool = false, pcm_bits: u32 = 8, pcm_bits_c: u32 = 8, pcm_min: u32 = 3, pcm_max: u32 = 5, pcm_off: bool = false
+    sets: Vec<Past> = [], long: bool = false, long_lsb: Vec<u32> = [], long_used: Vec<bool> = [], motion: bool = false, strong: bool = false
+    full: bool = false, prim: u32 = 2, trans: u32 = 2, matrix: u32 = 2, sar: [u32; 2] = [1; 2], raw: Vec<u8> = []
+}
+
+struct Set5 {
+    seq: u32 = 0, dependent: bool = false, extra: u64 = 0, output: bool = false, hide: bool = false, init: bool = false, many: [u64; 2] = [1; 2], qp: i32 = 26, alone: bool = false, skip: bool = false
+    delta: bool = false, delta_deep: u32 = 0, cb: i32 = 0, cr: i32 = 0, slice_c: bool = false, weighted: bool = false, both: bool = false, bypass: bool = false
+    tiles: bool = false, rows: bool = false, ncols: u64 = 1, nrows: u64 = 1, even: bool = true, widths: Vec<u64> = [], heights: Vec<u64> = [], over_tiles: bool = true, over_slices: bool = false
+    told: bool = false, can_override: bool = false, off: bool = false, beta: i32 = 0, tc: i32 = 0, lists: Option<Scales5> = .None, moves: bool = false, merge: u32 = 2, more: bool = false, raw: Vec<u8> = []
+}
+
+/// How strongly each frequency is stored: six of 16 numbers, then six each of 64 for 8, 16 and 32
+/// across, and the first number of those apart.
+struct Scales5 { four: Vec<Vec<u8>>, rest: Vec<Vec<u8>>, dc: Vec<u8> }
+
+priv const INTRA5: [u8; 64] = [16,16,16,16,16,16,16,16,16,16,17,16,17,16,17,18,17,18,18,17,18,21,19,20,21,20,19,21,24,22,22,24,24,22,22,24,25,25,27,30,27,25,25,29,31,35,35,31,29,36,41,44,41,36,47,54,54,47,65,70,65,88,88,115]
+priv const INTER5: [u8; 64] = [16,16,16,16,16,16,16,16,16,16,17,17,17,17,17,18,18,18,18,18,18,20,20,20,20,20,20,20,24,24,24,24,24,24,24,24,25,25,25,25,25,25,25,28,28,28,28,28,28,33,33,33,33,33,41,41,41,41,54,54,54,71,71,91]
+
+priv fn Scales5.usual() -> Scales5 {
+    let l = Scales5 { four: [], rest: [], dc: [] }
+    for _ in 0..6 { l.four.push(std.Vec.filled(16, 16u8)) }
+    for i in 0..18u64 {
+        l.rest.push(if i % 6 < 3 { INTRA5.to_vec() } else { INTER5.to_vec() })
+        l.dc.push(16)
+    }
+    move l
+}
+
+priv fn Scales5.read(mut b: film.Bits) -> Scales5 {
+    let l = Scales5.usual()
+    for size in 0..4u64 {
+        let m: u64 = 0
+        while m < 6 {
+            let step: u64 = if size == 3 { 3 } else { 1 }
+            let at = if size == 0 { m } else { (size - 1) * 6 + m }
+            if !b.flag() {
+                let back = b.ue().to_u64() * step
+                if back > 0 && back <= m {
+                    if size == 0 { l.four[at] = l.four[at - back].clone() } else {
+                        l.rest[at] = l.rest[at - back].clone()
+                        l.dc[at] = l.dc[at - back]
+                    }
+                } else if size == 0 { l.four[at] = std.Vec.filled(16, 16u8) } else {
+                    l.rest[at] = if m < 3 { INTRA5.to_vec() } else { INTER5.to_vec() }
+                    l.dc[at] = 16
+                }
+            } else {
+                let next: i32 = 8
+                if size > 1 {
+                    next = b.se() + 8
+                    l.dc[at] = (next & 255).to_u8()
+                }
+                for i in 0..(if size == 0 { 16u64 } else { 64u64 }) {
+                    next = next + b.se() & 255
+                    if size == 0 { l.four[at][i] = next.to_u8() } else { l.rest[at][i] = next.to_u8() }
+                }
+            }
+            m += step
+        }
+    }
+    move l
+}
+
+/// A set of earlier pictures; it may be told by how it differs from one before. `i`: which it is;
+/// `own`: a slice's own, which can differ from any.
+@overflow(wrap)
+priv fn Past.read(mut b: film.Bits, i: u64, sets: Vec<Past>, own: bool) -> Past fails { film.Trouble } {
+    let p = Past {}
+    if i > 0 && b.flag() {
+        let back = if own { b.ue().to_u64() + 1 } else { 1 }
+        if back > i { fail film.Trouble.Broken }
+        let sign = b.flag()
+        let by = b.ue().to_i32() + 1
+        if sign { by = 0 - by }
+        let o = sets[i - back]
+        let n = o.before + o.after
+        let (used, there): ([bool; 33], [bool; 33]) = ([false; 33], [true; 33])
+        for k in 0..=n {
+            used[k] = b.flag()
+            if !used[k] { there[k] = b.flag() }
+        }
+        // All of them moved, in order again: before, then after.
+        let all: Vec<(i32, bool)> = []
+        for k in 0..=n { if there[k] {
+            let d = if k == n { by } else { o.far[k] + by }
+            if d != 0 { all.push((d, used[k])) }
+        } }
+        let (a, c): (Vec<(i32, bool)>, Vec<(i32, bool)>) = ([], [])
+        for x in all { if x.0 < 0 { a.push(x) } else { c.push(x) } }
+        a.sort_by_key(|x: (i32, bool)| -> i32 { 0 - x.0 })
+        c.sort_by_key(|x: (i32, bool)| -> i32 { x.0 })
+        if a.len() + c.len() > 16 { fail film.Trouble.Broken }
+        for x in a {
+            p.far[p.before] = x.0
+            p.used[p.before] = x.1
+            p.before += 1
+        }
+        for x in c {
+            p.far[p.before + p.after] = x.0
+            p.used[p.before + p.after] = x.1
+            p.after += 1
+        }
+        return p
+    }
+    p.before = b.ue().to_u64()
+    p.after = b.ue().to_u64()
+    if p.before > 16 || p.after > 16 || p.before + p.after > 16 { fail film.Trouble.Broken }
+    let far: i32 = 0
+    for k in 0..(p.before + p.after) {
+        if k == p.before { far = 0 }
+        far = if k < p.before { far - b.ue().to_i32() - 1 } else { far + b.ue().to_i32() + 1 }
+        p.far[k] = far
+        p.used[k] = b.flag()
+    }
+    p
+}
+
+priv fn skip_levels5(mut b: film.Bits, sub: u64) {
+    b.skip(88 + 8)
+    let has: Vec<(bool, bool)> = []
+    for _ in 0..sub { has.push((b.flag(), b.flag())) }
+    if sub > 0 { b.skip(2 * (8 - sub)) }
+    for h in has { b.skip((if h.0 { 88u64 } else { 0 }) + (if h.1 { 8u64 } else { 0 })) }
+}
+
+/// How the stream wants to be fed: nothing for us.
+priv fn skip_feed(mut b: film.Bits, sub: u64) fails { film.Trouble } {
+    let (nal, vcl) = (b.flag(), b.flag())
+    let fine = false
+    if nal || vcl {
+        fine = b.flag()
+        if fine { b.skip(19) }
+        b.skip(8)
+        if fine { b.skip(4) }
+        b.skip(15)
+    }
+    for _ in 0..=sub {
+        let (fixed, low, n): (bool, bool, u64) = (b.flag(), false, 1)
+        if !fixed { fixed = b.flag() }
+        if fixed { let _ = b.ue() } else { low = b.flag() }
+        if !low { n = b.ue().to_u64() + 1 }
+        if n > 32 { fail film.Trouble.Broken }
+        for on in [nal, vcl] { if on { for _ in 0..n {
+            let _ = (b.ue(), b.ue())
+            if fine { let _ = (b.ue(), b.ue()) }
+            b.skip(1)
+        } } }
+    }
+}
+
+priv const SHAPES5: [[u32; 2]; 17] = [[1, 1], [1, 1], [12, 11], [10, 11], [16, 11], [40, 33], [24, 11], [20, 11], [32, 11], [80, 33], [18, 11], [15, 11], [64, 33], [160, 99], [4, 3], [3, 2], [2, 1]]
+
+fn Seq5.read(d: [u8]) -> (u32, Seq5) fails { film.Trouble } {
+    let b = film.Bits { d: film.plain(d), at: 16 + 4 }
+    let s = Seq5 {}
+    let sub = b.n(3).to_u64()
+    if sub > 6 { fail film.Trouble.Broken }
+    b.skip(1)
+    skip_levels5(mut b, sub)
+    let id = b.ue()
+    let chroma = b.ue()
+    if chroma > 1 { fail film.Trouble.Unsupported }
+    s.grey = chroma == 0
+    s.w = b.ue().to_u64()
+    s.h = b.ue().to_u64()
+    if b.flag() { for i in 0..4u64 { s.crop[i] = b.ue().to_u64() * (if s.grey { 1 } else { 2 }) } }
+    s.bd = b.ue() + 8
+    s.bdc = b.ue() + 8
+    if s.bd > 12 || s.bdc > 12 { fail film.Trouble.Unsupported }
+    s.poc_bits = b.ue().to_u64() + 4
+    if s.poc_bits > 16 { fail film.Trouble.Broken }
+    let each = b.flag()
+    // Those for the highest layer come last.
+    for _ in 0..(if each { sub + 1 } else { 1 }) {
+        s.room = b.ue().to_u64() + 1
+        s.reorder = b.ue().to_u64()
+        s.late = b.ue().to_u64()
+    }
+    if s.room > 16 || s.reorder > 16 { fail film.Trouble.Broken }
+    s.min_cb = b.ue() + 3
+    s.ctb = s.min_cb + b.ue()
+    s.min_tb = b.ue() + 2
+    s.max_tb = s.min_tb + b.ue()
+    s.deep_inter = b.ue()
+    s.deep = b.ue()
+    if s.ctb < 4 || s.ctb > 6 || s.max_tb > 5 || s.max_tb > s.ctb || s.min_tb >= s.min_cb || s.deep > 4 || s.deep_inter > 4 { fail film.Trouble.Broken }
+    let small = (1u64 << s.min_cb.to_u64()) - 1
+    if s.w == 0 || s.h == 0 || s.w > 8192 || s.h > 8192 || s.w & small != 0 || s.h & small != 0 { fail film.Trouble.Broken }
+    if s.crop[0] + s.crop[1] >= s.w || s.crop[2] + s.crop[3] >= s.h { fail film.Trouble.Broken }
+    s.scaled = b.flag()
+    if s.scaled { s.lists = .Some(if b.flag() { Scales5.read(mut b) } else { Scales5.usual() }) }
+    s.amp = b.flag()
+    s.sao = b.flag()
+    s.pcm = b.flag()
+    if s.pcm {
+        s.pcm_bits = b.n(4) + 1
+        s.pcm_bits_c = b.n(4) + 1
+        s.pcm_min = b.ue() + 3
+        s.pcm_max = s.pcm_min + b.ue()
+        s.pcm_off = b.flag()
+        if s.pcm_bits > s.bd || s.pcm_bits_c > s.bdc || s.pcm_max > 5 { fail film.Trouble.Broken }
+    }
+    let n = b.ue().to_u64()
+    if n > 64 { fail film.Trouble.Broken }
+    for i in 0..n {
+        let p = Past.read(mut b, i, s.sets, false)?
+        s.sets.push(p)
+    }
+    s.long = b.flag()
+    if s.long {
+        let n = b.ue()
+        if n > 32 { fail film.Trouble.Broken }
+        for _ in 0..n {
+            s.long_lsb.push(b.n(s.poc_bits))
+            s.long_used.push(b.flag())
+        }
+    }
+    s.motion = b.flag()
+    s.strong = b.flag()
+    if b.flag() {
+        if b.flag() {
+            let shape = b.n(8)
+            if shape == 255 { s.sar = [b.n(16), b.n(16)] } else if shape < 17 { s.sar = SHAPES5[shape.to_u64()] }
+            if s.sar[0] == 0 || s.sar[1] == 0 { s.sar = [1, 1] }
+        }
+        if b.flag() { b.skip(1) }
+        if b.flag() {
+            b.skip(3)
+            s.full = b.flag()
+            if b.flag() {
+                s.prim = b.n(8)
+                s.trans = b.n(8)
+                s.matrix = b.n(8)
+            }
+        }
+        if b.flag() { let _ = (b.ue(), b.ue()) }
+        b.skip(1)
+        // Half pictures would have to be woven together.
+        b.skip(2)
+        if b.flag() { let _ = (b.ue(), b.ue(), b.ue(), b.ue()) }
+        if b.flag() {
+            b.skip(64)
+            if b.flag() { let _ = b.ue() }
+            if b.flag() { skip_feed(mut b, sub)? }
+        }
+        if b.flag() {
+            b.skip(3)
+            let _ = (b.ue(), b.ue(), b.ue(), b.ue(), b.ue())
+        }
+    }
+    if b.over() { fail film.Trouble.Broken }
+    // Tools of the later profiles, for pictures we don't know.
+    if b.flag() {
+        let more = b.n(8)
+        if more & 128 != 0 && b.n(9) != 0 { fail film.Trouble.Unsupported }
+        if more & 0x10 != 0 { fail film.Trouble.Unsupported }
+    }
+    s.raw = d.to_vec()
+    (id, move s)
+}
+
+fn Set5.read(d: [u8]) -> (u32, Set5) fails { film.Trouble } {
+    let b = film.Bits { d: film.plain(d), at: 16 }
+    let p = Set5 {}
+    let id = b.ue()
+    p.seq = b.ue()
+    p.dependent = b.flag()
+    p.output = b.flag()
+    p.extra = b.n(3).to_u64()
+    p.hide = b.flag()
+    p.init = b.flag()
+    p.many = [b.ue().to_u64() + 1, b.ue().to_u64() + 1]
+    p.qp = 26 + b.se()
+    p.alone = b.flag()
+    p.skip = b.flag()
+    p.delta = b.flag()
+    if p.delta { p.delta_deep = b.ue() }
+    p.cb = b.se()
+    p.cr = b.se()
+    p.slice_c = b.flag()
+    p.weighted = b.flag()
+    p.both = b.flag()
+    p.bypass = b.flag()
+    p.tiles = b.flag()
+    p.rows = b.flag()
+    if p.tiles {
+        p.ncols = b.ue().to_u64() + 1
+        p.nrows = b.ue().to_u64() + 1
+        if p.ncols > 40 || p.nrows > 44 { fail film.Trouble.Broken }
+        p.even = b.flag()
+        if !p.even {
+            for _ in 1..p.ncols { p.widths.push(b.ue().to_u64() + 1) }
+            for _ in 1..p.nrows { p.heights.push(b.ue().to_u64() + 1) }
+        }
+        p.over_tiles = b.flag()
+    }
+    p.over_slices = b.flag()
+    p.told = b.flag()
+    if p.told {
+        p.can_override = b.flag()
+        p.off = b.flag()
+        if !p.off {
+            p.beta = b.se() * 2
+            p.tc = b.se() * 2
+        }
+    }
+    if b.flag() { p.lists = .Some(Scales5.read(mut b)) }
+    p.moves = b.flag()
+    p.merge = b.ue() + 2
+    p.more = b.flag()
+    if b.over() || p.many[0] > 15 || p.many[1] > 15 || p.cb < -12 || p.cb > 12 || p.cr < -12 || p.cr > 12 || p.delta_deep > 3 || p.merge > 6 { fail film.Trouble.Broken }
+    if b.flag() {
+        let more = b.n(8)
+        if more & 128 != 0 {
+            if p.skip && b.ue() != 0 { fail film.Trouble.Unsupported }
+            if b.flag() || b.flag() || b.ue() != 0 || b.ue() != 0 { fail film.Trouble.Unsupported }
+        }
+        if more & 0x10 != 0 { fail film.Trouble.Unsupported }
+    }
+    p.raw = d.to_vec()
+    (id, move p)
+}
+
+/// The head of a slice.
+struct Head5 {
+    first: bool = false, set: u32 = 0, goes_on: bool = false, address: u64 = 0, kind: u32 = 2, output: bool = true, lsb: u32 = 0
+    past: Past = Past {}
+    /// Whether the set is one of the sequence's, how many bits it took here, and how many pictures
+    /// the one had that it was told from.
+    own: bool = false, past_bits: u64 = 0, past_of: u64 = 0
+    /// Pictures from long ago: by the lower part of their place in time or by all of it.
+    longs: Vec<(u32, bool, bool)> = []
+    motion: bool = false, sao: bool = false, sao_c: bool = false, many: [u64; 2] = [0; 2], moves: [Vec<u64>; 2] = [[], []], moved: [bool; 2] = [false; 2]
+    no_mvd: bool = false, init: bool = false, col: u64 = 1, col_at: u64 = 0, weighted: bool = false, shift: i32 = 0, shift_c: i32 = 0
+    /// Weights: for each list and picture, how much and what's added, for each plane.
+    weights: [Vec<[i32; 6]>; 2] = [[], []], most: u64 = 5
+    qp: i32 = 26, cb: i32 = 0, cr: i32 = 0, off: bool = false, beta: i32 = 0, tc: i32 = 0, over: bool = false, at: u64 = 0
+}
+
+/// The setup a slice names, and whether it begins a picture.
+fn set_of5(u: [u8]) -> (u32, bool) {
+    let b = film.Bits { d: u[0..std.num.min(u.len(), 24)].to_vec(), at: 16 }
+    let first = b.flag()
+    let kind = u[0] >> 1 & 63
+    if kind >= 16 && kind < 24 { b.skip(1) }
+    (b.ue(), first)
+}
+
+/// `d`: the unit without what keeps it from looking like another's start. `last`: the head before,
+/// which one that only goes on takes over.
+@overflow(wrap)
+fn Head5.read(d: Vec<u8>, s: Seq5, p: Set5, last: Head5) -> Head5 fails { film.Trouble } {
+    let b = film.Bits { d: d[0..std.num.min(d.len(), 65536)].to_vec(), at: 16 }
+    let kind = d[0] >> 1 & 63
+    let first = b.flag()
+    if kind >= 16 && kind < 24 { b.skip(1) }
+    let set = b.ue()
+    let size = 1u64 << s.ctb.to_u64()
+    let blocks = ((s.w + size - 1) / size) * ((s.h + size - 1) / size)
+    let (goes_on, address): (bool, u64) = (false, 0)
+    if !first {
+        if p.dependent { goes_on = b.flag() }
+        address = b.n(film.width(blocks)).to_u64()
+        if address >= blocks { fail film.Trouble.Broken }
+    }
+    let h = if goes_on { last.clone() } else { Head5 {} }
+    h.first = first
+    h.set = set
+    h.goes_on = goes_on
+    h.address = address
+    if !goes_on {
+        b.skip(p.extra)
+        h.kind = match b.ue() { 0 => B, 1 => P, 2 => I, _ => 9 }
+        if h.kind == 9 { fail film.Trouble.Broken }
+        if p.output { h.output = b.flag() }
+        if kind != 19 && kind != 20 {
+            h.lsb = b.n(s.poc_bits)
+            if !b.flag() {
+                let from = b.at
+                let look = film.Bits { d: b.d[(from / 8)..std.num.min(from / 8 + 16, b.d.len())].to_vec(), at: from & 7 }
+                if s.sets.len() > 0 && look.flag() {
+                    let back = look.ue().to_u64() + 1
+                    if back <= s.sets.len() {
+                        let o = s.sets[s.sets.len() - back]
+                        h.past_of = o.before + o.after
+                    }
+                }
+                h.past = Past.read(mut b, s.sets.len(), s.sets, true)?
+                h.past_bits = b.at - from
+            } else {
+                h.own = true
+                let i = b.n(film.width(s.sets.len())).to_u64()
+                if i >= s.sets.len() { fail film.Trouble.Broken }
+                h.past = s.sets[i]
+            }
+            if s.long {
+                let own = if s.long_lsb.len() > 0 { b.ue().to_u64() } else { 0 }
+                let more = b.ue().to_u64()
+                if own + more > 16 { fail film.Trouble.Broken }
+                let back: u32 = 0
+                for i in 0..(own + more) {
+                    let (lsb, used): (u32, bool) = (0, false)
+                    if i < own {
+                        let k = b.n(film.width(s.long_lsb.len())).to_u64()
+                        if k >= s.long_lsb.len() { fail film.Trouble.Broken }
+                        lsb = s.long_lsb[k]
+                        used = s.long_used[k]
+                    } else {
+                        lsb = b.n(s.poc_bits)
+                        used = b.flag()
+                    }
+                    let whole = b.flag()
+                    if i == 0 || i == own { back = 0 }
+                    if whole { back += b.ue() }
+                    // With all of it: what has to be taken from the place of this picture.
+                    h.longs.push((if whole { (h.lsb - lsb) + (back << s.poc_bits.to_u32()) } else { lsb }, used, whole))
+                }
+            }
+            if s.motion { h.motion = b.flag() }
+        }
+        if s.sao {
+            h.sao = b.flag()
+            if !s.grey { h.sao_c = b.flag() }
+        }
+        if h.kind != I {
+            h.many = [p.many[0], if h.kind == B { p.many[1] } else { 0 }]
+            if b.flag() {
+                h.many[0] = b.ue().to_u64() + 1
+                if h.kind == B { h.many[1] = b.ue().to_u64() + 1 }
+            }
+            if h.many[0] > 16 || h.many[1] > 16 { fail film.Trouble.Broken }
+            let some: u64 = 0
+            for k in 0..(h.past.before + h.past.after) { if h.past.used[k] { some += 1 } }
+            for l in h.longs { if l.1 { some += 1 } }
+            if some == 0 { fail film.Trouble.Broken }
+            if p.moves && some > 1 { for l in 0..(if h.kind == B { 2u64 } else { 1 }) {
+                h.moved[l] = b.flag()
+                if h.moved[l] { for _ in 0..h.many[l] { h.moves[l].push(b.n(film.width(some)).to_u64()) } }
+            } }
+            if h.kind == B { h.no_mvd = b.flag() }
+            if p.init { h.init = b.flag() }
+            h.col = 0
+            if h.motion {
+                if h.kind == B && !b.flag() { h.col = 1 }
+                if h.many[h.col] > 1 { h.col_at = b.ue().to_u64() }
+                if h.col_at >= h.many[h.col] { fail film.Trouble.Broken }
+            }
+            if (p.weighted && h.kind == P) || (p.both && h.kind == B) {
+                h.weighted = true
+                h.shift = b.ue().to_i32()
+                h.shift_c = if s.grey { 0 } else { h.shift + b.se() }
+                if h.shift > 7 || h.shift_c < 0 || h.shift_c > 7 { fail film.Trouble.Broken }
+                for l in 0..(if h.kind == B { 2u64 } else { 1 }) {
+                    let (y, c): ([bool; 16], [bool; 16]) = ([false; 16], [false; 16])
+                    for i in 0..h.many[l] { y[i] = b.flag() }
+                    if !s.grey { for i in 0..h.many[l] { c[i] = b.flag() } }
+                    for i in 0..h.many[l] {
+                        let w: [i32; 6] = [1i32 << h.shift, 0, 1i32 << h.shift_c, 0, 1i32 << h.shift_c, 0]
+                        if y[i] {
+                            w[0] += b.se()
+                            w[1] = b.se() << (s.bd - 8).to_i32()
+                        }
+                        if c[i] { for k in 0..2u64 {
+                            w[2 + 2 * k] += b.se()
+                            w[3 + 2 * k] = film.clamp(-128, 127, 128 + b.se() - (128 * w[2 + 2 * k] >> h.shift_c)) << (s.bdc - 8).to_i32()
+                        } }
+                        h.weights[l].push(w)
+                    }
+                }
+            }
+            let less = b.ue().to_u64()
+            if less > 4 { fail film.Trouble.Broken }
+            h.most = 5 - less
+        }
+        h.qp = p.qp + b.se()
+        if p.slice_c {
+            h.cb = b.se()
+            h.cr = b.se()
+        }
+        h.off = p.off
+        h.beta = p.beta
+        h.tc = p.tc
+        if p.can_override && b.flag() {
+            h.off = b.flag()
+            if !h.off {
+                h.beta = b.se() * 2
+                h.tc = b.se() * 2
+            }
+        }
+        h.over = p.over_slices
+        if p.over_slices && (h.sao || h.sao_c || !h.off) { h.over = b.flag() }
+        if h.qp > 51 || h.qp < 0 - 6 * (s.bd.to_i32() - 8) || h.cb < -12 || h.cb > 12 || h.cr < -12 || h.cr > 12 || h.beta.abs() > 12 || h.tc.abs() > 12 { fail film.Trouble.Broken }
+    }
+    if p.tiles || p.rows {
+        let n = b.ue().to_u64()
+        if n > blocks { fail film.Trouble.Broken }
+        if n > 0 {
+            let each = b.ue().to_u64() + 1
+            b.skip(n * each)
+        }
+    }
+    if p.more {
+        let n = b.ue().to_u64()
+        b.skip(n * 8)
+    }
+    // A one, and zeros to the next byte.
+    h.at = b.at / 8 + 1
+    if b.over() || h.at > d.len() { fail film.Trouble.Broken }
+    move h
+}
