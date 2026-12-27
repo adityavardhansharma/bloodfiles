@@ -1,0 +1,77 @@
+/// The film small in a corner, above everything else and there on every workspace. A program can't
+/// do that to its own window on Wayland, but Hyprland does it when it's asked, on a socket.
+namespace player
+
+/// Small in the corner, or back where it was. `shape`: how much wider than high the picture is.
+/// What to say; false when it couldn't be done.
+fn corner(at: str, on: bool, shape: f64) -> (bool, str) needs { std.os.Libc, kernel.Calls, ipc.Messages } {
+    if at == "" { return (false, "Only Hyprland keeps a window above the others") }
+    let name: [u8; 32] = [0; 32]
+    let n = (try kernel.Calls.readlink(kernel.z("/proc/self"), mut name)).ok() ?? 0
+    let me = (try std.num.parse_i64(std.text.from_utf8_lossy(name[0..std.num.max(n, 0).to_u64()]))).ok() ?? -1
+    let Some((win, screen)) = window_of(at, me) else { return (false, "The window wasn't found") }
+    let w = "window = \"address:$win\""
+    if !on {
+        let _ = tell(at, "hl.dsp.window.pin({ $w, action = \"off\" })", "pin address:$win")
+        let _ = tell(at, "hl.dsp.window.float({ $w, action = \"off\" })", "settiled address:$win")
+        return (true, "")
+    }
+    let Some(room) = screen_of(at, screen) else { return (false, "The screen wasn't found") }
+    // As much of the screen whichever way the picture stands.
+    let (wide, high) = (std.f64.sqrt(480.0 * 270.0 * shape), std.f64.sqrt(480.0 * 270.0 / shape))
+    let (wide, high) = (std.num.clamp(wide, 300.0, room.2 * 0.5).to_i64(), std.num.clamp(high, 168.0, room.3 * 0.7).to_i64())
+    let (x, y) = ((room.0 + room.2).to_i64() - wide - 16, (room.1 + room.3).to_i64() - high - 16)
+    let good = tell(at, "hl.dsp.window.float({ $w, action = \"on\" })", "setfloating address:$win")
+    let _ = tell(at, "hl.dsp.window.resize({ $w, x = $wide, y = $high })", "resizewindowpixel exact $wide $high,address:$win")
+    let _ = tell(at, "hl.dsp.window.move({ $w, x = $x, y = $y })", "movewindowpixel exact $x $y,address:$win")
+    let _ = tell(at, "hl.dsp.window.pin({ $w, action = \"on\" })", "pin address:$win")
+    (good, if good { "" } else { "The desktop wouldn't" })
+}
+
+/// Does something, in the words of today's Hyprland or else in the older ones.
+priv fn tell(at: str, new: str, old: str) -> bool needs { std.os.Libc, kernel.Calls, ipc.Messages } { ask(at, "/dispatch $new") == "ok" || ask(at, "/dispatch $old") == "ok" }
+
+priv fn ask(at: str, what: str) -> str needs { std.os.Libc, kernel.Calls, ipc.Messages } {
+    let got = try std.os.unix_connect(at)
+    let Ok(sock) = move got else { return "" }
+    let fd = std.os.into_raw(move sock)
+    let _ = try ipc.send(fd, std.bytes.of_str(what), [], 0)
+    let all: Vec<u8> = []
+    let some: [u8; 4096] = [0; 4096]
+    loop {
+        let n = (try kernel.Calls.read(fd, mut some)).ok() ?? 0
+        if n <= 0 { break }
+        all.push_bytes(some[0..n.to_u64()])
+    }
+    let _ = kernel.Calls.close(fd)
+    std.text.from_utf8_lossy(all).trim().clone()
+}
+
+/// The name Hyprland has for the window of this program, and the number of its screen.
+priv fn window_of(at: str, pid: i64) -> Option<(str, i64)> needs { std.os.Libc, kernel.Calls, ipc.Messages } {
+    let d = (try std.json.Doc.parse(ask(at, "j/clients"))).ok()?
+    for i in 0..d.root().len() {
+        let x = d.root().at(i)?
+        if whole(x, "pid") != pid { continue }
+        return .Some((x.get("address")?.as_str()?, whole(x, "monitor")))
+    }
+    .None
+}
+
+/// Where a screen is and how large, in the points windows are placed by, without the bars on it.
+priv fn screen_of(at: str, id: i64) -> Option<(f64, f64, f64, f64)> needs { std.os.Libc, kernel.Calls, ipc.Messages } {
+    let d = (try std.json.Doc.parse(ask(at, "j/monitors"))).ok()?
+    for i in 0..d.root().len() {
+        let x = d.root().at(i)?
+        if whole(x, "id") != id { continue }
+        let scale = std.num.max(x.get("scale")?.as_f64()?, 0.1)
+        let (w, h) = (whole(x, "width").to_f64() / scale, whole(x, "height").to_f64() / scale)
+        if whole(x, "transform") & 1 == 1 { std.mem.swap(mut w, mut h) }
+        let bars: [f64; 4] = [0.0; 4]
+        if x.get("reserved") is .Some(r) { for b in 0..4u64 { if r.at(b) is .Some(n) { bars[b] = n.as_f64() ?? 0.0 } } }
+        return .Some((whole(x, "x").to_f64() + bars[0], whole(x, "y").to_f64() + bars[1], w - bars[0] - bars[2], h - bars[1] - bars[3]))
+    }
+    .None
+}
+
+priv fn whole(n: std.json.DocNode, key: str) -> i64 { if n.get(key) is .Some(x) { x.as_i64() ?? -1 } else { -1 } }
