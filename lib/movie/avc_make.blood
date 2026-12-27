@@ -49,9 +49,26 @@ struct Make4 {
     half: u8 = 0, turns: u64 = 0, all: Pic = Pic {}, both: [i32; 2] = [0; 2], odd: u64 = 0
     /// Whether pictures may come in halves: then nothing's made beyond their upper and lower edges.
     loose: bool = false
-    /// How the movements ahead lie: as ours (0), or whole where we're half (1), or the other way
-    /// round (2); and where they begin.
-    col_way: u8 = 0, col_mv: u64 = 0, col_rf: u64 = 0, col_id: u64 = 0
+    /// Whether the picture ahead was stored in halves, and which one is asked.
+    col_halved: bool = false, col_low: u64 = 0
+    /// Whether blocks come in pairs, each of them whole or in two halves, and which of these the one
+    /// at hand is: 0 for whole, 1 for the upper half, 2 for the lower.
+    mixed: bool = false, turn: u64 = 0, field: Vec<bool> = []
+    /// The row of the block at hand, counted in what's made just now: a half or the whole.
+    vy: u64 = 0
+    /// Its neighbours: to the left (or a place where that's put together from two), above, at the
+    /// corner and ahead.
+    side: u64 = 0, up: u64 = 0, corner: u64 = 0, right: u64 = 0
+    /// In pairs: the rows of those above, at the corner and ahead; which of its rows of four the
+    /// corner is; whether those to the left are of the other kind, the upper one of them, and
+    /// which rows of four lie beside ours.
+    up_y: u64 = 0, corner_y: u64 = 0, right_y: u64 = 0, corner_row: u64 = 3, crossed: bool = false, pair_l: u64 = 0, beside4: [u64; 4] = [0; 4]
+    /// Whether pictures beyond the second are used: that's the first two halves.
+    farther: Vec<u8> = [], far_up: u8 = 0
+    /// The lines above, as they were before smoothing, and of those the second last ones.
+    over: [u64; 3] = [0; 3], line2: [u64; 3] = [0; 3]
+    /// Where what's known of the slice's pictures lies, and how many each list has.
+    list: u64 = 0, lens: [u64; 2] = [0; 2]
 }
 
 /// Where things lie in `room`.
@@ -72,6 +89,11 @@ const LINES: u64 = 16384
 const TINTS: u64 = 9728
 /// Lines of other pictures, with those beyond the edge.
 const PROPS: u64 = 0x80000
+/// What's known of the slice's pictures, once more for their halves: seen from an upper one and from
+/// a lower one.
+const MORE: u64 = 0x90000
+/// Movements at the corners of parts, where those to the left are of the other kind.
+const CORNERS: u64 = 8576
 
 /// The order numbers come in, for whole pictures and for halves.
 const SCAN4: [u8; 32] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15, 0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
@@ -85,20 +107,25 @@ fn Make4.ready(mut h: Make4, pic: Pic, seq: Seq, holder: Option<Pic>) {
     let n = seq.mw * seq.mh
     if h.of.len() != n || h.mw != seq.mw {
         h.of = std.Vec.filled(n, 0u16)
-        h.kind = std.Vec.filled(n, 0u8)
+        h.kind = std.Vec.filled(n + 1, 0u8)
         h.qp = std.Vec.filled(n, 0i8)
-        h.parts = std.Vec.filled(n, 0u8)
-        h.cmode = std.Vec.filled(n, 0u8)
-        h.dc = std.Vec.filled(n, 0u8)
-        h.t8 = std.Vec.filled(n, false)
-        h.count = std.Vec.filled(n, [0u8; 24])
+        h.parts = std.Vec.filled(n + 1, 0u8)
+        h.cmode = std.Vec.filled(n + 1, 0u8)
+        h.dc = std.Vec.filled(n + 1, 0u8)
+        h.t8 = std.Vec.filled(n + 1, false)
+        h.count = std.Vec.filled(n + 1, [0u8; 24])
         h.any = std.Vec.filled(n, 0u16)
-        h.mode = std.Vec.filled(n, [2u8; 8])
-        h.told = [std.Vec.filled(n, [0u16; 8]), std.Vec.filled(n, [0u16; 8])]
-        h.far = std.Vec.filled(n, 0u8)
+        h.mode = std.Vec.filled(n + 1, [2u8; 8])
+        h.told = [std.Vec.filled(n + 1, [0u16; 8]), std.Vec.filled(n + 1, [0u16; 8])]
+        h.far = std.Vec.filled(n + 1, 0u8)
+        h.farther = std.Vec.filled(n, 0u8)
+        h.field = std.Vec.filled(n, false)
         let line = seq.mw * 32 + 256
-        assert LINES + 3 * line <= ROOM
-        for c in 0..3u64 { h.line[c] = h.room + LINES + c * line + 128 }
+        assert LINES + 6 * line <= PROPS
+        for c in 0..3u64 {
+            h.line[c] = h.room + LINES + c * line + 128
+            h.line2[c] = h.line[c] + 3 * line
+        }
     }
     h.all = pic
     h.two = if pic.wide { 2 } else { 1 }
@@ -151,11 +178,19 @@ fn Make4.open(mut h: Make4, half: u8, holder: Option<Pic>) {
     h.final = 0
     h.seen_col = 0
     h.turns += 1
+    h.mixed = h.seq.mixed && half == 0
+    h.turn = 0
+    h.over = h.line
+    h.list = h.room
+    h.crossed = false
 }
 
 /// What hasn't come of the picture or half at hand is taken from the one before.
 @overflow(wrap)
-fn Make4.close(mut h: Make4, mut mem: World, next: u64) needs { std.Unsafe, Near, Own } { for at in next..(h.mw * h.mh) { h.lost(mut mem, at) } }
+fn Make4.close(mut h: Make4, mut mem: World, next: u64) needs { std.Unsafe, Near, Own } {
+    h.view(0)
+    for k in next..(h.mw * h.mh) { h.lost(mut mem, h.spot(k)) }
+}
 
 /// Only one half came: the other one shows the same.
 @overflow(wrap)
@@ -232,12 +267,14 @@ fn Make4.make(mut h: Make4, mut mem: World, d: [u8], pool: Pool, mine: u64) need
             h.open(half, holder)
             next = 0
         }
+        h.view(0)
         h.lists = move lists
+        h.lens = [h.lists[0].len(), h.lists[1].len()]
         h.poc = if half == 0 { std.num.min(both[0], both[1]) } else { both[(half - 1).to_u64()] }
         h.both = both
         if first < next { continue }
         while next < first {
-            h.lost(mut mem, next)
+            h.lost(mut mem, h.spot(next))
             next += 1
         }
         h.head = move head
@@ -280,6 +317,7 @@ fn Make4.slice(mut h: Make4, mut mem: World, move d: Vec<u8>, first: u64) -> u64
         while end > 0 && d[(end - 1) / 8] >> (7 - (end - 1) % 8).to_u8() & 1 == 0 { end -= 1 }
         h.b = film.Bits { d: move d, at: h.head.at }
     }
+    if h.mixed { return h.slice_pairs(mut mem, first, end) }
     let run: u64 = 0
     let counted = false
     h.mx = at % h.mw
@@ -328,6 +366,11 @@ fn Make4.slice(mut h: Make4, mut mem: World, move d: Vec<u8>, first: u64) -> u64
 @overflow(wrap)
 fn Make4.beside_of(mut h: Make4, at: u64) {
     let up = h.my > 0
+    h.vy = h.my
+    h.side = at - 1
+    h.up = at - h.mw
+    h.corner = at - h.mw - 1
+    h.right = at - h.mw + 1
     h.has_l = h.mx > 0 && h.of[at - 1] == h.now
     h.has_a = up && h.of[at - h.mw] == h.now
     h.has_c = up && h.mx > 0 && h.of[at - h.mw - 1] == h.now
@@ -338,7 +381,7 @@ fn Make4.beside_of(mut h: Make4, at: u64) {
 
 @overflow(wrap)
 fn Make4.skips(mut h: Make4, at: u64) -> bool {
-    let c = (if h.has_l && h.kind[at - 1] & SKIPPED == 0 { 1u64 } else { 0 }) + (if h.has_a && h.kind[at - h.mw] & SKIPPED == 0 { 1u64 } else { 0 })
+    let c = (if h.has_l && h.kind[h.side] & SKIPPED == 0 { 1u64 } else { 0 }) + (if h.has_a && h.kind[h.up] & SKIPPED == 0 { 1u64 } else { 0 })
     h.a.bin((if h.head.kind == B { 24u64 } else { 11 }) + c) == 1
 }
 
@@ -361,9 +404,10 @@ fn Make4.skip(mut h: Make4, mut mem: World, at: u64) needs { std.Unsafe, Near, O
     h.qp[at] = h.last_qp.to_i8()
     h.moved = false
     h.far[at] = 0
+    h.farther[at] = 0
     h.told[0][at] = [0; 8]
     h.told[1][at] = [0; 8]
-    let (mx, my) = (h.mx, h.my)
+    let (mx, my) = (h.mx, h.vy)
     h.around(mut mem, 0)
     if h.head.kind == B {
         h.around(mut mem, 1)
@@ -389,23 +433,25 @@ fn Make4.lost(mut h: Make4, mut mem: World, at: u64) needs { std.Unsafe, Near, O
     h.kind[at] = COPIED | EVEN
     h.mx = mx
     h.my = my
-    h.beside_of(at)
+    if h.mixed { h.place(mx, my, if my & 1 == 1 && h.field[at - h.mw] { 2 } else { 0 }) } else { h.beside_of(at) }
     h.stow_none(mut mem)
+    // The lower lines of the one before, too.
+    let low: u64 = if h.turn == 2 { 1 } else { 0 }
     // Pictures of a series are all laid out alike.
     let old: Option<Pic> = h.holder
     if old is .Some(o) { let _ = o.wait(0, ALL_DONE) }
     for c in 0..(if h.grey { 1u64 } else { 3 }) {
         let (n, step): (u64, u64) = if c == 0 { (16, h.ys) } else { (8, h.cs) }
-        let k = my * n * step + mx * n * h.two
+        let k = h.vy * n * step + mx * n * h.two
         let to = (if c == 0 { h.y } else if c == 1 { h.u } else { h.v }) + k
         for y in 0..n { for i in 0..(n * h.two / 8) {
             let at = y * step + i * 8
             let v: u64 = if h.pic.wide { (if c == 0 { h.top } else { h.top_c } >> 1).to_u64() * 0x1000100010001 } else { 0x7F7F7F7F7F7F7F7F }
-            if old is .Some(o) { v = g64(mem, (if c == 0 { o.y } else if c == 1 { o.u } else { o.v }) + k + at) }
+            if old is .Some(o) { v = g64(mem, (if c == 0 { o.y + low * o.ys } else if c == 1 { o.u + low * o.cs } else { o.v + low * o.cs }) + k + at) }
             p64(mut mem, to + at, v)
         } }
     }
-    if (at + 1) % h.mw == 0 { h.row(mut mem, my) }
+    if (at + 1) % h.mw == 0 { if !h.mixed { h.row(mut mem, my) } else if my & 1 == 1 { h.rows(mut mem, my - 1) } }
 }
 
 /// The kind of a whole block's code: 0 for small squares, 25 for raw points.
@@ -421,10 +467,10 @@ fn Make4.whole_kind(mut h: Make4, c: u64) -> u32 {
 
 @overflow(wrap)
 fn Make4.block(mut h: Make4, mut mem: World, at: u64) needs { std.Unsafe, Near, Own } fails { film.Trouble } {
-    let (mx, my) = (h.mx, h.my)
+    let (mx, my) = (h.mx, h.vy)
     let (l, a) = (h.has_l, h.has_a)
-    let up = if a { at - h.mw } else { 0 }
-    let side = if l { at - 1 } else { 0 }
+    let up = if a { h.up } else { 0 }
+    let side = if l { h.side } else { 0 }
     h.clear(at)
     // Up to 25: whole. From 32 on: copied.
     let kind: u32 = 0
@@ -470,6 +516,7 @@ fn Make4.block(mut h: Make4, mut mem: World, at: u64) needs { std.Unsafe, Near, 
         eight = h.copied(mut mem, at, mx, my, kind - 32)? && eight
     } else {
         h.far[at] = 0
+        h.farther[at] = 0
         if h.head.kind != I {
             h.told[0][at] = [0; 8]
             h.told[1][at] = [0; 8]
@@ -486,6 +533,16 @@ fn Make4.block(mut h: Make4, mut mem: World, at: u64) needs { std.Unsafe, Near, 
     // Copied neighbours don't count for guessing when whole blocks stand alone.
     let alone = h.set.alone
     let (gl, ga) = (l && !(alone && h.kind[side] & INTRA == 0), a && !(alone && h.kind[up] & INTRA == 0))
+    // Where two of the other kind stand to the left, they may differ: beside our upper and our
+    // lower rows, both for points and for what's guessed of modes.
+    let (gl2, ml, ml2) = (gl, gl, gl)
+    if h.crossed && alone {
+        let (x, y) = (h.kind[h.pair_l] & INTRA != 0, h.kind[h.pair_l + h.mw] & INTRA != 0)
+        ml = x
+        ml2 = if h.turn == 0 { x } else { y }
+        gl = if h.turn == 0 { x && y } else { x }
+        gl2 = if h.turn == 0 { x && y } else { y }
+    }
     let whole = kind > 0 && kind < 32
     if whole {
         h.kind[at] = I_WHOLE
@@ -498,7 +555,7 @@ fn Make4.block(mut h: Make4, mut mem: World, at: u64) needs { std.Unsafe, Near, 
             let (x, y) = if large { (i % 2 * 2, i / 2 * 2) } else { spot4(i) }
             let known = if h.arith { h.a.bin(68) == 1 } else { h.b.flag() }
             let mode: u8 = 2
-            if (x > 0 || gl) && (y > 0 || ga) { mode = std.num.min(if x > 0 { modes[y * 4 + x - 1] } else { h.mode[side][4 + y] }, if y > 0 { modes[y * 4 + x - 4] } else { h.mode[up][x] }) }
+            if (x > 0 || (if y < 2 { ml } else { ml2 })) && (y > 0 || ga) { mode = std.num.min(if x > 0 { modes[y * 4 + x - 1] } else { h.mode[side][4 + y] }, if y > 0 { modes[y * 4 + x - 4] } else { h.mode[up][x] }) }
             if !known {
                 let r: u8 = if h.arith { (h.a.bin(69) | h.a.bin(69) << 1 | h.a.bin(69) << 2).to_u8() } else { h.b.n(3).to_u8() }
                 mode = if r < mode { r } else { r + 1 }
@@ -544,11 +601,11 @@ fn Make4.block(mut h: Make4, mut mem: World, at: u64) needs { std.Unsafe, Near, 
     let to = h.y + my * 16 * h.ys + mx * 16 * h.two
     let (s, two, wide) = (h.ys, h.two, h.pic.wide)
     let ones = kind < 32
-    let corner = l && a && h.has_c && !(alone && h.kind[at - h.mw - 1] & INTRA == 0)
-    let ahead = a && h.has_d && !(alone && h.kind[at - h.mw + 1] & INTRA == 0)
-    let above = h.line[0] + mx * 16 * two
+    let corner = l && a && h.has_c && !(alone && h.kind[h.corner] & INTRA == 0)
+    let ahead = a && h.has_d && !(alone && h.kind[h.right] & INTRA == 0)
+    let above = h.over[0] + mx * 16 * two
     if whole {
-        movie.guessing.whole16(mut mem, to, s, above, 16, ((kind - 1) % 4).to_u8(), gl, ga, h.top, wide)
+        movie.guessing.whole16(mut mem, to, s, above, 16, ((kind - 1) % 4).to_u8(), gl && gl2, ga, h.top, wide)
         let dc: [i32; 16] = [0; 16]
         let any = h.numbers(DC16, 16, if h.arith { h.dc_near(at, 0, l, a, side, up) } else { h.about(at, 0, 0, 0, l, a, side, up) })?
         if any > 0 {
@@ -578,7 +635,7 @@ fn Make4.block(mut h: Make4, mut mem: World, at: u64) needs { std.Unsafe, Near, 
             if ones {
                 let right = if y == 0 { if x == 0 { ga } else { ahead } } else { x == 0 }
                 let back = if x > 0 && y > 0 { true } else if x > 0 { ga } else if y > 0 { gl } else { corner }
-                movie.guessing.small8(mut mem, p, s, if y == 0 { above + x * 4 * two } else { p - s }, modes[y * 4 + x], x > 0 || gl, y > 0 || ga, back, right, h.top, wide)
+                movie.guessing.small8(mut mem, p, s, if y == 0 { above + x * 4 * two } else { p - s }, modes[y * 4 + x], x > 0 || (if y < 2 { gl } else { gl2 }), y > 0 || ga, back, right, h.top, wide)
             }
             if parts >> i.to_u32() & 1 == 1 {
                 let n: u64 = 0
@@ -607,8 +664,8 @@ fn Make4.block(mut h: Make4, mut mem: World, at: u64) needs { std.Unsafe, Near, 
             let p = to + y * 4 * s + x * 4 * two
             if ones {
                 let right = if y == 0 { if x < 3 { ga } else { ahead } } else { x != 3 && (x != 1 || y == 2) }
-                let back = if x > 0 && y > 0 { true } else if x > 0 { ga } else if y > 0 { gl } else { corner }
-                movie.guessing.small4(mut mem, p, s, if y == 0 { above + x * 4 * two } else { p - s }, modes[y * 4 + x], x > 0 || gl, y > 0 || ga, back, right, h.top, wide)
+                let back = if x > 0 && y > 0 { true } else if x > 0 { ga } else if y > 0 { if y < 3 { gl } else { gl2 } } else { corner }
+                movie.guessing.small4(mut mem, p, s, if y == 0 { above + x * 4 * two } else { p - s }, modes[y * 4 + x], x > 0 || (if y < 2 { gl } else { gl2 }), y > 0 || ga, back, right, h.top, wide)
             }
             if parts >> (i / 4).to_u32() & 1 == 1 {
                 let n = h.numbers(FOUR, 16, if h.arith { h.flags(at, 0, x, y, l, a, side, up, ones) } else { h.about(at, 0, x, y, l, a, side, up) })?
@@ -623,7 +680,7 @@ fn Make4.block(mut h: Make4, mut mem: World, at: u64) needs { std.Unsafe, Near, 
         }
     }
     if h.any[at] != 0 { h.kind[at] &= ~EVEN }
-    if !h.grey { h.colour(mut mem, at, mx, my, parts >> 4, colour, l, a, side, up, ones, gl, ga, corner)? }
+    if !h.grey { h.colour(mut mem, at, mx, my, parts >> 4, colour, l, a, side, up, ones, gl, gl2, ga)? }
 }
 
 /// The place of the four by four square `i`, in squares.
@@ -755,12 +812,22 @@ fn Make4.eight(mut h: Make4, mut mem: World, q: u64, from: u64, step: u64, n: u6
 }
 
 @overflow(wrap)
-fn Make4.colour(mut h: Make4, mut mem: World, at: u64, mx: u64, my: u64, parts: u32, mode: u32, l: bool, a: bool, side: u64, up: u64, ones: bool, gl: bool, ga: bool, corner: bool) fails { film.Trouble } {
+fn Make4.colour(mut h: Make4, mut mem: World, at: u64, mx: u64, my: u64, parts: u32, mode: u32, l: bool, a: bool, side: u64, up: u64, ones: bool, gl: bool, gl2: bool, ga: bool) fails { film.Trouble } {
     let (s, two, wide) = (h.cs, h.two, h.pic.wide)
     let to: [u64; 2] = [h.u + my * 8 * s + mx * 8 * two, h.v + my * 8 * s + mx * 8 * two]
-    if ones { for c in 0..2u64 { if mode == 0 { movie.guessing.middles(mut mem, to[c], s, h.line[c + 1] + mx * 8 * two, gl, ga, h.top_c, wide) } else {
+    if ones { for c in 0..2u64 { if mode == 0 {
+        let above = h.over[c + 1] + mx * 8 * two
+        movie.guessing.middles(mut mem, to[c], s, above, gl, ga, h.top_c, wide)
+        if gl != gl2 {
+            // The lower half has its own idea of what's to the left.
+            let keep: [u64; 8] = [0; 8]
+            for i in 0..(4 * two) { keep[i] = g64(mem, to[c] + (i / two) * s + (i % two) * 8) }
+            movie.guessing.middles(mut mem, to[c], s, above, gl2, ga, h.top_c, wide)
+            for i in 0..(4 * two) { p64(mut mem, to[c] + (i / two) * s + (i % two) * 8, keep[i]) }
+        }
+    } else {
         // Of colour the middle comes first, then up and down.
-        movie.guessing.whole16(mut mem, to[c], s, h.line[c + 1] + mx * 8 * two, 8, match mode { 1 => 1, 2 => 0, _ => 3 }, gl, ga, h.top_c, wide)
+        movie.guessing.whole16(mut mem, to[c], s, h.over[c + 1] + mx * 8 * two, 8, match mode { 1 => 1, 2 => 0, _ => 3 }, gl && gl2, ga, h.top_c, wide)
     } } }
     if parts == 0 { return }
     let more = 6 * (h.seq.bdc.to_i32() - 8)

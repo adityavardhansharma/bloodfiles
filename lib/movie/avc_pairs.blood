@@ -1,0 +1,436 @@
+/// H.264 pictures whose blocks come in pairs, one above the other, where each pair is stored whole or
+/// as an upper and a lower half, line by line in turns (what the standard calls MBAFF). A block in a
+/// half is made as if the half were a picture of its own; what's special is who its neighbours are.
+namespace movie
+
+/// Ours alone: only what's in the same file is sure to be compiled into the place it's used.
+@inline(always)
+priv fn q_g8(mem: World, p: u64) -> u8 {
+    mem.v[p & SEA]
+}
+@inline(always)
+priv fn q_g32(mem: World, p: u64) -> u32 {
+    std.bytes.load_u32_le(mem.v, p & SEA)
+}
+
+/// The block that's the `k`th to come: with pairs, the upper and the lower one of each in turn.
+@inline
+@overflow(wrap)
+fn Make4.spot(h: Make4, k: u64) -> u64 { if !h.mixed { k } else { ((k >> 1) / h.mw * 2 + (k & 1)) * h.mw + (k >> 1) % h.mw } }
+
+/// From here on blocks are made whole (0), or in the upper (1) or the lower half (2).
+@overflow(wrap)
+fn Make4.view(mut h: Make4, t: u64) {
+    if h.turn == t { return }
+    let p = h.pic
+    let odd: u64 = if t > 0 { 1 } else { 0 }
+    let low: u64 = if t == 2 { 1 } else { 0 }
+    h.turn = t
+    h.half = t.to_u8()
+    h.odd = odd
+    h.ys = p.ys << odd
+    h.cs = p.cs << odd
+    h.y = p.y + low * p.ys
+    h.u = p.u + low * p.cs
+    h.v = p.v + low * p.cs
+    h.mh = h.seq.mh >> odd
+    h.list = h.list_of(t)
+    h.lens = [h.lists[0].len() << odd, h.lists[1].len() << odd]
+}
+
+/// Whether the pair a block belongs to is in halves, as a view of its upper (0) or lower (1) block.
+@inline(always)
+@overflow(wrap)
+priv fn seen_as(halves: bool, low: u64) -> u64 { if halves { 1 + low } else { 0 } }
+
+/// The row of the block above a pair's upper (`low` 0) or lower one, in the column `mx`; whether
+/// it's there.
+@inline
+@overflow(wrap)
+priv fn Make4.above_pair(h: Make4, mx: u64, top: u64, low: u64) -> (u64, bool) {
+    if top == 0 { return (0, false) }
+    let y = top - 1
+    if h.turn > 0 && low == 0 && h.field[y * h.mw + mx] { y -= 1 }
+    (y, h.of[y * h.mw + mx] == h.now)
+}
+
+/// Comes to a block: which it is, how it's seen, and what's around it (section 6.4.12.2).
+@overflow(wrap)
+fn Make4.place(mut h: Make4, mx: u64, my: u64, t: u64) {
+    h.view(t)
+    let (w, low, top) = (h.mw, my & 1, my & ~1)
+    let at = my * w + mx
+    h.mx = mx
+    h.my = my
+    h.vy = if t == 0 { my } else { my >> 1 }
+    h.field[at] = t > 0
+    h.at_mv = h.pic.mv + (my * w * 4 + mx) * 16
+    h.at_rf = h.pic.refs + my * 4 * w + mx * 2
+    h.has_l = mx > 0 && h.of[top * w + mx - 1] == h.now
+    h.corner_row = 3
+    if t == 0 && low == 1 {
+        // Below the other one of the pair.
+        h.up_y = my - 1
+        h.has_a = h.of[at - w] == h.now
+        h.has_d = false
+        h.has_c = h.has_l
+        h.corner_y = my - 1
+        if h.has_l && h.field[at - 1] {
+            h.corner_y = my
+            h.corner_row = 1
+        }
+        h.over = [h.y + (my * 16 - 1) * h.ys, h.u + (my * 8 - 1) * h.cs, h.v + (my * 8 - 1) * h.cs]
+    } else {
+        let (y, on) = h.above_pair(mx, top, low)
+        h.up_y = y
+        h.has_a = on
+        h.has_d = false
+        h.has_c = false
+        if mx + 1 < w {
+            let (y, on) = h.above_pair(mx + 1, top, low)
+            h.right_y = y
+            h.has_d = on
+        }
+        if mx > 0 {
+            let (y, on) = h.above_pair(mx - 1, top, low)
+            h.corner_y = y
+            h.has_c = on
+        }
+        h.over = if t == 1 { h.line2 } else { h.line }
+    }
+    h.up = h.up_y * w + mx
+    h.right = h.right_y * w + mx + 1
+    h.corner = h.corner_y * w + mx - 1
+    h.side = at - 1
+    h.crossed = h.has_l && h.field[at - 1] != (t > 0)
+    h.pair_l = top * w + mx - 1
+    for r in 0..4u64 { h.beside4[r] = if !h.crossed { my * 4 + r } else if t == 0 { top * 4 + low * 2 + (r >> 1) } else { top * 4 + 2 * r } }
+    h.far_up = if !h.has_a { 0 } else if t == 0 && h.field[h.up] { h.farther[h.up] } else { h.far[h.up] }
+    if h.crossed { h.put_together(low) }
+}
+
+/// Two blocks of the other kind stand to the left: what's beside our rows makes one.
+@overflow(wrap)
+priv fn Make4.put_together(mut h: Make4, low: u64) {
+    let n = h.mw * h.seq.mh
+    let (a, w) = (h.pair_l, h.mw)
+    h.side = n
+    h.kind[n] = h.kind[a]
+    h.dc[n] = h.dc[a]
+    h.cmode[n] = h.cmode[a]
+    h.t8[n] = h.t8[a]
+    let c = h.count[n]
+    let m = h.mode[n]
+    for r in 0..4u64 {
+        let k = (h.beside4[r] >> 2) * w + h.mx - 1
+        let q = h.beside4[r] & 3
+        c[4 * r + 3] = h.count[k][4 * q + 3]
+        m[4 + r] = h.mode[k][4 + q]
+        for l in 0..2u64 { h.told[l][n][4 + r] = h.told_like_us(h.told[l][k][4 + q], h.turn == 0) }
+    }
+    for r in 0..2u64 {
+        let (k, q) = if h.turn == 0 { (a, low) } else { (a + r * w, 0u64) }
+        c[17 + 2 * r] = h.count[k][17 + 2 * q]
+        c[21 + 2 * r] = h.count[k][21 + 2 * q]
+    }
+    h.count[n] = c
+    h.mode[n] = m
+    let parts = h.parts[a] & 0x30
+    let far: u8 = 0
+    for r in 0..2u64 {
+        let k = (h.beside4[2 * r] >> 2) * w + h.mx - 1
+        // The right one of its quarters in that row.
+        let q = (1 + (h.beside4[2 * r] & 2)).to_u8()
+        let to = (1 + 2 * r).to_u8()
+        parts |= (h.parts[k] >> q & 1) << to
+        let f = if h.turn == 0 { h.farther[k] } else { h.far[k] }
+        far |= (f >> q & 0x11) << to
+    }
+    h.parts[n] = parts
+    h.far[n] = far
+}
+
+/// A movement's difference as we'd have told it: in halves, lines are twice as far apart.
+@inline
+@overflow(wrap)
+fn Make4.told_like_us(h: Make4, v: u16, halves: bool) -> u16 { if halves == (h.turn > 0) { v } else if h.turn > 0 { v & 255 | v >> 9 << 8 } else { v & 255 | v >> 8 << 9 } }
+
+/// One movement of a neighbour, from its row and column in squares of four, as we'd have it.
+@inline
+@overflow(wrap)
+priv fn Make4.fetch_one(h: Make4, mut mem: World, l: u64, to_mv: u64, to_rf: u64, y: u64, x: u64, halves: bool) {
+    let r = q_g8(mem, h.pic.refs + l * h.n4 + (y >> 1) * h.mw * 2 + (x >> 1)).to_i8()
+    let v = q_g32(mem, h.pic.mv + l * h.n64 + (y * h.mw * 4 + x) * 4)
+    if r >= 0 && halves != (h.turn > 0) { if h.turn > 0 {
+        r *= 2
+        v = packed(mx_of(v), my_of(v) / 2)
+    } else {
+        r >>= 1
+        v = packed(mx_of(v), my_of(v) * 2)
+    } }
+    p32(mut mem, to_mv, v)
+    p8(mut mem, to_rf, r.to_u8())
+}
+
+/// Gathers the movements around a block for list `l`.
+@overflow(wrap)
+fn Make4.around_pair(h: Make4, mut mem: World, l: u64) {
+    let (m, r, x) = (h.mv(l, 0), h.rf(l, 0), h.mx * 4)
+    for y in 0..5u64 { p64(mut mem, r + y * 8, 0xFEFEFEFEFEFEFEFE) }
+    if h.has_a { for i in 0..4u64 { h.fetch_one(mut mem, l, m + 4 + 4 * i, r + 1 + i, h.up_y * 4 + 3, x + i, h.field[h.up]) } }
+    if h.has_d { h.fetch_one(mut mem, l, m + 20, r + 5, h.right_y * 4 + 3, x + 4, h.field[h.right]) }
+    if h.has_c { h.fetch_one(mut mem, l, m, r, h.corner_y * 4 + h.corner_row, x - 1, h.field[h.corner]) }
+    if !h.has_l { return }
+    let halves = h.field[h.pair_l]
+    for y in 0..4u64 { h.fetch_one(mut mem, l, m + 32 + 32 * y, r + 8 + 8 * y, h.beside4[y], x - 1, halves) }
+    if !h.crossed { return }
+    let (top, low) = (h.my & ~1, h.my & 1)
+    for y in 1..4u64 { h.fetch_one(mut mem, l, h.room + CORNERS + l * 16 + y * 4, h.room + CORNERS + 32 + l * 4 + y, top * 4 + (if h.turn > 0 { 2 * y - 1 } else { 4 + 2 * low + (y >> 1 & y) }), x - 1, halves) }
+}
+
+/// Reads and makes pairs from the `first`th block on; where it stopped.
+@overflow(wrap)
+fn Make4.slice_pairs(mut h: Make4, mut mem: World, first: u64, end: u64) -> u64 needs { std.Unsafe, Near, Own } {
+    let (w, n) = (h.mw, h.mw * h.seq.mh)
+    let a = first
+    let run: u64 = 0
+    let counted = false
+    while a < n {
+        let (mx, top) = ((a >> 1) % w, (a >> 1) / w * 2)
+        let at = top * w + mx
+        // What's taken where nothing says whether it's in halves: as the pair to the left, or above.
+        let left = mx > 0 && h.of[at - 1] == h.now
+        let above = top > 0 && h.of[at - w] == h.now
+        let (fl, fa) = (left && h.field[at - 1], above && h.field[at - w])
+        let near: u64 = (if fl { 1u64 } else { 0 }) + (if fa { 1u64 } else { 0 })
+        let halves = if left { fl } else { fa }
+        let (told, known, later) = (false, false, false)
+        h.of[at] = h.now
+        h.of[at + w] = h.now
+        for low in 0..2u64 {
+            let me = at + low * w
+            let skipped = false
+            if h.head.kind != I { if h.arith {
+                if known { skipped = later } else {
+                    h.place(mx, top + low, seen_as(halves, low))
+                    skipped = h.skips(me)
+                }
+                if skipped && low == 0 {
+                    // Whether it's in halves is told by the lower one, unless that's skipped too.
+                    h.kind[me] = COPIED | SKIPPED
+                    h.place(mx, top + 1, seen_as(halves, 1))
+                    later = h.skips(me + w)
+                    known = true
+                    if !later {
+                        halves = h.a.bin(70 + near) == 1
+                        told = true
+                    }
+                }
+            } else {
+                if !counted {
+                    run = h.b.ue().to_u64()
+                    counted = true
+                    if run > n - a - low {
+                        h.of[me] = 0
+                        h.of[at + w] = 0
+                        return a + low
+                    }
+                }
+                skipped = run > 0
+                if run > 0 {
+                    run -= 1
+                    if low == 0 && run == 0 {
+                        halves = h.b.flag()
+                        told = true
+                    }
+                } else { counted = false }
+            } }
+            if !skipped && !told {
+                halves = if h.arith { h.a.bin(70 + near) == 1 } else { h.b.flag() }
+                told = true
+            }
+            h.place(mx, top + low, seen_as(halves, low))
+            p8(mut mem, h.pic.extra + me, if halves { 1 } else { 0 })
+            if h.head.kind != I && mx > 0 { h.ahead(mem, mx, h.vy) }
+            if skipped { h.skip(mut mem, me) } else if (try h.block(mut mem, me)) is .Err(_) {
+                h.of[me] = 0
+                h.of[at + w] = 0
+                return a + low
+            }
+        }
+        a += 2
+        if mx + 1 == w { h.rows(mut mem, top) }
+        if h.arith {
+            if h.a.over() || h.a.last() { break }
+        } else if h.b.at + 1 >= end && run == 0 {
+            break
+        }
+    }
+    a
+}
+
+/// A row of pairs is made: it's smoothed, and what can't change any more is given to others.
+@overflow(wrap)
+fn Make4.rows(mut h: Make4, mut mem: World, top: u64) needs { std.Unsafe, Near, Own } {
+    h.view(0)
+    h.pic.tell(1, top.to_u32() + 2)
+    let (ys, cs, two) = (h.ys, h.cs, h.two)
+    // Guesses in the next pairs want the last two lines as they are now.
+    for k in 0..2u64 {
+        let to = if k == 0 { h.line2 } else { h.line }
+        s_copied(mut mem, to[0] - 32, h.y + (top * 16 + 30 + k) * ys - 32, h.mw * 16 * two + 64)
+        if !h.grey {
+            s_copied(mut mem, to[1] - 32, h.u + (top * 8 + 14 + k) * cs - 32, h.mw * 8 * two + 64)
+            s_copied(mut mem, to[2] - 32, h.v + (top * 8 + 14 + k) * cs - 32, h.mw * 8 * two + 64)
+        }
+    }
+    if !h.hasty { for mx in 0..h.mw { for my in top..(top + 2) {
+        let at = my * h.mw + mx
+        if h.of[at] == 0 { continue }
+        if h.heads[h.of[at].to_u64() - 1].0 != 1 { h.iron_pair(mut mem, at, mx, my) }
+    } } }
+    h.view(0)
+    let end = top + 2 == h.mh
+    // Where the next are in halves, three lines of each of ours may change.
+    let lines = if end { h.pic.h } else { (top + 2) * 16 - 6 }
+    frame(mut mem, h.y, ys, h.pic.w, h.pic.h, h.final, lines, h.pic.wide, false)
+    if !h.grey {
+        let (a, b) = (if h.final == 0 { 0 } else { (h.final + 6) / 2 - 2 }, if end { h.pic.ch } else { (top + 2) * 8 - 2 })
+        frame(mut mem, h.u, cs, h.pic.cw, h.pic.ch, a, b, h.pic.wide, false)
+        frame(mut mem, h.v, cs, h.pic.cw, h.pic.ch, a, b, h.pic.wide, false)
+    }
+    h.final = lines
+    h.pic.tell(0, if end { ALL_DONE } else { lines.to_u32() })
+}
+
+/// Smooths a block's edges.
+@overflow(wrap)
+priv fn Make4.iron_pair(mut h: Make4, mut mem: World, at: u64, mx: u64, my: u64) {
+    let (w, top, low) = (h.mw, my & ~1, my & 1)
+    let halves = h.field[at]
+    h.view(seen_as(halves, low))
+    let vy = if halves { my >> 1 } else { my }
+    let mode = h.heads[h.of[at].to_u64() - 1].0
+    let kind = h.kind[at]
+    let intra = kind & INTRA != 0
+    let left = at - 1
+    let first_l = mx > 0 && h.of[left] != 0 && (mode != 2 || h.of[left] == h.of[at])
+    let crossed = first_l && h.field[left] != halves
+    // The one above, or both of them where a whole one lies under halves.
+    let up = at - w
+    let first_u = true
+    if halves || low == 0 {
+        first_u = top > 0
+        if first_u {
+            up = (top - 1) * w + mx
+            if halves && low == 0 && h.field[up] { up -= w }
+        }
+    }
+    if first_u { first_u = h.of[up] != 0 && (mode != 2 || h.of[up] == h.of[at]) }
+    let up_halves = first_u && h.field[up]
+    let twofold = first_u && !halves && up_halves
+    let hard_l = first_l && !crossed && (intra || h.kind[left] & INTRA != 0)
+    let hard_u = first_u && !twofold && (intra || h.kind[up] & INTRA != 0)
+    let (inside_v, inside_h): (u32, u32) = if kind & EVEN != 0 { (0, 0) } else if h.t8[at] { (0x4444, 0x0F00) } else { (0xEEEE, 0xFFF0) }
+    let mine = h.any[at].to_u32()
+    let (some_v, some_h, much_v, much_h, far_v, far_h): (u32, u32, u32, u32, u32, u32) = (0, 0, 0, 0, 0, 0)
+    if intra {
+        much_v = inside_v
+        much_h = inside_h
+    } else {
+        some_v = (mine | mine << 1) & inside_v
+        some_h = (mine | mine << 4) & inside_h
+        let (ask_v, ask_h) = (inside_v, inside_h)
+        if first_l && !crossed && !hard_l {
+            some_v |= (mine | h.any[left].to_u32() >> 3) & 0x1111
+            ask_v |= 0x1111
+        }
+        // Whole blocks lie as in other pictures; those of halves have others between them.
+        let plain = first_u && !halves && !up_halves
+        if first_u && !twofold && !hard_u {
+            some_h |= (mine | h.any[up].to_u32() >> 12) & 15
+            if plain { ask_h |= 15 }
+        }
+        let (ask_v, ask_h) = (ask_v & ~some_v, ask_h & ~some_h)
+        if ask_v | ask_h != 0 {
+            let even_l = kind & EVEN != 0 && first_l && !crossed && h.kind[left] & EVEN != 0
+            let even_u = kind & EVEN != 0 && plain && h.kind[up] & EVEN != 0
+            let (a, b) = h.strayed_from(mem, mx, my, ask_v, ask_h, even_l, even_u)
+            far_v = a & ask_v
+            far_h = b & ask_h
+        }
+        if first_u && !twofold && !hard_u && !plain {
+            let bits: u32 = if halves != up_halves { 15 } else { h.elsewhere(mem, mx, my, up / w) }
+            far_h |= bits & ~some_h & 15
+        }
+    }
+    if crossed { h.iron_crossed(mut mem, at, mx, vy, top, low) }
+    if hard_l { h.edge_of(mut mem, at, left, mx, vy, 0, 0, [0, 0, 15], true) }
+    for e in 0..4u64 {
+        let (a, b, c) = (column(far_v, e), column(some_v, e), column(much_v, e))
+        if a | b | c != 0 { h.edge_of(mut mem, at, if e == 0 { left } else { at }, mx, vy, 0, e, [a, b, c], false) }
+    }
+    if hard_u { h.edge_of(mut mem, at, up, mx, vy, 1, 0, [0, 0, 15], !halves && !up_halves) }
+    if twofold { for j in 0..2u64 {
+        let near = (top - 2 + j) * w + mx
+        let b = (mine | h.any[near].to_u32() >> 12) & 15
+        let s: [u32; 3] = if intra || h.kind[near] & INTRA != 0 { [0, 0, 15] } else { [15 & ~b, b, 0] }
+        let c = (vy * 8 + j) * h.cs + mx * 8 * h.two
+        h.edge_at(mut mem, at, near, Spot4 { y: h.y + (vy * 16 + j) * h.ys + mx * 16 * h.two, u: h.u + c, v: h.v + c, ys: 2 * h.ys, cs: 2 * h.cs }, 1, true, s, false)
+    } }
+    for e in 0..4u64 {
+        let k = (4 * e).to_u32()
+        let (a, b, c) = (far_h >> k & 15, some_h >> k & 15, much_h >> k & 15)
+        if a | b | c != 0 { h.edge_of(mut mem, at, if e == 0 { up } else { at }, mx, vy, 1, e, [a, b, c], false) }
+    }
+}
+
+/// Which squares of a block's first row were copied from elsewhere than the last row of the one in
+/// row `y`, where that isn't right above.
+@overflow(wrap)
+priv fn Make4.elsewhere(h: Make4, mem: World, mx: u64, my: u64, y: u64) -> u32 {
+    let bits: u32 = 0
+    let (p, q) = (h.pic.mv + (my * h.mw * 4 + mx) * 16, h.pic.mv + ((y * 4 + 3) * h.mw + mx) * 16)
+    let (i, j) = (h.pic.ids + my * 4 * h.mw + mx * 2, h.pic.ids + (y * 4 + 2) * h.mw + mx * 2)
+    for x in 0..4u64 {
+        let (a, b) = (q_g8(mem, i + (x >> 1)), q_g8(mem, i + h.n4 + (x >> 1)))
+        let (c, d) = (q_g8(mem, j + (x >> 1)), q_g8(mem, j + h.n4 + (x >> 1)))
+        let (va, vb) = (q_g32(mem, p + 4 * x), q_g32(mem, p + h.n64 + 4 * x))
+        let (vc, vd) = (q_g32(mem, q + 4 * x), q_g32(mem, q + h.n64 + 4 * x))
+        let near = a == c && b == d && (a == 255 || !far_apart(va, vc, 1)) && (b == 255 || !far_apart(vb, vd, 1)) || a == d && b == c && (a == 255 || !far_apart(va, vd, 1)) && (b == 255 || !far_apart(vb, vc, 1))
+        if !near { bits |= 1u32 << x.to_u32() }
+    }
+    bits
+}
+
+/// The edge to the left where the pair there is of the other kind: eight lines against each of the
+/// two. They're put aside with each line twice, so that it's as long as any other.
+@overflow(wrap)
+priv fn Make4.iron_crossed(mut h: Make4, mut mem: World, at: u64, mx: u64, vy: u64, top: u64, low: u64) {
+    let (w, two) = (h.mw, h.two)
+    let intra = h.kind[at] & INTRA != 0
+    let mine = h.any[at].to_u32()
+    let by: Spot4 = Spot4 { y: h.room + PROPS + 0x6010, u: h.room + PROPS + 0x6810, v: h.room + PROPS + 0x6C10, ys: 64, cs: 64 }
+    for j in 0..2u64 {
+        let near = (top + j) * w + mx - 1
+        let theirs = h.any[near].to_u32()
+        let hard = intra || h.kind[near] & INTRA != 0
+        let b: u32 = 0
+        for g in 0..4u64 {
+            let (r, q) = if h.turn == 0 { (g, 2 * low + (g >> 1)) } else { (2 * j + (g >> 1), g) }
+            b |= ((mine >> (4 * r).to_u32() | theirs >> (4 * q + 3).to_u32()) & 1) << g.to_u32()
+        }
+        let s: [u32; 3] = if hard { [0, 0, 15] } else { [15 & ~b, b, 0] }
+        for back in 0..2u64 {
+            for c in 0..(if h.grey { 1u64 } else { 3 }) {
+                let (p, step, q, n): (u64, u64, u64, u64) = match c { 0 => (h.y, h.ys, by.y, 16), 1 => (h.u, h.cs, by.u, 8), _ => (h.v, h.cs, by.v, 8) }
+                let p = p + (vy * n) * step + mx * n * two
+                for i in 0..(n / 2) {
+                    let line = p + (if h.turn == 0 { j + 2 * i } else { j * n / 2 + i }) * step
+                    if back == 0 { for k in 0..2u64 { for x in 0..4u64 { p64(mut mem, q + (2 * i + k) * 64 + x * 8 - 16, g64(mem, line + x * 8 - 16)) } } } else { for x in 0..2u64 { p64(mut mem, line + x * 8 - 8, g64(mem, q + 2 * i * 64 + x * 8 - 8)) } }
+                }
+            }
+            if back == 0 { h.edge_at(mut mem, at, near, by, 0, true, s, hard) }
+        }
+    }
+}
