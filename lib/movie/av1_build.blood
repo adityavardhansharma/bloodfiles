@@ -1,0 +1,338 @@
+/// Building AV1 pictures right where they're shown from, out of what was read.
+namespace movie
+
+/// What a maker has at hand, in its room: what's kept of two pieces, lines for going down, and
+/// points that go over others.
+const R1_A: u64 = 0
+const R1_B: u64 = 33024
+const R1_HALF: u64 = 66048
+const R1_OVER: u64 = 71168
+/// Lines of points of its own are so far apart, and where a square begins there.
+const OWN1: u64 = 176
+const OWN1_AT: u64 = OWN1 + 16
+
+struct Make1 {
+    room: u64
+    pic: Pic = Pic {}
+    /// By which of the seven, and how far each is as far as we know.
+    refs: [Pic; 8] = [Pic {}; 8], known: [u32; 8] = [0; 8]
+    sub: [u64; 2] = [1; 2], planes: u64 = 3, bits: i32 = 8, wide: bool = false, two: u64 = 1, soft: bool = false
+    own: Vec<u16> = [], luma: Vec<u16> = [], co: Vec<i32> = [], mid: Vec<i32> = [], ea: [i32; 304] = [0; 304], eb: [i32; 304] = [0; 304], mask: Vec<u8> = []
+    /// Lines for smoothing: each plane's strip, what the next one begins with, and those around the
+    /// stripes that are mended, before and now.
+    raws: [Vec<i16>; 3] = [[], [], []], tails: [Vec<i16>; 3] = [[], [], []], rims: [Vec<u16>; 3] = [[], [], []], rims_old: [Vec<u16>; 3] = [[], [], []]
+    lines: Vec<u16> = [], out: Vec<u16> = []
+}
+
+@inline(always)
+priv fn Make1.plane(h: Make1, p: u64) -> (u64, u64) { match p { 0 => (h.pic.y, h.pic.ys), 1 => (h.pic.u, h.pic.cs), _ => (h.pic.v, h.pic.cs) } }
+@inline(always)
+priv fn of1(p: Pic, c: u64) -> (u64, u64, u64, u64) { match c { 0 => (p.y, p.ys, p.w, p.h), 1 => (p.u, p.cs, p.cw, p.ch), _ => (p.v, p.cs, p.cw, p.ch) } }
+
+@overflow(wrap)
+fn Make1.begin(mut h: Make1, t: film.Task1, pic: Pic, old: [Pic; 8]) {
+    h.pic = pic
+    if t.from() is .Some(of) { for i in 1..8u64 { h.refs[i] = old[of[i]] } }
+    h.known = [0; 8]
+    h.sub = t.sub()
+    h.planes = if t.grey() { 1 } else { 3 }
+    h.bits = t.bits().to_i32()
+    h.wide = pic.wide
+    h.two = if pic.wide { 2 } else { 1 }
+    h.soft = t.soft()
+    if h.own.len() == 0 {
+        h.own = std.Vec.filled(OWN1 * 146, 0u16)
+        h.luma = std.Vec.filled(80 * 72, 0u16)
+        h.co = std.Vec.filled(1032, 0i32)
+        h.mid = std.Vec.filled(64 * 64 + 8, 0i32)
+        h.mask = std.Vec.zeroed_u8(128 * 128 + 32)
+    }
+}
+
+/// Builds a row of large squares.
+@overflow(wrap)
+fn Make1.build(mut h: Make1, mut mem: World, t: film.Task1, l: film.Load) needs { std.Unsafe, Near, Own } {
+    let (wave, paint, nth, piece): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for d in l.deeds {
+        if d.what == 3 {
+            let m = l.moves[nth]
+            h.move1(mut mem, t, m, l.pieces[piece..(piece + m.pieces.to_u64())])
+            nth += 1
+            piece += m.pieces.to_u64()
+            continue
+        }
+        let p = d.p.to_u64()
+        let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (h.sub[0], h.sub[1]) }
+        let (plane, s) = h.plane(p)
+        let (x, y) = (d.x.to_u64() * 4, d.y.to_u64() * 4)
+        let at = plane + y * s + x * h.two
+        let (wl, hl) = (d.wl.to_u64(), d.hl.to_u64())
+        let (w, n) = (1u64 << wl, 1u64 << hl)
+        let many = d.many.to_u64()
+        if d.what == 0 {
+            if many == 0 { continue }
+            movie.copy1.taken(mem, at, s, w, n, h.wide, mut h.own, OWN1_AT, OWN1)
+        } else if d.what == 2 {
+            for j in 0..n { let _ = std.slice.copy_from(mut h.own[(OWN1_AT + j * OWN1)..(OWN1_AT + j * OWN1 + w)], l.paint[(paint + j * w)..(paint + j * w + w)]) }
+            paint += w * n
+        } else {
+            h.guess(mem, at, s, film.Guess {
+                wl, hl, way: d.way.to_u64(), angle: d.angle.to_i32(), left: d.left, up: d.up, ups: d.ups.to_u64(), lefts: d.lefts.to_u64(), room: (d.room[0].to_u64(), d.room[1].to_u64())
+                fading: d.fading, soft: h.soft, spread: d.spread.to_u64(), bits: h.bits.to_u32()
+            })
+            if d.follows != 0 {
+                let (fx, fy) = (std.num.min(d.far[0].to_u64(), w << sx), std.num.min(d.far[1].to_u64(), n << sy))
+                movie.copy1.taken(mem, h.pic.y + (y << sy) * h.pic.ys + (x << sx) * h.two, h.pic.ys, fx, fy, h.wide, mut h.luma, 0, 80)
+                // It lies apart from the rest: behind the points that are guessed.
+                let from = OWN1 * 80
+                for j in 0..fy { let _ = std.slice.copy_from(mut h.own[(from + j * OWN1)..(from + j * OWN1 + fx)], h.luma[(j * 80)..(j * 80 + fx)]) }
+                film.follow(mut h.own, OWN1_AT, OWN1, wl, hl, from, OWN1, (fx, fy), h.sub, d.follows.to_i32(), h.bits.to_u32(), mut h.mid)
+            }
+        }
+        if many > 0 {
+            for i in wave..(wave + many) {
+                let v = l.waves[i]
+                h.co[(v & 1023).to_u64()] = v >> 10
+            }
+            wave += many
+            film.add_waves(mut h.own, OWN1_AT, OWN1, mut h.co, mut h.mid, d.t.to_u64(), wl, hl, d.kind.to_u64(), d.rows.to_u64(), d.cols.to_u64(), d.lossless, h.bits.to_u32())
+        }
+        movie.copy1.given(mut mem, at, s, w, n, h.wide, h.own, OWN1_AT, OWN1)
+    }
+}
+
+/// Guesses a square, in lines of its own, from what's beside it at `at`.
+@overflow(wrap)
+priv fn Make1.guess(mut h: Make1, mem: World, at: u64, s: u64, g: film.Guess) {
+    let long = (1u64 << g.wl) + (1u64 << g.hl)
+    if g.up { movie.copy1.taken(mem, at - s, s, std.num.min(g.ups, long), 1, h.wide, mut h.own, OWN1_AT - OWN1, OWN1) }
+    if g.up && g.left { h.own[OWN1_AT - OWN1 - 1] = h.point(mem, at - s - h.two) }
+    if g.left { for j in 0..std.num.min(g.lefts, long) { h.own[OWN1_AT + j * OWN1 - 1] = h.point(mem, at + j * s - h.two) } }
+    film.guess1(mut h.own, OWN1_AT, OWN1, g, mut h.ea, mut h.eb, mut h.mid)
+}
+@inline(always)
+priv fn Make1.point(h: Make1, mem: World, at: u64) -> u16 { if h.wide { std.bytes.load_u16_le(mem.v, at & SEA) } else { mem.v[at & SEA].to_u16() } }
+
+/// Waits until the lines of a frame up to `y` of brightness are there.
+@inline(always)
+priv fn Make1.until(mut h: Make1, from: u64, y: u64) needs { std.Unsafe, Near, Own } {
+    let need = if y >= h.refs[from].h { ALL_DONE } else { y.to_u32() }
+    if need > h.known[from] { h.known[from] = h.refs[from].wait(0, need) }
+}
+
+/// Fetches a piece of plane `p` that lies at `x`, `y`, moved by `mv`: as points, or to be kept.
+@overflow(wrap)
+priv fn Make1.fetch(mut h: Make1, mut mem: World, to: u64, ts: u64, from: u64, p: u64, x: u64, y: u64, mv: u32, filter: [u8; 2], w: u64, n: u64, kept: bool) needs { std.Unsafe, Near, Own } {
+    let (src, s, pw, ph) = of1(h.refs[from & 7], p)
+    let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (h.sub[0], h.sub[1]) }
+    let (ax, ay) = (x.to_i64() * 16 + ((mv.to_i32() << 16 >> 16).to_i64() * 2 >> sx.to_i64()), y.to_i64() * 16 + ((mv.to_i32() >> 16).to_i64() * 2 >> sy.to_i64()))
+    let (fx, fy) = ((ax & 15).to_u64(), (ay & 15).to_u64())
+    let (kx, ky) = (halved(film.taps1(filter[1], w, fx)), halved(film.taps1(filter[0], n, fy)))
+    // Beyond the edges everything's the same; of the widest, one half after the other.
+    let part = std.num.min(w, 64)
+    let i: u64 = 0
+    while i < w {
+        let j: u64 = 0
+        while j < n {
+            let m = std.num.min(n - j, 64)
+            let qx = std.num.min(std.num.max((ax >> 4) + i.to_i64(), -8 - part.to_i64()), pw.to_i64() + 4)
+            let qy = std.num.min(std.num.max((ay >> 4) + j.to_i64(), -8 - m.to_i64()), ph.to_i64() + 4)
+            h.until(from & 7, (std.num.max(qy + m.to_i64() + 4, 1).to_u64() << sy) + sy)
+            movie.copy1.fetch(mut mem, to + j * ts + i * (if kept { 2 } else { h.two }), ts, (src.to_i64() + qy * s.to_i64() + qx * h.two.to_i64()).to_u64(), s, part, m, fx, fy, kx, ky, kept, h.room + R1_HALF, h.bits, h.wide)
+            j += 64
+        }
+        i += 64
+    }
+}
+
+@inline(always)
+priv fn halved(k: [i16; 8]) -> [i16; 8] {
+    let o: [i16; 8] = [0; 8]
+    for i in 0..8u64 { o[i] = k[i] >> 1 }
+    o
+}
+
+/// The same for one that bends.
+@overflow(wrap)
+priv fn Make1.bends(mut h: Make1, mut mem: World, to: u64, ts: u64, from: u64, p: u64, x: u64, y: u64, m: [i32; 6], w: u64, n: u64, kept: bool) needs { std.Unsafe, Near, Own } {
+    let (src, s, pw, ph) = of1(h.refs[from & 7], p)
+    let (sx, sy): (i64, i64) = if p == 0 { (0, 0) } else { (h.sub[0].to_i64(), h.sub[1].to_i64()) }
+    let Some(k) = film.slants(m) else { return }
+    let two = if kept { 2 } else { h.two }
+    for i8 in 0..(n >> 3) { for j8 in 0..(w >> 3) {
+        let (cx, cy) = ((x + j8 * 8 + 4).to_i64() << sx, (y + i8 * 8 + 4).to_i64() << sy)
+        let x4 = m[2].to_i64() * cx + m[3].to_i64() * cy + m[0].to_i64() >> sx
+        let y4 = m[4].to_i64() * cx + m[5].to_i64() * cy + m[1].to_i64() >> sy
+        let qx = std.num.min(std.num.max(x4 >> 16, -16), pw.to_i64() + 16)
+        let qy = std.num.min(std.num.max(y4 >> 16, -16), ph.to_i64() + 16)
+        h.until(from & 7, (std.num.max(qy + 9, 1).to_u64() << sy.to_u64()) + 1)
+        movie.copy1.bent(mut mem, to + i8 * 8 * ts + j8 * 8 * two, ts, (src.to_i64() + qy * s.to_i64() + qx * h.two.to_i64()).to_u64(), s, (x4 & 65535).to_i32(), (y4 & 65535).to_i32(), k, kept, h.bits, h.wide)
+    } }
+}
+
+/// A block from other frames, in all of its planes.
+@overflow(wrap)
+priv fn Make1.move1(mut h: Make1, mut mem: World, t: film.Task1, m: film.Move1, pieces: [film.Piece1]) needs { std.Unsafe, Near, Own } {
+    let (wl, hl) = (m.wl.to_u64(), m.hl.to_u64())
+    let two = m.blend >= 1 && m.blend <= 4
+    let (a, b, over) = (h.room + R1_A, h.room + R1_B, h.room + R1_OVER)
+    for p in 0..(if m.colour { 3u64 } else { 1 }) {
+        let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (h.sub[0], h.sub[1]) }
+        let (lw, lh) = (std.num.max(wl - sx, 2), std.num.max(hl - sy, 2))
+        let (w, n) = (1u64 << lw, 1u64 << lh)
+        let (x, y) = ((m.x.to_u64() >> sx) * 4, (m.y.to_u64() >> sy) * 4)
+        let (plane, s) = h.plane(p)
+        let at = plane + y * s + x * h.two
+        if p > 0 && pieces.len() > 0 && pieces[0].how == 2 {
+            let (pw, ph) = (1u64 << wl - sx, 1u64 << hl - sy)
+            for q in pieces {
+                let (dx, dy) = (if wl == 2 && sx == 1 { (q.x & 1).to_u64() * 2 } else { 0 }, if hl == 2 && sy == 1 { (q.y & 1).to_u64() * 2 } else { 0 })
+                h.fetch(mut mem, at + dy * s + dx * h.two, s, q.from.to_u64(), p, x + dx, y + dy, q.mv, q.filter, pw, ph, false)
+            }
+            continue
+        }
+        for i in 0..(if two { 2u64 } else { 1 }) {
+            let from = m.from[i].to_u64()
+            // One alone goes right where it belongs, or beside, if it's mixed with a guess.
+            let (to, ts) = if two { (if i == 0 { a } else { b }, movie.copy1.KEPT) } else if m.blend == 0 { (at, s) } else { (over, movie.copy1.KEPT) }
+            if w >= 8 && n >= 8 && m.bends[i] > 0 { h.bends(mut mem, to, ts, from, p, x, y, if m.bends[i] == 1 { m.own } else { t.bend(from) }, w, n, two) } else { h.fetch(mut mem, to, ts, from, p, x, y, m.mv[i], m.filter, w, n, two) }
+        }
+        if m.blend == 0 {} else if m.blend <= 2 { movie.copy1.mean(mut mem, at, s, a, b, w, n, if m.blend == 1 { 8 } else { m.share.to_i32() }, h.bits, h.wide) } else if m.blend <= 4 {
+            if p == 0 && m.blend == 4 { movie.copy1.differing(mem, a, b, w, n, h.bits, m.turned, mut h.mask) }
+            let row: [u8; 144] = [0; 144]
+            for j in 0..n {
+                if m.blend == 4 { thinned(h.mask[0..h.mask.len()], 1 << wl, j, w, sx, sy, mut row) } else { thinned(t.wedge(m), 1 << wl, j, w, sx, sy, mut row) }
+                movie.copy1.masked(mut mem, at + j * s, a + j * movie.copy1.KEPT, b + j * movie.copy1.KEPT, row, w, h.bits, h.wide)
+            }
+        } else {
+            let c: u64 = if p == 0 { 0 } else { 1 }
+            let way = m.way.to_u64()
+            let room = (m.room[0].to_u64() >> sx, m.room[1].to_u64() >> sy)
+            h.guess(mem, at, s, film.Guess { wl: lw, hl: lh, way, angle: film.ANGLES[std.num.min(way, 8)], left: m.left[c], up: m.up[c], ups: std.num.min(w, room.0), lefts: std.num.min(n, room.1), room, bits: h.bits.to_u32() })
+            let row: [u8; 144] = [0; 144]
+            let step = 128 >> std.num.max(lw, lh)
+            for j in 0..n {
+                if m.blend == 6 { thinned(t.wedge(m), 1 << wl, j, w, sx, sy, mut row) } else {
+                    for i in 0..w { row[i] = (if way == 0 { 32 } else { film.FADES1[(if way == 1 { j } else if way == 2 { i } else { std.num.min(i, j) }) * step] }).to_u8() }
+                }
+                let line = OWN1_AT + j * OWN1
+                for i in 0..w {
+                    let (k, v) = (row[i].to_u32(), h.point(mem, over + j * movie.copy1.KEPT + i * h.two).to_u32())
+                    h.own[line + i] = (h.own[line + i].to_u32() * k + v * (64 - k) + 32 >> 6).to_u16()
+                }
+            }
+            movie.copy1.given(mut mem, at, s, w, n, h.wide, h.own, OWN1_AT, OWN1)
+        }
+        // What's beside it fades into it.
+        for q in pieces {
+            let (dx, dy) = (((q.x - m.x).to_u64() * 4) >> sx, ((q.y - m.y).to_u64() * 4) >> sy)
+            let long = q.long.to_u64() * 4
+            let (pw, ph) = if q.how == 0 { (std.num.min(w, long >> sx), std.num.min(n >> 1, 32 >> sy)) } else { (std.num.min(w >> 1, 32 >> sx), std.num.min(n, long >> sy)) }
+            if q.how == 0 && (w < 8 || n < 8) && !(lw == 2 && lh == 4) && !(lw == 4 && lh == 2) { continue }
+            h.fetch(mut mem, over, movie.copy1.KEPT, q.from.to_u64(), p, x + dx, y + dy, q.mv, q.filter, pw, ph, false)
+            let k = if q.how == 0 { ph } else { pw }
+            movie.copy1.lapped(mut mem, at + dy * s + dx * h.two, s, over, pw, ph, film.LAPS1[k..(2 * k)], q.how == 0, h.wide)
+        }
+    }
+}
+
+/// Line `j` of a mask that's made for brightness.
+@overflow(wrap)
+priv fn thinned(mask: [u8], wide: u64, j: u64, w: u64, sx: u64, sy: u64, mut to: [u8; 144]) {
+    let a = (j << sy) * wide
+    if sx == 0 { for i in 0..w { to[i] = mask[a + i] } } else if sy == 0 { for i in 0..w { to[i] = mask[a + 2 * i] + mask[a + 2 * i + 1] + 1 >> 1 } } else {
+        let b = a + wide
+        for i in 0..w { to[i] = (mask[a + 2 * i].to_u32() + mask[a + 2 * i + 1].to_u32() + mask[b + 2 * i].to_u32() + mask[b + 2 * i + 1].to_u32() + 2 >> 2).to_u8() }
+    }
+}
+
+/// Smooths strip `n`: 64 lines, once eight more below are built. `all`: how many lines there are.
+@overflow(wrap)
+fn Make1.finish(mut h: Make1, mut mem: World, t: film.Task1, mut f: film.Fine1, n: u64) {
+    let (cols, rows4) = t.size()
+    for p in 0..h.planes {
+        let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (h.sub[0], h.sub[1]) }
+        let (plane, s) = h.plane(p)
+        let (line, rows) = (f.wide[p], 64u64 >> sy)
+        let top = n * rows
+        let first = if n == 0 { 0 } else { top - 8 }
+        let ph = rows4 * 4 >> sy
+        let end = std.num.min(top + rows + 8, ph)
+        let pw = cols * 4 >> sx
+        if h.raws[p].len() != line * (rows + 16) {
+            h.raws[p] = std.Vec.filled(line * (rows + 16), 0i16)
+            h.tails[p] = std.Vec.filled(line * 8, 0i16)
+        }
+        let raw = std.mem.take(mut h.raws[p])
+        // The last eight of the strip before, as they were.
+        if n > 0 { let _ = std.slice.copy_from(mut raw[0..(8 * line)], h.tails[p]) }
+        movie.copy1.lined(mem, plane + top * s, s, pw, end - top, h.wide, mut raw, (top - first) * line, line)
+        if end > top + rows { let _ = std.slice.copy_from(mut h.tails[p], raw[((top + rows - 8 - first) * line)..((top + rows - first) * line)]) }
+        f.iron(t, p, n, mut raw)
+        let many = std.num.min(rows, ph - top)
+        if h.out.len() < f.wide[0] * 72 { h.out = std.Vec.filled(f.wide[0] * 72, 0u16) }
+        let out = std.mem.take(mut h.out)
+        points_of(raw[((top - first) * line)..((top - first + many) * line)], mut out[0..(many * line)])
+        if f.mends {
+            // Two lines above and two below where a stripe ends and the next begins.
+            let old = std.mem.take(mut h.rims[p])
+            let new = std.mem.replace(mut h.rims_old[p], move old)
+            if new.len() != 4 * line { new = std.Vec.filled(4 * line, 0u16) }
+            let edge = (n * 64 + 56 >> sy) - 2
+            for j in 0..4u64 { if edge + j < end { points_of(raw[((edge + j - first) * line)..((edge + j - first + 1) * line)], mut new[(j * line)..((j + 1) * line)]) } }
+            h.rims[p] = move new
+        }
+        if f.rings { f.clear(t, p, n, raw, mut out[0..(many * line)]) }
+        movie.copy1.given(mut mem, plane + top * s, s, pw, many, h.wide, out, 0, line)
+        h.out = move out
+        h.raws[p] = move raw
+    }
+}
+
+@overflow(wrap)
+priv fn points_of(from: [i16], mut to: [u16]) { for i in 0..std.num.min(from.len(), to.len()) { to[i] = from[i].to_u16() } }
+
+/// Mends stripe `n`, which lies eight lines higher than strips. After the last strip there may be
+/// one more.
+@overflow(wrap)
+fn Make1.mend(mut h: Make1, mut mem: World, t: film.Task1, mut f: film.Fine1, n: u64, beyond: bool) {
+    for p in 0..h.planes {
+        let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (h.sub[0], h.sub[1]) }
+        let (plane, s) = h.plane(p)
+        let (pw, ph) = if p == 0 { (h.pic.w, h.pic.h) } else { (h.pic.cw, h.pic.ch) }
+        let (first, end) = (if n == 0 { 0 } else { n * 64 - 8 >> sy }, std.num.min(n * 64 + 56 >> sy, ph))
+        let _ = sx
+        if first >= end || !t.mends(p, n) { continue }
+        let (line, high) = (f.wide[p], end - first)
+        if h.lines.len() < f.wide[0] * 72 { h.lines = std.Vec.filled(f.wide[0] * 72, 0u16) }
+        movie.copy1.taken(mem, plane + first * s, s, pw, high, h.wide, mut h.lines, 3 * line, line)
+        for j in 0..3u64 {
+            // Above: from the stripe before, two lines, the upper one twice.
+            let k = if n == 0 { 3 } else { std.num.max(j, 1) - 1 }
+            if n == 0 { for i in 0..pw { h.lines[j * line + i] = h.lines[k * line + i] } } else { let _ = std.slice.copy_from(mut h.lines[(j * line)..(j * line + pw)], if beyond { h.rims[p][(k * line)..(k * line + pw)] } else { h.rims_old[p][(k * line)..(k * line + pw)] }) }
+            // Below the same, unless the picture ends there.
+            let y = std.num.min(end + std.num.min(j, 1), ph - 1)
+            let to = (3 + high + j) * line
+            if y < end { for i in 0..pw { h.lines[to + i] = h.lines[(3 + y - first) * line + i] } } else { let _ = std.slice.copy_from(mut h.lines[to..(to + pw)], h.rims[p][((y - end + 2) * line)..((y - end + 2) * line + pw)]) }
+        }
+        let out = std.mem.take(mut h.out)
+        let _ = std.slice.copy_from(mut out[0..(high * line)], h.lines[(3 * line)..((3 + high) * line)])
+        f.mend(t, p, n, h.lines, line, mut out[0..(high * line)])
+        movie.copy1.given(mut mem, plane + first * s, s, pw, high, h.wide, out, 0, line)
+        h.out = move out
+    }
+}
+
+/// Lines `a` to `b` of brightness, and what belongs to them, are done.
+@overflow(wrap)
+fn Make1.done(h: Make1, mut mem: World, a: u64, b: u64, last: bool) needs { std.Unsafe, Near, Own } {
+    let p = h.pic
+    frame(mut mem, p.y, p.ys, p.w, p.h, std.num.min(a, p.h), if last { p.h } else { std.num.min(b, p.h) }, h.wide)
+    if h.planes > 1 {
+        let sy = h.sub[1]
+        let (c, d) = (std.num.min(a >> sy, p.ch), if last { p.ch } else { std.num.min(b >> sy, p.ch) })
+        frame(mut mem, p.u, p.cs, p.cw, p.ch, c, d, h.wide)
+        frame(mut mem, p.v, p.cs, p.cw, p.ch, c, d, h.wide)
+    }
+    p.tell(0, if last { ALL_DONE } else { b.to_u32() })
+}
