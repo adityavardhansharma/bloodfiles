@@ -28,6 +28,9 @@ pub struct Aac {
     says: Vec<f32>
     /// Where each voice of the stream goes, when the stream says so itself.
     order: Vec<u8>
+    /// The upper halves, one for each single or pair of voices, and where they're worked out. Whether
+    /// there are any is known from the setup or the first packet.
+    upper: Vec<Upper>, bench: Vec<Bench>, high: Option<bool>, may: bool, half: bool
 }
 
 priv fn kaiser(n: u64, alpha: f64) -> Vec<f32> {
@@ -58,6 +61,7 @@ priv fn round(n: u64) -> Vec<f32> {
 pub fn Aac.new(setup: [u8], rate: u32, channels: u32) -> Aac fails { Trouble } {
     let t = Taps.new(setup)
     let (kind, index, freq, ch): (u32, u64, u32, u32) = (2, 3, rate, channels)
+    let (upper, twins, twice): (bool, bool, u32) = (false, false, 0)
     if setup.len() >= 2 {
         kind = t.n(5)
         if kind == 31 { kind = 32 + t.n(6) }
@@ -66,7 +70,10 @@ pub fn Aac.new(setup: [u8], rate: u32, channels: u32) -> Aac fails { Trouble } {
         ch = t.n(4)
         if kind == 5 || kind == 29 {
             // What makes the upper half is told apart; the lower half is what follows.
-            if t.n(4) == 15 { t.at += 24 }
+            upper = true
+            twins = kind == 29
+            let i = t.n(4)
+            twice = if i == 15 { t.n(24) } else if i < 13 { AAC_RATES[i.to_u64()] } else { 0 }
             kind = t.n(5)
         }
     }
@@ -78,7 +85,7 @@ pub fn Aac.new(setup: [u8], rate: u32, channels: u32) -> Aac fails { Trouble } {
     if t.bit() { fail Trouble.Unsupported }
     if t.bit() { t.at += 14 }
     t.at += 1
-    let a = Aac { rate: freq, channels: 0, index, setup: ch, steps: Codes.new(AAC_STEP_CODES, AAC_STEP_BITS, 9), books: [], voices: [], long: Wave.new(2048), short: Wave.new(256), rise: [round(1024), kaiser(1024, 4.0)], quick: [round(128), kaiser(128, 6.0)], power: [], loud: [0.0; 256], seed: 0x1F2E3D4C, line: std.Vec.filled(1024, 0.0f32), wave: std.Vec.filled(1024, 0.0f32), both: std.Vec.filled(1024, 0.0f32), says: [], order: [] }
+    let a = Aac { rate: freq, channels: 0, index, setup: ch, steps: Codes.new(AAC_STEP_CODES, AAC_STEP_BITS, 9), books: [], voices: [], long: Wave.new(2048), short: Wave.new(256), rise: [round(1024), kaiser(1024, 4.0)], quick: [round(128), kaiser(128, 6.0)], power: [], loud: [0.0; 256], seed: 0x1F2E3D4C, line: std.Vec.filled(1024, 0.0f32), wave: std.Vec.filled(1024, 0.0f32), both: std.Vec.filled(1024, 0.0f32), says: [], order: [], upper: [], bench: [], high: .None, may: freq <= 48000, half: false }
     for b in 0..11u64 { a.books.push(Codes.new(AAC_CODES[AAC_FROM[b]..AAC_FROM[b + 1]], AAC_BITS[AAC_FROM[b]..AAC_FROM[b + 1]], 9)) }
     for i in 0..8192u64 { a.power.push(std.f64.pow(i.to_f64(), 4.0 / 3.0).to_f32()) }
     for i in 0..256u64 { a.loud[i] = (std.f64.pow(2.0, (i.to_f64() - 100.0) / 4.0) / 32768.0).to_f32() }
@@ -93,7 +100,20 @@ pub fn Aac.new(setup: [u8], rate: u32, channels: u32) -> Aac fails { Trouble } {
     } else { a.channels = match ch { 7 => 8, _ => std.num.min(ch, 8) } }
     if a.channels == 0 || a.channels > 16 { fail Trouble.Unsupported }
     for _ in 0..a.channels { a.voices.push(Voice { x: std.Vec.filled(1024, 0.0f32), over: std.Vec.filled(1024, 0.0f32) }) }
+    if upper && a.may {
+        a.half = twice == freq
+        a.raise(twins && a.channels == 1)
+    }
     move a
+}
+
+/// From now on there's an upper half, and maybe two channels from one.
+priv fn Aac.raise(mut a: Aac, twins: bool) {
+    a.high = .Some(true)
+    a.bench.push(Bench.new())
+    a.bench[0].half = a.half
+    if !a.half { a.rate *= 2 }
+    if twins { a.channels = 2 }
 }
 
 /// Which voices there are, told by the stream (without the kind in front).
@@ -131,6 +151,9 @@ pub fn Aac.packet(mut a: Aac, d: [u8], mut out: Vec<f32>) fails { Trouble } {
     let seen: u64 = 0
     // Which channels each voice is, in the order of the stream.
     let low: Option<u64> = .None
+    // How many voices each part has: one or two.
+    let parts: [u64; 16] = [0; 16]
+    let part: u64 = 0
     loop {
         if t.over() { fail Trouble.Broken }
         match t.n(3) {
@@ -139,12 +162,16 @@ pub fn Aac.packet(mut a: Aac, d: [u8], mut out: Vec<f32>) fails { Trouble } {
                 if seen >= a.voices.len() { fail Trouble.Broken }
                 a.voice(mut t, seen, .None)?
                 a.shape(seen)
+                parts[part & 15] = 1
+                part += 1
                 seen += 1
             }
             1 => {
                 t.at += 4
                 if seen + 1 >= a.voices.len() { fail Trouble.Broken }
                 a.pair(mut t, seen)?
+                parts[part & 15] = 2
+                part += 1
                 seen += 2
             }
             3 => {
@@ -152,6 +179,8 @@ pub fn Aac.packet(mut a: Aac, d: [u8], mut out: Vec<f32>) fails { Trouble } {
                 if seen >= a.voices.len() { fail Trouble.Broken }
                 a.voice(mut t, seen, .None)?
                 low = .Some(seen)
+                parts[part & 15] = 1
+                part += 1
                 seen += 1
             }
             4 => {
@@ -169,23 +198,82 @@ pub fn Aac.packet(mut a: Aac, d: [u8], mut out: Vec<f32>) fails { Trouble } {
             6 => {
                 let n = t.n(4).to_u64()
                 if n == 15 { n += t.n(8).to_u64() - 1 }
-                t.at += n * 8
+                let to = t.at + n * 8
+                if n > 0 && a.may && part > 0 && part <= 16 {
+                    let k = t.n(4)
+                    if k == 13 || k == 14 {
+                        if a.bench.len() == 0 { a.bench.push(Bench.new()) }
+                        a.has(parts, part)
+                        a.upper[part - 1].read(mut t, to, k == 14, a.bench[0].c)
+                    }
+                }
+                t.at = to
             }
             7 => break
             _ => fail Trouble.Unsupported
         }
+    }
+    if a.high is .None {
+        // The first packet tells whether there's more than the lower half.
+        a.high = .Some(false)
+        a.may = a.bench.len() > 0
+        if a.may {
+            a.bench = []
+            a.raise(a.channels == 1 && a.upper[0].stereo.len() > 0)
+        }
+    }
+    if a.high == .Some(true) {
+        a.has(parts, part)
+        a.higher(parts, std.num.min(part, 16), low, mut out)
+        return
     }
     let n = a.voices.len()
     let base = out.len()
     blanks(mut out, 1024 * n)
     for v in 0..seen {
         a.sound(v)
-        // Left, right, middle, low, then those at the back: the usual order everywhere else.
-        let to = if a.setup == 3 || a.setup >= 5 && a.setup <= 7 { match v { 0 => 2u64, 1 => 0, 2 => 1, _ => if low == .Some(v) { 3 } else if low is .Some(_) { v + 1 } else { v } } } else if a.setup == 4 { match v { 0 => 2u64, 1 => 0, 2 => 1, _ => v } } else { v }
+        let to = a.place(v, low)
         if n == 1 { for i in 0..1024u64 { out[base + i] = a.line[i] } } else if n == 2 && seen == 2 {
             // Both at once, when both are there.
             if v == 0 { std.mem.swap(mut a.line, mut a.both) } else { twined(a.both, a.line, mut out, base, 1024) }
         } else if to < n { for i in 0..1024u64 { out[base + i * n + to] = a.line[i] } }
+    }
+}
+
+/// Left, right, middle, low, then those at the back: the usual order everywhere else.
+priv fn Aac.place(a: Aac, v: u64, low: Option<u64>) -> u64 {
+    if a.setup == 3 || a.setup >= 5 && a.setup <= 7 { match v { 0 => 2u64, 1 => 0, 2 => 1, _ => if low == .Some(v) { 3 } else if low is .Some(_) { v + 1 } else { v } } } else if a.setup == 4 { match v { 0 => 2u64, 1 => 0, 2 => 1, _ => v } } else { v }
+}
+
+/// There's an upper half for each of the first `n` parts.
+priv fn Aac.has(mut a: Aac, parts: [u64; 16], n: u64) {
+    let rate = AAC_RATES[a.index] * 2
+    for i in 0..std.num.min(n, 16) {
+        if i >= a.upper.len() { a.upper.push(Upper.new(rate, parts[i] == 2)) } else if a.upper[i].side.len() != parts[i] { a.upper[i] = Upper.new(rate, parts[i] == 2) }
+    }
+}
+
+/// A packet at twice the rate.
+priv fn Aac.higher(mut a: Aac, parts: [u64; 16], n: u64, low: Option<u64>, mut out: Vec<f32>) {
+    let (base, all, step) = (out.len(), a.channels.to_u64(), if a.half { 2u64 } else { 1 })
+    let many = 2048 / step
+    blanks(mut out, many * all)
+    let v: u64 = 0
+    for i in 0..n {
+        for c in 0..parts[i] {
+            a.sound(v + c)
+            std.mem.swap(mut a.line, mut a.bench[0].x[c])
+            mended(mut a.line, 1024)
+        }
+        let twins = parts[i] == 1 && all == 2 && a.voices.len() == 1
+        a.upper[i].sound(mut a.bench[0], twins)
+        if all == 2 && (twins || parts[i] == 2) && step == 1 { twined(a.bench[0].out[0], a.bench[0].out[1], mut out, base, 2048) } else {
+            for c in 0..(if twins { 2u64 } else { parts[i] }) {
+                let to = if twins { c } else { a.place(v + c, low) }
+                if to < all { for k in 0..many { out[base + k * all + to] = a.bench[0].out[c][k * step] } }
+            }
+        }
+        v += parts[i]
     }
 }
 

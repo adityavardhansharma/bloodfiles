@@ -1,0 +1,488 @@
+/// The upper half of AAC's pitches (SBR): the lower half is cut into bands, some are copied up and
+/// made as loud as the stream says, noise and tones are added, and all of it becomes sound again at
+/// twice the rate.
+namespace sound
+
+/// Room for one channel's packet; the same for all of them.
+struct Bench {
+    /// 32 transforms side by side, one for each moment.
+    wave: Wave, c: SbrCodes, tables: StereoTables
+    pre: Vec<f32>, post: Vec<f32>, more: Vec<f32>
+    low_re: Vec<f32>, low_im: Vec<f32>, high_re: Vec<f32>, high_im: Vec<f32>
+    /// What becomes sound: bands of one or two channels.
+    re: [Vec<f32>; 2], im: [Vec<f32>; 2]
+    /// Sound at the lower rate, and what it became.
+    x: [Vec<f32>; 2], out: [Vec<f32>; 2]
+    /// Whether it goes out at the rate it came in.
+    half: bool
+}
+
+fn quiet(n: u64) -> Vec<f32> { std.Vec.filled(n, 0.0f32) }
+
+fn Bench.new() -> Bench {
+    Bench { wave: Wave.side(128, 32), c: SbrCodes.new(), tables: StereoTables.new(), pre: quiet(64 * 32), post: quiet(64 * 32), more: quiet(64 * 32), low_re: quiet(32 * ROW), low_im: quiet(32 * ROW), high_re: quiet(64 * ROW), high_im: quiet(64 * ROW), re: [quiet(64 * ROW), quiet(64 * ROW)], im: [quiet(64 * ROW), quiet(64 * ROW)], x: [quiet(1024), quiet(1024)], out: [quiet(2048), quiet(2048)], half: false }
+}
+
+/// 1024 samples as 32 bands of 32 moments each, in `low` from moment 8 on.
+fn Bench.cut(mut b: Bench, mut s: Side, x: [f32], kept: u64, now: u64) {
+    // By their place among 32: a row for each, with nine moments from before.
+    let past = std.mem.take(mut s.past)
+    let p: u64 = 0
+    while p < 32 {
+        for j in 0..8u64 {
+            let r = (p + j) * ROW
+            for k in 0..9u64 { past[r + k] = past[r + 32 + k] }
+        }
+        let t: u64 = 0
+        while t < 32 {
+            let rows = [all8(0.0); 8]
+            for j in 0..8u64 { rows[j] = at8(x, (t + j) * 32 + p) }
+            columns(rows, mut past, p * ROW + 9 + t)
+            t += 8
+        }
+        p += 8
+    }
+    for m in 0..64u64 {
+        // The first are put in front and those behind turned round: then one transform does both parts.
+        let n = if m == 0 { 0 } else if m & 1 == 1 { (m + 1) / 2 } else { 64 - m / 2 }
+        let sign: f32 = if m > 0 && m & 1 == 0 { -65536.0 } else { 65536.0 }
+        let (h, row) = (n / 32, (31 - n % 32) * ROW + 9)
+        let t: u64 = 0
+        while t < 32 {
+            let sum = all8(0.0)
+            for j in 0..5u64 { sum = mad(at8(past, row + t - h - 2 * j), all8(SBR_WINDOW[2 * (n + 64 * j)] * sign), sum) }
+            to8(mut b.pre, m * 32 + t, sum)
+            t += 8
+        }
+    }
+    s.past = move past
+    b.wave.backs(b.pre, 0, 32, mut b.post)
+    for k in 0..32u64 {
+        // Bands the last packet had, then those of this one.
+        for i in 0..8u64 {
+            b.low_re[k * ROW + i] = if k < kept { s.tail_re[k * 8 + i] } else { 0.0 }
+            b.low_im[k * ROW + i] = if k < kept { s.tail_im[k * 8 + i] } else { 0.0 }
+        }
+        let t: u64 = 0
+        while t < 32 {
+            let (re, im) = (all8(0.0) - at8(b.post, (63 - k) * 32 + t), at8(b.post, k * 32 + t))
+            if t == 24 {
+                to8(mut s.tail_re, k * 8, re)
+                to8(mut s.tail_im, k * 8, im)
+            }
+            to8(mut b.low_re, k * ROW + 8 + t, if k < now { re } else { all8(0.0) })
+            to8(mut b.low_im, k * ROW + 8 + t, if k < now { im } else { all8(0.0) })
+            t += 8
+        }
+    }
+}
+
+/// Eight rows are laid down as eight columns, a row of the outcome every `ROW`.
+@inline(always)
+priv fn columns(v: [simd<f32, 8>; 8], mut out: [f32], at: u64) {
+    let tmp: [f32; 64] = [0.0; 64]
+    across(v, mut tmp, 0)
+    for i in 0..8u64 { to8(mut out, at + i * ROW, at8(tmp, i * 8)) }
+}
+
+/// Bands of a channel become 2048 samples.
+priv fn Bench.join(mut b: Bench, mut s: Side, ch: u64, mut out: [f32]) {
+    let im = std.mem.take(mut b.im[ch])
+    for k in 0..32u64 {
+        let t: u64 = 0
+        while t < 32 {
+            let at = (2 * k + 1) * ROW + t
+            let v = at8(im, at)
+            to8(mut im, at, all8(0.0) - v)
+            t += 8
+        }
+    }
+    b.wave.backs(b.re[ch], 0, ROW, mut b.post)
+    b.wave.backs(im, 0, ROW, mut b.more)
+    b.im[ch] = move im
+    let (first, second) = (std.mem.take(mut s.first), std.mem.take(mut s.second))
+    let by = all8(1.0 / (64.0 * 32768.0))
+    for k in 0..64u64 {
+        let r = k * ROW
+        for i in 0..16u64 {
+            first[r + i] = first[r + 32 + i]
+            second[r + i] = second[r + 32 + i]
+        }
+        let t: u64 = 0
+        while t < 32 {
+            to8(mut first, r + 16 + t, at8(b.post, (63 - k) * 32 + t) - at8(b.more, k * 32 + t))
+            to8(mut second, r + 16 + t, all8(0.0) - at8(b.post, k * 32 + t) - at8(b.more, (63 - k) * 32 + t))
+            t += 8
+        }
+        t = 0
+        while t < 32 {
+            let sum = all8(0.0)
+            for n in 0..5u64 {
+                sum = mad(at8(first, r + 16 + t - 2 * n), all8(SBR_WINDOW[128 * n + k]), sum)
+                sum = mad(at8(second, r + 15 + t - 2 * n), all8(SBR_WINDOW[128 * n + 64 + k]), sum)
+            }
+            to8(mut b.pre, k * 32 + t, sum * by)
+            t += 8
+        }
+    }
+    s.first = move first
+    s.second = move second
+    let t: u64 = 0
+    while t < 32 {
+        let k: u64 = 0
+        while k < 64 {
+            let rows = [all8(0.0); 8]
+            for j in 0..8u64 { rows[j] = at8(b.pre, (k + j) * 32 + t) }
+            let tmp: [f32; 64] = [0.0; 64]
+            across(rows, mut tmp, 0)
+for i in 0..8u64 { to8(mut out, (t + i) * 64 + k, at8(tmp, i * 8)) }
+            k += 8
+        }
+        t += 8
+    }
+}
+
+@inline(always)
+priv fn pair(re: [f32], im: [f32], r: u64, a: u64, b: u64) -> f32 { re[r + a] * re[r + b] + im[r + a] * im[r + b] }
+@inline(always)
+priv fn turn(re: [f32], im: [f32], r: u64, a: u64, b: u64) -> f32 { re[r + a] * im[r + b] - im[r + a] * re[r + b] }
+
+/// How a band goes on from its last two moments: what's taken out again so that copies don't ring.
+priv fn goes_on(re: [f32], im: [f32], r: u64) -> [f32; 4] {
+    // x(n+1) with x(n), x(n+2) with x(n+1), x(n+2) with x(n), and how loud two of them are.
+    let (s11, s22, r12, i12, r01, i01, r02, i02): (f32, f32, f32, f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    let one = [all8(0.0); 5]
+    let n: u64 = 0
+    // Moments 1 to 32 are in all sums, then six more.
+    while n < 32 {
+        let (ar, ai, br, bi, cr, ci) = (at8(re, r + 1 + n), at8(im, r + 1 + n), at8(re, r + 2 + n), at8(im, r + 2 + n), at8(re, r + 3 + n), at8(im, r + 3 + n))
+        one[0] = mad(ar, ar, mad(ai, ai, one[0]))
+        one[1] = mad(ar, br, mad(ai, bi, one[1]))
+        one[2] = mad(ar, bi, one[2]) - ai * br
+        one[3] = mad(ar, cr, mad(ai, ci, one[3]))
+        one[4] = mad(ar, ci, one[4]) - ai * cr
+        n += 8
+    }
+    let sum: [f32; 5] = [0.0; 5]
+    for i in 0..5u64 { sum[i] = std.simd.f32x8.reduce_add(one[i]) }
+    for i in 33..38u64 {
+        sum[0] += pair(re, im, r, i, i)
+        sum[1] += pair(re, im, r, i, i + 1)
+        sum[2] += turn(re, im, r, i, i + 1)
+    }
+    for i in 33..38u64 {
+        sum[3] += pair(re, im, r, i, i + 2)
+        sum[4] += turn(re, im, r, i, i + 2)
+    }
+    s11 = sum[0] + pair(re, im, r, 38, 38)
+    s22 = sum[0] + pair(re, im, r, 0, 0)
+    r12 = sum[1] + pair(re, im, r, 0, 1)
+    i12 = sum[2] + turn(re, im, r, 0, 1)
+    r01 = sum[1] + pair(re, im, r, 38, 39)
+    i01 = sum[2] + turn(re, im, r, 38, 39)
+    r02 = sum[3] + pair(re, im, r, 0, 2)
+    i02 = sum[4] + turn(re, im, r, 0, 2)
+    let d = s22 * s11 - (r12 * r12 + i12 * i12) / 1.000001
+    let (a1r, a1i, a0r, a0i): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    if d != 0.0 {
+        a1r = (r01 * r12 - i01 * i12 - r02 * s11) / d
+        a1i = (r01 * i12 + i01 * r12 - i02 * s11) / d
+    }
+    if s11 != 0.0 {
+        a0r = 0.0 - (r01 + a1r * r12 + a1i * i12) / s11
+        a0i = 0.0 - (i01 + a1i * r12 - a1r * i12) / s11
+    }
+    if a1r * a1r + a1i * a1i >= 16.0 || a0r * a0r + a0i * a0i >= 16.0 { return [0.0; 4] }
+    [a0r, a0i, a1r, a1i]
+}
+
+/// Lower bands are copied up.
+priv fn Upper.lifted(mut u: Upper, mut b: Bench, ch: u64) {
+    // How much of the ringing is taken out changes slowly.
+    for i in 0..(u.hiss.len() - 1) {
+        let (now, was) = (u.side[ch].flat[0][i], u.side[ch].flat[1][i])
+        let to: f32 = if now + was == 1 { 0.6 } else { match now { 0 => 0.0, 1 => 0.75, 2 => 0.9, _ => 0.98 } }
+        let old = u.side[ch].bend[i]
+        to = if to < old { 0.75 * to + 0.25 * old } else { 0.90625 * to + 0.09375 * old }
+        u.side[ch].bend[i] = if to < 0.015625 { 0.0 } else { to }
+    }
+    let k = u.kx[1]
+    let known: [[f32; 4]; 32] = [[0.0; 4]; 32]
+    for i in 0..std.num.min(u.k0, 32) { known[i] = goes_on(b.low_re, b.low_im, i * ROW) }
+    let q: u64 = 0
+    for p in u.patches { for x in 0..p.1 {
+        while q + 2 < u.hiss.len() && k >= u.hiss[q + 1] { q += 1 }
+        let by = u.side[ch].bend[q]
+        let a = known[(p.0 + x) & 31]
+        let (r, o) = ((p.0 + x & 31) * ROW, k * ROW)
+        let (a0r, a0i, a1r, a1i) = (all8(a[0] * by), all8(a[1] * by), all8(a[2] * by * by), all8(a[3] * by * by))
+        let i: u64 = 2
+        while i < 42 {
+            let (re, im) = (at8(b.low_re, r + i), at8(b.low_im, r + i))
+            if by != 0.0 {
+                let (pr, pi, qr, qi) = (at8(b.low_re, r + i - 1), at8(b.low_im, r + i - 1), at8(b.low_re, r + i - 2), at8(b.low_im, r + i - 2))
+                re = re + pr * a0r - pi * a0i + qr * a1r - qi * a1i
+                im = im + pi * a0r + pr * a0i + qi * a1r + qr * a1i
+            }
+            to8(mut b.high_re, o + i, re)
+            to8(mut b.high_im, o + i, im)
+            i += 8
+        }
+        k += 1
+    } }
+    while k < u.kx[1] + u.m[1] {
+        for i in 0..ROW {
+            b.high_re[k * ROW + i] = 0.0
+            b.high_im[k * ROW + i] = 0.0
+        }
+        k += 1
+    }
+}
+
+/// What the stream says as numbers.
+priv fn Upper.loudnesses(mut u: Upper) {
+    let n = u.side.len()
+    if u.both {
+        let half: f32 = if u.side[0].coarse_steps { 1.0 } else { 0.5 }
+        for e in 1..=u.side[0].envs { for k in 0..(if u.side[0].fine[e] { u.high.len() } else { u.low.len() } - 1) {
+            let a = std.f32.exp2(u.side[0].loud[e][k].to_f32() * half + 7.0)
+            let r = std.f32.exp2((if u.side[0].coarse_steps { 12.0 } else { 24.0 } - u.side[1].loud[e][k].to_f32()) * half)
+            if a > 1.0e20 { a = 1.0 }
+            let f = a / (1.0 + r)
+            u.side[0].loudness[e][k] = f
+            u.side[1].loudness[e][k] = f * r
+        } }
+        for e in 1..=u.side[0].noises { for k in 0..(u.hiss.len() - 1) {
+            let r = std.f32.exp2(12.0 - u.side[1].hiss[e][k].to_f32())
+            let f = std.f32.exp2(7.0 - u.side[0].hiss[e][k].to_f32()) / (1.0 + r)
+            u.side[0].hissing[e][k] = f
+            u.side[1].hissing[e][k] = f * r
+        } }
+        return
+    }
+    for c in 0..n {
+        let half: f32 = if u.side[c].coarse_steps { 1.0 } else { 0.5 }
+        for e in 1..=u.side[c].envs { for k in 0..(if u.side[c].fine[e] { u.high.len() } else { u.low.len() } - 1) {
+            let a = std.f32.exp2(u.side[c].loud[e][k].to_f32() * half + 6.0)
+            u.side[c].loudness[e][k] = if a > 1.0e20 { 1.0 } else { a }
+        } }
+        for e in 1..=u.side[c].noises { for k in 0..(u.hiss.len() - 1) { u.side[c].hissing[e][k] = std.f32.exp2(6.0 - u.side[c].hiss[e][k].to_f32()) } }
+    }
+}
+
+const SMOOTH: [f32; 5] = [0.33333333333333, 0.30150283239582, 0.21816949906249, 0.11516383427084, 0.03183050093751]
+
+/// For every loudness and band: how much more, how much noise and tone.
+priv struct Gains { gain: [[f32; 48]; 5] = [[0.0; 48]; 5], hiss: [[f32; 48]; 5] = [[0.0; 48]; 5], tone: [[f32; 48]; 5] = [[0.0; 48]; 5], toned: [bool; 48] = [false; 48] }
+
+priv fn Upper.wanted(u: Upper, b: Bench, ch: u64, mut out: Gains) {
+    let (kx, m) = (u.kx[1], u.m[1])
+    let envs = u.side[ch].envs
+    {
+        let s: view Side = u.side[ch]
+        let quick = [s.sudden[0], s.sudden[1]]
+        if s.tones { for i in 0..(u.high.len() - 1) { out.toned[(u.high[i] + u.high[i + 1]) / 2 - kx] = s.tone[i] } }
+        for e in 0..envs {
+            let (want, noisy, had): ([f32; 48], [f32; 48], [f32; 48]) = ([0.0; 48], [0.0; 48], [0.0; 48])
+            let (single, near): ([bool; 48], [bool; 48]) = ([false; 48], [false; 48])
+            let edges: view Vec<u64> = if s.fine[e + 1] { u.high } else { u.low }
+            for i in 0..(edges.len() - 1) { for x in edges[i]..edges[i + 1] { want[x - kx] = s.loudness[e + 1][i] } }
+            let q: u64 = if s.noises > 1 && s.t[e] >= s.tq[1] { 2 } else { 1 }
+            for i in 0..(u.hiss.len() - 1) { for x in u.hiss[i]..u.hiss[i + 1] { noisy[x - kx] = s.hissing[q][i] } }
+            for x in 0..m { if out.toned[x] {
+                // A tone goes on from the last packet, or begins with what's sudden.
+                let old = x + kx
+                single[x] = e.to_i32() >= s.sudden[1] || old >= u.kx[0] && old < u.kx[0] + u.m[0] && s.toned[old - u.kx[0]]
+            } }
+            for i in 0..(edges.len() - 1) {
+                let any = false
+                for x in edges[i]..edges[i + 1] { if single[x - kx] { any = true } }
+                for x in edges[i]..edges[i + 1] { near[x - kx] = any }
+            }
+            // How loud the copies are.
+            let (from, to) = (2 * s.t[e].to_u64() + 2, 2 * s.t[e + 1].to_u64() + 2)
+            for x in 0..m {
+                let sum: f32 = 0.0
+                let r = (x + kx) * ROW
+                let v = all8(0.0)
+                let i = from
+                while i + 8 <= to {
+                    let (p, q) = (at8(b.high_re, r + i), at8(b.high_im, r + i))
+                    v = mad(p, p, mad(q, q, v))
+                    i += 8
+                }
+                sum = std.simd.f32x8.reduce_add(v)
+                while i < to {
+                    sum += b.high_re[r + i] * b.high_re[r + i] + b.high_im[r + i] * b.high_im[r + i]
+                    i += 1
+                }
+                had[x] = sum / (to - from).to_f32()
+            }
+            if !u.single { for i in 0..(edges.len() - 1) {
+                let sum: f32 = 0.0
+                for x in edges[i]..edges[i + 1] { sum += had[x - kx] }
+                sum = sum / (edges[i + 1] - edges[i]).to_f32()
+                for x in edges[i]..edges[i + 1] { had[x - kx] = sum }
+            } }
+            let steady = e.to_i32() != quick[0] && e.to_i32() != quick[1]
+            let least: f32 = 1.1920929e-7
+            for l in 0..(u.lim.len() - 1) {
+                let (a, z) = (u.lim[l] - kx, u.lim[l + 1] - kx)
+                let (wanted, there): (f32, f32) = (least, least)
+                for x in a..z {
+                    wanted += want[x]
+                    there += had[x]
+                }
+                let most = std.num.min((match u.limit { 0 => 0.70795f32, 1 => 1.0, 2 => 1.41254, _ => 1.0e10 }) * std.f32.sqrt(wanted / there), 100000.0)
+                let sum = least
+                for x in a..z {
+                    let part = want[x] / (1.0 + noisy[x])
+                    let n = std.f32.sqrt(part * noisy[x])
+                    let t = if single[x] { std.f32.sqrt(part) } else { 0.0 }
+                    let g = std.f32.sqrt(if near[x] { part * noisy[x] / (1.0 + had[x]) } else if steady { part / (1.0 + had[x]) } else { want[x] / (1.0 + had[x]) }) + 1.1754944e-38
+                    n = std.num.min(n, n * most / g)
+                    g = std.num.min(g, most)
+                    out.gain[e][x] = g
+                    out.hiss[e][x] = n
+                    out.tone[e][x] = t
+                    sum += had[x] * g * g + t * t + (if steady && t == 0.0 { n * n } else { 0.0 })
+                }
+                let more = std.num.min(std.f32.sqrt(wanted / sum), 1.584893192)
+                for x in a..z {
+                    out.gain[e][x] *= more
+                    out.hiss[e][x] *= more
+                    out.tone[e][x] *= more
+                }
+            }
+        }
+    }
+}
+
+/// The copies are made as loud as they should be, with noise and tones, into `new`.
+priv fn Upper.fitted(mut u: Upper, mut b: Bench, ch: u64) {
+    let all = Gains {}
+    u.wanted(b, ch, mut all)
+    let (kx, m, envs) = (u.kx[1], u.m[1], u.side[ch].envs)
+    let s = std.mem.take(mut u.side[ch])
+    s.toned = all.toned
+    let (begin, end) = (2 * s.t[0].to_u64(), 2 * s.t[envs].to_u64())
+    let was = 2 * s.old_end.to_u64()
+    let odd = kx & 1
+    for x in 0..m {
+        let r = (x + kx) * ROW
+        let g = x * ROW
+        if !u.steady { for i in 0..4u64 {
+            // Gains from before, for those that are smoothed.
+            s.gain[g + begin + i] = if u.fresh { all.gain[0][x] } else { s.gain[g + was + i] }
+            s.noise[g + begin + i] = if u.fresh { all.hiss[0][x] } else { s.noise[g + was + i] }
+        } }
+        for e in 0..envs {
+            let quick = e.to_i32() == s.sudden[0] || e.to_i32() == s.sudden[1]
+            let (from, to) = (2 * s.t[e].to_u64(), 2 * s.t[e + 1].to_u64())
+            let (gain, noise, t) = (all.gain[e][x], all.hiss[e][x], all.tone[e][x])
+            if !u.steady { for i in from..to {
+                s.gain[g + i + 4] = gain
+                s.noise[g + i + 4] = noise
+            } }
+            for i in from..to {
+                let (a, n) = (gain, noise)
+                if !u.steady && !quick {
+                    a = 0.0
+                    n = 0.0
+                    for j in 0..5u64 {
+                        a += s.gain[g + i + 4 - j] * SMOOTH[j]
+                        n += s.noise[g + i + 4 - j] * SMOOTH[j]
+                    }
+                }
+                let (re, im) = (b.high_re[r + i + 2] * a, b.high_im[r + i + 2] * a)
+                if t != 0.0 { match (s.tone_at + i - begin) & 3 {
+                    0 => re += t
+                    1 => im += if (x + odd) & 1 == 1 { 0.0 - t } else { t }
+                    2 => re -= t
+                    _ => im -= if (x + odd) & 1 == 1 { 0.0 - t } else { t }
+                } } else if !quick {
+                    let k = s.noise_at + (i - begin) * m + x + 1 & 511
+                    re += SBR_NOISE[2 * k] * n
+                    im += SBR_NOISE[2 * k + 1] * n
+                }
+                s.new_re[r + i] = re
+                s.new_im[r + i] = im
+            }
+        }
+    }
+    s.noise_at = s.noise_at + (end - begin) * m & 511
+    s.tone_at = s.tone_at + end - begin & 3
+    u.side[ch] = move s
+}
+
+/// The lower half and the upper one, each from when it's there.
+priv fn Upper.whole(mut u: Upper, mut b: Bench, ch: u64) {
+    let turn = if 2 * u.side[ch].old_end > 32 { (2 * u.side[ch].old_end - 32).to_u64() } else { 0 }
+    let (re, im) = (std.mem.take(mut b.re[ch]), std.mem.take(mut b.im[ch]))
+    let (a0, z0, a1, z1) = (u.kx[0], u.kx[0] + u.m[0], u.kx[1], u.kx[1] + u.m[1])
+    for k in 0..64u64 {
+        let r = k * ROW
+        let i: u64 = 0
+        let none = all8(0.0)
+        while i < 40 {
+            // All of this packet, then what the last one had left.
+            to8(mut re, r + i, if k < a1 { at8(b.low_re, r + i + 2) } else if k < z1 && i < 32 { at8(u.side[ch].new_re, r + i) } else { none })
+            to8(mut im, r + i, if k < a1 { at8(b.low_im, r + i + 2) } else if k < z1 && i < 32 { at8(u.side[ch].new_im, r + i) } else { none })
+            i += 8
+        }
+        for i in 0..turn {
+            re[r + i] = if k < a0 && k < 32 { b.low_re[r + i + 2] } else if k >= a0 && k < z0 { u.side[ch].old_re[r + 32 + i] } else { 0.0 }
+            im[r + i] = if k < a0 && k < 32 { b.low_im[r + i + 2] } else if k >= a0 && k < z0 { u.side[ch].old_im[r + 32 + i] } else { 0.0 }
+        }
+    }
+    b.re[ch] = move re
+    b.im[ch] = move im
+}
+
+/// 1024 samples of each channel in `b.x` become 2048 in `b.out`; `stereo` when one is to be two.
+fn Upper.sound(mut u: Upper, mut b: Bench, stereo: bool) {
+    if u.on && !u.told { u.off() }
+    if !u.pushed {
+        u.kx[0] = u.kx[1]
+        u.m[0] = u.m[1]
+    }
+    u.pushed = false
+    if u.on { u.loudnesses() }
+    u.told = false
+    let n = u.side.len()
+    for ch in 0..n {
+        let s = std.mem.take(mut u.side[ch])
+        let x = std.mem.take(mut b.x[ch])
+        b.cut(mut s, x, u.kx[0], u.kx[1])
+        b.x[ch] = move x
+        std.mem.swap(mut s.old_re, mut s.new_re)
+        std.mem.swap(mut s.old_im, mut s.new_im)
+        u.side[ch] = move s
+        if u.on {
+            u.lifted(mut b, ch)
+            u.fitted(mut b, ch)
+        }
+        u.whole(mut b, ch)
+        if b.half { for i in (32 * ROW)..(64 * ROW) {
+            b.re[ch][i] = 0.0
+            b.im[ch][i] = 0.0
+        } }
+    }
+    let twins = stereo && n == 1
+    if twins {
+        if u.stereo.len() > 0 && u.stereo[0].on { u.stereo[0].spread(mut b, u.kx[1] + u.m[1]) } else {
+            for i in 0..(64 * ROW) {
+                b.re[1][i] = b.re[0][i]
+                b.im[1][i] = b.im[0][i]
+            }
+        }
+        if u.side.len() + u.spare.len() < 2 { u.spare.push(Side.new()) }
+    }
+    for ch in 0..(if twins { 2u64 } else { n }) {
+        let s = if ch < n { std.mem.take(mut u.side[ch]) } else { std.mem.take(mut u.spare[0]) }
+        let out = std.mem.take(mut b.out[ch])
+        b.join(mut s, ch, mut out)
+        b.out[ch] = move out
+        if ch < n { u.side[ch] = move s } else { u.spare[0] = move s }
+    }
+}

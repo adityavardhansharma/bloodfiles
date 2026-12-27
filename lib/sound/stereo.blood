@@ -1,0 +1,507 @@
+/// Two channels from one (parametric stereo, ISO/IEC 14496-3 8.6.4): the lowest bands are cut finer,
+/// a blurred twin of the sound is made, and the two are mixed by what the stream says of each band.
+namespace sound
+
+const LOUDER: [f32; 46] = [0.05623413251903, 0.12589254117942, 0.19952623149689, 0.31622776601684, 0.44668359215096, 0.63095734448019, 0.79432823472428, 1.0, 1.25892541179417, 1.58489319246111, 2.23872113856834, 3.16227766016838, 5.01187233627272, 7.94328234724282, 17.7827941003892, 0.00316227766017, 0.00562341325190, 0.01, 0.01778279410039, 0.03162277660168, 0.05623413251903, 0.07943282347243, 0.11220184543020, 0.15848931924611, 0.22387211385683, 0.31622776601684, 0.39810717055350, 0.50118723362727, 0.63095734448019, 0.79432823472428, 1.0, 1.25892541179417, 1.58489319246111, 1.99526231496888, 2.51188643150958, 3.16227766016838, 4.46683592150963, 6.30957344480193, 8.91250938133745, 12.5892541179417, 17.7827941003892, 31.6227766016838, 56.2341325190349, 100.0, 177.827941003892, 316.227766016837]
+const ALIKE: [f32; 8] = [1.0, 0.937, 0.84118, 0.60092, 0.36764, 0.0, -0.589, -1.0]
+const ALIKE_TURN: [f32; 8] = [0.0, 0.35685527, 0.57133466, 0.92614472, 1.1943263, 1.5707963267948966, 2.2006171, 3.141592653589793]
+const MIDDLE_20: [f64; 10] = [-3.0, -1.0, 1.0, 3.0, 5.0, 7.0, 10.0, 14.0, 18.0, 22.0]
+const MIDDLE_34: [f64; 32] = [2.0, 6.0, 10.0, 14.0, 18.0, 22.0, 26.0, 30.0, 34.0, -10.0, -6.0, -2.0, 51.0, 57.0, 15.0, 21.0, 27.0, 33.0, 39.0, 45.0, 54.0, 66.0, 78.0, 42.0, 102.0, 66.0, 78.0, 90.0, 102.0, 114.0, 126.0, 90.0]
+const CUT_20: [f32; 7] = [0.00746082949812, 0.02270420949825, 0.04546865930473, 0.07266113929591, 0.09885108575264, 0.11793710567217, 0.125]
+const CUT_34_12: [f32; 7] = [0.04081179924692, 0.03812810994926, 0.05144908135699, 0.06399831151592, 0.07428313801106, 0.08100347892914, 0.08333333333333]
+const CUT_34_8: [f32; 7] = [0.01565675600122, 0.03752716391991, 0.05417891378782, 0.08417044116767, 0.10307344158036, 0.12222452249753, 0.125]
+const CUT_34_4: [f32; 7] = [-0.05908211155639, -0.04871498374946, 0.0, 0.07778723915851, 0.16486303567403, 0.23279856662996, 0.25]
+const CUT_HALF: [f32; 7] = [0.0, 0.01899487526049, 0.0, -0.07293139167538, 0.0, 0.30596630545168, 0.5]
+const BLUR: [f32; 3] = [0.65143905753106, 0.56471812200776, 0.48954165955695]
+
+/// Which band it cuts and how, its later half being the first turned round.
+@derive(Copy)
+struct Slit { band: u64, re: [f32; 7], im: [f32; 7] }
+
+struct StereoTables {
+    /// How the two are mixed: 46 differences in loudness by 8 of likeness, in both ways to turn.
+    mix: Vec<[f32; 4]>, mixed: Vec<[f32; 4]>
+    turn: Vec<(f32, f32)>
+    cuts: [Vec<Slit>; 2]
+    /// For each fine band: how the twin is turned at first and in each of its three rounds.
+    phase: [Vec<f32>; 2], slow: [Vec<f32>; 2]
+}
+
+priv fn eighth(n: u64) -> (f32, f32) {
+    let a = (n & 7).to_f32() * std.f32.PI / 4.0
+    (std.f32.cos(a), std.f32.sin(a))
+}
+
+priv fn cuts_of(mut to: Vec<Slit>, band: u64, proto: [f32; 7], n: u64) {
+    for q in 0..n {
+        let c = Slit { band, re: [0.0; 7], im: [0.0; 7] }
+        for i in 0..7u64 {
+            let a = 2.0f64 * std.f64.PI * (q.to_f64() + 0.5) * (i.to_f64() - 6.0) / n.to_f64()
+            c.re[i] = (proto[i].to_f64() * std.f64.cos(a)).to_f32()
+            c.im[i] = (0.0 - proto[i].to_f64() * std.f64.sin(a)).to_f32()
+        }
+        to.push(c)
+    }
+}
+
+fn StereoTables.new() -> StereoTables {
+    let t = StereoTables { mix: [], mixed: [], turn: [], cuts: [[], []], phase: [std.Vec.filled(56 * 8, 0.0f32), std.Vec.filled(56 * 8, 0.0f32)], slow: [std.Vec.filled(56, 0.0f32), std.Vec.filled(56, 0.0f32)] }
+    let root = std.f32.sqrt(2.0)
+    let half = std.f32.PI / 2.0
+    for c in LOUDER { for i in 0..8u64 {
+        let c1 = root / std.f32.sqrt(1.0 + c * c)
+        let c2 = c * c1
+        let alpha = 0.5 * ALIKE_TURN[i]
+        let beta = alpha * (c1 - c2) / root
+        t.mix.push([c2 * std.f32.cos(beta + alpha), c1 * std.f32.cos(beta - alpha), c2 * std.f32.sin(beta + alpha), c1 * std.f32.sin(beta - alpha)])
+        let rho = std.num.max(ALIKE[i], 0.05)
+        let a = 0.5 * std.f32.atan2(2.0 * c * rho, c * c - 1.0)
+        let mu = c + 1.0 / c
+        mu = std.f32.sqrt(1.0 + (4.0 * rho * rho - 4.0) / (mu * mu))
+        let g = std.f32.atan2(std.f32.sqrt((1.0 - mu) / (1.0 + mu)), 1.0)
+        if a < 0.0 { a += half }
+        t.mixed.push([root * std.f32.cos(a) * std.f32.cos(g), root * std.f32.sin(a) * std.f32.cos(g), 0.0 - root * std.f32.sin(a) * std.f32.sin(g), root * std.f32.cos(a) * std.f32.sin(g)])
+    } }
+    for i in 0..512u64 {
+        let (a, b, c) = (eighth(i >> 6), eighth(i >> 3), eighth(i))
+        let (re, im) = (0.25 * a.0 + 0.5 * b.0 + c.0, 0.25 * a.1 + 0.5 * b.1 + c.1)
+        let by = 1.0 / std.f32.sqrt(re * re + im * im)
+        t.turn.push((re * by, im * by))
+    }
+    // The lowest band in eight, some of which belong together.
+    let eight: Vec<Slit> = []
+    cuts_of(mut eight, 0, CUT_20, 8)
+    for (a, b) in [(6u64, 9u64), (7, 9), (0, 9), (1, 9), (2, 5), (3, 4)] {
+        let c = eight[a]
+        if b < 9 { for i in 0..7u64 {
+            c.re[i] += eight[b].re[i]
+            c.im[i] += eight[b].im[i]
+        } }
+        t.cuts[0].push(c)
+    }
+    for (band, sign) in [(1u64, -1.0f32), (1, 1.0), (2, 1.0), (2, -1.0)] {
+        let c = Slit { band, re: CUT_HALF, im: [0.0; 7] }
+        for i in 0..6u64 { c.re[i] *= sign }
+        t.cuts[0].push(c)
+    }
+    cuts_of(mut t.cuts[1], 0, CUT_34_12, 12)
+    cuts_of(mut t.cuts[1], 1, CUT_34_8, 8)
+    for b in 2..5u64 { cuts_of(mut t.cuts[1], b, CUT_34_4, 4) }
+    for w in 0..2u64 { for k in 0..56u64 {
+        let middle = if w == 0 { if k < 10 { MIDDLE_20[k] / 8.0 } else { k.to_f64() - 6.5 } } else if k < 32 { MIDDLE_34[k] / 24.0 } else { k.to_f64() - 26.5 }
+        for (m, by) in [(0u64, 0.39f64), (1, 0.43), (2, 0.75), (3, 0.347)] {
+            t.phase[w][m * 112 + k] = std.f64.cos(std.f64.PI * by * middle).to_f32()
+            t.phase[w][m * 112 + 56 + k] = (0.0 - std.f64.sin(std.f64.PI * by * middle)).to_f32()
+        }
+        let s = 1.0 - 0.05 * (k.to_f32() - (if w == 0 { 10.0 } else { 32.0 }))
+        t.slow[w][k] = std.num.clamp(s, 0.0, 1.0)
+    } }
+    move t
+}
+
+struct Stereo {
+    on: bool = false
+    louder: bool = false, alike: bool = false, more: bool = false, turned: bool = false
+    fine: u64 = 0, way: u32 = 0, n_loud: u64 = 0, n_like: u64 = 0, n_turn: u64 = 0
+    envs: u64 = 0, edge: [i32; 6] = [-1; 6]
+    loud: [[i32; 34]; 5] = [[0; 34]; 5], like: [[i32; 34]; 5] = [[0; 34]; 5], ipd: [[i32; 34]; 5] = [[0; 34]; 5], opd: [[i32; 34]; 5] = [[0; 34]; 5]
+    /// Whether it goes by 34 bands instead of 20, and did.
+    wide: bool = false, was_wide: bool = false
+    /// The mix at the end of the last packet, and at each moment of this one.
+    last: [[f32; 34]; 8] = [[0.0; 34]; 8], ipd_past: [u64; 34] = [0; 34], opd_past: [u64; 34] = [0; 34]
+    curve: Vec<f32> = [], peak: [f32; 34] = [0.0; 34], smooth: [f32; 34] = [0.0; 34], fall: [f32; 34] = [0.0; 34]
+    /// Moments of each fine band, fourteen from before in front; what goes round in the blur; and the
+    /// twin of the lower ones.
+    re: Vec<f32> = [], im: Vec<f32> = [], round: Vec<f32> = [], twin_re: Vec<f32> = [], twin_im: Vec<f32> = []
+    in_re: Vec<f32> = [], in_im: Vec<f32> = [], power: Vec<f32> = [], calm: Vec<f32> = []
+}
+
+fn Stereo.new() -> Stereo {
+    Stereo { curve: quiet(34 * 8 * 32), re: quiet(91 * ROW), im: quiet(91 * ROW), round: quiet(7 * 3 * 2 * 37 * 8), twin_re: quiet(56 * 32), twin_im: quiet(56 * 32), in_re: quiet(5 * ROW), in_im: quiet(5 * ROW), power: quiet(34 * 32), calm: quiet(34 * 32) }
+}
+
+/// Values told from the one before in time or in pitch.
+priv fn onward(mut v: [[i32; 34]; 5], mut t: Taps, book: Codes, less: i32, e: u64, before: u64, by_time: bool, n: u64, mask: i32) {
+    let at: i32 = 0
+    for b in 0..n {
+        at = (if by_time { v[before][b] } else { at }) + t.code(book).to_i32() - less
+        if mask != 0 { at = at & mask }
+        v[e][b] = at
+    }
+}
+
+/// Reads its part of a packet, over at `to`.
+fn Stereo.read(mut s: Stereo, mut t: Taps, to: u64, c: SbrCodes) {
+    if !s.take(mut t, to, c) {
+        s.on = false
+        s.loud = [[0; 34]; 5]
+        s.like = [[0; 34]; 5]
+        s.ipd = [[0; 34]; 5]
+        s.opd = [[0; 34]; 5]
+        t.at = to
+    }
+}
+
+priv fn earlier(old: u64, e: u64) -> u64 { if e > 0 { e - 1 } else if old > 0 { old - 1 } else { 0 } }
+
+priv fn Stereo.take(mut s: Stereo, mut t: Taps, to: u64, c: SbrCodes) -> bool {
+    let many: [u64; 3] = [10, 20, 34]
+    let head = t.bit()
+    if head {
+        s.louder = t.bit()
+        if s.louder {
+            let m = t.n(3).to_u64()
+            if m > 5 { return false }
+            s.n_loud = many[m % 3]
+            s.fine = m / 3
+            s.n_turn = [5u64, 11, 17][m % 3]
+        }
+        s.alike = t.bit()
+        if s.alike {
+            s.way = t.n(3)
+            if s.way > 5 { return false }
+            s.n_like = many[s.way.to_u64() % 3]
+        }
+        s.more = t.bit()
+    }
+    let own = t.bit()
+    let old = s.envs
+    let n = t.n(2).to_u64()
+    n = if own { n + 1 } else if n == 3 { 4 } else { n }
+    s.edge[0] = -1
+    for e in 1..=n {
+        s.edge[e] = if own { t.n(5).to_i32() } else { (e * 32 / n).to_i32() - 1 }
+        if s.edge[e] < s.edge[e - 1] { return false }
+    }
+    if s.louder { for e in 0..n {
+        let by_time = t.bit()
+        let k = (if by_time { 1u64 } else { 0 }) + (if s.fine == 1 { 0 } else { 2 })
+        onward(mut s.loud, mut t, c.stereo[k], PS_LESS[k], e, earlier(old, e), by_time, s.n_loud, 0)
+        let most = 7 + 8 * s.fine.to_i32()
+        for b in 0..s.n_loud { if s.loud[e][b] > most || s.loud[e][b] < 0 - most { return false } }
+    } } else { s.loud = [[0; 34]; 5] }
+    if s.alike { for e in 0..n {
+        let by_time = t.bit()
+        let k: u64 = if by_time { 5 } else { 4 }
+        onward(mut s.like, mut t, c.stereo[k], PS_LESS[k], e, earlier(old, e), by_time, s.n_like, 0)
+        for b in 0..s.n_like { if s.like[e][b] > 7 || s.like[e][b] < 0 { return false } }
+    } } else { s.like = [[0; 34]; 5] }
+    if s.more {
+        let left = t.n(4).to_u64()
+        if left == 15 { left += t.n(8).to_u64() }
+        let end = t.at + left * 8
+        while t.at + 8 <= end { if t.n(2) == 0 {
+            s.turned = t.bit()
+            if s.turned { for e in 0..n {
+                let by_time = t.bit()
+                let k: u64 = if by_time { 7 } else { 6 }
+                onward(mut s.ipd, mut t, c.stereo[k], PS_LESS[k], e, earlier(old, e), by_time, s.n_turn, 7)
+                by_time = t.bit()
+                k = if by_time { 9 } else { 8 }
+                onward(mut s.opd, mut t, c.stereo[k], PS_LESS[k], e, earlier(old, e), by_time, s.n_turn, 7)
+            } }
+            t.at += 1
+        } }
+        if t.at > end { return false }
+        t.at = end
+    }
+    // Until the end it stays as it was last.
+    if n == 0 || s.edge[n] < 31 {
+        let from = earlier(old, n)
+        if from != n {
+            s.loud[n] = s.loud[from]
+            s.like[n] = s.like[from]
+            s.ipd[n] = s.ipd[from]
+            s.opd[n] = s.opd[from]
+        }
+        // It may have been told in finer steps before.
+        for b in 0..34u64 { s.loud[n][b] = std.num.clamp(s.loud[n][b], -7 - 8 * s.fine.to_i32(), 7 + 8 * s.fine.to_i32()) }
+        n += 1
+        s.edge[n] = 31
+    }
+    s.envs = n
+    if s.louder || s.alike { s.wide = s.louder && s.n_loud == 34 || s.alike && s.n_like == 34 }
+    if !s.turned {
+        s.ipd = [[0; 34]; 5]
+        s.opd = [[0; 34]; 5]
+    }
+    if head { s.on = true }
+    t.at <= to
+}
+
+/// Which bands of 34 make each of 20, the first counted twice when there are but two of the lowest.
+const FROM_34: [[u8; 4]; 20] = [[0, 0, 1, 99], [1, 2, 2, 99], [3, 3, 4, 99], [4, 5, 5, 99], [6, 7, 99, 99], [8, 9, 99, 99], [10, 99, 99, 99], [11, 99, 99, 99], [12, 13, 99, 99], [14, 15, 99, 99], [16, 99, 99, 99], [17, 99, 99, 99], [18, 99, 99, 99], [19, 99, 99, 99], [20, 21, 99, 99], [22, 23, 99, 99], [24, 25, 99, 99], [26, 27, 99, 99], [28, 29, 30, 31], [32, 33, 99, 99]]
+const FROM_20: [(u8, u8); 34] = [(0, 0), (0, 1), (1, 1), (2, 2), (2, 3), (3, 3), (4, 4), (4, 4), (5, 5), (5, 5), (6, 6), (7, 7), (8, 8), (8, 8), (9, 9), (9, 9), (10, 10), (11, 11), (12, 12), (13, 13), (14, 14), (14, 14), (15, 15), (15, 15), (16, 16), (16, 16), (17, 17), (17, 17), (18, 18), (18, 18), (18, 18), (18, 18), (19, 19), (19, 19)]
+const FROM_10: [u8; 34] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 4, 4, 4, 5, 5, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9]
+
+/// Values of `n` bands as those of 20 or 34; `n` may be the lower half of them.
+priv fn fitting(v: [i32; 34], n: u64, wide: bool) -> [i32; 34] {
+    let out: [i32; 34] = [0; 34]
+    let few = n == 10 || n == 5
+    let same = if wide { n == 34 || n == 17 } else { n == 20 || n == 11 }
+    if same { return v }
+    if n == 0 { return out }
+    if wide {
+        for b in 0..(if n == 11 || n == 5 { 17u64 } else { 34 }) { out[b] = if few { if n == 5 && b == 16 { 0 } else { v[FROM_10[b].to_u64()] } } else { (v[FROM_20[b].0.to_u64()] + v[FROM_20[b].1.to_u64()]) / 2 } }
+    } else if few { for b in 0..(2 * n) { out[b] = v[b / 2] } } else {
+        for b in 0..(if n == 17 { 11u64 } else { 20 }) {
+            let (sum, many): (i32, i32) = (0, 0)
+            for i in FROM_34[b] { if i < 99 {
+                sum += v[i.to_u64()]
+                many += 1
+            } }
+            out[b] = sum / many
+        }
+    }
+    out
+}
+
+/// How the two are mixed at every moment.
+priv fn Stereo.curves(mut s: Stereo, t: StereoTables) {
+    let bands: u64 = if s.wide { 34 } else { 20 }
+    if s.wide != s.was_wide {
+        for j in 0..8u64 {
+            let old = s.last[j]
+            for b in 0..bands {
+                if s.wide { s.last[j][b] = (old[FROM_20[b].0.to_u64()] + old[FROM_20[b].1.to_u64()]) * 0.5 } else {
+                    let (sum, many): (f32, f32) = (0.0, 0.0)
+                    for i in FROM_34[b] { if i < 99 {
+                        sum += old[i.to_u64()]
+                        many += 1.0
+                    } }
+                    s.last[j][b] = sum / many
+                }
+            }
+        }
+        s.ipd_past = [0; 34]
+        s.opd_past = [0; 34]
+    }
+    for e in 0..s.envs {
+        let (loud, like) = (fitting(s.loud[e], s.n_loud, s.wide), fitting(s.like[e], s.n_like, s.wide))
+        let (ipd, opd) = (fitting(s.ipd[e], s.n_turn, s.wide), fitting(s.opd[e], s.n_turn, s.wide))
+        let (from, to) = ((s.edge[e] + 1).to_u64(), (s.edge[e + 1] + 1).to_u64())
+        for b in 0..bands {
+            let k = (loud[b] + 7 + 23 * s.fine.to_i32()).to_u64() * 8 + like[b].to_u64()
+            let h = if s.way < 3 { t.mix[k] } else { t.mixed[k] }
+            let now: [f32; 8] = [h[0], h[1], h[2], h[3], 0.0, 0.0, 0.0, 0.0]
+            if s.turned && b < (if s.wide { 17 } else { 11 }) {
+                let o = s.opd_past[b] * 8 + opd[b].to_u64() & 511
+                let i = s.ipd_past[b] * 8 + ipd[b].to_u64() & 511
+                s.opd_past[b] = o & 63
+                s.ipd_past[b] = i & 63
+                let ((or, oi), (ir, ii)) = (t.turn[o], t.turn[i])
+                let (ar, ai) = (or * ir + oi * ii, oi * ir - or * ii)
+                now = [h[0] * or, h[1] * ar, h[2] * or, h[3] * ar, h[0] * oi, h[1] * ai, h[2] * oi, h[3] * ai]
+            }
+            for j in 0..(if s.turned { 8u64 } else { 4 }) {
+                let was = s.last[j][b]
+                if to > from {
+                    let step = (now[j] - was) / (to - from).to_f32()
+                    let at = (b * 8 + j) * 32
+                    for i in from..to { s.curve[at + i] = was + (i - from + 1).to_f32() * step }
+                }
+            }
+            for j in 0..8u64 { s.last[j][b] = now[j] }
+        }
+    }
+}
+
+priv fn hush(mut v: Vec<f32>) { for i in 0..v.len() { v[i] = 0.0 } }
+
+/// Eight rows of `x` at `at`, `row` apart, as eight moments of eight bands.
+@inline(always)
+priv fn turned_block(x: [f32], at: [u64; 8]) -> [simd<f32, 8>; 8] {
+    let v = [all8(0.0); 8]
+    for j in 0..8u64 { v[j] = at8(x, at[j]) }
+    let tmp: [f32; 64] = [0.0; 64]
+    across(v, mut tmp, 0)
+    for j in 0..8u64 { v[j] = at8(tmp, j * 8) }
+    v
+}
+
+/// The twin of the lower fine bands: three rounds that send every pitch on at its own pace. Eight
+/// bands go at once, as each moment needs the ones before.
+priv fn Stereo.blur(mut s: Stereo, t: StereoTables, of: [u8], n: u64) {
+    let w: u64 = if s.wide { 1 } else { 0 }
+    let g: u64 = 0
+    while g < n {
+        let (rows, calm): ([u64; 8], [u64; 8]) = ([0; 8], [0; 8])
+        for j in 0..8u64 {
+            rows[j] = (g + j) * ROW + 12
+            calm[j] = of[g + j].to_u64() * 32
+        }
+        let (pr, pi) = (at8(t.phase[w], g), at8(t.phase[w], 56 + g))
+        let slow = at8(t.slow[w], g)
+        let base = g / 8 * (3 * 2 * 37 * 8)
+        for i in 0..6u64 { for q in 0..5u64 {
+            let v = at8(s.round, base + (i * 37 + q + 32) * 8)
+            to8(mut s.round, base + (i * 37 + q) * 8, v)
+        } }
+        let at: u64 = 0
+        while at < 32 {
+            let (r, c): ([u64; 8], [u64; 8]) = (rows, calm)
+            for j in 0..8u64 {
+                r[j] += at
+                c[j] += at
+            }
+            let (xr, xi, gain) = (turned_block(s.re, r), turned_block(s.im, r), turned_block(s.calm, c))
+            for i in 0..8u64 {
+                let (re, im) = (xr[i] * pr - xi[i] * pi, xr[i] * pi + xi[i] * pr)
+                for m in 0..3u64 {
+                    let (a, qr, qi) = (all8(BLUR[m]) * slow, at8(t.phase[w], (m + 1) * 112 + g), at8(t.phase[w], (m + 1) * 112 + 56 + g))
+                    let (o, p) = (base + (m * 74 + at + i) * 8, base + (m * 74 + 37 + at + i) * 8)
+                    let (lr, li) = (at8(s.round, o + (2 - m) * 8), at8(s.round, p + (2 - m) * 8))
+                    let (nr, ni) = (lr * qr - li * qi - a * re, lr * qi + li * qr - a * im)
+                    to8(mut s.round, o + 40, mad(a, nr, re))
+                    to8(mut s.round, p + 40, mad(a, ni, im))
+                    re = nr
+                    im = ni
+                }
+                xr[i] = re * gain[i]
+                xi[i] = im * gain[i]
+            }
+            let (a, b): ([f32; 64], [f32; 64]) = ([0.0; 64], [0.0; 64])
+            across(xr, mut a, 0)
+            across(xi, mut b, 0)
+            for j in 0..8u64 {
+                to8(mut s.twin_re, (g + j) * 32 + at, at8(a, j * 8))
+                to8(mut s.twin_im, (g + j) * 32 + at, at8(b, j * 8))
+            }
+            at += 8
+        }
+        g += 8
+    }
+}
+
+/// The bands of the first channel become those of both; from `top` on there are none.
+fn Stereo.spread(mut s: Stereo, mut b: Bench, top: u64) {
+    let w: u64 = if s.wide { 1 } else { 0 }
+    let (cut, fine, total): (u64, u64, u64) = if s.wide { (5, 32, 91) } else { (3, 10, 71) }
+    let of: [u8] = if s.wide { PS_OF_34[..] } else { PS_OF_20[..] }
+    let end = std.num.min(top + total - 64, total)
+    let blurred: u64 = if s.wide { 50 } else { 30 }
+    let long: u64 = if s.wide { 62 } else { 42 }
+    if s.wide != s.was_wide {
+        hush(mut s.re)
+        hush(mut s.im)
+        hush(mut s.round)
+        s.peak = [0.0; 34]
+        s.smooth = [0.0; 34]
+        s.fall = [0.0; 34]
+    }
+    s.curves(b.tables)
+    s.was_wide = s.wide
+    // Everything moves on by a packet.
+    for k in 0..total {
+        let r = k * ROW
+        if k >= end {
+            for i in 0..ROW {
+                s.re[r + i] = 0.0
+                s.im[r + i] = 0.0
+            }
+            continue
+        }
+        for i in 0..2u64 {
+            let (re, im) = (at8(s.re, r + 32 + i * 8), at8(s.im, r + 32 + i * 8))
+            to8(mut s.re, r + i * 8, re)
+            to8(mut s.im, r + i * 8, im)
+        }
+        if k >= fine { for i in 0..4u64 {
+            let q = (k - fine + cut) * ROW + i * 8
+            to8(mut s.re, r + 14 + i * 8, at8(b.re[0], q))
+            to8(mut s.im, r + 14 + i * 8, at8(b.im[0], q))
+        } }
+    }
+    // The lowest are cut finer.
+    for k in 0..5u64 { for i in 0..38u64 {
+        s.in_re[k * ROW + 6 + i] = b.re[0][k * ROW + i]
+        s.in_im[k * ROW + 6 + i] = b.im[0][k * ROW + i]
+    } }
+    for k in 0..fine {
+        let c: view Slit = b.tables.cuts[w][k]
+        let p = c.band * ROW
+        for i in 0..4u64 {
+            let at = p + i * 8
+            let mid = all8(c.re[6])
+            let (re, im) = (mid * at8(s.in_re, at + 6), mid * at8(s.in_im, at + 6))
+            for j in 0..6u64 {
+                let (fr, fi) = (all8(c.re[j]), all8(c.im[j]))
+                let (ar, ai, zr, zi) = (at8(s.in_re, at + j), at8(s.in_im, at + j), at8(s.in_re, at + 12 - j), at8(s.in_im, at + 12 - j))
+                re = mad(fr, ar + zr, re) - fi * (ai - zi)
+                im = mad(fr, ai + zi, im) + fi * (ar - zr)
+            }
+            to8(mut s.re, k * ROW + 14 + i * 8, re)
+            to8(mut s.im, k * ROW + 14 + i * 8, im)
+        }
+    }
+    for k in 0..5u64 { for i in 0..6u64 {
+        s.in_re[k * ROW + i] = s.in_re[k * ROW + 32 + i]
+        s.in_im[k * ROW + i] = s.in_im[k * ROW + 32 + i]
+    } }
+    // Where something begins suddenly the twin is held back.
+    hush(mut s.power)
+    for k in 0..end { for i in 0..4u64 {
+        let (re, im) = (at8(s.re, k * ROW + 14 + i * 8), at8(s.im, k * ROW + 14 + i * 8))
+        let q = of[k].to_u64() * 32 + i * 8
+        let v = mad(re, re, mad(im, im, at8(s.power, q)))
+        to8(mut s.power, q, v)
+    } }
+    for i in 0..(if s.wide { 34u64 } else { 20 }) {
+        let (peak, smooth, fall) = (s.peak[i], s.smooth[i], s.fall[i])
+        for n in 0..32u64 {
+            let p = s.power[i * 32 + n]
+            peak = std.num.max(peak * 0.76592833836465, p)
+            smooth += 0.25 * (p - smooth)
+            fall += 0.25 * (peak - p - fall)
+            let d = 1.5 * fall
+            s.calm[i * 32 + n] = if d > smooth { smooth / d } else { 1.0 }
+        }
+        s.peak[i] = peak
+        s.smooth[i] = smooth
+        s.fall[i] = fall
+    }
+    if end < blurred { for g in end..blurred { for m in 0..6u64 { for q in 32..37u64 { s.round[g / 8 * (6 * 37 * 8) + (m * 37 + q) * 8 + g % 8] = 0.0 } } } }
+    s.blur(b.tables, of, blurred)
+    // Both are mixed, fine bands becoming whole ones again.
+    for k in 0..cut { for i in 0..4u64 { for c in 0..2u64 {
+        to8(mut b.re[c], k * ROW + i * 8, all8(0.0))
+        to8(mut b.im[c], k * ROW + i * 8, all8(0.0))
+    } } }
+    for k in 0..total {
+        let to = if k >= fine { k - fine + cut } else { b.tables.cuts[w][k].band }
+        let h = of[k].to_u64() * 8 * 32
+        // Those below nought turn the other way.
+        let sign = all8(if s.wide && k >= 9 && k <= 13 || !s.wide && k <= 1 { -1.0 } else { 1.0 })
+        let i: u64 = 0
+        while i < 32 {
+            let r = k * ROW + i
+            let (re, im) = (at8(s.re, r + 14), at8(s.im, r + 14))
+            let (dr, di) = if k < blurred { (at8(s.twin_re, k * 32 + i), at8(s.twin_im, k * 32 + i)) } else {
+                let q = if k < long { r } else { r + 13 }
+                let g = at8(s.calm, of[k].to_u64() * 32 + i)
+                (at8(s.re, q) * g, at8(s.im, q) * g)
+            }
+            let (h0, h1, h2, h3) = (at8(s.curve, h + i), at8(s.curve, h + 32 + i), at8(s.curve, h + 64 + i), at8(s.curve, h + 96 + i))
+            let (lr, li, rr, ri) = (mad(h0, re, h2 * dr), mad(h0, im, h2 * di), mad(h1, re, h3 * dr), mad(h1, im, h3 * di))
+            if s.turned {
+                let (g0, g1, g2, g3) = (at8(s.curve, h + 128 + i) * sign, at8(s.curve, h + 160 + i) * sign, at8(s.curve, h + 192 + i) * sign, at8(s.curve, h + 224 + i) * sign)
+                lr = lr - g0 * im - g2 * di
+                li = li + g0 * re + g2 * dr
+                rr = rr - g1 * im - g3 * di
+                ri = ri + g1 * re + g3 * dr
+            }
+            let o = to * ROW + i
+            if k < fine {
+                lr = lr + at8(b.re[0], o)
+                li = li + at8(b.im[0], o)
+                rr = rr + at8(b.re[1], o)
+                ri = ri + at8(b.im[1], o)
+            }
+            to8(mut b.re[0], o, lr)
+            to8(mut b.im[0], o, li)
+            to8(mut b.re[1], o, rr)
+            to8(mut b.im[1], o, ri)
+            i += 8
+        }
+    }
+}

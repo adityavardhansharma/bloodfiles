@@ -1,0 +1,440 @@
+/// The upper half of AAC's pitches told from the lower (SBR, ISO/IEC 14496-3 4.6.18): what the
+/// stream says about it. A few loudnesses for every moment, and where noise and single tones are.
+namespace sound
+
+/// Bands lie one after another, each with its moments side by side: eight go at once.
+const ROW: u64 = 48
+
+/// One channel's upper half.
+struct Side {
+    envs: u64 = 0, noises: u64 = 0, class: u32 = 0, fine: [bool; 9] = [false; 9], coarse_steps: bool = false
+    /// Where loudnesses change, in pairs of moments; where noise does.
+    t: [i32; 9] = [0; 9], tq: [i32; 3] = [0; 3], old_end: i32 = 0
+    /// The loudness where something begins suddenly, in the last packet and this one.
+    sudden: [i32; 2] = [-1; 2]
+    by_time: [bool; 8] = [false; 8], noise_by_time: [bool; 2] = [false; 2], flat: [[u8; 5]; 2] = [[0; 5]; 2]
+    loud: [[u8; 48]; 7] = [[0; 48]; 7], hiss: [[u8; 5]; 3] = [[0; 5]; 3]
+    loudness: [[f32; 48]; 7] = [[0.0; 48]; 7], hissing: [[f32; 5]; 3] = [[0.0; 5]; 3]
+    tones: bool = false, tone: [bool; 48] = [false; 48], toned: [bool; 48] = [false; 48]
+    bend: [f32; 5] = [0.0; 5], noise_at: u64 = 0, tone_at: u64 = 0
+    // What's kept between packets: samples by their place in 32, the last moments of the lower
+    // bands, the upper ones made before, gains, and what the last filter still needs.
+    past: Vec<f32> = [], tail_re: Vec<f32> = [], tail_im: Vec<f32> = [], old_re: Vec<f32> = [], old_im: Vec<f32> = [], new_re: Vec<f32> = [], new_im: Vec<f32> = []
+    gain: Vec<f32> = [], noise: Vec<f32> = [], first: Vec<f32> = [], second: Vec<f32> = []
+}
+
+impl std.Default for Side { fn default() -> Side { Side {} } }
+
+fn Side.new() -> Side {
+    Side { past: std.Vec.filled(32 * ROW, 0.0f32), tail_re: std.Vec.filled(32 * 8, 0.0f32), tail_im: std.Vec.filled(32 * 8, 0.0f32), old_re: std.Vec.filled(64 * ROW, 0.0f32), old_im: std.Vec.filled(64 * ROW, 0.0f32), new_re: std.Vec.filled(64 * ROW, 0.0f32), new_im: std.Vec.filled(64 * ROW, 0.0f32), gain: std.Vec.filled(48 * ROW, 0.0f32), noise: std.Vec.filled(48 * ROW, 0.0f32), first: std.Vec.filled(64 * ROW, 0.0f32), second: std.Vec.filled(64 * ROW, 0.0f32) }
+}
+
+/// The upper half of one channel or a pair.
+struct Upper {
+    rate: u32 = 0
+    /// Whether there's one at all, whether something came with this packet, whether its bands are new.
+    on: bool = false, told: bool = false, fresh: bool = false, pushed: bool = false
+    coarse: bool = false, from: u32 = 99, till: u32 = 99, cross: u64 = 0, scale: u64 = 0, alter: bool = false, noisy: u32 = 0
+    limits: u64 = 2, limit: u64 = 2, single: bool = true, steady: bool = true, both: bool = false
+    k0: u64 = 0, k2: u64 = 0, kx: [u64; 2] = [32; 2], m: [u64; 2] = [0; 2]
+    all: Vec<u64> = [], high: Vec<u64> = [], low: Vec<u64> = [], hiss: Vec<u64> = [], lim: Vec<u64> = []
+    patches: Vec<(u64, u64)> = []
+    side: Vec<Side> = []
+    stereo: Vec<Stereo> = []
+    /// What the last filter keeps for the second of two made from one.
+    spare: Vec<Side> = []
+}
+
+fn Upper.new(rate: u32, two: bool) -> Upper {
+    let u = Upper { rate }
+    u.side.push(Side.new())
+    if two { u.side.push(Side.new()) }
+    move u
+}
+
+/// Only the lower half, at twice the rate.
+fn Upper.off(mut u: Upper) {
+    u.on = false
+    u.told = false
+    u.kx[1] = 32
+    u.m[1] = 0
+    u.from = 99
+    for i in 0..u.side.len() { u.side[i].sudden[1] = -1 }
+}
+
+struct SbrCodes { books: Vec<Codes>, stereo: Vec<Codes> }
+
+fn SbrCodes.new() -> SbrCodes {
+    let s = SbrCodes { books: [], stereo: [] }
+    let at: u64 = 0
+    for n in SBR_SIZES {
+        s.books.push(Codes.new(SBR_CODES[at..(at + n)], SBR_BITS[at..(at + n)], 9))
+        at += n
+    }
+    at = 0
+    for n in PS_SIZES {
+        s.stereo.push(Codes.new(PS_CODES[at..(at + n)], PS_BITS[at..(at + n)], 9))
+        at += n
+    }
+    move s
+}
+
+// The books, by what they're for.
+const TIME_FINE: u64 = 0
+const PITCH_FINE: u64 = 1
+const PAN_TIME_FINE: u64 = 2
+const PAN_PITCH_FINE: u64 = 3
+const TIME_COARSE: u64 = 4
+const PITCH_COARSE: u64 = 5
+const PAN_TIME_COARSE: u64 = 6
+const PAN_PITCH_COARSE: u64 = 7
+const NOISE_TIME: u64 = 8
+const NOISE_PAN_TIME: u64 = 9
+
+priv fn Upper.head(u: Upper) -> u64 { u.from.to_u64() | u.till.to_u64() << 8 | u.cross << 16 | u.scale << 24 | (if u.alter { 1u64 << 32 } else { 0 }) | u.noisy.to_u64() << 40 }
+
+/// Reads what a packet has: `t` stands behind the four bits that say what it is, `end` is where it
+/// has to be over.
+fn Upper.read(mut u: Upper, mut t: Taps, end: u64, checked: bool, c: SbrCodes) {
+    u.fresh = false
+    if checked { t.at += 10 }
+    u.kx[0] = u.kx[1]
+    u.m[0] = u.m[1]
+    u.pushed = true
+    if t.bit() {
+        u.on = true
+        u.told = false
+        let was = u.head()
+        let limits = u.limits
+        u.coarse = t.bit()
+        u.from = t.n(4)
+        u.till = t.n(4)
+        u.cross = t.n(3).to_u64()
+        t.at += 2
+        let (one, two) = (t.bit(), t.bit())
+        u.scale = if one { t.n(2).to_u64() } else { 2 }
+        u.alter = if one { t.bit() } else { true }
+        u.noisy = if one { t.n(2) } else { 2 }
+        u.limits = if two { t.n(2).to_u64() } else { 2 }
+        u.limit = if two { t.n(2).to_u64() } else { 2 }
+        u.single = if two { t.bit() } else { true }
+        u.steady = if two { t.bit() } else { true }
+        if was != u.head() { u.fresh = true } else if limits != u.limits { u.limited() }
+    }
+    if u.fresh { if !u.bands() { u.off() } }
+    if u.on { if u.data(mut t, end, c) { u.told = true } else { u.off() } }
+    if t.at > end { u.off() }
+}
+
+/// The bands from `a` to `b` in `n` steps, each larger than the last by the same share.
+priv fn steps(a: u64, b: u64, n: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let (by, at, before) = (std.f64.pow(b.to_f64() / a.to_f64(), 1.0 / n.to_f64()), a.to_f64(), a.to_i64())
+    for _ in 1..n {
+        at = at * by
+        let now = (at + 0.5).to_i64()
+        out.push(now - before)
+        before = now
+    }
+    out.push(b.to_i64() - before)
+    out
+}
+priv fn whole(v: f64) -> u64 { (v + 0.5).to_u64() }
+
+const FROM_16: [i32; 16] = [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7]
+const FROM_22: [i32; 16] = [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13]
+const FROM_24: [i32; 16] = [-5, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16]
+const FROM_32: [i32; 16] = [-6, -4, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16]
+const FROM_44: [i32; 16] = [-4, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16, 20]
+const FROM_88: [i32; 16] = [-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16, 20, 24]
+
+/// Where all the bands lie, from what the head says. False when that can't be.
+priv fn Upper.bands(mut u: Upper) -> bool {
+    let r = u.rate.to_u64()
+    let more = match r { 16000 => FROM_16, 22050 => FROM_22, 24000 => FROM_24, 32000 => FROM_32, 44100 | 48000 | 64000 => FROM_44, 88200 | 96000 | 128000 | 176400 | 192000 => FROM_88, _ => return false }
+    let base: u64 = if r < 32000 { 3000 } else if r < 64000 { 4000 } else { 5000 }
+    let k0 = ((base << 7) + r / 2) / r
+    let k2 = ((base << 8) + r / 2) / r
+    let low = k0.to_i64() + more[u.from.to_u64() & 15].to_i64()
+    if low <= 0 { return false }
+    u.k0 = low.to_u64()
+    if u.till < 14 {
+        let s = steps(k2, 64, 13)
+        s.sort()
+        for i in 0..u.till.to_u64() { k2 += s[i].to_u64() }
+    } else { k2 = u.k0 * (if u.till == 14 { 2 } else { 3 }) }
+    u.k2 = std.num.min(k2, 64)
+    if u.k2 <= u.k0 || u.k2 - u.k0 > (if r <= 32000 { 48 } else if r == 44100 { 35 } else { 32 }) { return false }
+    let all: Vec<u64> = [u.k0]
+    if u.scale == 0 {
+        let wide: u64 = if u.alter { 2 } else { 1 }
+        let span = u.k2 - u.k0
+        let n = (span + (wide & 2) >> wide) << 1
+        if n == 0 { return false }
+        let each: Vec<i64> = std.Vec.filled<i64>(n, wide.to_i64())
+        let left = span.to_i64() - (n * wide).to_i64()
+        if left < 0 {
+            each[0] -= 1
+            if left < -1 && n > 1 { each[1] -= 1 }
+        } else if left > 0 { each[n - 1] += 1 }
+        for e in each { all.push((all[all.len() - 1].to_i64() + e).to_u64()) }
+    } else {
+        let half = (7 - u.scale).to_f64()
+        let two = 49 * u.k2 > 110 * u.k0
+        let k1 = if two { 2 * u.k0 } else { u.k2 }
+        let n = whole(half * std.f64.log2(k1.to_f64() / u.k0.to_f64())) * 2
+        if n == 0 { return false }
+        let one = steps(u.k0, k1, n)
+        one.sort()
+        if one[0] <= 0 { return false }
+        for e in one { all.push(all[all.len() - 1] + e.to_u64()) }
+        if two {
+            let n = whole(half * (if u.alter { 1.0 / 1.3 } else { 1.0 }) * std.f64.log2(u.k2.to_f64() / k1.to_f64())) * 2
+            if n > 0 {
+                let rest = steps(k1, u.k2, n)
+                rest.sort()
+                let most = one[one.len() - 1]
+                if rest[0] < most {
+                    let by = std.num.min(most - rest[0], (rest[n - 1] - rest[0]) / 2)
+                    rest[0] += by
+                    rest[n - 1] -= by
+                    rest.sort()
+                }
+                if rest[0] <= 0 { return false }
+                for e in rest { all.push(all[all.len() - 1] + e.to_u64()) }
+            }
+        }
+    }
+    if u.cross + 1 >= all.len() || all.len() > 49 + u.cross { return false }
+    u.all = move all
+    // Fine, coarse, and for noise.
+    u.high = u.all[u.cross..u.all.len()].to_vec()
+    let n = u.high.len() - 1
+    u.kx[1] = u.high[0]
+    u.m[1] = u.high[n] - u.high[0]
+    if u.kx[1] > 32 || u.kx[1] + u.m[1] > 64 || u.m[1] > 48 { return false }
+    u.low = [u.high[0]]
+    let coarse = (n + 1) / 2
+    for k in 1..=coarse { u.low.push(u.high[2 * k - n % 2]) }
+    let q = std.num.max(whole(u.noisy.to_f64() * std.f64.log2(u.k2.to_f64() / u.kx[1].to_f64())), 1)
+    if q > 5 { return false }
+    u.hiss = [u.low[0]]
+    let at: u64 = 0
+    for k in 1..=q {
+        at += (coarse - at) / (q + 1 - k)
+        u.hiss.push(u.low[at])
+    }
+    if !u.patched() { return false }
+    u.limited()
+    for i in 0..u.side.len() { u.side[i].noise_at = 0 }
+    true
+}
+
+/// Which lower bands are copied up.
+priv fn Upper.patched(mut u: Upper) -> bool {
+    u.patches = []
+    let (n, odd_from) = (u.all.len() - 1, u.k0)
+    let (top, msb, usb) = (u.kx[1] + u.m[1], u.k0, u.kx[1])
+    let goal = ((1000u64 << 11) + u.rate.to_u64() / 2) / u.rate.to_u64()
+    let k = n
+    if goal < top {
+        k = 0
+        while k < n && u.all[k] < goal { k += 1 }
+    }
+    let last: (u64, u64) = (99, 99)
+    loop {
+        if last == (k, msb) { return false }
+        last = (k, msb)
+        let i = k
+        let (sb, odd) = (0u64, 0u64)
+        loop {
+            sb = u.all[i]
+            odd = (sb + odd_from) & 1
+            if sb + odd + 1 <= odd_from + msb || i == 0 { break }
+            i -= 1
+        }
+        if u.patches.len() > 5 { return false }
+        let many = if sb > usb { sb - usb } else { 0 }
+        if many > 0 {
+            if odd_from < odd + many { return false }
+            u.patches.push((odd_from - odd - many, many))
+            usb = sb
+            msb = sb
+        } else { msb = u.kx[1] }
+        if u.all[k] < sb + 3 { k = n }
+        if sb == top { break }
+    }
+    let p = u.patches.len()
+    if p > 1 && u.patches[p - 1].1 < 3 { u.patches.truncate(p - 1) }
+    true
+}
+
+/// Bands over which gains are kept from going too far.
+priv fn Upper.limited(mut u: Upper) {
+    if u.low.len() == 0 { return }
+    if u.limits == 0 {
+        u.lim = [u.low[0], u.low[u.low.len() - 1]]
+        return
+    }
+    let by: f64 = match u.limits { 1 => 1.32715174233856803909, 2 => 1.18509277094158210129, _ => 1.11987160404675912501 }
+    let edges: Vec<u64> = [u.kx[1]]
+    for p in u.patches { edges.push(edges[edges.len() - 1] + p.1) }
+    let all = u.low.clone()
+    for i in 1..std.num.max(edges.len(), 2) - 1 { all.push(edges[i]) }
+    all.sort()
+    let out: Vec<u64> = [all[0]]
+    for i in 1..all.len() {
+        let (a, b) = (out[out.len() - 1], all[i])
+        if b.to_f64() >= a.to_f64() * by { out.push(b) } else if a == b || !edges.contains(b) { continue } else if !edges.contains(a) { out[out.len() - 1] = b } else { out.push(b) }
+    }
+    u.lim = move out
+}
+
+/// How a packet's time is cut.
+priv fn Side.grid(mut s: Side, mut t: Taps, coarse: bool) -> bool {
+    let old = s.envs
+    s.fine[0] = s.fine[old]
+    s.coarse_steps = coarse
+    s.old_end = s.t[old]
+    let (end, points): (i32, u32) = (16, 0)
+    s.class = t.n(2)
+    if s.class == 0 {
+        let n = 1u64 << t.n(2).to_u64()
+        if n > 5 { return false }
+        s.envs = n
+        if n == 1 { s.coarse_steps = false }
+        let step = (16 + n.to_i32() / 2) / n.to_i32()
+        for i in 0..n { s.t[i] = i.to_i32() * step }
+        s.t[n] = 16
+        let f = t.bit()
+        for i in 1..=n { s.fine[i] = f }
+    } else {
+        s.t[0] = if s.class >= 2 { t.n(2).to_i32() } else { 0 }
+        if s.class != 2 { end += t.n(2).to_i32() }
+        let lead = if s.class >= 2 { t.n(2).to_u64() } else { 0 }
+        let trail = if s.class != 2 { t.n(2).to_u64() } else { 0 }
+        let n = lead + trail + 1
+        if n > 5 { return false }
+        s.envs = n
+        s.t[n] = end
+        for i in 0..lead { s.t[i + 1] = s.t[i] + 2 * t.n(2).to_i32() + 2 }
+        for k in 0..trail { s.t[n - 1 - k] = s.t[n - k] - 2 * t.n(2).to_i32() - 2 }
+        points = t.n(match n { 1 => 1, 2 | 3 => 2, _ => 3 })
+        for i in 0..n { s.fine[if s.class == 1 { n - i } else { i + 1 }] = t.bit() }
+        if points.to_u64() > n + 1 { return false }
+    }
+    let n = s.envs
+    for i in 0..n { if s.t[i] >= s.t[i + 1] { return false } }
+    if s.t[0] < 0 { return false }
+    s.noises = if n > 1 { 2 } else { 1 }
+    s.tq[0] = s.t[0]
+    s.tq[s.noises] = s.t[n]
+    let p = points.to_u64()
+    if n > 1 { s.tq[1] = s.t[if s.class == 0 { n / 2 } else if s.class & 1 == 1 { n - std.num.max(p, 2) + 1 } else if p == 0 { 1 } else if p == 1 { n - 1 } else { p - 1 }] }
+    s.follow(old)
+    if s.class & 1 == 1 && p > 0 { s.sudden[1] = (n + 1 - p).to_i32() } else if s.class == 2 && p > 1 { s.sudden[1] = (p - 1).to_i32() }
+    true
+}
+priv fn Side.follow(mut s: Side, old: u64) {
+    s.sudden[0] = if s.sudden[1] == old.to_i32() { 0 } else { -1 }
+    s.sudden[1] = -1
+}
+
+/// Loudnesses, each told as how far it is from the one before in time or in pitch.
+priv fn Upper.louds(mut u: Upper, mut t: Taps, ch: u64, c: SbrCodes) -> bool {
+    let pan = u.both && ch == 1
+    let s = std.mem.take(mut u.side[ch])
+    let (time, pitch, bits) = match (pan, s.coarse_steps) { (false, false) => (TIME_FINE, PITCH_FINE, 7u64), (false, true) => (TIME_COARSE, PITCH_COARSE, 6u64), (true, false) => (PAN_TIME_FINE, PAN_PITCH_FINE, 6u64), _ => (PAN_TIME_COARSE, PAN_PITCH_COARSE, 5u64) }
+    let by: i32 = if pan { 2 } else { 1 }
+    let odd = (u.high.len() - 1) % 2
+    let good = true
+    for e in 0..s.envs {
+        let fine = s.fine[e + 1]
+        let n = if fine { u.high.len() - 1 } else { u.low.len() - 1 }
+        let at: i32 = 0
+        for j in 0..n {
+            if s.by_time[e] {
+                let k = if fine == s.fine[e] { j } else if fine { (j + odd) / 2 } else if j > 0 { 2 * j - odd } else { 0 }
+                at = s.loud[e][k].to_i32() + by * (t.code(c.books[time]).to_i32() - SBR_LESS[time])
+            } else if j == 0 { at = by * t.n(bits).to_i32() } else { at += by * (t.code(c.books[pitch]).to_i32() - SBR_LESS[pitch]) }
+            if at < 0 || at > 127 {
+                good = false
+                break
+            }
+            s.loud[e + 1][j] = at.to_u8()
+        }
+        if !good { break }
+    }
+    s.loud[0] = s.loud[s.envs]
+    u.side[ch] = move s
+    good
+}
+
+priv fn Upper.hisses(mut u: Upper, mut t: Taps, ch: u64, c: SbrCodes) -> bool {
+    let pan = u.both && ch == 1
+    let (time, pitch) = if pan { (NOISE_PAN_TIME, PAN_PITCH_COARSE) } else { (NOISE_TIME, PITCH_COARSE) }
+    let by: i32 = if pan { 2 } else { 1 }
+    for e in 0..u.side[ch].noises {
+        let at: i32 = 0
+        for j in 0..(u.hiss.len() - 1) {
+            if u.side[ch].noise_by_time[e] { at = u.side[ch].hiss[e][j].to_i32() + by * (t.code(c.books[time]).to_i32() - SBR_LESS[time]) } else if j == 0 { at = by * t.n(5).to_i32() } else { at += by * (t.code(c.books[pitch]).to_i32() - SBR_LESS[pitch]) }
+            if at < 0 || at > 31 { return false }
+            u.side[ch].hiss[e + 1][j] = at.to_u8()
+        }
+    }
+    u.side[ch].hiss[0] = u.side[ch].hiss[u.side[ch].noises]
+    true
+}
+
+/// Everything about one packet's time.
+priv fn Upper.data(mut u: Upper, mut t: Taps, end: u64, c: SbrCodes) -> bool {
+    let n = u.side.len()
+    if t.bit() { t.at += 4 * n }
+    u.both = n == 2 && t.bit()
+    if !u.side[0].grid(mut t, u.coarse) { return false }
+    if u.both {
+        // The second is cut like the first.
+        let old = u.side[1].envs
+        u.side[1].fine[0] = u.side[1].fine[old]
+        u.side[1].old_end = u.side[1].t[old]
+        u.side[1].follow(old)
+        for i in 1..9u64 { u.side[1].fine[i] = u.side[0].fine[i] }
+        u.side[1].t = u.side[0].t
+        u.side[1].tq = u.side[0].tq
+        u.side[1].envs = u.side[0].envs
+        u.side[1].coarse_steps = u.side[0].coarse_steps
+        u.side[1].noises = u.side[0].noises
+        u.side[1].class = u.side[0].class
+        u.side[1].sudden[1] = u.side[0].sudden[1]
+    } else if n == 2 { if !u.side[1].grid(mut t, u.coarse) { return false } }
+    for i in 0..n {
+        for e in 0..u.side[i].envs { u.side[i].by_time[e] = t.bit() }
+        for e in 0..u.side[i].noises { u.side[i].noise_by_time[e] = t.bit() }
+    }
+    for i in 0..n {
+        u.side[i].flat[1] = u.side[i].flat[0]
+        if i == 0 || !u.both { for q in 0..(u.hiss.len() - 1) { u.side[i].flat[0][q] = t.n(2).to_u8() } } else { u.side[1].flat[0] = u.side[0].flat[0] }
+    }
+    if u.both { for i in 0..2u64 { if !u.louds(mut t, i, c) || !u.hisses(mut t, i, c) { return false } } } else {
+        for i in 0..n { if !u.louds(mut t, i, c) { return false } }
+        for i in 0..n { if !u.hisses(mut t, i, c) { return false } }
+    }
+    for i in 0..n {
+        u.side[i].tones = t.bit()
+        for k in 0..48u64 { u.side[i].tone[k] = u.side[i].tones && k + 1 < u.high.len() && t.bit() }
+    }
+    // More of it: two channels from one.
+    if t.bit() {
+        let left = t.n(4).to_u64()
+        if left == 15 { left += t.n(8).to_u64() }
+        let to = std.num.min(t.at + left * 8, end)
+        while t.at + 8 <= to {
+            if t.n(2) == 2 && n == 1 {
+                if u.stereo.len() == 0 { u.stereo.push(Stereo.new()) }
+                u.stereo[0].read(mut t, to, c)
+            } else { t.at = to }
+        }
+        t.at = to
+    }
+    !t.over()
+}
