@@ -2,7 +2,9 @@
 namespace play
 
 /// Words there are for a film: in which language, and where they are.
-pub struct Voice { pub id: i64 = -1, pub lang: str = "", pub title: str = "", pub kind: str = "", pub usual: bool = false, pub forced: bool = false, pub path: Vec<u8> = [] }
+pub struct Voice { pub id: i64 = -1, pub lang: str = "", pub title: str = "", pub kind: str = "", pub usual: bool = false, pub forced: bool = false, pub path: Vec<u8> = []
+    /// It's pictures, not text; and which of those in one file.
+    pub drawn: bool = false, pub part: u64 = 0 }
 
 /// Files' numbers begin here; below are tracks.
 pub const FILES: i64 = 1000
@@ -17,12 +19,21 @@ fn way_of(c: tape.Code) -> Option<captions.Way> {
     }
 }
 
+fn brush_of(c: tape.Code) -> Option<captions.Brush> {
+    match c {
+        .Pgs => .Some(.Disc)
+        .Vob => .Some(.Vob)
+        .Dvb => .Some(.Air)
+        _ => .None
+    }
+}
+
 /// What there is inside, and in files of nearly the same name.
 pub fn voices(tracks: [tape.Track], path: [u8]) -> Vec<Voice> needs { std.os.Libc } {
     let out: Vec<Voice> = []
     for i in 0..tracks.len() {
         let t: view tape.Track = tracks[i]
-        if t.sort == .Words && way_of(t.code) is .Some(_) { out.push(Voice { id: i.to_i64(), lang: t.lang.clone(), title: t.title.clone(), kind: t.name.clone(), usual: t.usual, forced: t.forced }) }
+        if t.sort == .Words && (way_of(t.code) is .Some(_) || brush_of(t.code) is .Some(_)) { out.push(Voice { id: i.to_i64(), lang: t.lang.clone(), title: t.title.clone(), kind: t.name.clone(), usual: t.usual, forced: t.forced, drawn: brush_of(t.code) is .Some(_) }) }
     }
     let name = disk.name_of(path)
     let stem = name[0..stem_of(name)].to_vec()
@@ -35,7 +46,7 @@ pub fn voices(tracks: [tape.Track], path: [u8]) -> Vec<Voice> needs { std.os.Lib
             let end = stem_of(n)
             if end >= n.len() { continue }
             let kind = n[(end + 1)..n.len()]
-            if kind != b"srt" && kind != b"vtt" && kind != b"ass" && kind != b"ssa" && kind != b"SRT" && kind != b"lrc" { continue }
+            if kind != b"srt" && kind != b"vtt" && kind != b"ass" && kind != b"ssa" && kind != b"SRT" && kind != b"lrc" && kind != b"sup" && kind != b"idx" { continue }
             let mine = n.starts_with(stem)
             if !mine && sub == "" { continue }
             // `Film.en.srt`, `Film.Hindi.srt`: what stands between says the language.
@@ -43,7 +54,15 @@ pub fn voices(tracks: [tape.Track], path: [u8]) -> Vec<Voice> needs { std.os.Lib
             while mid.len() > 0 && (mid[0] == '.' || mid[0] == ' ' || mid[0] == '_' || mid[0] == '-') { mid = mid[1..mid.len()] }
             let word = std.text.from_utf8_lossy(mid)
             let lang = spoken(word)
-            out.push(Voice { id, lang: lang.clone(), title: if lang == "" || !mine { word.clone() } else { "" }, kind: if kind == b"vtt" { "WebVTT" } else if kind == b"srt" || kind == b"SRT" { "SRT" } else if kind == b"lrc" { "Lyrics" } else { "ASS" }, usual: mine, path: disk.join(dir, n) })
+            if kind == b"idx" {
+                let whole = disk.join(dir, n)
+                for (part, l) in captions.vob_tongues(disk.read(whole) ?? []) {
+                    out.push(Voice { id, lang: l.clone(), kind: "DVD", usual: mine, path: whole.clone(), drawn: true, part })
+                    id += 1
+                }
+                continue
+            }
+            out.push(Voice { id, drawn: kind == b"sup", lang: lang.clone(), title: if lang == "" || !mine { word.clone() } else { "" }, kind: if kind == b"sup" { "PGS" } else if kind == b"vtt" { "WebVTT" } else if kind == b"srt" || kind == b"SRT" { "SRT" } else if kind == b"lrc" { "Lyrics" } else { "ASS" }, usual: mine, path: disk.join(dir, n) })
             id += 1
         }
     }
@@ -95,18 +114,31 @@ priv fn spoken(w: str) -> str {
     ""
 }
 
+const ALL: i64 = 0x0FFF_FFFF_FFFF_FFFF
+
 /// Gathers what a voice says, some at a time, beginning where the film is.
 pub struct Gather {
     pub cues: Vec<captions.Cue> = [], pub done: bool = false, pub changes: u64 = 0
     t: Option<tape.Tape> = .None, n: u64 = 0, way: captions.Way = .Plain, head: captions.Script = captions.Script {}
     /// From where it was read on, how far, and whether what's before that is being read now.
     start: i64 = 0, at: i64 = 0, back: bool = false
+    /// Pictures are large: only those near the film's place are kept, up to `until`.
+    art: bool = false, drawer: captions.Drawer = captions.Drawer {}, until: i64 = ALL, ended: bool = false
 }
 
 pub fn Gather.of(v: Voice, now: i64) -> Gather needs { tape.Source, std.os.Libc } {
     let g = Gather {}
     if v.id >= FILES {
-        if disk.read(v.path) is .Some(d) { if captions.read(d) is .Some((_, c)) { g.cues = move c } }
+        if v.drawn {
+            let d = disk.read(v.path) ?? []
+            if v.kind == "PGS" { g.cues = captions.disc_file(d) } else {
+                let sub = v.path.clone()
+                sub.truncate(stem_of(sub))
+                sub.push_bytes(b".sub")
+                let s = disk.read(sub) ?? []
+                g.cues = captions.vob_file(d, s, v.part)
+            }
+        } else if disk.read(v.path) is .Some(d) { if captions.read(d) is .Some((_, c)) { g.cues = move c } }
         g.done = true
         g.changes = 1
         return move g
@@ -118,7 +150,7 @@ pub fn Gather.of(v: Voice, now: i64) -> Gather needs { tape.Source, std.os.Libc 
     }
     let t = move t
     let n = v.id.to_u64()
-    if n >= t.tracks.len() || way_of(t.tracks[n].code) is .None {
+    if n >= t.tracks.len() || way_of(t.tracks[n].code) is .None && brush_of(t.tracks[n].code) is .None {
         g.done = true
         return move g
     }
@@ -127,6 +159,13 @@ pub fn Gather.of(v: Voice, now: i64) -> Gather needs { tape.Source, std.os.Libc 
     // Matroska has the words of WebVTT as they are.
     if g.way == .Boxes && t.shape != "MP4" && (t.shape == "WebM" || t.shape == "Matroska") { g.way = .Plain }
     if g.way == .Script { g.head = captions.Script.of(t.tracks[n].setup) }
+    if brush_of(t.tracks[n].code) is .Some(b) {
+        // How large the ground is, when nothing else says so.
+        let size = t.tracks[n].show
+        if size[0] == 0 { if t.pictures() is .Some(p) { if t.tracks[p].w <= 720 { size = [t.tracks[p].w, t.tracks[p].h] } } }
+        g.art = true
+        g.drawer = captions.Drawer.of(b, t.tracks[n].setup, (size[0], size[1]))
+    }
     g.n = n
     g.start = std.num.max(now - 20_000_000, 0)
     g.at = g.start
@@ -137,6 +176,14 @@ pub fn Gather.of(v: Voice, now: i64) -> Gather needs { tape.Source, std.os.Libc 
 
 /// The film went somewhere else: that comes first, when it isn't known yet.
 pub fn Gather.near(mut g: Gather, now: i64) needs { tape.Source } {
+    if g.art {
+        g.until = now + 30_000_000
+        if g.cues.len() > 60 && g.cues[20].to < now - 60_000_000 {
+            for _ in 0..20u64 { let _ = (try g.cues.remove(0)).ok() }
+            g.start = now - 60_000_000
+            g.changes += 1
+        }
+    }
     if g.done || !g.back && now >= g.start && now <= g.at + 30_000_000 { return }
     let old = std.mem.replace(mut g.t, .None)
     let Some(t) = move old else { return }
@@ -144,13 +191,19 @@ pub fn Gather.near(mut g: Gather, now: i64) needs { tape.Source } {
     g.start = std.num.max(now - 20_000_000, 0)
     g.at = g.start
     g.back = false
+    g.ended = false
+    if g.art {
+        g.drawer.forget()
+        g.cues = []
+        g.changes += 1
+    }
     let _ = t.seek(g.start)
     g.t = .Some(move t)
 }
 
 /// Reads on, at most `most` packets.
 pub fn Gather.on(mut g: Gather, most: u64) needs { tape.Source } {
-    if g.done { return }
+    if g.resting() { return }
     let old = std.mem.replace(mut g.t, .None)
     let Some(t) = move old else { return }
     let t = move t
@@ -160,10 +213,21 @@ pub fn Gather.on(mut g: Gather, most: u64) needs { tape.Source } {
         if move got is .Some(p) {
             if g.back && p.time >= g.start { end = true } else {
                 g.at = std.num.max(g.at, p.time)
-                if captions.packet(g.way, g.head, p.d, p.time, p.long) is .Some(c) { g.put(move c) }
+                let new: Vec<captions.Drawn> = []
+                if g.art { new = g.drawer.feed(p.d, p.time, p.long) }
+                while new.len() > 0 {
+                    captions.follow(mut g.cues, (try new.remove(0)).ok() ?? captions.Drawn {})
+                    g.changes += 1
+                }
+                if !g.art { if captions.packet(g.way, g.head, p.d, p.time, p.long) is .Some(c) { g.put(move c) } }
             }
         }
         if end {
+            if g.art {
+                g.ended = true
+                g.done = g.until == ALL
+                break
+            }
             if g.back || g.start == 0 {
                 g.done = true
                 g.changes += 1
@@ -197,5 +261,11 @@ priv fn Gather.put(mut g: Gather, move c: captions.Cue) {
     g.changes += 1
 }
 
+/// Whether they're pictures out of the film.
+pub fn Gather.drawn(g: Gather) -> bool { g.art }
+
+/// Whether there's nothing to read for now.
+pub fn Gather.resting(g: Gather) -> bool { g.done || g.art && (g.ended || g.at > g.until) }
+
 /// Whether all until `t` is there.
-pub fn Gather.beyond(g: Gather, t: i64) -> bool { g.start == 0 && !g.back && g.at > t + 10_000_000 || g.back }
+pub fn Gather.beyond(g: Gather, t: i64) -> bool { g.art && g.at > t || g.start == 0 && !g.back && g.at > t + 10_000_000 || g.back }
