@@ -19,6 +19,9 @@ const FILES: [[str; 5]; 6] = [
     ["AdwaitaMono-Bold", "JetBrainsMono-Bold", "DroidSansMono", "NotoSansMono-Bold", "DejaVuSansMono-Bold."]
 ]
 const SPARE: [str; 10] = ["DejaVuSans.", "NotoSans-Regular", "LiberationSans-Regular", "NotoSansDevanagari-Regular", "NotoSansArabic-Regular", "NotoSansHebrew-Regular", "NotoSansThai-Regular", "NotoSansSymbols2-Regular", "NotoSansCJK-Regular", "NotoColorEmoji"]
+const EMOJI: u8 = OTHERS + 9
+/// Where `type.HOMES` begin.
+const AT_HOME: u8 = OTHERS + 10
 
 struct Face { font: type.Font, glyphs: Vec<u32>, wide: Vec<f32>, kerns: Vec<f32> }
 
@@ -35,16 +38,21 @@ pub struct Faces {
     sprites: Vec<Sprite>
     pool: Vec<u8>
     known: Map<u64, u32>
+    plans: type.Plans
 }
+
+/// A glyph of a line whose letters join or change place, at one pixel per em.
+@derive(Copy)
+struct Piece { face: u8, glyph: u32, at: u64, step: f32, x: f32, y: f32 }
 
 pub fn Faces.new() -> Faces {
     let faces: Vec<Vec<Face>> = []
     let tried: Vec<bool> = []
-    for _ in 0..32 {
+    for _ in 0..64 {
         faces.push([])
         tried.push(false)
     }
-    Faces { faces: move faces, tried: move tried, files: [], listed: false, found: Map.new(), sprites: [], pool: [], known: Map.new() }
+    Faces { faces: move faces, tried: move tried, files: [], listed: false, found: Map.new(), sprites: [], pool: [], known: Map.new(), plans: type.Plans.new() }
 }
 
 priv fn list_fonts(dir: [u8], depth: u32, mut out: Vec<Vec<u8>>) needs { std.os.Libc } {
@@ -72,7 +80,7 @@ priv fn Faces.ready(mut f: Faces, slot: u8) -> bool needs { std.os.Libc } {
     if f.tried[i] { return f.faces[i].len() > 0 }
     f.tried[i] = true
     let names: Vec<str> = []
-    if slot < OTHERS { for n in FILES[i] { names.push(n.clone()) } } else if i - OTHERS.to_u64() < SPARE.len() { names.push(SPARE[i - OTHERS.to_u64()].clone()) }
+    if slot < OTHERS { for n in FILES[i] { names.push(n.clone()) } } else if i - OTHERS.to_u64() < SPARE.len() { names.push(SPARE[i - OTHERS.to_u64()].clone()) } else if i - AT_HOME.to_u64() < type.HOMES.len() { names.push(type.HOMES[i - AT_HOME.to_u64()].1.clone()) }
     for n in names {
         let Some(path) = f.file(n) else { continue }
         let data = disk.read(path) ?? []
@@ -112,6 +120,15 @@ fn Faces.letter(mut f: Faces, slot: u8, c: u32) -> (u8, u32, f32) needs { std.os
         g = x.1
     } else {
         g = f.faces[i][0].font.glyph(c)
+        let script = type.script_of(c)
+        if g == 0 && script != 0 && script != 0x4C61746E {
+            // A script's own font knows it best.
+            let k = type.home_of(script)
+            if k < type.HOMES.len() { if f.ready(AT_HOME + k.to_u8()) {
+                g = f.faces[AT_HOME.to_u64() + k][0].font.glyph(c)
+                if g != 0 { s = AT_HOME + k.to_u8() }
+            } }
+        }
         if g == 0 { for k in 0..SPARE.len() {
             let n = if c < 0x1F000 { k } else if k == 0 { SPARE.len() - 1 } else { k - 1 }
             let o = OTHERS + n.to_u8()
@@ -131,6 +148,37 @@ fn Faces.letter(mut f: Faces, slot: u8, c: u32) -> (u8, u32, f32) needs { std.os
     if g == 0 { return (s, 0, 0.6) }
     let a: view type.Font = f.faces[s.to_u64()][0].font
     (s, g, a.advance(g) / a.units)
+}
+
+/// A line's glyphs from left to right as they're seen, for letters that join, stand on one another or
+/// run from right to left. `slots` has every letter's face; where `parts` change they're kept apart.
+fn Faces.joined(mut f: Faces, text: [u32], slots: [u8], parts: [u32]) -> Vec<Piece> {
+    let fonts: Vec<u64> = []
+    for i in 0..text.len() {
+        let slot = slots[i].to_u64()
+        if i > 0 && type.follows(text[i]) {
+            let before = fonts[i - 1] & 255
+            let c = text[i]
+            if c >= 0x200B && c < 0x2010 || c >= 0xFE00 && c < 0xFE10 || f.faces[before].len() > 0 && f.faces[before][0].font.glyph(c) != 0 { slot = before }
+        }
+        fonts.push(parts[i].to_u64() << 8 | slot)
+    }
+    let out: Vec<Piece> = []
+    for r in type.runs(text, fonts) {
+        let slot = r.font & 255
+        if f.faces[slot].len() == 0 { continue }
+        let run = type.Run { font: slot, script: if slot == EMOJI.to_u64() { 0 } else { r.script }, ..r }
+        let a: view type.Font = f.faces[slot][0].font
+        for g in f.plans.shape(a, text, run) {
+            // Signs that only take room keep the room they have.
+            if text[g.at.to_u64()] < 32 {
+                out.push(Piece { face: slot.to_u8(), glyph: 0, at: g.at.to_u64(), step: 0.0, x: 0.0, y: 0.0 })
+                continue
+            }
+            out.push(Piece { face: slot.to_u8(), glyph: g.g, at: g.at.to_u64(), step: g.step / a.units, x: g.x / a.units, y: g.y / a.units })
+        }
+    }
+    out
 }
 
 /// How much closer these two stand, at one pixel per em.

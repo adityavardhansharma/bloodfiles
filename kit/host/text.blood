@@ -27,7 +27,7 @@ struct Sprite { left: i32, top: i32, w: u32, h: u32, at: u64, colour: bool }
 
 /// A letter of a run being laid out: `x` is how far it moves the pen, in pixels.
 @derive(Copy)
-struct Letter { face: u8, glyph: u32, x: f32, byte: u32, space: bool }
+struct Letter { face: u8, glyph: u32, x: f32, byte: u32, space: bool, back: bool = false, dx: f32 = 0.0, dy: f32 = 0.0 }
 
 /// A glyph on screen; `x`, `y` is its top left corner in pixels.
 @derive(Copy)
@@ -46,6 +46,9 @@ struct Text {
     pool: Vec<u8>
     known: Map<u64, u32>
     letters: Vec<Letter>
+    /// Whether `letters` are in the order they're seen in, which may not be the one they're typed in.
+    seen: bool
+    plans: type.Plans
     /// Files in the font folders, once they were needed.
     files: Vec<Vec<u8>>
     listed: bool
@@ -65,7 +68,7 @@ fn Text.new(home: [u8]) -> Text {
         faces.push([])
         tried.push(false)
     }
-    Text { faces: move faces, tried: move tried, sprites: [], pool: [], known: Map.new(), letters: [], files: [], listed: false, icons: Map.new(), more: [], home: home.to_vec(), changes: 0 }
+    Text { faces: move faces, tried: move tried, sprites: [], pool: [], known: Map.new(), letters: [], seen: false, plans: type.Plans.new(), files: [], listed: false, icons: Map.new(), more: [], home: home.to_vec(), changes: 0 }
 }
 
 priv fn list_fonts(dir: [u8], depth: u32, mut out: Vec<Vec<u8>>) needs { std.os.Libc } {
@@ -95,6 +98,7 @@ const SANS: [str; 6] = ["AdwaitaSans-Regular", "InterVariable", "Inter-Regular",
 const MONO: [str; 6] = ["AdwaitaMono-Regular", "JetBrainsMono-Regular", "JetBrainsMonoNerdFont-Regular", "NotoSansMono-Regular", "DejaVuSansMono.", "LiberationMono-Regular"]
 /// Tried in this order for letters the chosen face lacks.
 const OTHERS: [str; 11] = ["DejaVuSans.", "NotoSans-Regular", "LiberationSans-Regular", "NotoSansDevanagari-Regular", "NotoSansArabic-Regular", "NotoSansHebrew-Regular", "NotoSansThai-Regular", "NotoSansSymbols2-Regular", "NotoSansCJK-Regular", "JetBrainsMonoNerdFont-Regular", "NotoColorEmoji"]
+const EMOJI: u64 = 10
 
 /// Tall, narrow, heavy letters for titles.
 pub const DISPLAY: u8 = 16
@@ -110,7 +114,7 @@ priv fn Text.ready(mut t: Text, slot: u8) -> bool needs { std.os.Libc } {
     let weight: f32 = 400.0
     if slot >= FALLBACK {
         let n = (slot - FALLBACK).to_u64()
-        if n < OTHERS.len() { file = t.file([OTHERS[n]]) }
+        if n < OTHERS.len() { file = t.file([OTHERS[n]]) } else if n - OTHERS.len() < type.HOMES.len() { file = t.file([type.HOMES[n - OTHERS.len()].1]) }
     } else if slot == DISPLAY {
         file = t.file(["Anton-Regular", "Oswald", "Impact", "AdwaitaSans-Regular"])
         weight = 800.0
@@ -146,6 +150,7 @@ fn Text.set_face(mut t: Text, slot: u64, spec: [u8], weight: u64) -> bool needs 
     t.tried[i] = true
     t.changes += 1
     t.known = Map.new()
+    t.plans = type.Plans.new()
     t.sprites = []
     t.pool = []
     let path: Vec<u8> = spec.to_vec()
@@ -157,6 +162,18 @@ fn Text.set_face(mut t: Text, slot: u64, spec: [u8], weight: u64) -> bool needs 
 priv fn Text.find(mut t: Text, slot: u8, c: u32) -> (u8, u32) needs { std.os.Libc } {
     let g = t.faces[slot.to_u64()][0].font.glyph(c)
     if g != 0 || c < 32 { return (slot, g) }
+    // A script's own font knows it best.
+    let script = type.script_of(c)
+    if script != 0 && script != 0x4C61746E {
+        let k = type.home_of(script)
+        if k < type.HOMES.len() {
+            let f = FALLBACK + (OTHERS.len() + k).to_u8()
+            if t.ready(f) {
+                let g = t.faces[f.to_u64()][0].font.glyph(c)
+                if g != 0 { return (f, g) }
+            }
+        }
+    }
     for k in 0..OTHERS.len() {
         // Emoji in colour come before the outlines some fonts have of them.
         let n = if c < 0x1F000 { k } else if k == 0 { OTHERS.len() - 1 } else { k - 1 }
@@ -171,6 +188,7 @@ priv fn Text.find(mut t: Text, slot: u8, c: u32) -> (u8, u32) needs { std.os.Lib
 /// Lays out `s` at `px` pixels per em into `letters`; the width in pixels.
 fn Text.shape(mut t: Text, slot: u8, s: [u8], px: f32) -> f32 needs { std.os.Libc } {
     t.letters.clear()
+    t.seen = false
     if !t.ready(slot) { return 0.0 }
     let i: u64 = 0
     let sum: f32 = 0.0
@@ -203,16 +221,100 @@ fn Text.shape(mut t: Text, slot: u8, s: [u8], px: f32) -> f32 needs { std.os.Lib
             continue
         }
         let (cp, n) = decode(s, i)
+        if type.hard(cp) { return t.compose(slot, s, px) }
         let (face, g) = t.find(slot, cp)
         let f: view type.Font = t.faces[face.to_u64()][0].font
-        // Marks that sit on the letter before don't move the pen.
-        let step = if cp >= 0x300 && cp < 0x370 || cp == 0x200D || cp >= 0x1F3FB && cp <= 0x1F3FF || (cp >= 0xFE00 && cp < 0xFE10) { 0.0 } else { f.advance(g) * px / f.units }
-        t.letters.push(Letter { face, glyph: g, x: step, byte: i.to_u32(), space: cp == 0x200D || cp >= 0xFE00 && cp < 0xFE10 || cp >= 0x1F3FB && cp <= 0x1F3FF })
+        let step = f.advance(g) * px / f.units
+        t.letters.push(Letter { face, glyph: g, x: step, byte: i.to_u32(), space: false })
         sum += step
         before = 0
         i += n
     }
     sum
+}
+
+/// The same for text whose letters join, stand on one another or run from right to left.
+priv fn Text.compose(mut t: Text, slot: u8, s: [u8], px: f32) -> f32 needs { std.os.Libc } {
+    t.letters.clear()
+    t.seen = true
+    let (text, bytes, fonts): (Vec<u32>, Vec<u32>, Vec<u64>) = ([], [], [])
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, n) = decode(s, i)
+        text.push(c)
+        bytes.push(i.to_u32())
+        i += n
+    }
+    for i in 0..text.len() {
+        let c = text[i]
+        let before = if i > 0 { fonts[i - 1] } else { slot.to_u64() }
+        if i > 0 && type.follows(c) && (c < 0x300 || t.faces[before][0].font.glyph(c) != 0 || c >= 0xFE00 && c < 0xFE10 || c >= 0x200B && c < 0x2010) {
+            fonts.push(before)
+            continue
+        }
+        let face = slot
+        let emoji = FALLBACK + EMOJI.to_u8()
+        if i + 1 < text.len() && text[i + 1] == 0xFE0F && t.ready(emoji) && t.faces[emoji.to_u64()][0].font.glyph(c) != 0 { face = emoji } else { face = t.find(slot, c).0 }
+        fonts.push(face.to_u64())
+    }
+    let sum: f32 = 0.0
+    for r in type.runs(text, fonts) {
+        let run = if r.font == FALLBACK.to_u64() + EMOJI { type.Run { script: 0, ..r } } else { r }
+        let f: view type.Font = t.faces[r.font][0].font
+        let k = px / f.units
+        for g in t.plans.shape(f, text, run) {
+            let c = text[g.at.to_u64()]
+            let step = if c < 32 { 0.0 } else { g.step * k }
+            t.letters.push(Letter { face: r.font.to_u8(), glyph: g.g, x: step, byte: bytes[g.at.to_u64()], space: c <= 32, back: r.back, dx: g.x * k, dy: g.y * k })
+            sum += step
+        }
+    }
+    sum
+}
+
+/// Where the caret stands before each of the `bytes` offsets into what was laid out last, which is
+/// `long` bytes.
+fn Text.carets(t: Text, long: u64, bytes: [u64]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if !t.seen {
+        for b in bytes {
+            let x: f32 = 0.0
+            for l in t.letters { if l.byte.to_u64() < b { x += l.x } }
+            out.push(x)
+        }
+        return out
+    }
+    // Glyphs that belong together: where they begin and end, and which bytes they stand for.
+    let own: Vec<(u64, f32, f32, bool)> = []
+    let pen: f32 = 0.0
+    for l in t.letters {
+        let n = own.len()
+        if n > 0 && own[n - 1].0 == l.byte.to_u64() { own[n - 1].2 = pen + l.x } else { own.push((l.byte.to_u64(), pen, pen + l.x, l.back)) }
+        pen += l.x
+    }
+    for b in bytes {
+        let (at, next): (Option<u64>, u64) = (.None, long)
+        for i in 0..own.len() {
+            let o = own[i].0
+            if o <= b { if at is .Some(k) { if own[k].0 <= o { at = .Some(i) } } else { at = .Some(i) } }
+            if o > b { next = std.num.min(next, o) }
+        }
+        let Some(k) = at else {
+            out.push(0.0)
+            continue
+        }
+        let (o, l, r, back) = own[k]
+        let part = std.num.min((b - o).to_f32() / std.num.max(next - o, 1).to_f32(), 1.0)
+        out.push(if back { r - (r - l) * part } else { l + (r - l) * part })
+    }
+    out
+}
+
+/// How much every byte adds to a line, with the whole of a glyph at the first it stands for.
+priv fn Text.shares(t: Text, long: u64) -> Vec<f32> {
+    let out = std.Vec.filled(long, 0.0f32)
+    for l in t.letters { out[l.byte.to_u64()] += l.x }
+    out
 }
 
 /// The character at `i` and its length; a byte that starts none is one of its own.
@@ -282,11 +384,17 @@ priv fn Text.put(mut t: Text, from: u64, to: u64, x: f32, base: f32, px: f32, d:
         let whole = pen.floor()
         let sub = std.num.min(((pen - whole) * 4.0).to_u32(), 3)
         if !l.space {
+            if l.dx != 0.0 || l.dy != 0.0 {
+                let to = pen + l.dx
+                whole = to.floor()
+                sub = std.num.min(((to - whole) * 4.0).to_u32(), 3)
+            }
+            let up = (l.dy + 0.5).floor()
             let s = t.sprite(l.face, l.glyph, px, sub)
             let p = t.sprites[s.to_u64()]
             if p.w > 0 {
                 let gx = whole + p.left.to_f32()
-                let gy = rest + p.top.to_f32()
+                let gy = rest - up + p.top.to_f32()
                 if !still {
                     gx += d.x + d.loose * (pen - whole - 0.25 * sub.to_f32())
                     gy += d.y + d.loose * (base - rest)
@@ -322,7 +430,23 @@ fn Text.place(mut t: Text, r: ui.engine.TextRun, all: [u8], scale: f32, mut out:
     if trim || box[3] <= size * 2.2 {
         let w = t.shape(face, s, px)
         let keep = t.letters.len()
-        if w > wide + scale && box[2] > 20.0 {
+        if w > wide + scale && box[2] > 20.0 && t.seen {
+            // What fits, in the order it's read in, is laid out again with the dots at its end.
+            let share = t.shares(s.len())
+            let (ef, eg) = t.find(face, 0x2026)
+            let e: view type.Font = t.faces[ef.to_u64()][0].font
+            let room = wide - e.advance(eg) * px / e.units
+            let (sum, cut): (f32, u64) = (0.0, 0)
+            for i in 0..share.len() {
+                if sum + share[i] > room { break }
+                sum += share[i]
+                if i + 1 < share.len() && share[i + 1] > 0.0 && s[i + 1] & 0xC0 != 0x80 { cut = i + 1 }
+            }
+            let less = s[0..cut].to_vec()
+            less.push_bytes(std.bytes.of_str("…"))
+            w = t.compose(face, less, px)
+            keep = t.letters.len()
+        } else if w > wide + scale && box[2] > 20.0 {
             let (ef, eg) = t.find(face, 0x2026)
             let e: view type.Font = t.faces[ef.to_u64()][0].font
             let ew = e.advance(eg) * px / e.units
@@ -351,6 +475,34 @@ fn Text.place(mut t: Text, r: ui.engine.TextRun, all: [u8], scale: f32, mut out:
     while p0 <= s.len() {
         let p1 = s.find_byte(p0, s.len(), '\n')
         let _ = t.shape(face, s[p0..p1], px)
+        if t.seen {
+            // Lines are cut in the order they're read in, and each is laid out by itself.
+            let l = s[p0..p1]
+            let share = t.shares(l.len())
+            let a: u64 = 0
+            while a < l.len() {
+                if base + descent > bottom + 0.5 || lines >= MOST_LINES { return }
+                let (w, i, gap): (f32, u64, u64) = (0.0, a, std.u64.MAX)
+                while i < l.len() {
+                    if w + share[i] > wide && i > a { break }
+                    if l[i] == 32 { gap = i }
+                    w += share[i]
+                    i += 1
+                }
+                let (end, next) = (i, i)
+                if i < l.len() && gap != std.u64.MAX && gap > a {
+                    end = gap
+                    next = gap + 1
+                }
+                let _ = t.compose(face, l[a..end], px)
+                t.put(0, t.letters.len(), left, base, px, d, mut out)
+                lines += 1
+                base += pitch
+                a = next
+            }
+            p0 = p1 + 1
+            continue
+        }
         let n = t.letters.len()
         let start: u64 = 0
         loop {

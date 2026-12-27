@@ -1,0 +1,264 @@
+/// Which way text runs: Unicode's bidirectional algorithm for one line, without the characters
+/// that change direction by hand, which are left out like all that isn't seen.
+namespace type
+
+/// A piece in one font and one script that runs one way.
+@derive(Copy)
+pub struct Run { pub from: u64 = 0, pub to: u64 = 0, pub font: u64 = 0, pub script: u32 = 0, pub back: bool = false }
+
+/// What fonts want done with scripts, kept once found.
+pub struct Plans { known: Vec<(u64, u32, bool)>, all: Vec<Plan> }
+
+pub fn Plans.new() -> Plans { Plans { known: [], all: [] } }
+
+/// A run's glyphs from left to right; `at` counts from the beginning of the whole line.
+pub fn Plans.shape(mut p: Plans, f: Font, text: [u32], r: Run) -> Vec<Shaped> {
+    let i: u64 = 0
+    while i < p.known.len() && !(p.known[i].0 == r.font && p.known[i].1 == r.script && p.known[i].2 == r.back) { i += 1 }
+    if i == p.known.len() {
+        p.known.push((r.font, r.script, r.back))
+        p.all.push(f.plan(r.script, r.back))
+    }
+    let out = f.shape(text[r.from..r.to], p.all[i])
+    for k in 0..out.len() { out[k].at += r.from.to_u32() }
+    out
+}
+
+/// Whether a character is drawn with the one before it, in its font.
+pub fn follows(c: u32) -> bool { hidden(c) != 0 || marks(c) != 0 || c >= 0x1F3FB && c <= 0x1F3FF || c >= 0xE0020 && c < 0xE0080 }
+
+/// Whether a line reads from right to left.
+pub fn starts_back(text: [u32]) -> bool {
+    for c in text {
+        let k = told(WAYS, c)
+        if k == 1 || k == 2 { return true }
+        if k == 0 { return false }
+    }
+    false
+}
+
+// The kinds in `WAYS`.
+const L: u8 = 0
+const R: u8 = 1
+const AL: u8 = 2
+const EN: u8 = 3
+const AN: u8 = 4
+const ES: u8 = 5
+const ET: u8 = 6
+const CS: u8 = 7
+const NSM: u8 = 8
+const BN: u8 = 9
+const ON: u8 = 13
+
+/// Whether a line has anything that runs from right to left.
+pub fn turns(text: [u32]) -> bool {
+    for c in text { if c >= 0x590 && (c < 0x900 || c >= 0xFB1D && c < 0xFE00 || c >= 0xFE70 && c < 0xFF00 || c >= 0x10800 && c < 0x11000 || c >= 0x1E800 && c < 0x1F000 || c == 0x200F) { return true } }
+    false
+}
+
+/// How deep every character is: even from left to right, odd the other way.
+pub fn levels(text: [u32]) -> Vec<u8> {
+    let n = text.len()
+    let k: Vec<u8> = Vec.with_capacity(n)
+    for c in text { k.push(told(WAYS, c).to_u8()) }
+    let base: u8 = 0
+    for x in k {
+        if x == L { break }
+        if x == R || x == AL {
+            base = 1
+            break
+        }
+    }
+    let was = k.clone()
+    let side: u8 = if base == 1 { R } else { L }
+    // Marks are what they're on; what isn't there is as what's before it.
+    let before = side
+    for i in 0..n {
+        if k[i] == NSM || k[i] == BN { k[i] = before }
+        before = k[i]
+    }
+    // Numbers after Arabic letters are Arabic ones.
+    let strong = side
+    for i in 0..n {
+        if k[i] == L || k[i] == R || k[i] == AL { strong = k[i] }
+        if k[i] == EN && strong == AL { k[i] = AN }
+    }
+    for i in 0..n { if k[i] == AL { k[i] = R } }
+    // What stands between two numbers belongs to them, and what's written at one.
+    for i in 1..std.num.max(n, 1) { if i + 1 < n {
+        if k[i] == ES && k[i - 1] == EN && k[i + 1] == EN { k[i] = EN }
+        if k[i] == CS && k[i - 1] == k[i + 1] && (k[i - 1] == EN || k[i - 1] == AN) { k[i] = k[i - 1] }
+    } }
+    let i: u64 = 0
+    while i < n {
+        if k[i] != ET {
+            i += 1
+            continue
+        }
+        let j = i
+        while j < n && k[j] == ET { j += 1 }
+        if i > 0 && k[i - 1] == EN || j < n && k[j] == EN { for m in i..j { k[m] = EN } }
+        i = j
+    }
+    for i in 0..n { if k[i] == ES || k[i] == ET || k[i] == CS { k[i] = ON } }
+    strong = side
+    for i in 0..n {
+        if k[i] == L || k[i] == R { strong = k[i] }
+        if k[i] == EN && strong == L { k[i] = L }
+    }
+    pairs(text, was, mut k, side)
+    // What has no way of its own goes with both sides where they agree, or with the line.
+    i = 0
+    while i < n {
+        if k[i] < 9 {
+            i += 1
+            continue
+        }
+        let j = i
+        while j < n && k[j] >= 9 { j += 1 }
+        let a = if i == 0 { side } else if k[i - 1] == L { L } else { R }
+        let b = if j == n { side } else if k[j] == L { L } else { R }
+        for m in i..j { k[m] = if a == b { a } else { side } }
+        i = j
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for x in k { out.push(if base == 0 { match x { L => 0, R => 1, _ => 2 } } else { if x == R { 1 } else { 2 } }) }
+    // Spaces at the end are the line's.
+    i = n
+    while i > 0 && (was[i - 1] == 12 || was[i - 1] == BN) {
+        i -= 1
+        out[i] = base
+    }
+    for m in 0..n { if was[m] == 10 || was[m] == 11 {
+        out[m] = base
+        let q = m
+        while q > 0 && (was[q - 1] == 12 || was[q - 1] == BN) {
+            q -= 1
+            out[q] = base
+        }
+    } }
+    out
+}
+
+/// Both of a pair of brackets go the way of what's in them.
+priv fn pairs(text: [u32], was: Vec<u8>, mut k: Vec<u8>, side: u8) {
+    let open: Vec<(u32, u64)> = []
+    let found: Vec<(u64, u64)> = []
+    for i in 0..text.len() { if k[i] == ON {
+        let (m, opens) = bracket(text[i])
+        if m == 0 { continue }
+        if opens {
+            if open.len() >= 63 { break }
+            open.push((m, i))
+            continue
+        }
+        let n = open.len()
+        while n > 0 {
+            n -= 1
+            if open[n].0 == same_bracket(text[i]) {
+                found.push((open[n].1, i))
+                open.truncate(n)
+                break
+            }
+        }
+    } }
+    found.sort_by(|a, b| if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal })
+    let other: u8 = if side == L { R } else { L }
+    for (a, b) in found {
+        let (mine, theirs) = (false, false)
+        for i in (a + 1)..b { if k[i] < 5 { if (if k[i] == L { L } else { R }) == side { mine = true } else { theirs = true } } }
+        if !mine && !theirs { continue }
+        let to = side
+        if !mine {
+            let before = side
+            for i in 0..a { if k[i] < 5 { before = if k[i] == L { L } else { R } } }
+            to = if before == other { other } else { side }
+        }
+        for x in [a, b] {
+            k[x] = to
+            let i = x + 1
+            while i < text.len() && (was[i] == NSM || was[i] == BN) {
+                k[i] = to
+                i += 1
+            }
+        }
+    }
+}
+/// What closes a bracket, and whether it opens.
+priv fn bracket(c: u32) -> (u32, bool) {
+    let m = mirrored(c)
+    if opening(c) { return (same_bracket(m), true) }
+    (if m != c && opening(m) { c } else { 0 }, false)
+}
+priv fn opening(c: u32) -> bool { c == 0x28 || c == 0x5B || c == 0x7B || c == 0xF3A || c == 0xF3C || c == 0x169B || c == 0x2045 || c == 0x207D || c == 0x208D || c >= 0x2308 && c <= 0x230B && c % 2 == 0 || c == 0x2329 || c >= 0x2768 && c <= 0x2775 && c % 2 == 0 || c >= 0x3008 && c <= 0x3011 && c % 2 == 0 || c >= 0x3014 && c <= 0x301B && c % 2 == 0 || c == 0xFF08 || c == 0xFF3B || c == 0xFF5B || c == 0xFF5F || c == 0xFF62 }
+priv fn same_bracket(c: u32) -> u32 { match c { 0x232A => 0x3009, 0x2329 => 0x3008, _ => c } }
+
+/// A line as pieces of one font, one script and one way each, from left to right as they're seen.
+/// `fonts` has a font's number for every character.
+pub fn runs(text: [u32], fonts: [u64]) -> Vec<Run> {
+    let out: Vec<Run> = []
+    if text.len() == 0 { return out }
+    let lv = if turns(text) { levels(text) } else { std.Vec.filled(text.len(), 0u8) }
+    // What any script may have goes with what's before it.
+    let scripts: Vec<u32> = []
+    let now: u32 = 0
+    for c in text {
+        let s = script_of(c)
+        if s != 0 { now = s }
+        scripts.push(now)
+    }
+    // And at the beginning with what's after.
+    let first: u32 = 0
+    for s in scripts { if first == 0 { first = s } }
+    for i in 0..scripts.len() { if scripts[i] == 0 { scripts[i] = first } }
+    let i: u64 = 0
+    let deep: Vec<u8> = []
+    while i < text.len() {
+        let j = i + 1
+        while j < text.len() && lv[j] == lv[i] && scripts[j] == scripts[i] && fonts[j] == fonts[i] { j += 1 }
+        out.push(Run { from: i, to: j, font: fonts[i], script: scripts[i], back: lv[i] % 2 == 1 })
+        deep.push(lv[i])
+        i = j
+    }
+    // From the deepest up, everything that deep is turned round.
+    let most: u8 = 0
+    for d in deep { most = std.num.max(most, d) }
+    while most > 0 {
+        let a: u64 = 0
+        while a < out.len() {
+            if deep[a] < most {
+                a += 1
+                continue
+            }
+            let z = a
+            while z < out.len() && deep[z] >= most { z += 1 }
+            let (x, y) = (a, z - 1)
+            while x < y {
+                out.swap(x, y)
+                deep.swap(x, y)
+                x += 1
+                y -= 1
+            }
+            a = z
+        }
+        most -= 1
+    }
+    out
+}
+
+/// Fonts for one script each, by its four letters.
+pub const HOMES: [(u32, str); 23] = [
+    (0x44657661, "NotoSansDevanagari-Regular"), (0x41726162, "NotoSansArabic-Regular"), (0x48656272, "NotoSansHebrew-Regular"), (0x54686169, "NotoSansThai-Regular"),
+    (0x42656E67, "NotoSansBengali-Regular"), (0x47757275, "NotoSansGurmukhi-Regular"), (0x47756A72, "NotoSansGujarati-Regular"), (0x4F727961, "NotoSansOriya-Regular"),
+    (0x54616D6C, "NotoSansTamil-Regular"), (0x54656C75, "NotoSansTelugu-Regular"), (0x4B6E6461, "NotoSansKannada-Regular"), (0x4D6C796D, "NotoSansMalayalam-Regular"),
+    (0x4C616F6F, "NotoSansLao-Regular"), (0x53696E68, "NotoSansSinhala-Regular"), (0x4B686D72, "NotoSansKhmer-Regular"), (0x4D796D72, "NotoSansMyanmar-Regular"),
+    (0x47656F72, "NotoSansGeorgian-Regular"), (0x41726D6E, "NotoSansArmenian-Regular"), (0x45746869, "NotoSansEthiopic-Regular"),
+    (0x48616E69, "NotoSansCJK-Regular"), (0x48697261, "NotoSansCJK-Regular"), (0x4B616E61, "NotoSansCJK-Regular"), (0x48616E67, "NotoSansCJK-Regular")]
+
+/// Which of `HOMES` is a script's; their number where none is.
+pub fn home_of(script: u32) -> u64 {
+    let k: u64 = 0
+    while k < HOMES.len() && HOMES[k].0 != script { k += 1 }
+    while k > 0 && k < HOMES.len() && HOMES[k].1 == HOMES[k - 1].1 { k -= 1 }
+    k
+}
