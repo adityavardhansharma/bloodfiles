@@ -1,0 +1,258 @@
+/// One whole picture of MPEG-1 or MPEG-2 (ISO/IEC 13818-2), for thumbnails: only what stands on
+/// its own is read, plainly.
+namespace film
+
+priv struct Old {
+    d: Vec<u8>, at: u64 = 0, end: u64 = 0, two: bool = false, tall: bool = false, dc: i32 = 0, lines: u64 = 3, plain: bool = true, hint: bool = false, steps: bool = false, other: bool = false, down: bool = false
+    far: [u64; 2] = [1; 2], coarse: [[i32; 64]; 2] = [[8; 64]; 2], q: i32 = 2, means: [i32; 3] = [0; 3], w: [i32; 64] = [0; 64]
+}
+
+priv fn Old.show(o: Old) -> u64 {
+    let v: u64 = 0
+    let i = o.at >> 3
+    for k in 0..8u64 { v = v << 8 | (if i + k < o.d.len() { o.d[i + k].to_u64() } else { 0 }) }
+    v << (o.at & 7)
+}
+priv fn Old.n(mut o: Old, n: u64) -> u64 {
+    let v = o.show() >> (64 - n)
+    o.at += n
+    v
+}
+
+priv fn Old.coarse_from(mut o: Old) -> [i32; 64] {
+    let m: [i32; 64] = [8; 64]
+    for i in 0..64u64 { m[SCAN2[i].to_u64()] = std.num.max(o.n(8), 1).to_i32() }
+    m[0] = 8
+    m
+}
+
+/// The picture in `d`, which begins with what the film says of itself. Its other half counts only
+/// when it stands on its own, too.
+pub fn mpeg(d: [u8]) -> Frame fails { Trouble } {
+    let o = Old { d: d.to_vec() }
+    let (w, h, sub, matrix): (u64, u64, u64, u32) = (0, 0, 1, 2)
+    let (whole, done, kind): (bool, u64, u64) = (true, 0, 0)
+    let (ww, hh): (u64, u64) = (0, 0)
+    let planes: [Vec<u16>; 3] = [[], [], []]
+    let i = old_begin(d, 0)
+    for k in 0..2u64 { for j in 0..64u64 { o.coarse[k][j] = PLAIN2[j].to_i32() } }
+    while i + 4 < d.len() && done != 3 {
+        let c = d[i + 3].to_u64()
+        let to = old_begin(d, i + 4)
+        o.at = i * 8 + 32
+        o.end = to * 8
+        if c == 0xB3 {
+            w = o.n(12)
+            h = o.n(12)
+            o.at += 4 + 4 + 18 + 1 + 10 + 1
+            if o.n(1) == 1 {
+                o.coarse[0] = o.coarse_from()
+                o.coarse[1] = o.coarse[0]
+            }
+        } else if c == 0xB5 { match o.n(4) {
+            1 => {
+                o.two = true
+                o.at += 8
+                whole = o.n(1) == 1
+                sub = if o.n(2) == 2 { 0 } else { 1 }
+                w |= o.n(2) << 12
+                h |= o.n(2) << 12
+            }
+            2 => {
+                o.at += 3
+                if o.n(1) == 1 {
+                    o.at += 16
+                    matrix = o.n(8).to_u32()
+                }
+            }
+            3 => {
+                if o.n(1) == 1 {
+                    o.coarse[0] = o.coarse_from()
+                    o.coarse[1] = o.coarse[0]
+                }
+                if o.n(1) == 1 { o.at += 512 }
+                if o.n(1) == 1 { o.coarse[1] = o.coarse_from() }
+            }
+            8 => {
+                o.far = [std.num.max(o.n(4), 1), std.num.max(o.n(4), 1)]
+                o.at += 8
+                o.dc = o.n(2).to_i32()
+                o.lines = o.n(2)
+                o.at += 1
+                o.plain = o.n(1) == 1
+                o.hint = o.n(1) == 1
+                o.steps = o.n(1) == 1
+                o.other = o.n(1) == 1
+                o.down = o.n(1) == 1
+            }
+            _ => {}
+        } } else if c == 0 {
+            if done != 0 && o.lines == 3 { break }
+            o.at += 10
+            kind = o.n(3)
+        } else if c < 0xB0 && kind == 1 {
+            if w == 0 || h == 0 || w > 8192 || h > 8192 { fail Trouble.Broken }
+            if ww == 0 {
+                ww = w + 15 & ~15u64
+                hh = if whole { h + 15 & ~15u64 } else { h + 31 & ~31u64 }
+                planes[0] = std.Vec.filled<u16>(ww * hh, 16)
+                for k in 1..3u64 { planes[k] = std.Vec.filled<u16>((ww / 2) * (hh >> sub), 128) }
+            }
+            o.tall = o.two && hh > 2800
+            o.old_slice(c - 1, mut planes, ww, hh, sub)
+            done |= if o.lines == 0 { 3 } else { o.lines }
+            if o.lines == 3 {
+                // Whole ones end where something else begins.
+                let k = old_begin(d, i + 4)
+                if k + 3 >= d.len() || d[k + 3] == 0 || d[k + 3] >= 0xB0 { break }
+                done = 0
+            }
+        } else if c < 0xB0 && done != 0 { break }
+        i = to
+    }
+    if ww == 0 { fail Trouble.Unsupported }
+    if o.lines != 3 && done != 3 && done != 0 {
+        for k in 0..3u64 {
+            let s = if k == 0 { ww } else { ww / 2 }
+            for y in 0..((if k == 0 { hh } else { hh >> sub }) / 2) { for x in 0..s { planes[k][(y * 2 + 2 - done) * s + x] = planes[k][(y * 2 + done - 1) * s + x] } }
+        }
+    }
+    let (y, u, v) = (std.mem.take(mut planes[0]), std.mem.take(mut planes[1]), std.mem.take(mut planes[2]))
+    Frame { w: ww, h: hh, y: move y, u: move u, v: move v, grey: false, bits: 8, bits_c: 8, crop: [0, ww - w, 0, hh - h], full: false, matrix, sub: [1, sub] }
+}
+
+priv fn old_begin(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 3 < d.len() {
+        if d[i + 2] > 1 { i += 3 } else if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 { return i } else { i += 1 }
+    }
+    d.len()
+}
+
+priv fn Old.fineness(mut o: Old) { o.q = FINE2[(if o.steps { 0u64 } else { 32 }) + o.n(5)].to_i32() }
+
+priv fn Old.old_slice(mut o: Old, row: u64, mut planes: [Vec<u16>; 3], w: u64, h: u64, sub: u64) {
+    let row = row + (if o.tall { o.n(3) << 7 } else { 0 })
+    o.fineness()
+    while o.n(1) == 1 && o.at < o.end { o.at += 8 }
+    o.means = [128 << o.dc; 3]
+    let by: u64 = if o.lines == 3 { 0 } else { 1 }
+    let at = row * (w >> 4)
+    let first = true
+    let all = (w >> 4) * (h >> 4 >> by)
+    while o.at < o.end {
+        let e = STEPS2[o.show() >> 53].to_u64()
+        o.at += e >> 8
+        let v = e & 255
+        if e == 0 || v == 35 { return }
+        if v == 34 { continue }
+        if v == 33 {
+            at += 33
+            continue
+        }
+        // A step of nothing leads to the next.
+        at += if first { v } else { v + 1 }
+        first = false
+        if at >= all { return }
+        let own = o.n(1) == 0
+        if own && o.n(1) == 0 { return }
+        let apart = o.lines == 3 && !o.plain && o.n(1) == 1
+        if own { o.fineness() }
+        if o.hint {
+            if by == 1 { o.at += 1 }
+            for k in 0..2u64 {
+                let e = MOVES2[o.show() >> 54].to_u64()
+                o.at += (e >> 8) + (if e & 255 != 0 { o.far[k] } else { 0 })
+            }
+            o.at += 1
+        }
+        let (col, line) = (at % (w >> 4), at / (w >> 4))
+        for b in 0..(if sub == 0 { 8u64 } else { 6 }) {
+            if !o.waves(b) { return }
+            o.turn_back()
+            let k: u64 = if b < 4 { 0 } else { 1 + (b & 1) }
+            let low = b >= 4 && sub == 1
+            let s = if k == 0 { w } else { w >> 1 }
+            let (x, y) = if k == 0 { (col * 16 + (b & 1) * 8, line * 16) } else { (col * 8, if low { line * 8 } else { line * 16 }) }
+            let under = if k == 0 { b >> 1 } else { b - 4 >> 1 }
+            let split = apart && !low
+            let from = (if by == 1 { o.lines - 1 } else { 0 }) + (y << by) + (if split { under } else { under * 8 << by })
+            for r in 0..8u64 { for c in 0..8u64 { planes[k][(from + (r << (if split { 1 } else { by }))) * s + x + c] = std.num.clamp(o.w[r * 8 + c], 0, 255).to_u16() } }
+        }
+    }
+}
+
+/// The waves of a block; whether they make sense.
+priv fn Old.waves(mut o: Old, b: u64) -> bool {
+    o.w = [0; 64]
+    let c: u64 = if b < 4 { 0 } else { 1 + (b & 1) }
+    let e = FLATS2[(if b < 4 { 0u64 } else { 1024 }) + (o.show() >> 54)].to_u64()
+    if e == 0 { return false }
+    o.at += e >> 4
+    let k = e & 15
+    if k > 0 {
+        let v = o.n(k).to_i32()
+        o.means[c] += if v >> (k.to_i32() - 1) == 0 { v - (1i32 << k.to_i32()) + 1 } else { v }
+    }
+    o.w[0] = o.means[c] << (3 - o.dc)
+    let odd = o.w[0] ^ 1
+    let table: u64 = if o.two && o.other { 1536 } else { 0 }
+    let i: u64 = 0
+    loop {
+        if o.at > o.end { return false }
+        let w = o.show()
+        let e = COEFS2[table + (w >> 55)]
+        if e == 0 { e = COEFS2[table + 512 + (w >> 48 & 1023)] }
+        let n = (e & 255).to_u64()
+        let v = (e >> 16).to_i32()
+        if n == 0 { return false }
+        o.at += n
+        if v == 0 && e & 0xFF00 == 0 { break }
+        if v != 0 {
+            i += (e >> 8 & 255).to_u64()
+            if o.n(1) == 1 { v = -v }
+        } else {
+            i += o.n(6) + 1
+            if o.two { v = ((o.n(12) << 52).to_i64() >> 52).to_i32() } else {
+                v = ((o.n(8) << 56).to_i64() >> 56).to_i32()
+                if v == -128 { v = o.n(8).to_i32() - 256 } else if v == 0 { v = o.n(8).to_i32() }
+            }
+        }
+        if i > 63 { return false }
+        let at = SCAN2[(if o.two && o.down { 64u64 } else { 0 }) + i].to_u64()
+        let size = v.abs() * o.q * o.coarse[if b < 4 { 0 } else { 1 }][at] >> 4
+        if !o.two && size > 0 { size = size - 1 | 1 }
+        let v = std.num.clamp(if v < 0 { -size } else { size }, -2048, 2047)
+        o.w[at] = v
+        odd ^= v
+    }
+    if o.two { o.w[63] ^= odd & 1 }
+    true
+}
+
+/// Waves to points.
+priv fn Old.turn_back(mut o: Old) {
+    for y in 0..8u64 {
+        let r = y * 8
+        let some = false
+        for x in 1..8u64 { if o.w[r + x] != 0 { some = true } }
+        if some { o.half(r, 1, 1024, 11) } else { for x in 1..8u64 { o.w[r + x] = o.w[r] * 8 } }
+        if !some { o.w[r] = o.w[r] * 8 }
+    }
+    for x in 0..8u64 { o.half(x, 8, 524256, 20) }
+}
+priv fn Old.half(mut o: Old, at: u64, s: u64, round: i32, by: i32) {
+    let c: [i32; 8] = [0; 8]
+    for i in 0..8u64 { c[i] = o.w[at + i * s] }
+    let (a, b) = (16383 * (c[0] + c[4]) + round, 16383 * (c[0] - c[4]) + round)
+    let (e, f) = (21407 * c[2] + 8867 * c[6], 8867 * c[2] - 21407 * c[6])
+    let l = [a + e, b + f, b - f, a - e]
+    let m = [22725 * c[1] + 19266 * c[3] + 12873 * c[5] + 4520 * c[7], 19266 * c[1] - 4520 * c[3] - 22725 * c[5] - 12873 * c[7], 12873 * c[1] - 22725 * c[3] + 4520 * c[5] + 19266 * c[7], 4520 * c[1] - 12873 * c[3] + 19266 * c[5] - 22725 * c[7]]
+    for i in 0..4u64 {
+        o.w[at + i * s] = l[i] + m[i] >> by
+        o.w[at + (7 - i) * s] = l[i] - m[i] >> by
+    }
+}
+
+/// The same as a picture for the eye, at least `most` points long if there's more.
+pub fn old_still(d: [u8], most: u64) -> Still fails { Trouble } { seen(mpeg(d)?, most) }
