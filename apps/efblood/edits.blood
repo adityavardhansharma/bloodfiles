@@ -4,7 +4,7 @@ namespace efblood
 /// Whether `argv` is `edit` with a picture that is there. Otherwise the word is something to search for.
 pub fn is_edit(first: str, rest: [Vec<u8>], at: Place) -> bool needs { std.os.Libc } {
     if first != "edit" || rest.len() == 0 { return false }
-    flag(rest, "--all") || flag(rest, "--looks") || disk.stat(at.path(rest[0])) is .Some(_)
+    flag(rest, "--all") || flag(rest, "--looks") || flag(rest, "--fonts") || disk.stat(at.path(rest[0])) is .Some(_)
 }
 
 priv const SHAPES: [(str, f64); 8] = [("1:1", 1.0), ("5:4", 1.25), ("4:3", 1.3333333333), ("3:2", 1.5), ("16:9", 1.7777777778), ("21:9", 2.3333333333), ("4:5", 0.8), ("9:16", 0.5625)]
@@ -44,7 +44,16 @@ priv fn everything() needs { std.sys.Stdio } {
     out = "$out  --levels B,M,W      black and white from 0 to 1, and a power between them\n"
     out = "$out  --curve 0,0:0.5,0.6:1,1   points of the curve; also --curve-red, -green, -blue\n"
     out = "$out  --blue T,S,L        one range of colour turned, stronger and lighter; also --red --orange --yellow\n                      --green --teal --purple --pink\n"
-    out = "$out\n  --recipe FILE       everything as a file says it; --say prints such a file\n  --size PIXELS, --quality 1-100, --strip, --into FOLDER (many pictures at once), --json\n"
+    out = "$out\nOver the picture, one after another, places from its left top corner in points or percent:\n\n"
+    for a in convert.ACTS {
+        let head = "  --${a.0} ${a.1}"
+        while head.len() < 22 { head = "$head " }
+        out = "$out$head  ${a.2}\n"
+    }
+    out = "$out\n  Every layer also takes alpha=0-100 turn=DEGREES name= and blend=\n    "
+    for i in 0..collage.BLENDS.len() { out = "$out${std.text.ascii_lower_str(collage.BLENDS[i].0).replace(" ", "-")}${if i + 1 == collage.BLENDS.len() { "\n" } else if i == 8 { "\n    " } else { " " }}" }
+    out = "$out\n  efblood edit in.jpg out.png --text \"Hello\" at=50%,90% size=80 plate=0.2 --arrow 100,100,400,300 ink=red\n  efblood edit shot.png safe.png --pixels 40,60,300,40 --box 40,60,300,40\n  efblood edit in.jpg out.jpg --wand 50%,5% reach=15 --feather 3 --adjust here light=-0.7 saturation=30\n"
+    out = "$out\n  --recipe FILE       everything as a file says it; --say prints such a file\n  --size PIXELS, --quality 1-100, --strip, --into FOLDER (many pictures at once)\n  --json              what was made, and where every layer lies in it; --fonts lists the fonts\n"
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out))
 }
 
@@ -57,7 +66,14 @@ pub fn edit_main(argv: [Vec<u8>], at: Place) -> u8 needs { kernel.Calls, std.os.
         for l in darkroom.LOOKS { if l.name != "None" { print(l.name) } }
         return 0
     }
+    let own = convert.font_folders()
+    if flag(argv, "--fonts") {
+        let s = convert.Shelf.new(move own)
+        for n in s.names() { print(n) }
+        return 0
+    }
     let r = darkroom.Recipe {}
+    let acts: Vec<convert.Act> = []
     let files: Vec<Vec<u8>> = []
     let (into, size, quality, shape): (Vec<u8>, u32, u32, f64) = ([], 0, 0, 0.0)
     let (bare, json, says) = (false, false, false)
@@ -66,6 +82,11 @@ pub fn edit_main(argv: [Vec<u8>], at: Place) -> u8 needs { kernel.Calls, std.os.
         let word = "${std.text.from_utf8_lossy(argv[i])}"
         i += 1
         if word.len() < 3 || !word.starts_with("--") {
+            // How the last thing is to be done, unless there's a file of that name.
+            if acts.len() > 0 { if (try std.text.split_once(word, "=")).ok() is .Some(p) { if disk.stat(at.path(argv[i - 1])) is .None {
+                acts[acts.len() - 1].with.push((p.before.clone(), p.after.clone()))
+                continue
+            } } }
             files.push(at.path(argv[i - 1]))
             continue
         }
@@ -80,6 +101,13 @@ pub fn edit_main(argv: [Vec<u8>], at: Place) -> u8 needs { kernel.Calls, std.os.
         if i >= argv.len() { return failed("$word needs a value") }
         let value = "${std.text.from_utf8_lossy(argv[i])}"
         i += 1
+        let known = false
+        for a in convert.ACTS { if a.0 == name { known = true } }
+        if known {
+            if name == "picture" { value = std.text.from_utf8_lossy(at.path(argv[i - 1])) }
+            acts.push(convert.Act { what: move name, value: move value, with: [] })
+            continue
+        }
         match name {
             "into" => { into = at.path(argv[i - 1]); continue }
             "size" | "quality" => {
@@ -124,11 +152,44 @@ pub fn edit_main(argv: [Vec<u8>], at: Place) -> u8 needs { kernel.Calls, std.os.
         let Some(form) = convert.form_of(kinds.ending(goes)) else { return failed("${shown(goes)}: that kind can't be made; `efblood convert --kinds` lists them") }
         let mine = r.clone()
         // A shape has to know how large the picture is; and nothing empty comes with it.
-        let code = convert.edit_shaped(f, goes, move mine, shape, convert.Want { form, quality, most: size, bare })
+        let want = convert.Want { form, quality, most: size, bare }
+        if acts.len() > 0 {
+            let (code, wrong, told) = convert.studio(f, goes, move mine, shape, acts, convert.Shelf.new(own.clone()), want)
+            if wrong != "" { return failed(wrong) }
+            if code != 0 {
+                say("${shown(if code == convert.UNREADABLE { f.clone() } else { goes.clone() })}: ${wrong_picture(code)}")
+                bad += 1
+            } else if json { tell_layers(goes, told) } else { tell_made(f, goes, false) }
+            continue
+        }
+        let code = convert.edit_shaped(f, goes, move mine, shape, want)
         if code != 0 {
             say("${shown(if code == convert.UNREADABLE { f.clone() } else { goes.clone() })}: ${wrong_picture(code)}")
             bad += 1
         } else { tell_made(f, goes, json) }
     }
     if bad > 0 { 1 } else { 0 }
+}
+
+/// Where a picture went, and everything that lies on it, for a program to read.
+priv fn tell_layers(to: [u8], told: [convert.Told]) needs { std.os.Libc, std.sys.Stdio } {
+    let size: u64 = if disk.stat(to) is .Some(m) { m.size } else { 0 }
+    let out: Vec<u8> = std.bytes.of_str("{\"path\":")
+    push_json(mut out, to)
+    out.push_bytes(std.bytes.of_str(",\"size\":$size,\"layers\":["))
+    for i in 0..told.len() {
+        let t: view convert.Told = told[i]
+        if i > 0 { out.push(',') }
+        out.push_bytes(std.bytes.of_str("{\"name\":"))
+        push_json(mut out, std.bytes.of_str(t.name))
+        out.push_bytes(std.bytes.of_str(",\"kind\":\"${std.text.ascii_lower_str(t.kind)}\""))
+        if t.w > 0.0 { out.push_bytes(std.bytes.of_str(",\"x\":${std.f32.round(t.x).to_i32()},\"y\":${std.f32.round(t.y).to_i32()},\"w\":${std.f32.round(t.w).to_i32()},\"h\":${std.f32.round(t.h).to_i32()}")) }
+        if t.text != "" {
+            out.push_bytes(std.bytes.of_str(",\"text\":"))
+            push_json(mut out, std.bytes.of_str(t.text))
+        }
+        out.push('}')
+    }
+    out.push_bytes(std.bytes.of_str("]}"))
+    print(std.text.from_utf8_lossy(out))
 }
