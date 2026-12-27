@@ -29,7 +29,58 @@ struct Bit {
 
 /// Lookups to go over the line with: which, for whom, and what they look through.
 @derive(Copy)
-struct Pass { n: u64 = 0, mask: u32 = 1, zwj: bool = true, zwnj: bool = true, syl: bool = false }
+struct Pass {
+    n: u64 = 0, mask: u32 = 1, zwj: bool = true, zwnj: bool = true, syl: bool = false
+    /// Where the pictures of its subtables begin.
+    subs: u64 = 0
+    /// Three rough pictures of which glyphs it's for: one that isn't in all of them it leaves alone.
+    a: u64 = 0xFFFF_FFFF_FFFF_FFFF, b: u64 = 0xFFFF_FFFF_FFFF_FFFF, c: u64 = 0xFFFF_FFFF_FFFF_FFFF
+}
+@inline
+priv fn Pass.maybe(p: Pass, g: u32) -> bool { p.b >> (g & 63) & p.a >> (g >> 4 & 63) & p.c >> (g >> 9 & 63) & 1 != 0 }
+
+/// Every bit from `x` to `y`, going round after the last.
+priv fn stretch(x: u64, y: u64) -> u64 {
+    if y - x >= 63 { return 0xFFFF_FFFF_FFFF_FFFF }
+    let (a, n) = (x & 63, y - x + 1)
+    let ones = (1u64 << n) - 1
+    if a + n <= 64 { ones << a } else { ones << a | ones >> (64 - a) }
+}
+
+/// Rough pictures of a subtable's glyphs.
+@derive(Copy)
+pub struct Sketch { a: u64 = 0, b: u64 = 0, c: u64 = 0, at: u64 = 0, kind: u64 = 0 }
+
+/// Draws those pictures, one of every subtable as well.
+fn sketched(d: [u8], looks: u64, moves: bool, p: Pass, mut subs: Vec<Sketch>) -> Pass {
+    let p = p
+    p.subs = subs.len()
+    p.a = 0
+    p.b = 0
+    p.c = 0
+    let look = looks + u16_at(d, looks + 2 + 2 * p.n)
+    for k in 0..u16_at(d, look + 4) {
+        let (at, kind) = subtable(d, look, k, moves)
+        let list = at + u16_at(d, at + 2)
+        let way = if moves { kind - std.num.min(kind, 2) } else { kind }
+        if way == 5 && u16_at(d, at) == 3 { list = at + u16_at(d, at + 6) }
+        if way == 6 && u16_at(d, at) == 3 { list = at + u16_at(d, at + 6 + 2 * u16_at(d, at + 2)) }
+        let ranges = u16_at(d, list) == 2
+        let s = Sketch { at, kind }
+        for i in 0..u16_at(d, list + 2) {
+            let (x, y) = if ranges { (u16_at(d, list + 4 + 6 * i), u16_at(d, list + 6 + 6 * i)) } else { (u16_at(d, list + 4 + 2 * i), u16_at(d, list + 4 + 2 * i)) }
+            if y < x { continue }
+            s.a = s.a | stretch(x >> 4, y >> 4)
+            s.b = s.b | stretch(x, y)
+            s.c = s.c | stretch(x >> 9, y >> 9)
+        }
+        p.a = p.a | s.a
+        p.b = p.b | s.b
+        p.c = p.c | s.c
+        subs.push(s)
+    }
+    p
+}
 
 /// A line being worked on.
 struct Line {
@@ -41,6 +92,14 @@ struct Line {
     /// The lookup at work.
     flag: u64 = 0, set: u64 = 0, p: Pass = Pass {}
     ligs: u32 = 0, left: u64 = 0
+    /// Rough pictures of all glyphs there are or were.
+    x: u64 = 0, y: u64 = 0, z: u64 = 0
+}
+
+fn Line.note(mut l: Line, g: u32) {
+    l.x = l.x | 1u64 << (g >> 4 & 63)
+    l.y = l.y | 1u64 << (g & 63)
+    l.z = l.z | 1u64 << (g >> 9 & 63)
 }
 
 priv fn cover(d: [u8], at: u64, g: u32) -> u64 { covered(d, at, g.to_u64()) ?? NONE }
@@ -57,6 +116,7 @@ fn Line.classify(l: Line, d: [u8], mut b: Bit, keep: u8) {
 }
 
 /// Whether the lookup at work looks past this glyph.
+@inline
 priv fn Line.past(l: Line, d: [u8], b: Bit) -> bool {
     if l.flag & 0xFF1E == 0 { return false }
     match b.class {
@@ -75,6 +135,7 @@ priv fn Line.past(l: Line, d: [u8], b: Bit) -> bool {
 @derive(Copy)
 enum By { Any, Itself, Class { at: u64 }, List { at: u64 }, Mark }
 
+@inline
 priv fn fits(d: [u8], by: By, b: Bit, want: u64) -> bool {
     match by {
         .Any => true
@@ -97,7 +158,7 @@ fn Line.next(l: Line, d: [u8], i: u64, ahead: bool, around: bool, context: bool,
             if j == 0 { return NONE }
             j -= 1
         }
-        let b = l.b[j]
+        let b: view Bit = l.b[j]
         if l.past(d, b) { continue }
         let maybe = b.hidden != 0 && b.made & 1 == 0 && (l.moves || (b.hidden != 3 || context && l.p.zwnj) && (b.hidden != 2 || context || l.p.zwj))
         let may = (around || b.mask & l.p.mask != 0) && (!l.p.syl || b.syl == l.b[i].syl)
@@ -113,15 +174,16 @@ fn part_of(b: Bit) -> u32 { if b.parts > 0 { 0 } else { b.part } }
 /// The glyphs from `i` on that a rule names, `n` in all, the first being right already.
 priv fn Line.run(l: Line, d: [u8], i: u64, n: u64, words: u64, by: By, context: bool, mut at: Vec<u64>) -> bool {
     at.clear()
-    at.push(i)
     if n > 64 { return false }
-    let first = l.b[i]
+    if n == 1 { at.push(i) }
+    let first: view Bit = l.b[i]
     let j = i
     for k in 1..n {
         j = l.next(d, j, true, context, context, by, u16_at(d, words + 2 * (k - 1)))
         if j == NONE { return false }
         // Marks of different parts of a ligature don't come together.
-        let b = l.b[j]
+        let b: view Bit = l.b[j]
+        if k == 1 { at.push(i) }
         if first.lig != 0 && part_of(first) != 0 {
             if first.lig != b.lig || part_of(first) != part_of(b) { return false }
         } else if b.lig != 0 && part_of(b) != 0 && b.lig != first.lig { return false }
@@ -136,6 +198,7 @@ priv fn Line.replace(mut l: Line, d: [u8], i: u64, g: u32, made: u8, keep: u8) {
     b.made = b.made | made | 1
     l.classify(d, mut b, keep)
     l.b[i] = b
+    l.note(g)
 }
 
 /// The same character for all of `from..to`: they can't be told apart any more.
@@ -208,10 +271,12 @@ priv fn Line.join(mut l: Line, d: [u8], at: Vec<u64>, g: u32) {
 }
 
 /// Where the subtable of lookup `n` starts, and what kind it is.
-priv fn Line.sub(l: Line, d: [u8], look: u64, k: u64) -> (u64, u64) {
+@inline
+priv fn Line.sub(l: Line, d: [u8], look: u64, k: u64) -> (u64, u64) { subtable(d, look, k, l.moves) }
+priv fn subtable(d: [u8], look: u64, k: u64, moves: bool) -> (u64, u64) {
     let kind = u16_at(d, look)
     let at = look + u16_at(d, look + 6 + 2 * k)
-    if kind == (if l.moves { 9 } else { 7 }) { (at + u32_at(d, at + 4), u16_at(d, at + 2)) } else { (at, kind) }
+    if kind == (if moves { 9 } else { 7 }) { (at + u32_at(d, at + 4), u16_at(d, at + 2)) } else { (at, kind) }
 }
 
 /// One lookup at one place. Where to go on, or NONE if it doesn't say anything about it.
@@ -388,15 +453,33 @@ priv fn Line.then(mut l: Line, f: Font, d: [u8], move at: Vec<u64>, n: u64, does
 }
 
 /// Goes over the whole line with one lookup.
-fn Line.pass(mut l: Line, f: Font, d: [u8], p: Pass) {
+fn Line.pass(mut l: Line, f: Font, d: [u8], p: Pass, subs: Vec<Sketch>) {
     if p.n >= u16_at(d, l.looks) { return }
+    if l.x & p.a == 0 || l.y & p.b == 0 || l.z & p.c == 0 { return }
     l.p = p
     let look = l.looks + u16_at(d, l.looks + 2 + 2 * p.n)
-    let (_, kind) = l.sub(d, look, 0)
-    if !l.moves && kind == 8 { return l.backward(d, look) }
+    let n = u16_at(d, look + 4)
+    if n == 0 { return }
+    if !l.moves && subs[p.subs].kind == 8 { return l.backward(d, look) }
+    l.flag = u16_at(d, look + 2)
+    l.set = if l.flag & 16 != 0 { u16_at(d, look + 6 + 2 * n) } else { 0 }
     let i: u64 = 0
     while i < l.b.len() {
-        let to = if l.b[i].mask & p.mask != 0 { l.once(f, d, p.n, i, 0) } else { NONE }
+        let g = l.b[i].g
+        if !p.maybe(g) || l.b[i].mask & p.mask == 0 {
+            i += 1
+            continue
+        }
+        let to = NONE
+        if !l.past(d, l.b[i]) {
+            l.left -= std.num.min(l.left, 1)
+            for k in 0..n {
+                let s: view Sketch = subs[p.subs + k]
+                if s.b >> (g & 63) & s.a >> (g >> 4 & 63) & s.c >> (g >> 9 & 63) & 1 == 0 { continue }
+                to = if l.moves { if s.kind == 7 || s.kind == 8 { l.context(f, d, s.at, s.kind == 8, u16_at(d, s.at), i, 0) } else { l.shift_one(f, d, s.at, s.kind, i) } } else { l.put_one(f, d, s.at, s.kind, i, 0) }
+                if to != NONE { break }
+            }
+        }
         i = if to == NONE || to < i { i + 1 } else { to }
         if l.left == 0 { return }
     }
@@ -409,7 +492,7 @@ priv fn Line.backward(mut l: Line, d: [u8], look: u64) {
     let i = l.b.len()
     while i > 0 {
         i -= 1
-        if l.b[i].mask & l.p.mask == 0 || l.past(d, l.b[i]) { continue }
+        if l.b[i].mask & l.p.mask == 0 || !l.p.maybe(l.b[i].g) || l.past(d, l.b[i]) { continue }
         for k in 0..u16_at(d, look + 4) {
             let (at, _) = l.sub(d, look, k)
             let c = cover(d, at + u16_at(d, at + 2), l.b[i].g)

@@ -37,6 +37,10 @@ fn told(t: [(u32, u32, u32)], c: u32) -> u32 {
     0
 }
 
+/// 0 for what isn't a mark.
+@inline
+fn marks(c: u32) -> u32 { if c < 0x300 { 0 } else { told(MARKS, c) } }
+
 /// The script of a character by its four letters; 0 where any may have it.
 pub fn script_of(c: u32) -> u32 { if c < 0x80 { if c >= 0x41 && c <= 0x5A || c >= 0x61 && c <= 0x7A { 0x4C61746E } else { 0 } } else { told(SCRIPTS, c) } }
 
@@ -134,7 +138,7 @@ fn feature(d: [u8], table: u64, script: u64, tag: u32) -> Vec<Pass> {
 }
 
 /// All lookups of one stage in the order the font has them.
-priv fn stage(d: [u8], table: u64, script: u64, wishes: Vec<Wish>, n: u64) -> Vec<Pass> {
+priv fn stage(d: [u8], table: u64, script: u64, wishes: Vec<Wish>, n: u64, moves: bool, mut subs: Vec<Sketch>) -> Vec<Pass> {
     let all: Vec<Pass> = []
     for w in wishes { if w.stage == n { for p in feature(d, table, script, w.tag) {
         let found = false
@@ -145,7 +149,7 @@ priv fn stage(d: [u8], table: u64, script: u64, wishes: Vec<Wish>, n: u64) -> Ve
             all[i].syl = all[i].syl && w.syl
             found = true
         } }
-        if !found { all.push(Pass { n: p.n, mask: w.mask, zwj: w.zwj, zwnj: w.zwnj, syl: w.syl }) }
+        if !found { all.push(sketched(d, table + u16_at(d, table + 8), moves, Pass { n: p.n, mask: w.mask, zwj: w.zwj, zwnj: w.zwnj, syl: w.syl }, mut subs)) }
     } } }
     all.sort_by(|a, b| if a.n < b.n { .Less } else if a.n > b.n { .Greater } else { .Equal })
     all
@@ -161,7 +165,7 @@ priv fn Line.write(mut l: Line, f: Font, text: [u32], script: u32, indic: bool) 
     let i: u64 = 0
     while i < text.len() {
         let end = i + 1
-        while end < text.len() && (told(MARKS, text[end]) != 0 || text[end] == 0x200D && !indic) { end += 1 }
+        while end < text.len() && (marks(text[end]) != 0 || text[end] == 0x200D && !indic) { end += 1 }
         let from = l.b.len()
         for k in i..end {
             let c = text[k]
@@ -257,8 +261,8 @@ priv fn Line.together(mut l: Line, f: Font, from: u64, indic: bool) {
     while i < l.b.len() {
         let c = l.b[i].c
         let free = i == base + 1 || rank(l.b[i - 1].c) < rank(c)
-        let marked = told(MARKS, c) != 0 || c >= 0x1161 && c < 0x11C3
-        if marked && free && !(indic && told(MARKS, l.b[base].c) != 0) {
+        let marked = marks(c) != 0 || c >= 0x1161 && c < 0x11C3
+        if marked && free && !(indic && marks(l.b[base].c) != 0) {
             let w = if indic && l.b[base].c == 0x9AF && c == 0x9BC { 0x9DF } else { whole_of(l.b[base].c, c) }
             if w != 0 && f.glyph(w) != 0 {
                 l.b[base].c = w
@@ -298,37 +302,38 @@ priv fn Line.joined(mut l: Line) {
     for i in 0..l.b.len() { l.b[i].mask = match l.b[i].kind { 1 => 1 | 2, 2 => 1 | 4, 3 => 1 | 8, 4 => 1 | 16, _ => 1 } }
 }
 
-/// Glyphs for a piece of text in one script, from left to right as they're seen. `text` is as it's
-/// typed; `back` whether it runs from right to left.
-pub fn Font.shape(f: Font, text: [u32], script: u32, back: bool) -> Vec<Shaped> {
+/// What a font has for a script, found once.
+pub struct Plan {
+    pub script: u32, back: bool, indic: Option<Way>, arabic: bool
+    put: u64, new: bool, stages: Vec<Vec<Pass>>, places: Vec<Pass>, placed: bool, subs: Vec<Sketch>
+    /// What letters become behind others: `rphf`, `pref`, `blwf`, `pstf`, `vatu`.
+    forms: Vec<Vec<Pass>>
+    /// Which form every letter of the script takes behind another, by its glyph.
+    behind: Vec<(u32, u8)>
+    kinds: u64, groups: u64, sets: u64, store: u64
+}
+
+/// Reads what the font wants done with text in `script`, running `back` or not.
+pub fn Font.plan(f: Font, script: u32, back: bool) -> Plan {
     let d = f.data.view_of()
     let (gsub, gpos) = (f.t.gsub, f.t.gpos)
     let names = names_of(script)
     let (put, called) = script_at(d, gsub, names)
     let (mov, _) = script_at(d, gpos, names)
     let indic = way_of(script)
-    let l = Line { b: Vec.with_capacity(text.len() + 8), back, left: text.len() * 4096 + 200_000 }
+    let arabic = script == ARAB || script == SYRC || script == 0x4E6B6F6F || script == 0x41646C6D || script == 0x526F6867 || script == 0x4D616E64 || script == 0x4D6F6E67
+    let p = Plan { script, back, indic, arabic, put, new: called & 0xFF == 0x32, stages: [], places: [], placed: mov != 0, subs: [], forms: [], behind: [], kinds: 0, groups: 0, sets: 0, store: 0 }
     if f.t.gdef != 0 {
         let g = f.t.gdef
-        if u16_at(d, g + 4) != 0 { l.kinds = g + u16_at(d, g + 4) }
-        if u16_at(d, g + 10) != 0 { l.groups = g + u16_at(d, g + 10) }
-        if u16_at(d, g + 2) >= 2 && u16_at(d, g + 12) != 0 { l.sets = g + u16_at(d, g + 12) }
-        if u16_at(d, g + 2) >= 3 && u32_at(d, g + 14) != 0 { l.store = g + u32_at(d, g + 14) }
+        if u16_at(d, g + 4) != 0 { p.kinds = g + u16_at(d, g + 4) }
+        if u16_at(d, g + 10) != 0 { p.groups = g + u16_at(d, g + 10) }
+        if u16_at(d, g + 2) >= 2 && u16_at(d, g + 12) != 0 { p.sets = g + u16_at(d, g + 12) }
+        if u16_at(d, g + 2) >= 3 && u32_at(d, g + 14) != 0 { p.store = g + u32_at(d, g + 14) }
     }
-    l.write(f, text, script, indic is .Some(_))
-    for i in 0..l.b.len() {
-        let b = l.b[i]
-        b.g = f.glyph(b.c)
-        b.hidden = hidden(b.c)
-        l.classify(d, mut b, if told(MARKS, b.c) == 3 { 3 } else { 1 })
-        l.b[i] = b
-    }
-    let arabic = script == ARAB || script == SYRC || script == 0x4E6B6F6F || script == 0x41646C6D || script == 0x526F6867 || script == 0x4D616E64 || script == 0x4D6F6E67
     // What's asked for, one stage after another.
     let w: Vec<Wish> = [Wish { tag: 0x7276726E, stage: 0 }]
     let last: u64 = 1
     if indic is .Some(_) { last = indic_wishes(mut w) } else if arabic {
-        l.joined()
         w.push(Wish { tag: 0x63636D70, stage: 1, zwj: false })
         w.push(Wish { tag: 0x6C6F636C, stage: 1, zwj: false })
         for (n, t) in [(2u64, 0x69736F6Cu32), (3, 0x66696E61), (6, 0x6D656469), (8, 0x696E6974)] { w.push(Wish { tag: t, stage: n, zwj: false, mask: match n { 2 => 2, 3 => 4, 6 => 8, _ => 16 } }) }
@@ -345,29 +350,56 @@ pub fn Font.shape(f: Font, text: [u32], script: u32, back: bool) -> Vec<Shaped> 
         for x in w { if x.tag == t { had = true } }
         if !had { w.push(Wish { tag: t, stage: last }) }
     }
-    if put != 0 {
+    if put != 0 { for n in 0..(last + 1) { p.stages.push(stage(d, gsub, put, w, n, false, mut p.subs)) } }
+    if mov != 0 {
+        let one: Vec<Wish> = []
+        for x in w { one.push(Wish { tag: x.tag, stage: 0, mask: x.mask }) }
+        p.places = stage(d, gpos, mov, one, 0, true, mut p.subs)
+    }
+    if indic is .Some(_) { for t in [0x72706866u32, 0x70726566, 0x626C7766, 0x70737466, 0x76617475] { p.forms.push(feature(d, gsub, put, t)) } }
+    if indic is .Some(x) { if put != 0 { p.behind = behinds(f, d, gsub + u16_at(d, gsub + 8), p.forms, x, p.new) } }
+    p
+}
+
+/// Glyphs for a piece of text in one script, from left to right as they're seen. `text` is as it's
+/// typed.
+pub fn Font.shape(f: Font, text: [u32], p: Plan) -> Vec<Shaped> {
+    let d = f.data.view_of()
+    let (gsub, gpos, back, indic) = (f.t.gsub, f.t.gpos, p.back, p.indic)
+    let l = Line { b: Vec.with_capacity(text.len() + 8), back, left: text.len() * 4096 + 200_000, kinds: p.kinds, groups: p.groups, sets: p.sets, store: p.store }
+    l.write(f, text, p.script, indic is .Some(_))
+    for i in 0..l.b.len() {
+        let b = l.b[i]
+        b.g = f.glyph(b.c)
+        b.hidden = hidden(b.c)
+        l.classify(d, mut b, if l.kinds == 0 && marks(b.c) == 3 { 3 } else { 1 })
+        l.b[i] = b
+        l.note(b.g)
+    }
+    if p.arabic { l.joined() }
+    if p.put != 0 {
         l.base = gsub
         l.looks = gsub + u16_at(d, gsub + 8)
         if indic is .Some(x) { l.syllables(f, d, x) }
-        for n in 0..(last + 1) {
+        for n in 0..p.stages.len() {
             if indic is .Some(x) {
-                if n == 2 { l.first_order(f, d, x, put, called & 0xFF == 0x32) }
+                if n == 2 { l.first_order(f, d, x, p.forms, p.behind, p.new) }
                 if n == 13 { l.last_order(f, x) }
             }
-            for p in stage(d, gsub, put, w, n) { l.pass(f, d, p) }
+            for x in p.stages[n] { l.pass(f, d, x, p.subs) }
         }
     }
     for i in 0..l.b.len() { l.b[i].step = f.advance(l.b[i].g) }
     l.moves = true
-    if mov != 0 {
+    if p.placed {
         l.base = gpos
         l.looks = gpos + u16_at(d, gpos + 8)
-        for p in place_wishes(d, gpos, mov, w) { l.pass(f, d, p) }
+        for x in p.places { l.pass(f, d, x, p.subs) }
     }
     // Marks don't take room of their own, but for the scripts that say so.
-    if indic is .None && script != THAI && script != LAOO { for i in 0..l.b.len() { if l.b[i].class == 3 {
+    if indic is .None && p.script != THAI && p.script != LAOO { for i in 0..l.b.len() { if l.b[i].class == 3 {
         l.b[i].step = 0.0
-        if mov == 0 { l.b[i].x -= f.advance(l.b[i].g) }
+        if !p.placed { l.b[i].x -= f.advance(l.b[i].g) }
     } } }
     l.settle()
     let out: Vec<Shaped> = Vec.with_capacity(l.b.len())
@@ -377,11 +409,4 @@ pub fn Font.shape(f: Font, text: [u32], script: u32, back: bool) -> Vec<Shaped> 
         out.push(Shaped { g: b.g, at: b.at, step: b.step, x: b.x, y: b.y })
     }
     out
-}
-
-/// All that move glyphs, at once.
-priv fn place_wishes(d: [u8], gpos: u64, script: u64, w: Vec<Wish>) -> Vec<Pass> {
-    let one: Vec<Wish> = []
-    for x in w { one.push(Wish { tag: x.tag, stage: 0, mask: x.mask }) }
-    stage(d, gpos, script, one, 0)
 }
