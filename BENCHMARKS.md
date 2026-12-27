@@ -177,6 +177,14 @@ processor, and on one core dav1d needs about two thirds of our time. Ours makes 
 a single picture over the cores. The pictures are the same, bit for bit, on all 42 streams that have
 something to be compared with.
 
+Making a GIF from a film takes 0.57 s here and 7.7 s with ffmpeg's palettes, closer to the film.
+A 12 megapixel JPEG is written in about 6 ms, at ffmpeg's quality or better for the same size.
+
+## Storage
+
+Everything below a folder with 651,000 files in 67,000 folders, 66 GB, already in memory: 0.39 s, and
+`du -s` needs 2.38 s. The totals are the same to the byte.
+
 ## Programs in colours
 
 `efblood show --color` next to `bat`, on TypeScript.
