@@ -11,6 +11,9 @@ pub shareable extern service Own {
     fn pthread_mutex_lock(at: u64) -> i32 = "pthread_mutex_lock";
     fn pthread_mutex_unlock(at: u64) -> i32 = "pthread_mutex_unlock";
     fn pthread_cond_wait(at: u64, lock: u64) -> i32 = "pthread_cond_wait";
+    fn pthread_cond_timedwait(at: u64, lock: u64, until: u64) -> i32 = "pthread_cond_timedwait";
+    fn clock_gettime(which: i32, at: u64) -> i32 = "clock_gettime";
+    fn pthread_cond_signal(at: u64) -> i32 = "pthread_cond_signal";
     fn pthread_cond_broadcast(at: u64) -> i32 = "pthread_cond_broadcast";
     fn pthread_mutexattr_init(at: u64) -> i32 = "pthread_mutexattr_init";
     fn pthread_mutexattr_setpshared(at: u64, shared: i32) -> i32 = "pthread_mutexattr_setpshared";
@@ -77,7 +80,7 @@ fn Ground.new(fd: i32) -> Option<Ground> needs { Own } {
         // Shared, exactly there, unless something's there already, and nothing set aside for it.
         let at = Own.mmap(want, GROUND, 3, 0x104001, fd, 0)
         if at == want {
-            for (lock, bells) in [(at + POOL_AT, 1u64), (at + QUEUE_AT, 2), (at + CARD_AT, 2)] {
+            for (lock, bells) in [(at + POOL_AT, 1u64), (at + QUEUE_AT, 3), (at + CARD_AT, 3)] {
                 let _ = Own.pthread_mutexattr_init(at)
                 let _ = Own.pthread_mutexattr_setpshared(at, 1)
                 let _ = Own.pthread_mutex_init(lock, at)
@@ -109,8 +112,8 @@ fn Ground.free(g: Ground) needs { Own } {
     if g.fd >= 0 { let _ = Own.close(g.fd) }
 }
 
-/// A line of jobs that waits when it's empty or full. At its place: a lock, two bells, then how
-/// many were put in and taken out, whether it's over, and how long each is.
+/// A line of jobs that waits when it's empty or full. At its place: a lock, three bells
+/// (something's in it, there's room again, it piles up), then how many were put in and taken out, whether it's over, and how long each is.
 @derive(Copy)
 pub struct Queue { at: u64, rooms: u64, room: u64 }
 
@@ -119,6 +122,12 @@ fn Queue.usual(ground: u64) -> Queue { Queue { at: ground + QUEUE_AT, rooms: gro
 fn Queue.card(ground: u64) -> Queue { Queue { at: ground + CARD_AT, rooms: ground + CARD_JOBS_AT, room: 4096 } }
 
 const QUEUE: u64 = 8
+/// The first few take whatever comes; the rest only when more than so many jobs wait. A film that
+/// plays needs no more than those, and what they have at hand stays warm.
+const EAGER: u64 = 4
+const PILE: u64 = 2
+/// How many seconds one of the rest stays without work, where they're called when needed.
+const REST: u64 = 10
 
 fn Queue.room(q: Queue, n: u64) -> u64 { q.rooms + n % QUEUE * q.room }
 
@@ -131,14 +140,29 @@ pub fn Queue.push(q: Queue, d: [u8]) needs { Own } {
         set_number(q.at + 512 + n % QUEUE * 8, d.len())
         set_number(q.at + 256, n + 1)
     }
-    let _ = Own.pthread_cond_broadcast(q.at + 64)
+    let _ = Own.pthread_cond_signal(q.at + 64)
+    if n + 1 - number(q.at + 264) > PILE { let _ = Own.pthread_cond_signal(q.at + 192) }
     let _ = Own.pthread_mutex_unlock(q.at)
 }
 
-/// The next job, into `to`; whether there is one. None at the end.
-fn Queue.take(q: Queue, mut to: Vec<u8>) -> bool needs { Own } {
+/// The next job, into `to`; whether there is one. None at the end. `who`: the how manieth of those
+/// who take is asking. One of the rest gets none, too, when nothing piled up for a while.
+fn Queue.take(q: Queue, who: u64, mut to: Vec<u8>) -> bool needs { Own } {
     let _ = Own.pthread_mutex_lock(q.at)
-    while number(q.at + 256) == number(q.at + 264) && number(q.at + 272) == 0 { let _ = Own.pthread_cond_wait(q.at + 64, q.at) }
+    let (few, bell): (u64, u64) = if who < EAGER { (0, 64) } else { (PILE, 192) }
+    while number(q.at + 256) - number(q.at + 264) <= few && number(q.at + 272) == 0 {
+        if who < EAGER || number(q.at + 280) == 0 {
+            let _ = Own.pthread_cond_wait(q.at + bell, q.at)
+            continue
+        }
+        let until = q.at - QUEUE_AT + HANDS_AT + who * 1024 + 960
+        let _ = Own.clock_gettime(0, until)
+        set_number(until, number(until) + REST)
+        if Own.pthread_cond_timedwait(q.at + bell, q.at, until) != 0 {
+            let _ = Own.pthread_mutex_unlock(q.at)
+            return false
+        }
+    }
     let n = number(q.at + 264)
     let some = number(q.at + 256) != n
     if some {
@@ -152,6 +176,9 @@ fn Queue.take(q: Queue, mut to: Vec<u8>) -> bool needs { Own } {
     some
 }
 
+/// Whether more waits than the first few should do alone.
+fn Queue.piles(q: Queue) -> bool needs { Own } { number(q.at + 256) - number(q.at + 264) > PILE }
+
 /// Whether something's in it.
 fn Queue.waits(q: Queue) -> bool needs { Own } { number(q.at + 256) != number(q.at + 264) }
 
@@ -160,6 +187,7 @@ pub fn Queue.end(q: Queue) needs { Own } {
     let _ = Own.pthread_mutex_lock(q.at)
     set_number(q.at + 272, 1)
     let _ = Own.pthread_cond_broadcast(q.at + 64)
+    let _ = Own.pthread_cond_broadcast(q.at + 192)
     let _ = Own.pthread_cond_broadcast(q.at + 128)
     let _ = Own.pthread_mutex_unlock(q.at)
 }

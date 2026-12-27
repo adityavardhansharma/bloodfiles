@@ -12,18 +12,60 @@ pub const MAKER: str = "--makes-pictures"
 pub struct Crew { pub jobs: Queue, card: Queue, pub pool: Pool, ground: Ground, me: Vec<u8>, hands: Vec<std.sys.ReadPipeChild>
     /// Who paints with the graphics card, when somebody does.
     lens: Vec<std.sys.ReadPipeChild>
+    /// Those who aren't there: a bit for each place in `hands`' line, and since when work piles up.
+    away: u64, most: u64, piled: u64
 }
 
 /// `me`: where this program lies. `fd`: a new file in memory.
 pub fn Crew.new(n: u64, me: [u8], fd: i32) -> Option<Crew> needs { Own, std.sys.Process } {
     let Some(ground) = Ground.new(fd) else { return .None }
-    let c = Crew { jobs: Queue.usual(ground.at), card: Queue.card(ground.at), pool: Pool { at: ground.at + POOL_AT }, ground, me: me.to_vec(), hands: [], lens: [] }
+    let c = Crew { jobs: Queue.usual(ground.at), card: Queue.card(ground.at), pool: Pool { at: ground.at + POOL_AT }, ground, me: me.to_vec(), hands: [], lens: [], away: 0, most: n, piled: 0 }
     for i in 0..n { if c.hire(i) is .Some(h) { c.hands.push(move h) } }
     if c.hands.len() == 0 {
         c.end()
         return .None
     }
     .Some(move c)
+}
+
+/// Up to `n` makers, but only the first few at once: the rest come when `swell` sees that they're
+/// needed, and go when they aren't.
+pub fn Crew.few(n: u64, me: [u8], fd: i32) -> Option<Crew> needs { Own, std.sys.Process } {
+    let Some(some) = Crew.new(std.num.min(n, EAGER), me, fd) else { return .None }
+    let c = move some
+    c.most = n
+    set_number(c.jobs.at + 280, 1)
+    .Some(move c)
+}
+
+/// To be called often. `now` in nanoseconds; `soon`: a lot of work is certain to come.
+pub fn Crew.swell(mut c: Crew, now: u64, soon: bool) needs { Own, std.sys.Process } {
+    if !soon {
+        if !c.jobs.piles() {
+            c.piled = 0
+            return
+        }
+        if c.piled == 0 { c.piled = now }
+        if now - c.piled < 100_000_000 { return }
+    }
+    if c.hands.len() == c.most && c.away == 0 { return }
+    for i in 0..c.hands.len() {
+        if c.away >> i & 1 == 0 { continue }
+        let another = c.hire(i)
+        if move another is .Some(h) {
+            c.away &= ~(1u64 << i)
+            let old = std.mem.replace(mut c.hands[i], move h)
+            let _ = try old.close()
+        }
+    }
+    while c.hands.len() < c.most {
+        let another = c.hire(c.hands.len())
+        let Some(h) = move another else {
+            c.most = c.hands.len()
+            break
+        }
+        c.hands.push(move h)
+    }
 }
 
 /// Room for painted pictures that whoever has the file can see too: where it lies for us, where in
@@ -109,13 +151,18 @@ pub fn Crew.mend(mut c: Crew) needs { Own, std.sys.Process } {
         if number(mine + 24) != 0 { c.pool.drop((number(mine + 24) - 1).to_u32()) }
         set_number(mine + 24, 0)
         let d: Vec<u8> = []
-        while c.card.waits() { if c.card.take(mut d) { c.jobs.push(d) } }
+        while c.card.waits() { if c.card.take(0, mut d) { c.jobs.push(d) } }
         let gone = std.mem.take(mut c.lens)
         for h in move gone { let _ = try h.close() }
     }
     for i in 0..c.hands.len() {
-        if Own.waitpid(c.hands[i].pid().to_i32(), 0, 1) <= 0 { continue }
+        if c.away >> i & 1 == 1 || Own.waitpid(c.hands[i].pid().to_i32(), 0, 1) <= 0 { continue }
         let at = c.ground.at + HANDS_AT + i * 1024
+        // One of the rest that had nothing to do.
+        if i >= EAGER && number(at) == 0 && number(c.jobs.at + 280) == 1 {
+            c.away |= 1u64 << i
+            continue
+        }
         if number(at) != 0 {
             give_up(number(at))
             for k in 0..std.num.min(number(at + 8), 100) { c.pool.drop(number(at + 16 + k * 8).to_u32()) }
@@ -172,7 +219,7 @@ priv fn work(mut mem: World, ground: u64, i: u64) needs { std.Unsafe, Near, Own 
     for k in 0..(LINES / 8) { p64(mut mem, four.room + k * 8, 0) }
     let brush = Painter {}
     let d: Vec<u8> = []
-    while jobs.take(mut d) {
+    while jobs.take(i, mut d) {
         match std.bytes.load_u64_le(d, 0) {
             PAINT => brush.paint(mem, d, pool)
             _ => four.make(mut mem, d, pool, mine)
