@@ -7,6 +7,7 @@ pub struct Facts {
     pub picture: Option<u64>, pub sound: i64, pub w: u32, pub h: u32, pub fps: f64
     /// How large the file is, and which of its tracks can't be played.
     pub size: u64, pub missing: str
+    pub voices: Vec<play.Voice>
 }
 
 /// What the window and the others tell each other, beside what the deck has.
@@ -22,6 +23,9 @@ pub struct News {
     peek: i64 = -1, peeked: i64 = -1, small: Vec<u8> = [], small_w: u32 = 0, small_h: u32 = 0, smalls: u64 = 0
     /// How loud it is all along, from 0 to 255, as far as is known.
     wave: Vec<u8> = []
+    said: Said = Said {}
+    /// The languages someone would like: of the words, a second time above, and of the sound.
+    words: str = "", above: str = "", sound: str = ""
 }
 
 /// What all of them hold in common.
@@ -57,12 +61,12 @@ priv fn show(path: [u8], opens: u64, w: Wings, state: std.sync.Shared<std.sync.M
     let opened = try std.os.open_bytes(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)
     let Ok(fd) = move opened else { return "It can't be read" }
     let raw = fd.borrow().raw_fd()
-    let wrong = provide { play.Opened(raw, m.size) } { shown(opens, m.size, w, state, out, me) }
+    let wrong = provide { play.Opened(raw, m.size) } { shown(path, opens, m.size, w, state, out, me) }
     std.os.close_quiet(move fd)
     wrong
 }
 
-priv fn shown(opens: u64, size: u64, w: Wings, state: std.sync.Shared<std.sync.Mutex<host.Host>>, out: play.Outlet, me: [u8]) -> str needs { tape.Source, movie.Own, ipc.Messages, std.os.Libc, std.sys.Clock, std.sys.Process, kernel.Calls, std.tasks.Tasks } {
+priv fn shown(path: [u8], opens: u64, size: u64, w: Wings, state: std.sync.Shared<std.sync.Mutex<host.Host>>, out: play.Outlet, me: [u8]) -> str needs { tape.Source, movie.Own, ipc.Messages, std.os.Libc, std.sys.Clock, std.sys.Process, kernel.Calls, std.tasks.Tasks } {
     let got = try tape.open()
     let Ok(t) = move got else { return "This isn't a film or sound we know" }
     let t = move t
@@ -72,13 +76,21 @@ priv fn shown(opens: u64, size: u64, w: Wings, state: std.sync.Shared<std.sync.M
         missing = t.tracks[n].name.clone()
         picture = .None
     } }
-    // The sound that's meant to be heard, or the first there is.
+    let voices = play.voices(t.tracks, path)
+    let (like, like_above, tongue) = std.sync.Shared.with_mutex<News, (str, str, str)>(w.news, |mut n: News| (n.words.clone(), n.above.clone(), n.sound.clone()))
+    // The sound that's meant to be heard, or the first there is; before all in the language that
+    // was chosen last.
     let sound: i64 = -1
-    for i in 0..t.tracks.len() { if t.tracks[i].sort == .Sound && play.Ear.new(t.tracks[i]) is .Some(_) && (sound < 0 || t.tracks[i].usual && !t.tracks[sound.to_u64()].usual) { sound = i.to_i64() } }
+    if tongue != "" { for i in 0..t.tracks.len() { if sound < 0 && t.tracks[i].sort == .Sound && play.short_of(t.tracks[i].lang) == tongue && play.Ear.new(t.tracks[i]) is .Some(_) { sound = i.to_i64() } } }
+    let chosen = sound >= 0
+    if !chosen { for i in 0..t.tracks.len() { if t.tracks[i].sort == .Sound && play.Ear.new(t.tracks[i]) is .Some(_) && (sound < 0 || t.tracks[i].usual && !t.tracks[sound.to_u64()].usual) { sound = i.to_i64() } } }
+    let heard = if sound >= 0 { play.short_of(t.tracks[sound.to_u64()].lang) } else { "" }
+    let voice = choice(voices, like, heard)
+    let over = if like_above == "" || like_above == "off" { -1i64 } else { choice(voices, like_above, "?") }
     if sound < 0 && missing == "" { for x in t.tracks { if x.sort == .Sound { missing = x.name.clone() } } }
     if picture is .None && sound < 0 { return if missing != "" { "We can't play $missing yet" } else { "There's nothing to see or hear in it" } }
     let long = t.long
-    let facts = Facts { tracks: t.tracks.clone(), chapters: [], long, title: t.title.clone(), artist: t.artist.clone(), album: t.album.clone(), picture, sound, w: 0, h: 0, fps: 0.0, size, missing: missing.clone() }
+    let facts = Facts { tracks: t.tracks.clone(), chapters: [], long, title: t.title.clone(), artist: t.artist.clone(), album: t.album.clone(), picture, sound, w: 0, h: 0, fps: 0.0, size, missing: missing.clone(), voices: voices.clone() }
     for c in t.chapters { facts.chapters.push(tape.Chapter { time: c.time, name: c.name.clone() }) }
     if picture is .Some(n) {
         facts.w = t.tracks[n].w
@@ -102,14 +114,17 @@ priv fn shown(opens: u64, size: u64, w: Wings, state: std.sync.Shared<std.sync.M
         n.sight.turn = turn
         n.peeked = -1
         n.wave = []
+        n.said = Said { voice, above: if over == voice { -1 } else { over }, changes: n.said.changes + 1, scripts: n.said.scripts + 1 }
     })
     let Some(p) = picture else {
         // Nothing to see: only the ears work, and someone who watches where it is.
         scope {
             let a = fork { play.listen(w.deck, out) }
             let b = fork { deaf(w, sound >= 0) }
+            let c = fork { speak(w, voices.clone()) }
             std.tasks.Task.join_ok(move a)
             std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move c)
         }
         return ""
     }
@@ -123,16 +138,32 @@ priv fn shown(opens: u64, size: u64, w: Wings, state: std.sync.Shared<std.sync.M
     scope {
         let a = fork { play.feed(w.deck, p, jobs, pool, hands + 12, fed) }
         let b = fork { play.listen(w.deck, out) }
+        let c = fork { speak(w, voices.clone()) }
         eyes(w, state, mut crew, fed, each)
         // Whoever still waits for room or work gets neither.
         pool.end()
         jobs.end()
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
     }
     std.sync.Channel.release(move fed)
     crew.end()
     ""
+}
+
+/// Which of the words to show: those in the language that's liked; otherwise what the film would
+/// show by itself. Told to be off, only what's meant for those who don't speak a scene's language.
+priv fn choice(voices: Vec<play.Voice>, like: str, heard: str) -> i64 {
+    if like == "off" {
+        for v in voices { if v.forced && (heard == "" || play.short_of(v.lang) == heard) { return v.id } }
+        return -1
+    }
+    if like != "" { for v in voices { if play.short_of(v.lang) == like && !v.forced { return v.id } } }
+    if heard == "?" { return -1 }
+    for v in voices { if v.id >= play.FILES && v.usual { return v.id } }
+    for v in voices { if v.usual { return v.id } }
+    -1
 }
 
 /// Watches the end when there's nothing to see.

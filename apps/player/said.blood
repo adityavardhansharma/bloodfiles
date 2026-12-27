@@ -1,0 +1,226 @@
+/// The words of the film: who reads them along, and how they lie on the picture.
+namespace player
+
+/// Which words are wanted, and what's said right now.
+pub struct Said {
+    pub voice: i64 = -1, pub above: i64 = -1, pub later: i64 = 0
+    pub now: Vec<captions.Cue> = [], pub over: Vec<captions.Cue> = [], pub changes: u64 = 0
+    /// Everything that's said, as far as it's known.
+    pub script: Vec<captions.Cue> = [], pub scripts: u64 = 0
+}
+
+/// Reads the wanted words and says whenever others are due. A window that shows none sleeps.
+fn speak(w: Wings, voices: Vec<play.Voice>) needs { tape.Source, std.os.Libc, std.sys.Clock } {
+    let (a, b): (Option<play.Gather>, Option<play.Gather>) = (.None, .None)
+    let (va, vb): (i64, i64) = (-1, -1)
+    let (was_a, was_b): (Vec<u64>, Vec<u64>) = ([], [])
+    let (seen_a, seen_b, told, told_at): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    loop {
+        let t = std.sys.Clock.now()
+        let s = std.sync.Shared.with_mutex<play.Deck, play.Stand>(w.deck, |mut d: play.Deck| d.stand(t))
+        if s.quit { break }
+        let (x, y, later) = std.sync.Shared.with_mutex<News, (i64, i64, i64)>(w.news, |mut n: News| (n.said.voice, n.said.above, n.said.later))
+        let at = s.now - later
+        if x != va {
+            va = x
+            a = .None
+            for v in voices { if v.id == x { a = .Some(play.Gather.of(v, at)) } }
+            seen_a = 99
+            told = 0
+            if a is .None { w.tell(|mut n: News| {
+                n.said.script = []
+                n.said.scripts += 1
+            }) }
+        }
+        if y != vb {
+            vb = y
+            b = .None
+            for v in voices { if v.id == y { b = .Some(play.Gather.of(v, at)) } }
+            seen_b = 99
+        }
+        let (ia, na) = turn_to(mut a, at)
+        let (ib, nb) = turn_to(mut b, at)
+        if ia != was_a || ib != was_b || ia.len() > 0 && na != seen_a || ib.len() > 0 && nb != seen_b {
+            let (p, q) = (picked(a, ia), picked(b, ib))
+            w.tell(|mut n: News| {
+                n.said.now = p.clone()
+                n.said.over = q.clone()
+                n.said.changes += 1
+            })
+            was_a = move ia
+            was_b = move ib
+        }
+        seen_a = na
+        seen_b = nb
+        // All of it for whoever wants to read, not at every line.
+        if a is .Some(g) { if g.changes != told && (g.done || t > told_at + 400_000_000) {
+            told = g.changes
+            told_at = t
+            let all = g.cues.clone()
+            w.tell(|mut n: News| {
+                n.said.script = all.clone()
+                n.said.scripts += 1
+            })
+        } }
+        let busy = (if a is .Some(g) { !g.done } else { false }) || (if b is .Some(g) { !g.done } else { false })
+        std.sys.Clock.sleep(std.time.millis(if busy { 1 } else { 12 }))
+    }
+}
+
+priv fn turn_to(mut g: Option<play.Gather>, at: i64) -> (Vec<u64>, u64) needs { tape.Source } {
+    let old = std.mem.replace(mut g, .None)
+    let Some(x) = move old else { return ([], 0) }
+    let x = move x
+    x.near(at)
+    x.on(64)
+    let r = captions.at(x.cues, at)
+    let n = x.changes
+    g = .Some(move x)
+    (move r, n)
+}
+
+priv fn picked(g: Option<play.Gather>, which: [u64]) -> Vec<captions.Cue> {
+    let out: Vec<captions.Cue> = []
+    if g is .Some(x) { for i in which { out.push(x.cues[i].same()) } }
+    move out
+}
+
+/// A piece of a line, at its place.
+struct Bit { text: str, x: f32, w: f32, face: u8, colour: u32 }
+
+/// Lines that belong together: where, how large, and what's on them.
+struct Block { lines: Vec<(f32, Vec<Bit>)>, size: f32, w: f32, spot: u8, x: f32, y: f32, over: bool }
+
+priv fn letter_from(b: [u8], i: u64) -> (u32, u64) {
+    let a = b[i].to_u32()
+    let n: u64 = if a >= 0xF0 { 4 } else if a >= 0xE0 { 3 } else if a >= 0xC0 { 2 } else { 1 }
+    let c = if n == 1 { a } else { a & (0x7Fu32 >> n.to_u32()) }
+    for k in 1..n { if i + k < b.len() { c = c << 6 | (b[i + k].to_u32() & 63) } }
+    (c, std.num.min(n, b.len() - i))
+}
+
+/// Cuts into what may stand on a line of its own: words with what follows them, and each sign of
+/// writing that has no gaps.
+priv fn words_of(s: str) -> Vec<str> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let (from, i): (u64, u64) = (0, 0)
+    while i < b.len() {
+        let (c, n) = letter_from(b, i)
+        i += n
+        let alone = c >= 0x3040 && c < 0xA000 || c >= 0xAC00 && c < 0xD7B0 || c >= 0x20000 && c < 0x30000
+        let more = i < b.len() && b[i] == ' '
+        if (c == 32 || alone) && !more {
+            out.push(std.text.from_utf8_lossy(b[from..i]))
+            from = i
+        }
+    }
+    if from < b.len() { out.push(std.text.from_utf8_lossy(b[from..b.len()])) }
+    move out
+}
+
+/// Lays out what's said now for a window of this size.
+fn Film.lay(mut f: Film, state: std.sync.Shared<std.sync.Mutex<host.Host>>) needs { std.os.Libc } {
+    let out: Vec<Block> = []
+    let base = std.num.clamp(std.num.min(f.h, f.w * 0.62) * 0.052, 13.0, 90.0) * f.look.size.to_f32() / 100.0
+    for turn in 0..2u64 { for c in if turn == 0 { f.said } else { f.said_over } {
+        let size = base * c.size * (if turn == 1 { 0.8 } else { 1.0 })
+        let most = f.w * 0.88 - size
+        let block = Block { lines: [], size, w: 0.0, spot: if turn == 1 && c.spot < 4 { c.spot + 6 } else { c.spot }, x: c.x, y: c.y, over: turn == 1 }
+        for l in c.lines {
+            // Every word with its width; then as many to a line as fit, and lines of about one length.
+            let bits: Vec<Bit> = []
+            let all: f32 = 0.0
+            for r in l {
+                let face: u8 = if r.slant { host.SLANTED } else if r.bold { ui.FACE_BOLD } else { ui.FACE_SEMIBOLD }
+                let cut = words_of(r.text)
+                for i in 0..cut.len() {
+                    let t = cut[i].clone()
+                    let w = host.width_of(state, face, t, size)
+                    all += w
+                    bits.push(Bit { text: t, x: 0.0, w, face, colour: r.colour ?? INKS[f.look.ink].1 })
+                }
+            }
+            let rows = (all / most).ceil()
+            let limit = if rows > 1.0 { std.num.min(all / rows * 1.12 + size, most) } else { most }
+            let (line, x): (Vec<Bit>, f32) = ([], 0.0)
+            for i in 0..bits.len() {
+                let b = bits[i].clone()
+                if x + b.w > limit && line.len() > 0 {
+                    block.w = std.num.max(block.w, x)
+                    block.lines.push((x, std.mem.take(mut line)))
+                    x = 0.0
+                }
+                // Words that look alike are one piece: fewer to draw.
+                let n = line.len()
+                if n > 0 && line[n - 1].face == b.face && line[n - 1].colour == b.colour {
+                    line[n - 1].text = "${line[n - 1].text}${b.text}"
+                    line[n - 1].w += b.w
+                } else { line.push(Bit { text: b.text.clone(), x, w: b.w, face: b.face, colour: b.colour }) }
+                x += b.w
+            }
+            if line.len() > 0 {
+                block.w = std.num.max(block.w, x)
+                block.lines.push((x, move line))
+            }
+        }
+        if block.lines.len() > 0 { out.push(move block) }
+    } }
+    f.blocks = move out
+}
+
+const RING: [(f32, f32); 8] = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (-0.7, -0.7), (0.7, -0.7), (-0.7, 0.7), (0.7, 0.7)]
+
+/// Draws them; those without a place of their own above one another at the edge they belong to.
+fn spoken(f: Film, lift: f32, mut v: ui.View<Msg>) {
+    let (low, high, mid): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for n in 0..f.blocks.len() {
+        // The lowest is the one that's said last.
+        let b: view Block = f.blocks[f.blocks.len() - 1 - n]
+        let pitch = b.size * 1.28
+        let tall = pitch * b.lines.len().to_f32()
+        let row = (b.spot - 1) / 3
+        let side = (b.spot - 1) % 3
+        let padx = b.size * 0.42
+        let edge = f.w * 0.06
+        let left = if b.x >= 0.0 { b.x * f.w - (match side { 0 => 0.0, 1 => b.w * 0.5, _ => b.w }) } else { match side { 0 => edge, 1 => (f.w - b.w) * 0.5, _ => f.w - b.w - edge } }
+        let top = if b.y >= 0.0 { b.y * f.h - (match row { 0 => tall, 1 => tall * 0.5, _ => 0.0 }) } else { match row {
+            0 => f.h - std.num.max(std.num.max(f.h * 0.045, 14.0) + f.h * f.look.high.to_f32() / 100.0, lift) - low - tall
+            1 => (f.h - tall) * 0.5 + mid
+            _ => std.num.max(f.h * 0.045, 14.0) + high
+        } }
+        if b.y < 0.0 { match row {
+            0 => low += tall + b.size * 0.25
+            1 => mid += tall + b.size * 0.25
+            _ => high += tall + b.size * 0.25
+        } }
+        v.stack("block$n", ui.Box { h: .Fill }) { mut v => for i in 0..b.lines.len() {
+            let (w, bits) = (b.lines[i].0, b.lines[i].1.clone())
+            let x = left + (match side { 0 => 0.0, 1 => (b.w - w) * 0.5, _ => b.w - w })
+            let y = top + pitch * i.to_f32()
+            if f.look.back > 0 {
+                let first = i == 0
+                let last = i + 1 == b.lines.len()
+                let _ = (first, last)
+                spot(mut v, "back$i", x - padx, y, w + padx * 2.0, pitch, v.style(ui.Style { bg: .Some(thin(0, f.look.back.to_f32() / 100.0)), radius: b.size * 0.22 }))
+            }
+            for j in 0..bits.len() {
+                let t: view Bit = bits[j]
+                let to = ui.Style { color: .Some(ink(0)), font: ui.Font.sized(b.size, t.face), text_align: .Some(.Left), skip_text_measure: true }
+                if f.look.edge && f.look.back < 90 {
+                    let dark = v.style(to)
+                    let r = std.num.max(b.size * 0.055, 1.0)
+                    for k in 0..8u64 { said_at(mut v, i * 1000 + j * 10 + k, t.text, x + t.x + RING[k].0 * r, y + RING[k].1 * r, t.w, pitch, dark) }
+                }
+                said_at(mut v, i * 1000 + j * 10 + 9, t.text, x + t.x, y, t.w, pitch, v.style(ui.Style { color: .Some(ink(t.colour)), ..to }))
+            }
+        } }
+    }
+}
+
+priv fn said_at(mut v: ui.View<Msg>, n: u64, text: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId) {
+    v.row_at("s", n, ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max(x, 0.0), top: std.num.max(y, 0.0) } }) { mut v => v.text_box("t", text, .Fixed(w + 40.0), .Fixed(h), style) }
+}
+priv fn spot(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId) {
+    v.row(key, ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max(x, 0.0), top: std.num.max(y, 0.0) } }) { mut v => v.rect("r", ui.Box { w: .Fixed(w), h: .Fixed(h), style }) }
+}

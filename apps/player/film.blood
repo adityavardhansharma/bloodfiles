@@ -10,6 +10,8 @@ enum Act {
     Play, Back { s: i64 }, Ahead { s: i64 }, Louder, Quieter, Mute, Full, Frame, FrameBack, Faster, Slower, Usual
     LoopA, LoopB, LoopOff, Again, Next, Previous, Shot, Turn, Flip, Fill, Night, Facts, Leave, Shut, Shape { n: u64 }
     Speed { milli: u64 }, Open { menu: Menu }, Track { n: i64 }, Bands { n: u64 }, Later { ms: i64 }, Tune { what: u64, by: i64 }, Plain, Part { n: i64 }
+    /// Words: which, a second time above, how they look, a line back or on, and all of them.
+    Voice { n: i64 }, NextVoice, VoiceOff, Above, NextTrack, Letters { what: u64, by: i64 }, Line { n: i64 }, Tale
 }
 
 enum Msg {
@@ -20,6 +22,7 @@ enum Msg {
     /// The scrubber: where on it, from 0 to 1, how far above it, and which part of a drag.
     Scrub { at: f32, up: f32, part: Part }, Off
     Loud { at: f32, held: bool }
+    Go { to: i64 }, Roll { by: f32 }
 }
 
 @derive(Copy, Eq, Show)
@@ -50,6 +53,9 @@ struct Film {
     small: u64, small_at: i64, small_w: f32, small_h: f32
     wave: Vec<u8>
     quit: bool, bare: bool, pulls: bool
+    voice: i64, above: i64, words_later: i64, look: Letters, said: Vec<captions.Cue>, said_over: Vec<captions.Cue>, saids: u64, blocks: Vec<Block>
+    script: Vec<captions.Cue>, scripts: u64, tale: bool, tale_top: f32, tale_free: bool
+    habits: Habits, file: Vec<u8>
 }
 
 /// The film's time in words.
@@ -159,6 +165,8 @@ fn Film.deck(mut f: Film, w: Wings) needs { std.sys.Clock } {
 }
 
 fn Film.open(mut f: Film, w: Wings, path: [u8]) needs { std.os.Libc } {
+    f.remember()
+    let to_at = f.habits.place(path)
     f.path = path.to_vec()
     f.name = std.text.from_utf8_lossy(disk.name_of(path))
     f.opens += 1
@@ -169,7 +177,7 @@ fn Film.open(mut f: Film, w: Wings, path: [u8]) needs { std.os.Libc } {
     let n = f.opens
     std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| {
         d.quit = true
-        d.to = 0
+        d.to = to_at
         d.playing = true
     })
     let to = path.to_vec()
@@ -181,7 +189,7 @@ fn Film.open(mut f: Film, w: Wings, path: [u8]) needs { std.os.Libc } {
     })
 }
 
-fn Film.hear(mut f: Film, w: Wings, state: std.sync.Shared<std.sync.Mutex<host.Host>>, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.sys.Clock } {
+fn Film.hear(mut f: Film, w: Wings, state: std.sync.Shared<std.sync.Mutex<host.Host>>, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.sys.Clock, std.os.Libc } {
     w.bell.hush()
     let had = f.facts is .Some(_)
     let mine = f.opens
@@ -200,7 +208,61 @@ fn Film.hear(mut f: Film, w: Wings, state: std.sync.Shared<std.sync.Mutex<host.H
         f.small_w = x.3.to_f32()
         f.small_h = x.4.to_f32()
     }
+    let (saids, scripts) = (f.saids, f.scripts)
+    let got = std.sync.Shared.with_mutex<News, (i64, i64, i64, u64, u64, Option<(Vec<captions.Cue>, Vec<captions.Cue>)>, Option<Vec<captions.Cue>>)>(w.news, |mut n: News| (n.said.voice, n.said.above, n.said.later, n.said.changes, n.said.scripts, if n.said.changes != saids { .Some((n.said.now.clone(), n.said.over.clone())) } else { .None }, if n.said.scripts != scripts { .Some(n.said.script.clone()) } else { .None }))
+    let (voice, above, later, s1, s2, now, all) = move got
+    f.voice = voice
+    f.above = above
+    f.words_later = later
+    f.saids = s1
+    f.scripts = s2
+    if move now is .Some(x) {
+        let (a, b) = move x
+        f.said = move a
+        f.said_over = move b
+        f.lay(state)
+    }
+    if move all is .Some(x) { f.script = move x }
     f.deck(w)
+    f.follow()
+}
+
+/// All that's said rolls along, unless someone reads elsewhere.
+fn Film.follow(mut f: Film) {
+    if !f.tale || f.tale_free { return }
+    let at = f.line_at(f.now - f.words_later)
+    f.tale_top = std.num.clamp(at.to_f32() * TALE_ROW - tale_h(f) * 0.4, 0.0, std.num.max(f.script.len().to_f32() * TALE_ROW - tale_h(f), 0.0))
+}
+
+/// The last line that has begun by `t`.
+fn Film.line_at(f: Film, t: i64) -> u64 {
+    let (a, b): (u64, u64) = (0, f.script.len())
+    while a < b {
+        let m = (a + b) / 2
+        if f.script[m].from <= t { a = m + 1 } else { b = m }
+    }
+    if a > 0 { a - 1 } else { 0 }
+}
+
+/// Puts down what's to be remembered.
+fn Film.remember(mut f: Film) needs { std.os.Libc } {
+    f.habits.volume = f.volume
+    f.habits.look = f.look
+    let long = f.long()
+    if long > 300_000_000 { f.habits.left(f.path.clone(), if f.now > 30_000_000 && f.now < long - 60_000_000 && !f.over { f.now } else { 0 }) }
+    f.habits.write(f.file)
+}
+
+fn Film.speaks(mut f: Film, w: Wings) needs { std.os.Libc } {
+    let (a, b, c) = (f.voice, f.above, f.words_later)
+    let (x, y) = (f.habits.words.clone(), f.habits.above.clone())
+    w.tell(|mut n: News| {
+        n.said.voice = a
+        n.said.above = b
+        n.said.later = c
+        n.words = x.clone()
+        n.above = y.clone()
+    })
 }
 
 fn Film.look(mut f: Film, w: Wings) needs { std.os.Libc } {
@@ -350,6 +412,13 @@ fn Film.do(mut f: Film, act: Act, w: Wings, mut cmds: ui.Cmds<Msg>) needs { std.
                 d.sound = n
                 d.renew()
             })
+            if n >= 0 { if f.facts is .Some(x) {
+                let t: view tape.Track = x.tracks[n.to_u64()]
+                f.habits.sound = play.short_of(t.lang)
+                let s = f.habits.sound.clone()
+                w.tell(|mut n: News| n.sound = s.clone())
+                f.say("audio", if t.lang != "" { play.language(t.lang) } else if t.title != "" { t.title.clone() } else { "Track ${n + 1}" }, mut cmds)
+            } }
         }
         .Bands { n } => {
             f.bands = n
@@ -378,6 +447,80 @@ fn Film.do(mut f: Film, act: Act, w: Wings, mut cmds: ui.Cmds<Msg>) needs { std.
         }
         .Facts => f.info = !f.info
         .Shot => {}
+        .Voice { n } => {
+            let was = f.voice
+            f.voice = n
+            if n >= 0 && f.above == n { f.above = if was >= 0 { was } else { -1 } }
+            f.habits.words = "off"
+            if n >= 0 { if f.facts is .Some(x) { for o in x.voices { if o.id == n { f.habits.words = if o.lang == "" { "" } else { play.short_of(o.lang) } } } } }
+            f.speaks(w)
+            f.say("captions", if n < 0 { "No captions" } else { voice_of(f, n) }, mut cmds)
+        }
+        .NextVoice => {
+            let next: i64 = -1
+            if f.facts is .Some(x) {
+                if x.voices.len() == 0 {
+                    f.say("captions", "There are no captions with it", mut cmds)
+                    return
+                }
+                let found = f.voice < 0
+                for o in x.voices { if found && next < 0 { next = o.id } else if o.id == f.voice { found = true } }
+            }
+            f.do(.Voice { n: next }, w, mut cmds)
+        }
+        .VoiceOff => { if f.voice >= 0 {
+            f.asked = f.voice.to_u64()
+            f.do(.Voice { n: -1 }, w, mut cmds)
+        } else {
+            let back: i64 = -1
+            if f.facts is .Some(x) { for o in x.voices { if back < 0 || o.id == f.asked.to_i64() { back = o.id } } }
+            f.do(.Voice { n: back }, w, mut cmds)
+        } }
+        .Above => {
+            let (next, found): (i64, bool) = (-1, f.above < 0)
+            if f.facts is .Some(x) { for o in x.voices { if o.id == f.above { found = true } else if found && next < 0 && o.id != f.voice { next = o.id } } }
+            f.above = next
+            f.habits.above = if next < 0 { "off" } else { "" }
+            if next >= 0 { if f.facts is .Some(x) { for o in x.voices { if o.id == next { f.habits.above = play.short_of(o.lang) } } } }
+            f.speaks(w)
+        }
+        .NextTrack => if f.facts is .Some(x) {
+            let (next, found): (i64, bool) = (-1, false)
+            for i in 0..x.tracks.len() { if x.tracks[i].sort == .Sound { if found && next < 0 { next = i.to_i64() } else if i.to_i64() == f.sound { found = true } } }
+            if next < 0 { for i in 0..x.tracks.len() { if next < 0 && x.tracks[i].sort == .Sound { next = i.to_i64() } } }
+            if next >= 0 { f.do(.Track { n: next }, w, mut cmds) }
+        }
+        .Letters { what, by } => {
+            match what {
+                0 => f.look.size = std.num.clamp(f.look.size + by * 10, 40, 300)
+                1 => f.look.back = std.num.clamp(f.look.back + by * 10, 0, 100)
+                2 => f.look.ink = ((f.look.ink.to_i64() + by + INKS.len().to_i64()) % INKS.len().to_i64()).to_u64()
+                3 => f.look.high = std.num.clamp(f.look.high + by * 5, 0, 80)
+                4 => f.look.edge = !f.look.edge
+                _ => {
+                    f.words_later += by * 100_000
+                    f.speaks(w)
+                    f.say("captions", "${if f.words_later > 0 { "+" } else { "" }}${f.words_later / 1000} ms", mut cmds)
+                }
+            }
+            f.saids = 0
+            w.bell.ring()
+        }
+        .Line { n } => {
+            f.deck(w)
+            if f.script.len() == 0 { return }
+            let at = f.line_at(f.now - f.words_later).to_i64()
+            // A line that has only just begun: back means the one before.
+            let i = std.num.clamp(at + n, 0, f.script.len().to_i64() - 1).to_u64()
+            f.go(w, f.script[i].from + f.words_later)
+            f.tale_free = false
+        }
+        .Tale => {
+            f.tale = !f.tale
+            f.tale_free = false
+            f.menu = .Nothing
+            f.follow()
+        }
         .Leave => {
             if f.menu != .Nothing || f.info {
                 f.menu = .Nothing
@@ -388,6 +531,8 @@ fn Film.do(mut f: Film, act: Act, w: Wings, mut cmds: ui.Cmds<Msg>) needs { std.
             } else { f.do(.Shut, w, mut cmds) }
         }
         .Shut => {
+            f.deck(w)
+            f.remember()
             f.quit = true
             cmds.quit()
         }
@@ -428,7 +573,8 @@ priv fn letter(c: u8) -> Option<Act> {
         'k' => .Some(.Play), 'j' => .Some(.Back { s: 10 }), 'l' => .Some(.Ahead { s: 10 }), 'f' => .Some(.Full), 'm' => .Some(.Mute)
         '.' => .Some(.Frame), ',' => .Some(.FrameBack), ']' | '>' | '+' => .Some(.Faster), '[' | '<' | '-' => .Some(.Slower), '=' | '\\' => .Some(.Usual)
         'a' => .Some(.LoopA), 'b' => .Some(.LoopB), 'x' => .Some(.LoopOff), 'o' => .Some(.Again), 'n' => .Some(.Next), 'p' => .Some(.Previous)
-        'r' => .Some(.Turn), 'h' => .Some(.Flip), 'z' => .Some(.Fill), 'i' => .Some(.Facts), 's' => .Some(.Shot), 'q' => .Some(.Shut)
+        'r' => .Some(.Turn), 'h' => .Some(.Flip), 'z' => .Some(.Fill), 'i' => .Some(.Facts), 's' => .Some(.Shot), 'c' => .Some(.NextVoice), 'v' => .Some(.VoiceOff), 't' => .Some(.NextTrack), 'u' => .Some(.Tale)
+        'w' => .Some(.Line { n: -1 }), 'e' => .Some(.Line { n: 0 }), 'd' => .Some(.Line { n: 1 }), ';' => .Some(.Letters { what: 5, by: -1 }), '\'' => .Some(.Letters { what: 5, by: 1 }), '{' => .Some(.Letters { what: 0, by: -1 }), '}' => .Some(.Letters { what: 0, by: 1 }), 'q' => .Some(.Shut)
         _ => .None
     }
 }
@@ -438,9 +584,21 @@ fn Film.on(mut f: Film, move m: Msg, w: Wings, state: std.sync.Shared<std.sync.M
         .Size { info } => {
             f.w = info.w
             f.h = info.h
+            f.lay(state)
         }
         .News => f.hear(w, state, mut cmds)
-        .Tick => f.deck(w)
+        .Tick => {
+            f.deck(w)
+            f.follow()
+        }
+        .Go { to } => {
+            f.go(w, to)
+            f.tale_free = false
+        }
+        .Roll { by } => {
+            f.tale_free = true
+            f.tale_top = std.num.clamp(f.tale_top + by, 0.0, std.num.max(f.script.len().to_f32() * TALE_ROW - tale_h(f), 0.0))
+        }
         .Wait { n } => if n == f.waits {
             f.deck(w)
             f.hint = ""
@@ -537,23 +695,33 @@ priv fn Film.scrub(mut f: Film, at: f32, up: f32, part: Part, w: Wings, mut cmds
 }
 
 /// Opens the window and plays `path`; `start`: at which moment.
-pub fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, path: [u8], start: i64, out: play.Outlet, me: [u8]) -> u8 needs { movie.Own, ipc.Messages, std.os.Libc, std.sys.Clock, std.sys.Process, kernel.Calls, host.Raw, std.tasks.Tasks } {
+pub fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, path: [u8], start: i64, out: play.Outlet, me: [u8], file: [u8]) -> u8 needs { movie.Own, ipc.Messages, std.os.Libc, std.sys.Clock, std.sys.Process, kernel.Calls, host.Raw, std.tasks.Tasks } {
     host.filming(state)
     let bell = kernel.Bell.new() ?? kernel.Bell { hears: -1, rings: -1 }
-    let w = Wings { deck: std.sync.Shared.new_mutex<play.Deck>(play.Deck { playing: true, to: start }), news: std.sync.Shared.new_mutex<News>(News {}), bell }
+    let w = Wings { deck: std.sync.Shared.new_mutex<play.Deck>(play.Deck { playing: true }), news: std.sync.Shared.new_mutex<News>(News {}), bell }
     let list = beside(path)
+    let habits = Habits.read(file)
+    let start = if start < 0 { habits.place(path) } else { start }
+    std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| {
+        d.to = start
+        d.volume = habits.volume
+    })
     let at: u64 = 0
     for i in 0..list.len() { if list[i].view_of() == path { at = i } }
     let f = Film {
         path: path.to_vec(), name: std.text.from_utf8_lossy(disk.name_of(path)), list: move list, at, w: 1100.0, h: 640.0, full: false, facts: .None, trouble: "", opens: 1
-        now: start, playing: true, over: false, speed: 1.0, volume: 1.0, mute: false, night: false, again: false, bands: 0, sound: -1, later: 0, loop_a: 0, loop_b: 0, sight: Sight {}
+        now: start, playing: true, over: false, speed: 1.0, volume: habits.volume, mute: false, night: false, again: false, bands: 0, sound: -1, later: 0, loop_a: 0, loop_b: 0, sight: Sight {}
         there: true, waits: 0, still: false, inside: false, x: 0.0, y: 0.0, menu: .Nothing, info: false, over_bar: .None, held: .None, held_x: 0.0, held_up: 0.0, asked: 0, resume: false
         hint: "", hint_icon: "", hints: 0, small: 0, small_at: -1, small_w: 0.0, small_h: 0.0, wave: [], quit: false, bare: false, pulls: false
+        voice: -1, above: -1, words_later: 0, look: habits.look, said: [], said_over: [], saids: 0, blocks: [], script: [], scripts: 0, tale: false, tale_top: 0.0, tale_free: false, file: file.to_vec(), habits: habits.clone()
     }
     let to = path.to_vec()
     w.tell(|mut n: News| {
         n.path = to.clone()
         n.opens = 1
+        n.words = habits.words.clone()
+        n.above = habits.above.clone()
+        n.sound = habits.sound.clone()
     })
     scope {
         let show = fork { direct(w, state, out, me) }
@@ -566,7 +734,7 @@ pub fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, path: [u8], start:
                     sh.window(ui.app.MAIN, f.name, 1100.0, 640.0)
                     sh.on_change { x => .Size { info: x } }
                     sh.fd(bell.hears, .News)
-                    if f.there && f.playing { sh.every("clock", std.time.millis(if f.long() < 120_000_000 { 60 } else { 200 }), .Tick) }
+                    if (f.there || f.tale) && f.playing { sh.every("clock", std.time.millis(if f.long() < 120_000_000 { 60 } else { 200 }), .Tick) }
                 },
                 |_w: ui.app.Main, f: Film, mut v: ui.View<Msg>| draw(f, mut v),
                 |mut f: Film, move m: Msg, mut cmds: ui.Cmds<Msg>| {
