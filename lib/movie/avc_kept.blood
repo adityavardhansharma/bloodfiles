@@ -2,18 +2,33 @@
 /// will copy from, and hands out what's to be made (sections 8.2.1, 8.2.4, 8.2.5 and C.4).
 namespace movie
 
-/// A picture that's kept.
+/// A picture that's kept. Where lines are recorded in two turns, a half is every other line of it.
 @derive(Copy)
-struct Kept { pic: Pic, num: u32 = 0, wrap: i32 = 0, short: bool = false, long: i32 = -1, poc: i32 = 0 }
+struct Kept {
+    pic: Pic, num: u32 = 0, wrap: i32 = 0
+    /// Which of its halves others may copy from, by how long ago they were (`short`) or by a number
+    /// they were given (`longs`): a bit for the upper one, one for the lower.
+    short: u8 = 0, longs: u8 = 0, long: i32 = -1
+    /// Its place in the order of showing, and those of its halves.
+    poc: i32 = 0, both: [i32; 2] = [0; 2]
+    /// Whether it was stored as two halves.
+    halved: bool = false
+}
 
 /// One to copy from, as a slice sees it.
 @derive(Copy)
-struct From { pic: Pic, poc: i32, long: bool }
+struct From {
+    pic: Pic, poc: i32, long: bool
+    /// Which half: 0 is all of it, 1 the upper, 2 the lower.
+    half: u8 = 0, both: [i32; 2] = [0; 2], halved: bool = false
+    /// Its number: one that got lost has the same place as the one that stands for it.
+    num: u32 = 0
+}
 
-struct Part4 { set: Vec<u8>, d: Vec<u8>, lists: [Vec<From>; 2] }
+struct Part4 { set: Vec<u8>, d: Vec<u8>, lists: [Vec<From>; 2], both: [i32; 2] }
 
 /// Everything one picture needs to be made, by whoever comes along.
-struct Job4 { pic: Pic, poc: i32, seq: Seq, parts: Vec<Part4>, holds: Vec<u32>, instead: Option<Pic>, hasty: bool, olds: Vec<Kept> }
+struct Job4 { pic: Pic, both: [i32; 2], seq: Seq, parts: Vec<Part4>, holds: Vec<u32>, instead: Option<Pic>, hasty: bool, olds: Vec<Kept> }
 
 /// The same as plain bytes: that's how it goes to another task.
 @overflow(wrap)
@@ -26,7 +41,6 @@ priv fn Job4.packed(j: Job4) -> Vec<u8> {
     w.n(j.holds.len() + 1)
     for n in j.holds { w.n(n.to_u64()) }
     w.n(j.pic.slot.to_u64())
-    w.n(j.poc.to_u64())
     w.n(if j.hasty { 1 } else { 0 })
     w.bytes(j.seq.raw)
     w.n(if j.instead is .Some(_) { 1 } else { 0 })
@@ -35,12 +49,14 @@ priv fn Job4.packed(j: Job4) -> Vec<u8> {
     for p in j.parts {
         w.bytes(p.set)
         w.bytes(p.d)
+        for k in 0..2u64 { w.n(p.both[k].to_u64()) }
         for l in 0..2u64 {
             w.n(p.lists[l].len())
             for f in p.lists[l] {
                 w.pic(f.pic)
                 w.n(f.poc.to_u64())
-                w.n(if f.long { 1 } else { 0 })
+                w.n((if f.long { 1u64 } else { 0 }) | f.half.to_u64() << 1 | (if f.halved { 8 } else { 0 }))
+                for k in 0..2u64 { w.n(f.both[k].to_u64()) }
             }
         }
     }
@@ -53,6 +69,8 @@ struct Wait { shown: Shown, poc: i32 }
 pub struct Front4 {
     seqs: Map<u32, Seq>, sets: Map<u32, Set>, kept: Vec<Kept>, waits: Vec<Wait>, room: Vec<Pic>, size: (u64, u64, bool)
     priv job: Option<Job4>, priv head: Head, time: i64
+    /// Of the picture at hand: which halves there are, and the places of those in the order of showing.
+    priv halves: u8 = 0, priv now: [i32; 2] = [0; 2]
     /// Of the pictures before, for telling the order.
     msb: i32, lsb: i32, last_num: u32, last_off: i32, last_kept: u32, all_new: bool
     pub ahead: u64, used: u64
@@ -66,6 +84,8 @@ pub struct Front4 {
     /// Which part of the ground is ours.
     lane: u64, lanes: u64, many: u64
     pub out: Vec<Shown>, started: bool
+    /// A picture that's complete, while the next unit is looked at.
+    priv due: Option<Vec<u8>> = .None
 }
 
 /// `ahead`: how many pictures there may be besides those that are kept: being made, being shown.
@@ -76,32 +96,49 @@ pub fn Front4.lane(ahead: u64, lane: u64, lanes: u64) -> Front4 { Front4 { ahead
 /// One unit of the stream; a whole picture's job as soon as the next one begins.
 @overflow(wrap)
 pub fn Front4.unit(mut f: Front4, u: [u8], time: i64, pool: Pool) -> Option<Vec<u8>> needs { Own } fails { film.Trouble } {
-    if u.len() < 2 { return .None }
+    let got = try f.one(u, time, pool)
+    let due = std.mem.replace(mut f.due, .None)
+    // What's wrong with this one is no fault of the picture before it: that's still wanted.
+    if got is .Err(e) { if due is .None { fail e } }
+    move due
+}
+
+@overflow(wrap)
+priv fn Front4.one(mut f: Front4, u: [u8], time: i64, pool: Pool) needs { Own } fails { film.Trouble } {
+    if u.len() < 2 { return }
     let kind = u[0] & 31
     if kind == 7 {
-        let done = f.finish(pool)
+        f.due = f.between(pool)
         let (id, s) = Seq.read(u)?
         f.seqs.insert(id, s)
-        return move done
+        return
     }
     if kind == 8 {
-        let done = f.finish(pool)
+        f.due = f.between(pool)
         let (id, p) = Set.read(u, f.seqs)?
         f.sets.insert(id, p)
-        return move done
+        return
     }
-    if kind == 9 || kind == 10 || kind == 11 { return f.finish(pool) }
-    if kind != 1 && kind != 5 { return .None }
+    if kind > 8 && kind < 12 {
+        f.due = if kind == 9 { f.between(pool) } else { f.finish(pool) }
+        return
+    }
+    if kind != 1 && kind != 5 { return }
     let Some(id) = set_of(u) else { fail film.Trouble.Broken }
     let Some(p) = f.sets.get_cloned(id) else { fail film.Trouble.Broken }
     let Some(s) = f.seqs.get_cloned(p.seq) else { fail film.Trouble.Broken }
     let h = Head.read(film.plain(u[0..std.num.min(u.len(), 4096)]), s, p)?
-    if h.again { return .None }
-    let done: Option<Vec<u8>> = .None
-    if f.job is .Some(_) { if f.head.other(h) || h.first == 0 { done = f.finish(pool) } }
+    if h.again { return }
+    if f.job is .Some(_) { if f.head.other(h) || h.first == 0 { if f.halves != 3 && h.field && !h.fresh && h.bottom != f.head.bottom && h.num == f.head.num && (h.kept || !f.head.kept) {
+        // The other half of the same picture.
+        f.mark(pool)
+        f.halves = 3
+        let both = f.order(h, s)
+        f.now[if h.bottom { 1u64 } else { 0 }] = both[if h.bottom { 1u64 } else { 0 }]
+    } else { f.due = f.finish(pool) } } }
     if f.job is .None {
         // Nothing can be made before there's a whole picture.
-        if !f.started && h.kind != I && !h.fresh { return move done }
+        if !f.started && h.kind != I && !h.fresh { return }
         f.begin(h, s, time, pool)?
     }
     let lists = f.lists(h, s)
@@ -117,15 +154,17 @@ pub fn Front4.unit(mut f: Front4, u: [u8], time: i64, pool: Pool) -> Option<Vec<
             pool.hold(n)
             j.holds.push(n)
         } }
-        j.parts.push(Part4 { set: move raw, d: u.to_vec(), lists: move lists })
+        j.parts.push(Part4 { set: move raw, d: u.to_vec(), lists: move lists, both: f.now })
         f.job = .Some(move j)
     }
     f.head = move h
-    move done
 }
 
+/// Something stands between two pictures, or only between two halves of one: that's seen later.
+fn Front4.between(mut f: Front4, pool: Pool) -> Option<Vec<u8>> needs { Own } { if f.halves == 3 { f.finish(pool) } else { .None } }
+
 /// Whether two slices belong to different pictures.
-priv fn Head.other(a: Head, b: Head) -> bool { a.num != b.num || a.set != b.set && a.first >= b.first || a.kept != b.kept || a.fresh != b.fresh || a.idr != b.idr || a.lsb != b.lsb || a.below != b.below || a.off[0] != b.off[0] || a.off[1] != b.off[1] }
+priv fn Head.other(a: Head, b: Head) -> bool { a.num != b.num || a.set != b.set && a.first >= b.first || a.kept != b.kept || a.fresh != b.fresh || a.idr != b.idr || a.lsb != b.lsb || a.below != b.below || a.off[0] != b.off[0] || a.off[1] != b.off[1] || a.field != b.field || a.bottom != b.bottom }
 
 /// Everything that's still waiting, at the end or before a jump.
 @overflow(wrap)
@@ -173,8 +212,8 @@ priv fn Front4.begin(mut f: Front4, h: Head, s: Seq, time: i64, pool: Pool) need
         while n != h.num && tries < s.refs {
             if (h.num + most - n) % most <= s.refs.to_u32() {
                 f.keep(pool, twin.pic)
-                f.slide(s, pool)
-                f.kept.push(Kept { pic: twin.pic, num: n, short: true, poc: twin.poc })
+                f.slide(s, n, pool)
+                f.kept.push(Kept { pic: twin.pic, num: n, short: 3, poc: twin.poc, both: twin.both, halved: twin.halved })
                 f.last_kept = n
                 tries += 1
             }
@@ -182,7 +221,9 @@ priv fn Front4.begin(mut f: Front4, h: Head, s: Seq, time: i64, pool: Pool) need
         }
         f.last_num = f.last_kept
     }
-    let poc = f.order(h, s)
+    f.now = f.order(h, s)
+    f.halves = if !h.field { 3 } else if h.bottom { 2 } else { 1 }
+    if h.field { f.now[if h.bottom { 0u64 } else { 1 }] = LAST }
     let pic = Pic {}
     let slot: u32 = 0
     let known = false
@@ -222,12 +263,15 @@ priv fn Front4.begin(mut f: Front4, h: Head, s: Seq, time: i64, pool: Pool) need
     }
     // It's held while it's made, and once more until it's shown.
     pool.hold(slot)
-    f.job = .Some(Job4 { pic, poc, seq: s.clone(), parts: [], holds: if instead is .Some(i) { [i.slot] } else { [] }, instead, hasty: f.hasty, olds: if f.eye { f.kept.clone() } else { [] } })
+    f.job = .Some(Job4 { pic, both: f.now, seq: s.clone(), parts: [], holds: if instead is .Some(i) { [i.slot] } else { [] }, instead, hasty: f.hasty, olds: if f.eye { f.kept.clone() } else { [] } })
 }
 
-/// Which one in the order of showing this is.
+/// Further than any other in the order of showing: a half that isn't there.
+priv const LAST: i32 = 0x7FFF_FFFF
+
+/// Which one in the order of showing this is, for its upper and its lower half.
 @overflow(wrap)
-priv fn Front4.order(mut f: Front4, h: Head, s: Seq) -> i32 {
+priv fn Front4.order(mut f: Front4, h: Head, s: Seq) -> [i32; 2] {
     if h.fresh {
         f.msb = 0
         f.lsb = 0
@@ -243,12 +287,15 @@ priv fn Front4.order(mut f: Front4, h: Head, s: Seq) -> i32 {
             f.lsb = lsb
         }
         let top = msb + lsb
-        return if h.field { top } else { std.num.min(top, top + h.below) }
+        return [top, if h.field { top } else { top + h.below }]
     }
     let off = if f.last_num > h.num { f.last_off + (1i32 << s.num_bits.to_i32()) } else { f.last_off }
     f.last_off = off
     f.last_num = h.num
-    if s.order == 2 { return if h.fresh { 0 } else { 2 * (off + h.num.to_i32()) - (if h.kept { 0 } else { 1 }) } }
+    if s.order == 2 {
+        let v = if h.fresh { 0 } else { 2 * (off + h.num.to_i32()) - (if h.kept { 0 } else { 1 }) }
+        return [v, v]
+    }
     let n = s.cycle.len().to_i32()
     let abs = if n > 0 { off + h.num.to_i32() } else { 0 }
     if !h.kept && abs > 0 { abs -= 1 }
@@ -261,7 +308,7 @@ priv fn Front4.order(mut f: Front4, h: Head, s: Seq) -> i32 {
     }
     if !h.kept { want += s.off_other }
     let top = want + h.off[0]
-    std.num.min(top, top + s.off_bottom + h.off[1])
+    [top, top + s.off_bottom + h.off[1]]
 }
 
 /// The pictures a slice copies from, in its own order.
@@ -270,15 +317,20 @@ priv fn Front4.lists(mut f: Front4, h: Head, s: Seq) -> [Vec<From>; 2] {
     let out: [Vec<From>; 2] = [[], []]
     if h.kind == I { return move out }
     let most = 1i32 << s.num_bits.to_i32()
-    let poc = if f.job is .Some(j) { j.poc } else { 0 }
+    let poc = if h.field { f.now[if h.bottom { 1u64 } else { 0 }] } else { std.num.min(f.now[0], f.now[1]) }
     for i in 0..f.kept.len() {
         let k = f.kept[i]
         k.wrap = if k.num > h.num { k.num.to_i32() - most } else { k.num.to_i32() }
         f.kept[i] = k
     }
+    // Of a whole picture both halves are needed; a half may be copied from any.
+    let need: u8 = if h.field { 1 } else { 3 }
     let short: Vec<Kept> = []
     let long: Vec<Kept> = []
-    for k in f.kept { if k.long >= 0 { long.push(k) } else if k.short { short.push(k) } }
+    for k in f.kept {
+        if k.longs >= need { long.push(k) }
+        if k.short >= need { short.push(k) }
+    }
     long.sort_by_key(|k: Kept| -> i32 { k.long })
     for l in 0..(if h.kind == B { 2u64 } else { 1 }) {
         let all: Vec<Kept> = []
@@ -298,41 +350,55 @@ priv fn Front4.lists(mut f: Front4, h: Head, s: Seq) -> [Vec<From>; 2] {
                 all.append_move(move before)
             }
         }
-        for k in long { all.push(k) }
-        if l == 1 && all.len() > 1 {
+        let list: Vec<From> = []
+        if h.field {
+            halves_of(all, h.bottom, false, mut list)
+            halves_of(long, h.bottom, true, mut list)
+        } else {
+            for k in all { list.push(k.whole(false)) }
+            for k in long { list.push(k.whole(true)) }
+        }
+        if l == 1 && list.len() > 1 && list.len() == out[0].len() {
             let same = true
-            for i in 0..all.len() { if i < out[0].len() && out[0][i].pic.slot != all[i].pic.slot { same = false } }
-            if same && all.len() == out[0].len() {
-                let a = all[0]
-                all[0] = all[1]
-                all[1] = a
+            for i in 0..list.len() { if !out[0][i].same(list[i]) { same = false } }
+            if same {
+                let a = list[0]
+                list[0] = list[1]
+                list[1] = a
             }
         }
         // The untouched first list is needed whole for the comparison above.
-        for k in all { out[l].push(From { pic: k.pic, poc: k.poc, long: k.long >= 0 }) }
+        out[l] = move list
     }
     for l in 0..(if h.kind == B { 2u64 } else { 1 }) {
         let list: Vec<From> = std.mem.take(mut out[l])
-        if list.len() == 0 { if f.kept.len() > 0 { for k in f.kept { list.push(From { pic: k.pic, poc: k.poc, long: false }) } } else { return [[], []] } }
+        if list.len() == 0 { if f.kept.len() > 0 { for k in f.kept { list.push(if h.field { k.half(if h.bottom { 2 } else { 1 }, false) } else { k.whole(false) }) } } else { return [[], []] } }
         let n = h.many[l]
         while list.len() < n { list.push(list[0]) }
         list.truncate(n)
-        let guess = h.num.to_i32()
+        // Halves are counted twice as finely: those of the same kind are the odd ones.
+        let now = if h.field { 2 * h.num.to_i32() + 1 } else { h.num.to_i32() }
+        let round = if h.field { 2 * most } else { most }
+        let guess = now
         let at: u64 = 0
         for (op, v) in h.moves[l] {
             if at >= n { break }
-            let found: Option<Kept> = .None
+            let found: Option<From> = .None
             if op < 2 {
                 let by = v.to_i32() + 1
                 guess = if op == 0 { guess - by } else { guess + by }
-                guess = (guess + 2 * most) % most
-                let want = if guess > h.num.to_i32() { guess - most } else { guess }
-                for k in f.kept { if k.short && k.long < 0 && k.wrap == want { found = .Some(k) } }
-            } else { for k in f.kept { if k.long == v.to_i32() { found = .Some(k) } } }
+                guess = (guess + 2 * round) % round
+                let want = if guess > now { guess - round } else { guess }
+                let (n, half) = h.which_half(want)
+                for k in f.kept { if k.wrap == n && k.short & half == half { found = .Some(if h.field { k.half(half, false) } else { k.whole(false) }) } }
+            } else {
+                let (n, half) = h.which_half(v.to_i32())
+                for k in f.kept { if k.long == n && k.longs & half == half { found = .Some(if h.field { k.half(half, true) } else { k.whole(true) }) } }
+            }
             if found is .Some(k) {
                 let rest: Vec<From> = list[0..at].to_vec()
-                rest.push(From { pic: k.pic, poc: k.poc, long: k.long >= 0 })
-                for i in at..n { if list[i].pic.slot != k.pic.slot || list[i].long != (k.long >= 0) { rest.push(list[i]) } }
+                rest.push(k)
+                for i in at..n { if !list[i].same(k) || list[i].long != k.long { rest.push(list[i]) } }
                 rest.truncate(n)
                 while rest.len() < n { rest.push(rest[0]) }
                 list = move rest
@@ -344,92 +410,164 @@ priv fn Front4.lists(mut f: Front4, h: Head, s: Seq) -> [Vec<From>; 2] {
     move out
 }
 
+/// Which picture a number means, and which halves of it.
+@inline
+@overflow(wrap)
+priv fn Head.which_half(h: Head, v: i32) -> (i32, u8) { if !h.field { (v, 3) } else { (v >> 1, if (v & 1 == 1) == h.bottom { 2 } else { 1 }) } }
+
+priv fn Kept.whole(k: Kept, long: bool) -> From { From { pic: k.pic, poc: k.poc, long, half: 0, both: k.both, halved: k.halved, num: k.num } }
+/// The upper half (1) or the lower one (2).
+priv fn Kept.half(k: Kept, half: u8, long: bool) -> From { From { pic: k.pic, poc: k.both[(half - 1).to_u64()], long, half, both: k.both, halved: k.halved, num: k.num } }
+priv fn From.same(a: From, b: From) -> bool { a.pic.slot == b.pic.slot && a.half == b.half && a.num == b.num }
+
+/// The halves of pictures, by turns of our kind and of the other; when one kind is through, what's
+/// left of the other.
+@overflow(wrap)
+priv fn halves_of(all: Vec<Kept>, bottom: bool, long: bool, mut out: Vec<From>) {
+    let ours: u8 = if bottom { 2 } else { 1 }
+    let at: [u64; 2] = [0; 2]
+    let turn: u64 = 0
+    let idle: u64 = 0
+    while idle < 2 {
+        let half = if turn == 0 { ours } else { 3 - ours }
+        while at[turn] < all.len() && (if long { all[at[turn]].longs } else { all[at[turn]].short }) & half == 0 { at[turn] += 1 }
+        if at[turn] < all.len() {
+            out.push(all[at[turn]].half(half, long))
+            at[turn] += 1
+            idle = 0
+        } else { idle += 1 }
+        turn ^= 1
+    }
+}
+
 /// The oldest makes room for another.
 @overflow(wrap)
-priv fn Front4.slide(mut f: Front4, s: Seq, pool: Pool) needs { Own } {
+priv fn Front4.slide(mut f: Front4, s: Seq, now: u32, pool: Pool) needs { Own } {
     let most = 1i32 << s.num_bits.to_i32()
-    let _ = most
     while f.kept.len() > 0 && f.kept.len() >= std.num.max(s.refs, 1) {
         let (at, least): (u64, i32) = (f.kept.len(), 0)
-        for i in 0..f.kept.len() { if f.kept[i].long < 0 && (at == f.kept.len() || f.kept[i].wrap < least) {
-            at = i
-            least = f.kept[i].wrap
-        } }
+        for i in 0..f.kept.len() {
+            let k = f.kept[i]
+            let wrap = if k.num > now { k.num.to_i32() - most } else { k.num.to_i32() }
+            if k.longs == 0 && (at == f.kept.len() || wrap < least) {
+                at = i
+                least = wrap
+            }
+        }
         if at == f.kept.len() { at = 0 }
         f.leave(pool, f.kept[at].pic)
         let _ = try f.kept.remove(at)
     }
 }
 
-/// The picture at hand is complete: it's kept or not, and others may be let go.
+/// The picture at hand, or half of it, is complete: it's kept or not, and others may be let go.
+/// Whether everything begins anew.
 @overflow(wrap)
-priv fn Front4.finish(mut f: Front4, pool: Pool) -> Option<Vec<u8>> needs { Own } {
-    let j = std.mem.replace(mut f.job, .None)
-    let Some(job) = move j else { return .None }
+priv fn Front4.mark(mut f: Front4, pool: Pool) -> bool needs { Own } {
     let h = f.head.clone()
-    let s = job.seq
+    if !h.kept { return false }
+    let (pic, s): (Pic, Seq) = if f.job is .Some(j) { (j.pic, j.seq.clone()) } else { return false }
     let most = 1i32 << s.num_bits.to_i32()
+    for i in 0..f.kept.len() {
+        let k = f.kept[i]
+        k.wrap = if k.num > h.num { k.num.to_i32() - most } else { k.num.to_i32() }
+        f.kept[i] = k
+    }
+    let ours: u8 = if !h.field { 3 } else if h.bottom { 2 } else { 1 }
     let reset = false
-    let poc = job.poc
-    let num = h.num
-    if h.kept {
-        for i in 0..f.kept.len() {
-            let k = f.kept[i]
-            k.wrap = if k.num > h.num { k.num.to_i32() - most } else { k.num.to_i32() }
-            f.kept[i] = k
-        }
-        let mine = Kept { pic: job.pic, num, short: true, poc }
-        if h.fresh { if h.long {
-            mine.long = 0
-            mine.short = false
-        } } else if h.told {
-            for (op, a, b) in h.marks {
-                let want = h.num.to_i32() - a.to_i32() - 1
+    // The number it's given, if any.
+    let given: i32 = if h.fresh && h.long { 0 } else { -1 }
+    // Whether its other half was kept as usual: nothing has to go for this one.
+    let early = false
+    for k in f.kept { if h.field && f.halves == 3 && k.pic.slot == pic.slot && k.short != 0 { early = true } }
+    if !h.fresh && h.told {
+        let now = if h.field { 2 * h.num.to_i32() + 1 } else { h.num.to_i32() }
+        for (op, a, b) in h.marks {
+            let (short, half) = h.which_half(now - a.to_i32() - 1)
+            let (long, half_long) = h.which_half(a.to_i32())
+            for i in 0..f.kept.len() {
+                let k = f.kept[i]
                 match op {
-                    1 => f.drop_where(|k: Kept| -> bool { k.short && k.long < 0 && k.wrap == want }, pool)
-                    2 => f.drop_where(|k: Kept| -> bool { k.long == a.to_i32() }, pool)
+                    1 => if k.wrap == short { k.short &= ~half }
+                    2 => if k.long == long { k.longs &= ~half_long }
                     3 => {
-                        f.drop_where(|k: Kept| -> bool { k.long == b.to_i32() && k.wrap != want }, pool)
-                        for i in 0..f.kept.len() { if f.kept[i].short && f.kept[i].long < 0 && f.kept[i].wrap == want {
-                            let k = f.kept[i]
+                        if k.wrap == short && k.short & half != 0 {
+                            if k.long != b.to_i32() { k.longs = 0 }
+                            k.short &= ~half
+                            k.longs |= half
                             k.long = b.to_i32()
-                            k.short = false
-                            f.kept[i] = k
-                        } }
+                        } else if k.long == b.to_i32() { k.longs = 0 }
                     }
-                    4 => f.drop_where(|k: Kept| -> bool { k.long >= a.to_i32() }, pool)
+                    4 => if k.long >= a.to_i32() { k.longs = 0 }
                     5 => {
-                        f.drop_where(|k: Kept| -> bool { true }, pool)
+                        k.short = 0
+                        k.longs = 0
                         reset = true
                     }
-                    6 => {
-                        f.drop_where(|k: Kept| -> bool { k.long == a.to_i32() }, pool)
-                        mine.long = a.to_i32()
-                        mine.short = false
-                    }
+                    6 => if k.long == a.to_i32() && !(h.field && f.halves == 3 && k.pic.slot == pic.slot) { k.longs = 0 }
                     _ => {}
                 }
+                if k.longs == 0 { k.long = -1 }
+                f.kept[i] = k
             }
-            if f.kept.len() >= std.num.max(s.refs, 1) { f.slide(s, pool) }
-        } else { f.slide(s, pool) }
-        if reset {
-            mine.num = 0
-            mine.poc = 0
-            f.msb = 0
-            f.lsb = 0
-            f.last_num = 0
-            f.last_off = 0
+            if op == 5 { reset = true }
+            if op == 6 { given = a.to_i32() }
         }
-        f.keep(pool, job.pic)
-        f.kept.push(mine)
-        f.last_kept = mine.num
+        f.drop_where(|k: Kept| -> bool { k.short == 0 && k.longs == 0 }, pool)
     }
+    let mine = Kept { pic, num: h.num, halved: h.field, both: f.now }
+    let at: Option<u64> = .None
+    if h.field && f.halves == 3 { for i in 0..f.kept.len() { if f.kept[i].pic.slot == pic.slot && f.kept[i].num == h.num { at = .Some(i) } } }
+    if at is .Some(i) { mine = f.kept[i] } else if !early && f.kept.len() >= std.num.max(s.refs, 1) { f.slide(s, h.num, pool) }
+    if given >= 0 {
+        if mine.long != given { mine.longs = 0 }
+        mine.longs |= ours
+        mine.long = given
+    } else { mine.short |= ours }
+    if reset {
+        // Counted from here on.
+        let base = std.num.min(f.now[0], f.now[1])
+        for k in 0..2u64 { if f.now[k] != LAST { f.now[k] -= base } }
+        mine.num = 0
+        f.msb = 0
+        f.lsb = if h.bottom { 0 } else { f.now[0] }
+        f.last_num = 0
+        f.last_off = 0
+    }
+    mine.both = f.now
+    mine.poc = std.num.min(f.now[0], f.now[1])
+    if at is .Some(i) { f.kept[i] = mine } else {
+        f.keep(pool, pic)
+        f.kept.push(mine)
+    }
+    f.last_kept = mine.num
+    reset
+}
+
+/// Nothing more of the picture at hand comes: it may be made, and shown when it's its turn.
+@overflow(wrap)
+priv fn Front4.finish(mut f: Front4, pool: Pool) -> Option<Vec<u8>> needs { Own } {
+    if f.job is .None { return .None }
+    let reset = f.mark(pool)
+    let j = std.mem.replace(mut f.job, .None)
+    let Some(job) = move j else { return .None }
+    let s = job.seq
     if reset { f.show_all() }
     let look = Look { w: s.mw * 16, h: s.mh * 16, crop: s.crop, bits: s.bd, grey: s.grey, full: s.full, prim: s.prim, trans: s.trans, matrix: s.matrix, sar: s.sar }
-    f.waits.push(Wait { shown: Shown { pic: job.pic, time: f.time, look }, poc: if reset { 0 } else { poc } })
+    f.waits.push(Wait { shown: Shown { pic: job.pic, time: f.time, look }, poc: std.num.min(f.now[0], f.now[1]) })
     let n = s.reorder ?? s.room
-    while f.waits.len() > n { f.show_one() }
-    .Some(if f.eye { job.for_eye(h) } else { job.packed() })
+    // There's room for so many, whether they're kept or wait to be shown.
+    while f.waits.len() > n || f.waits.len() > 0 && f.filled() > s.room { f.show_one() }
+    .Some(if f.eye { job.for_eye(f.head.clone()) } else { job.packed() })
+}
+
+/// How many different pictures are kept or wait to be shown.
+@overflow(wrap)
+priv fn Front4.filled(f: Front4) -> u64 {
+    let slots: Vec<u32> = []
+    for k in f.kept { if !slots.contains(k.pic.slot) { slots.push(k.pic.slot) } }
+    for w in f.waits { if !slots.contains(w.shown.pic.slot) { slots.push(w.shown.pic.slot) } }
+    slots.len()
 }
 
 @overflow(wrap)

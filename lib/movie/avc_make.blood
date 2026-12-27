@@ -43,6 +43,15 @@ struct Make4 {
     room: u64 = 0, line: [u64; 3] = [0; 3], final: u64 = 0
     /// Where the planes begin, how far lines are apart, and how many bytes a point is.
     two: u64 = 1, y: u64 = 0, u: u64 = 0, v: u64 = 0, ys: u64 = 0, cs: u64 = 0
+    /// Which half is made: 0 is all of it, 1 the upper, 2 the lower; how many were before it, and
+    /// the picture as it is and its holder's, whatever half is made. Then everything's laid out as
+    /// if the half were a picture of its own.
+    half: u8 = 0, turns: u64 = 0, all: Pic = Pic {}, both: [i32; 2] = [0; 2], odd: u64 = 0
+    /// Whether pictures may come in halves: then nothing's made beyond their upper and lower edges.
+    loose: bool = false
+    /// How the movements ahead lie: as ours (0), or whole where we're half (1), or the other way
+    /// round (2); and where they begin.
+    col_way: u8 = 0, col_mv: u64 = 0, col_rf: u64 = 0, col_id: u64 = 0
 }
 
 /// Where things lie in `room`.
@@ -59,9 +68,20 @@ const IDS: u64 = 9280
 const KNOWN: u64 = 9472
 const PICS: u64 = 10240
 const LINES: u64 = 16384
+/// What's added to the height of colours, for each picture: halves don't lie on one another.
+const TINTS: u64 = 9728
+/// Lines of other pictures, with those beyond the edge.
+const PROPS: u64 = 0x80000
+
+/// The order numbers come in, for whole pictures and for halves.
+const SCAN4: [u8; 32] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15, 0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+const SCAN8: [u8; 128] = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63
+    0,8,16,1,9,24,32,17,2,25,40,48,56,33,10,3,18,41,49,57,26,11,4,19,34,42,50,58,27,12,5,20,35,43,51,59,28,13,6,21,36,44,52,60,29,14,22,37,45,53,61,30,7,15,38,46,54,62,23,31,39,47,55,63]
+/// Which likelihood says whether there's a number, in squares of eight in halves.
+priv const SIG8_HALF: [u8; 63] = [0,1,1,2,2,3,3,4,5,6,7,7,7,8,4,5,6,9,10,10,8,11,12,11,9,9,10,10,8,11,12,11,9,9,10,10,8,11,12,11,9,9,10,10,8,13,13,9,9,10,10,8,13,13,9,9,10,10,14,14,14,14,14]
 
 @overflow(wrap)
-fn Make4.ready(mut h: Make4, pic: Pic, seq: Seq, poc: i32, holder: Option<Pic>) {
+fn Make4.ready(mut h: Make4, pic: Pic, seq: Seq, holder: Option<Pic>) {
     let n = seq.mw * seq.mh
     if h.of.len() != n || h.mw != seq.mw {
         h.of = std.Vec.filled(n, 0u16)
@@ -79,28 +99,75 @@ fn Make4.ready(mut h: Make4, pic: Pic, seq: Seq, poc: i32, holder: Option<Pic>) 
         let line = seq.mw * 32 + 256
         assert LINES + 3 * line <= ROOM
         for c in 0..3u64 { h.line[c] = h.room + LINES + c * line + 128 }
-    } else { for i in 0..n { h.of[i] = 0 } }
-    h.pic = pic
+    }
+    h.all = pic
     h.two = if pic.wide { 2 } else { 1 }
-    h.y = pic.y
-    h.u = pic.u
-    h.v = pic.v
-    h.ys = pic.ys
-    h.cs = pic.cs
+    h.turns = 0
+    h.loose = !seq.whole
     h.seq = seq.clone()
-    h.poc = poc
     h.holder = holder
     h.mw = seq.mw
-    h.mh = seq.mh
     h.n64 = n * 64
     h.n4 = n * 4
     h.grey = seq.grey
     h.top = (1i32 << seq.bd.to_i32()) - 1
     h.top_c = (1i32 << seq.bdc.to_i32()) - 1
+}
+
+/// Begins with the whole picture (0), its upper half (1) or its lower one (2).
+@overflow(wrap)
+fn Make4.open(mut h: Make4, half: u8, holder: Option<Pic>) {
+    for i in 0..h.of.len() { h.of[i] = 0 }
+    let p = h.all
+    h.half = half
+    h.odd = if half == 0 { 0 } else { 1 }
+    h.mh = h.seq.mh >> h.odd
+    h.holder = holder
+    if half == 2 {
+        for k in 0..2u64 {
+            if k == 1 && holder is .None { break }
+            let o = if k == 0 { p } else { holder ?? p }
+            o.y += p.ys
+            o.u += p.cs
+            o.v += p.cs
+            if k == 0 { p = o } else { h.holder = .Some(o) }
+        }
+        p.mv += h.n64 / 2
+        p.refs += h.n4 / 2
+        p.ids += h.n4 / 2
+    }
+    p.ys <<= h.odd
+    p.cs <<= h.odd
+    p.h >>= h.odd
+    p.ch >>= h.odd
+    h.pic = p
+    h.y = p.y
+    h.u = p.u
+    h.v = p.v
+    h.ys = p.ys
+    h.cs = p.cs
     h.heads = []
     h.now = 0
     h.final = 0
     h.seen_col = 0
+    h.turns += 1
+}
+
+/// What hasn't come of the picture or half at hand is taken from the one before.
+@overflow(wrap)
+fn Make4.close(mut h: Make4, mut mem: World, next: u64) needs { std.Unsafe, Near, Own } { for at in next..(h.mw * h.mh) { h.lost(mut mem, at) } }
+
+/// Only one half came: the other one shows the same.
+@overflow(wrap)
+fn Make4.doubled(h: Make4, mut mem: World) {
+    let p = h.all
+    for c in 0..(if h.grey { 1u64 } else { 3 }) {
+        let (at, step, w, n) = match c { 0 => (p.y, p.ys, p.w, p.h), 1 => (p.u, p.cs, p.cw, p.ch), _ => (p.v, p.cs, p.cw, p.ch) }
+        for y in 0..(n / 2) {
+            let (a, b) = (at + 2 * y * step - EDGE * h.two, at + (2 * y + 1) * step - EDGE * h.two)
+            if h.half == 1 { copied(mut mem, b, a, (w + 2 * EDGE) * h.two) } else { copied(mut mem, a, b, (w + 2 * EDGE) * h.two) }
+        }
+    }
 }
 
 /// Makes a whole picture. What can't be read is taken from the one before.
@@ -113,7 +180,6 @@ fn Make4.make(mut h: Make4, mut mem: World, d: [u8], pool: Pool, mine: u64) need
     set_number(mine + 8, many)
     for k in 0..many { set_number(mine + 16 + k * 8, r.n(d)) }
     set_number(mine, pic.done)
-    let poc = r.n(d).to_i32()
     h.hasty = r.n(d) == 1
     let seqs: Map<u32, Seq> = Map.new()
     let (a, b) = r.span(d)
@@ -126,15 +192,14 @@ fn Make4.make(mut h: Make4, mut mem: World, d: [u8], pool: Pool, mine: u64) need
     }
     let (id, seq) = move x
     let holder: Option<Pic> = if r.n(d) == 1 { .Some(r.pic(d)) } else { .None }
-    h.ready(pic, seq, poc, holder)
+    h.ready(pic, seq, holder)
     seqs.insert(id, seq)
     let next: u64 = 0
-    let n = h.mw * h.mh
     let last: Vec<u8> = []
     for _ in 0..r.n(d) {
         let (a, b) = r.span(d)
         let set = d[a..b]
-        if h.now == 0 || set != last.view_of() {
+        if h.turns == 0 || set != last.view_of() {
             let got = try Set.read(set, seqs)
             if move got is .Ok(x) {
                 let (_, p) = move x
@@ -147,18 +212,29 @@ fn Make4.make(mut h: Make4, mut mem: World, d: [u8], pool: Pool, mine: u64) need
         }
         let (a, b) = r.span(d)
         let u = film.plain(d[a..b])
-        for l in 0..2u64 {
-            let list: Vec<From> = []
-            for _ in 0..r.n(d) {
-                let pic = r.pic(d)
-                let poc = r.n(d).to_i32()
-                list.push(From { pic, poc, long: r.n(d) == 1 })
-            }
-            h.lists[l] = move list
-        }
+        let both: [i32; 2] = [r.n(d).to_i32(), r.n(d).to_i32()]
+        let lists: [Vec<From>; 2] = [[], []]
+        for l in 0..2u64 { for _ in 0..r.n(d) {
+            let pic = r.pic(d)
+            let poc = r.n(d).to_i32()
+            let flags = r.n(d)
+            lists[l].push(From { pic, poc, long: flags & 1 == 1, half: (flags >> 1 & 3).to_u8(), halved: flags & 8 != 0, both: [r.n(d).to_i32(), r.n(d).to_i32()] })
+        } }
         let got = try Head.read(u, h.seq, h.set)
         let Ok(head) = move got else { continue }
         let first = head.first
+        let half: u8 = if !head.field { 0 } else if head.bottom { 2 } else { 1 }
+        if h.turns == 0 || half != h.half {
+            if h.turns > 0 {
+                if h.turns > 1 || half == 0 || h.half == 0 { continue }
+                h.close(mut mem, next)
+            }
+            h.open(half, holder)
+            next = 0
+        }
+        h.lists = move lists
+        h.poc = if half == 0 { std.num.min(both[0], both[1]) } else { both[(half - 1).to_u64()] }
+        h.both = both
         if first < next { continue }
         while next < first {
             h.lost(mut mem, next)
@@ -171,9 +247,12 @@ fn Make4.make(mut h: Make4, mut mem: World, d: [u8], pool: Pool, mine: u64) need
         h.distances(mut mem)
         next = h.slice(mut mem, move u, next)
     }
-    while next < n {
-        h.lost(mut mem, next)
-        next += 1
+    if h.turns == 0 { h.open(0, holder) }
+    h.close(mut mem, next)
+    if h.half != 0 {
+        if h.turns == 1 { h.doubled(mut mem) }
+        h.all.tell(1, ALL_DONE)
+        h.all.tell(0, ALL_DONE)
     }
     set_number(mine, 0)
     for k in 0..many { pool.drop(number(mine + 16 + k * 8).to_u32()) }
@@ -474,7 +553,7 @@ fn Make4.block(mut h: Make4, mut mem: World, at: u64) needs { std.Unsafe, Near, 
         let any = h.numbers(DC16, 16, if h.arith { h.dc_near(at, 0, l, a, side, up) } else { h.about(at, 0, 0, 0, l, a, side, up) })?
         if any > 0 {
             h.dc[at] |= 1
-            for i in 0..any { dc[film.ZIG4[h.spots[i].to_u64() & 15].to_u64()] = h.level[i] }
+            for i in 0..any { dc[SCAN4[(h.spots[i].to_u64() & 15) + 16 * h.odd & 31].to_u64()] = h.level[i] }
             let m = h.small[q % 6 * 16].to_i64()
             film.hadamard(mut dc)
             for i in 0..16u64 { dc[i] = (if q >= 36 { dc[i].to_i64() * m << (q / 6 - 6).to_i64() } else { dc[i].to_i64() * m + (1i64 << (5 - q / 6).to_i64()) >> (6 - q / 6).to_i64() }).to_i32() }
@@ -654,7 +733,7 @@ fn Make4.square(mut h: Make4, mut mem: World, n: u64, from: u64, q: u64, plane: 
     let s = q / 6
     let table = (plane * 6 + q % 6) * 16
     for i in 0..n {
-        let at = film.ZIG4[(h.spots[i].to_u64() & 15) + from & 15].to_u64()
+        let at = SCAN4[((h.spots[i].to_u64() & 15) + from & 15) + 16 * h.odd & 31].to_u64()
         let x = h.level[i] * h.small[table + at]
         let (k, v) = ((at & 3) << 2 | at >> 2, if q >= 24 { x << (s - 4).to_i32() } else { x + (1i32 << (3 - s).to_i32()) >> (4 - s).to_i32() })
         if h.pic.wide { p32(mut mem, h.room + k * 4, v.to_u32()) } else { p16(mut mem, h.room + k * 2, v.to_i16()) }
@@ -668,7 +747,7 @@ fn Make4.eight(mut h: Make4, mut mem: World, q: u64, from: u64, step: u64, n: u6
     let s = q / 6
     let table = ((if ones { 0u64 } else { 6 }) + q % 6) * 64
     for i in 0..n {
-        let at = film.ZIG8[h.spots[i].to_u64() * step + from & 63].to_u64()
+        let at = SCAN8[(h.spots[i].to_u64() * step + from & 63) + 64 * h.odd & 127].to_u64()
         let x = h.level[i] * h.large[table + at]
         let (k, v) = ((at & 7) << 3 | at >> 3, if q >= 36 { x << (s - 6).to_i32() } else { x + (1i32 << (5 - s).to_i32()) >> (6 - s).to_i32() })
         if h.pic.wide { p32(mut mem, h.room + k * 4, v.to_u32()) } else { p16(mut mem, h.room + k * 2, v.to_i16()) }
@@ -729,15 +808,15 @@ fn Make4.numbers(mut h: Make4, kind: u64, n: u64, near: u64) -> u64 fails { film
     let i: u64 = 0
     if kind == EIGHT {
         while i < 63 {
-            if m.bin(mut ctx, d, 402 + film.SIG8[i].to_u64()) == 1 {
+            if m.bin(mut ctx, d, if h.odd == 1 { 436 + SIG8_HALF[i].to_u64() } else { 402 + film.SIG8[i].to_u64() }) == 1 {
                 h.spots[count] = i.to_u8()
                 count += 1
-                if m.bin(mut ctx, d, 417 + film.LAST8[i].to_u64()) == 1 { break }
+                if m.bin(mut ctx, d, 417 + 34 * h.odd + film.LAST8[i].to_u64()) == 1 { break }
             }
             i += 1
         }
     } else {
-        let base = KIND_AT[kind]
+        let base = KIND_AT[kind] + 172 * h.odd
         while i < n - 1 {
             let k = if kind == DC2 { std.num.min(i, 2) } else { i }
             if m.bin(mut ctx, d, 105 + base + k) == 1 {
