@@ -76,7 +76,7 @@ Marked `+` are things the old programs can't do.
 - [x] `+` What files say about themselves: singer, camera, place, font; `efblood about`
 - [x] Decoders of our own or Blood's: PNG, JPEG, WebP, GIF, BMP, TIFF, SVG, AVIF, HEIC, H.264, H.265, VP9, AV1; raw photos through the picture inside them. Not: interlaced H.264, tiled H.265, MPEG-1/2, DivX, WMV, WOFF2, film grain
 - [ ] `+` Playing sound and films: H.264 with sound, captions and tracks play in a window of their own; more to come
-- [x] `+` GIFs move in the preview and are made from films; `efblood convert film.mp4 to gif`
+- [x] `+` GIFs move in the preview and are made from films; `efblood convert film.mp4 gif`
 - [x] `+` Pictures into other kinds, by right click and with `efblood convert`
 
 ## Storage
