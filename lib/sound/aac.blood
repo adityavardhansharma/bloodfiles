@@ -23,7 +23,9 @@ pub struct Aac {
     index: u64, setup: u32
     steps: Codes, books: Vec<Codes>, voices: Vec<Voice>, long: Wave, short: Wave
     /// Rising windows: round and Kaiser's, long and short.
-    rise: [Vec<f32>; 2], quick: [Vec<f32>; 2], power: Vec<f32>, seed: u32, line: Vec<f32>
+    rise: [Vec<f32>; 2], quick: [Vec<f32>; 2], power: Vec<f32>, loud: [f32; 256], seed: u32, line: Vec<f32>, wave: Vec<f32>, both: Vec<f32>
+    /// What each code of the small books says, four or two numbers.
+    says: Vec<f32>
     /// Where each voice of the stream goes, when the stream says so itself.
     order: Vec<u8>
 }
@@ -76,9 +78,15 @@ pub fn Aac.new(setup: [u8], rate: u32, channels: u32) -> Aac fails { Trouble } {
     if t.bit() { fail Trouble.Unsupported }
     if t.bit() { t.at += 14 }
     t.at += 1
-    let a = Aac { rate: freq, channels: 0, index, setup: ch, steps: Codes.new(AAC_STEP_CODES, AAC_STEP_BITS, 9), books: [], voices: [], long: Wave.new(2048), short: Wave.new(256), rise: [round(1024), kaiser(1024, 4.0)], quick: [round(128), kaiser(128, 6.0)], power: [], seed: 0x1F2E3D4C, line: std.Vec.filled(1024, 0.0f32), order: [] }
+    let a = Aac { rate: freq, channels: 0, index, setup: ch, steps: Codes.new(AAC_STEP_CODES, AAC_STEP_BITS, 9), books: [], voices: [], long: Wave.new(2048), short: Wave.new(256), rise: [round(1024), kaiser(1024, 4.0)], quick: [round(128), kaiser(128, 6.0)], power: [], loud: [0.0; 256], seed: 0x1F2E3D4C, line: std.Vec.filled(1024, 0.0f32), wave: std.Vec.filled(1024, 0.0f32), both: std.Vec.filled(1024, 0.0f32), says: [], order: [] }
     for b in 0..11u64 { a.books.push(Codes.new(AAC_CODES[AAC_FROM[b]..AAC_FROM[b + 1]], AAC_BITS[AAC_FROM[b]..AAC_FROM[b + 1]], 9)) }
     for i in 0..8192u64 { a.power.push(std.f64.pow(i.to_f64(), 4.0 / 3.0).to_f32()) }
+    for i in 0..256u64 { a.loud[i] = (std.f64.pow(2.0, (i.to_f64() - 100.0) / 4.0) / 32768.0).to_f32() }
+    // Fours of -1 to 1, fours of 0 to 2, twos of -4 to 4.
+    let two = a.power[2]
+    for v in 0..81u64 { for q in [v / 27, v / 9 % 3, v / 3 % 3, v % 3] { a.says.push(q.to_f32() - 1.0) } }
+    for v in 0..81u64 { for q in [v / 27, v / 9 % 3, v / 3 % 3, v % 3] { a.says.push(if q == 2 { two } else { q.to_f32() }) } }
+    for v in 0..81u64 { for q in [v / 9, v % 9] { a.says.push(if q >= 4 { a.power[q - 4] } else { 0.0 - a.power[4 - q] }) } }
     if ch == 0 {
         t.at += 4
         a.program(mut t)
@@ -168,7 +176,18 @@ pub fn Aac.packet(mut a: Aac, d: [u8], mut out: Vec<f32>) fails { Trouble } {
         a.sound(v)
         // Left, right, middle, low, then those at the back: the usual order everywhere else.
         let to = if a.setup == 3 || a.setup >= 5 && a.setup <= 7 { match v { 0 => 2u64, 1 => 0, 2 => 1, _ => if low == .Some(v) { 3 } else if low is .Some(_) { v + 1 } else { v } } } else if a.setup == 4 { match v { 0 => 2u64, 1 => 0, 2 => 1, _ => v } } else { v }
-        if to < n { for i in 0..1024u64 { out[base + i * n + to] = a.line[i] } }
+        if n == 1 { for i in 0..1024u64 { out[base + i] = a.line[i] } } else if n == 2 && seen == 2 {
+            // Both at once, when both are there.
+            if v == 0 { std.mem.swap(mut a.line, mut a.both) } else {
+                let i: u64 = 0
+                while i < 1024 {
+                    let (l, r) = (at8(a.both, i), at8(a.line, i))
+                    to8(mut out, base + 2 * i, std.simd.f32x8.from_array([l.lane(0), r.lane(0), l.lane(1), r.lane(1), l.lane(2), r.lane(2), l.lane(3), r.lane(3)]))
+                    to8(mut out, base + 2 * i + 8, std.simd.f32x8.from_array([l.lane(4), r.lane(4), l.lane(5), r.lane(5), l.lane(6), r.lane(6), l.lane(7), r.lane(7)]))
+                    i += 8
+                }
+            }
+        } else if to < n { for i in 0..1024u64 { out[base + i * n + to] = a.line[i] } }
     }
 }
 
@@ -295,9 +314,12 @@ priv fn Aac.voice(mut a: Aac, mut t: Taps, v: u64, shared: Option<Cut>) fails { 
     a.voices[v].filters = filters
     // The numbers themselves.
     let x = std.mem.take(mut a.voices[v].x)
-    for i in 0..1024u64 { x[i] = 0.0 }
+    let i: u64 = 0
+    while i < 1024 {
+        to8(mut x, i, all8(0.0))
+        i += 8
+    }
     let win: u64 = 0
-    let raw: [i32; 1024] = [0; 1024]
     for g in 0..c.groups {
         for b in 0..c.bands {
             let i = if c.short { g * 16 + b } else { b }
@@ -318,9 +340,8 @@ priv fn Aac.voice(mut a: Aac, mut t: Taps, v: u64, shared: Option<Cut>) fails { 
                     for j in from..to { x[base + j] *= by }
                     continue
                 }
-                let by = std.f32.exp2((step[i].to_f32() - 100.0) / 4.0) / 32768.0
-                read_band(mut t, a.books[k - 1], k, mut raw, base + from, base + to)
-                for j in (base + from)..(base + to) { x[j] = if raw[j] < 0 { 0.0 - a.power[(0 - raw[j]).to_u64() & 8191] * by } else { a.power[raw[j].to_u64() & 8191] * by } }
+                a.read_band(mut t, k, mut x, base + from, base + to)
+                louder(mut x, base + from, base + to, a.loud[step[i].to_u64() & 255])
             }
             if t.over() { fail Trouble.Broken }
         }
@@ -334,9 +355,13 @@ priv fn Aac.voice(mut a: Aac, mut t: Taps, v: u64, shared: Option<Cut>) fails { 
         let b: u64 = 0
         while b + 1 < c.bands && a.edge(false, b + 1) <= p { b += 1 }
         if book[b] == 0 || book[b] >= 13 { continue }
-        raw[p] = if raw[p] > 0 { raw[p] + amp[i].to_i32() } else { raw[p] - amp[i].to_i32() }
-        let by = std.f32.exp2((step[b].to_f32() - 100.0) / 4.0) / 32768.0
-        x[p] = if raw[p] < 0 { 0.0 - a.power[(0 - raw[p]).to_u64() & 8191] * by } else { a.power[raw[p].to_u64() & 8191] * by }
+        let by = a.loud[step[b].to_u64() & 255]
+        // As it was written, before it was made louder.
+        let was = std.f64.round(std.f64.pow((x[p] / by).abs().to_f64(), 0.75)).to_i32()
+        if x[p] < 0.0 { was = -was }
+        was = if was > 0 { was + amp[i].to_i32() } else { was - amp[i].to_i32() }
+        let to = a.power[was.abs().to_u64() & 8191] * by
+        x[p] = if was < 0 { -to } else { to }
     }
     a.voices[v].x = move x
     a.voices[v].book = book
@@ -346,47 +371,72 @@ priv fn Aac.voice(mut a: Aac, mut t: Taps, v: u64, shared: Option<Cut>) fails { 
 @overflow(wrap)
 priv fn random(s: u32) -> u32 { s * 1664525 + 1013904223 }
 
-/// The numbers of a band: by fours or twos.
+/// The numbers of a band, by fours or twos, not yet as loud as they are.
+@inline
 @overflow(wrap)
-priv fn read_band(mut t: Taps, c: Codes, k: u64, mut x: [i32; 1024], from: u64, to: u64) {
-    let i = from
-    if k <= 4 {
-        while i + 4 <= to {
-            let v = t.code(c).to_i32()
-            let q: [i32; 4] = [v / 27, v / 9 % 3, v / 3 % 3, v % 3]
+priv fn Aac.read_band(a: Aac, mut t: Taps, k: u64, mut x: [f32], from: u64, to: u64) {
+    let (i, p, d) = (from, t.at, t.d.view_of())
+    let (first, short, bits, more) = (a.books[k - 1].first.view_of(), 64 - a.books[k - 1].bits, a.books[k - 1].bits, 64 - a.books[k - 1].more)
+    let says = a.says.view_of()
+    let power = a.power.view_of()
+    let size: u32 = match k { 7 | 8 => 8, 9 | 10 => 13, _ => 17 }
+    while i < to {
+        let o = p >> 3
+        if o + 8 > d.len() {
+            // Far behind the end: that's found out later.
+            t.at = t.end + 64
+            return
+        }
+        let w = std.bytes.load_u64_be(d, o) << (p & 7)
+        let e = first[w >> short]
+        if e & 255 == 255 { e = first[(e >> 8).to_u64() + (w << bits >> more)] }
+        let (n, v) = ((e & 255).to_u64(), e >> 8)
+        if n == 0 {
+            t.at = t.end + 64
+            return
+        }
+        w = w << n
+        p += n
+        if k <= 2 {
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(says, v.to_u64() * 4), mut x, i)
+            i += 4
+        } else if k <= 4 {
             for j in 0..4u64 {
-                let n = q[j]
-                if k <= 2 { n -= 1 } else if n != 0 { if t.bit() { n = 0 - n } }
-                x[i + j] = n
+                let u = std.f32.to_bits(says[324 + v.to_u64() * 4 + j])
+                let any: u64 = if u != 0 { 1 } else { 0 }
+                x[i + j] = std.f32.from_bits(u | (if u != 0 { (w >> 63).to_u32() << 31 } else { 0 }))
+                w = w << any
+                p += any
             }
             i += 4
-        }
-        return
-    }
-    let (size, off): (i32, i32) = match k { 5 | 6 => (9, 4), 7 | 8 => (8, 0), 9 | 10 => (13, 0), _ => (17, 0) }
-    while i + 2 <= to {
-        let v = t.code(c).to_i32()
-        let (a, b) = (v / size - off, v % size - off)
-        if k > 6 {
-            let (sa, sb) = (a != 0 && t.bit(), b != 0 && t.bit())
+        } else if k <= 6 {
+            x[i] = says[648 + v.to_u64() * 2]
+            x[i + 1] = says[649 + v.to_u64() * 2]
+            i += 2
+        } else {
+            let (m, n) = (v / size, v % size)
+            let (ka, kb): (u64, u64) = (if m != 0 { 1 } else { 0 }, if n != 0 { 1 } else { 0 })
+            let sa = if m != 0 { (w >> 63).to_u32() << 31 } else { 0 }
+            w = w << ka
+            let sb = if n != 0 { (w >> 63).to_u32() << 31 } else { 0 }
+            w = w << kb
+            p += ka + kb
             if k == 11 {
-                if a == 16 { a = far(mut t) }
-                if b == 16 { b = far(mut t) }
+                // Too large for the code: how many bits, then the number.
+                for j in 0..2u64 { if (if j == 0 { m } else { n }) == 16 {
+                    let l = std.num.min((~w).leading_zeros(), 9)
+                    let z = (w << (l + 1) >> (60 - l)).to_u32() + (16u32 << l.to_u32())
+                    w = w << (2 * l + 5)
+                    p += 2 * l + 5
+                    if j == 0 { m = z } else { n = z }
+                } }
             }
-            if sa { a = 0 - a }
-            if sb { b = 0 - b }
+            x[i] = std.f32.from_bits(std.f32.to_bits(power[m.to_u64() & 8191]) | sa)
+            x[i + 1] = std.f32.from_bits(std.f32.to_bits(power[n.to_u64() & 8191]) | sb)
+            i += 2
         }
-        x[i] = a
-        x[i + 1] = b
-        i += 2
     }
-}
-
-/// A number too large for the code.
-priv fn far(mut t: Taps) -> i32 {
-    let n: u64 = 4
-    while t.bit() && n < 13 { n += 1 }
-    (1i32 << n.to_i32()) + t.n(n).to_i32()
+    t.at = p
 }
 
 /// Two channels that belong together.
@@ -416,11 +466,15 @@ priv fn Aac.pair(mut a: Aac, mut t: Taps, v: u64) fails { Trouble } {
                     let by = std.f32.exp2(0.0 - a.voices[v + 1].step[i].to_f32() / 4.0)
                     if (two == 14) != mid[i] { by = 0.0 - by }
                     for j in (base + from)..(base + to) { y[j] = x[j] * by }
-                } else if mid[i] && one < 13 && two < 13 { for j in (base + from)..(base + to) {
-                    let (m, s) = (x[j], y[j])
-                    x[j] = m + s
-                    y[j] = m - s
-                } }
+                } else if mid[i] && one < 13 && two < 13 { 
+                    let j = base + from
+                    while j + 4 <= base + to {
+                        let (m, s) = (std.simd.f32x4.load_slice(x, j), std.simd.f32x4.load_slice(y, j))
+                        std.simd.f32x4.store_slice(m + s, mut x, j)
+                        std.simd.f32x4.store_slice(m - s, mut y, j)
+                        j += 4
+                    }
+                }
             }
         }
         win += c.many[g].to_u64()
@@ -470,7 +524,7 @@ priv fn Aac.sound(mut a: Aac, v: u64) {
     let (x, over) = (std.mem.take(mut a.voices[v].x), std.mem.take(mut a.voices[v].over))
     let (old, new) = (a.voices[v].old_shape.to_u64(), c.shape.to_u64())
     let m = std.mem.take(mut a.line)
-    let out = std.Vec.filled(1024, 0.0f32)
+    let out = std.mem.take(mut a.wave)
     if !c.short {
         a.long.back(x, 0, 1, mut m, 0, 1.0 / 1024.0)
         if c.kind == 3 {
@@ -480,9 +534,11 @@ priv fn Aac.sound(mut a: Aac, v: u64) {
             for i in 576..1024u64 { out[i] = over[i] + m[i - 512] }
         } else {
             let r = a.rise[old].view_of()
-            for i in 0..512u64 {
-                out[i] = over[i] - m[511 - i] * r[i]
-                out[512 + i] = over[512 + i] + m[i] * r[512 + i]
+            let i: u64 = 0
+            while i < 512 {
+                to8(mut out, i, at8(over, i) - turned_back(at8(m, 504 - i)) * at8(r, i))
+                to8(mut out, 512 + i, mad(at8(m, i), at8(r, 512 + i), at8(over, 512 + i)))
+                i += 8
             }
         }
         if c.kind == 1 {
@@ -491,9 +547,11 @@ priv fn Aac.sound(mut a: Aac, v: u64) {
             for i in 576..1024u64 { over[i] = 0.0 }
         } else {
             let r = a.rise[new].view_of()
-            for i in 0..512u64 {
-                over[i] = m[512 + i] * r[1023 - i]
-                over[512 + i] = m[1023 - i] * r[511 - i]
+            let i: u64 = 0
+            while i < 512 {
+                to8(mut over, i, at8(m, 512 + i) * turned_back(at8(r, 1016 - i)))
+                to8(mut over, 512 + i, turned_back(at8(m, 1016 - i) * at8(r, 504 - i)))
+                i += 8
             }
         }
     } else {
@@ -520,6 +578,7 @@ priv fn Aac.sound(mut a: Aac, v: u64) {
     a.voices[v].x = move x
     a.voices[v].over = move over
     a.line = move out
+    a.wave = move m
 }
 
 /// Forgets what was before: after a jump.
