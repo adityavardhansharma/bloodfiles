@@ -1,0 +1,134 @@
+/// What a folder took before: every survey leaves a short note, and the next one says what grew.
+namespace stock
+
+/// Folders that take less than this aren't written down.
+const WORTH: u64 = 1 << 20
+/// So many notes are kept for one place, and not more than one an hour.
+const NOTES: u64 = 60
+
+pub struct Note {
+    pub at: i64
+    pub files: u64
+    pub held: u64
+    /// Folders by path below the root, sorted, and what they took.
+    pub dirs: Vec<(Vec<u8>, u64)>
+}
+
+/// What grew, or shrank: a folder, and from what to what.
+pub struct Grown { pub path: Vec<u8>, pub was: u64, pub is: u64 }
+
+priv fn key_of(root: [u8]) -> str {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for c in root { h = (h ^ c.to_u64()).wrapping_mul(0x100_0000_01B3) }
+    "${h}"
+}
+
+priv fn folder_for(state: [u8], root: [u8]) -> Vec<u8> { disk.join(disk.join(state, "storage"), std.bytes.of_str(key_of(root))) }
+
+/// When notes were made of `root`, the newest first.
+pub fn notes(state: [u8], root: [u8]) -> Vec<i64> needs { std.os.Libc } {
+    let out: Vec<i64> = []
+    if (try disk.list_path(folder_for(state, root), false)) is .Ok(l) {
+        for e in l.entries {
+            let n: Option<i64> = try std.num.parse_i64(std.text.from_utf8_lossy(l.name(e)))
+            if n is .Some(n) { out.push(n) }
+        }
+    }
+    out.sort_by(|a: i64, b: i64| -> std.Ordering { b.cmp(a) })
+    out
+}
+
+/// Notes down what everything takes now. `now` in seconds.
+pub fn Survey.note(s: Survey, state: [u8], now: i64) needs { std.os.Libc } {
+    let dir = folder_for(state, s.root)
+    let _ = try std.os.mkdir_all(std.text.from_utf8_lossy(dir))
+    let d = s.dirs[0]
+    let b: Vec<u8> = []
+    b.push_bytes(std.bytes.of_str("${d.files} ${d.held}\n"))
+    let all: Vec<(Vec<u8>, u64)> = []
+    for i in 1..s.dirs.len() { if s.dirs[i].held >= WORTH { all.push((disk.below(s.path(i), s.root).to_vec(), s.dirs[i].held)) } }
+    all.sort_unstable_by(|a: (Vec<u8>, u64), b: (Vec<u8>, u64)| -> std.Ordering { std.bytes.cmp(a.0, b.0) })
+    for x in all {
+        b.push_bytes(std.bytes.of_str("${x.1} "))
+        b.push_bytes(x.0)
+        b.push(0)
+    }
+    let old = notes(state, s.root)
+    // One of the last hour gives way to this one.
+    for i in 0..old.len() { if i + 1 >= NOTES || i == 0 && old.len() > 1 && now - old[0] < 3600 { let _ = try std.os.unlink_bytes(disk.join(dir, std.bytes.of_str("${old[i]}"))) } }
+    let _ = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(disk.join(dir, std.bytes.of_str("$now"))), b)
+}
+
+pub fn note_of(state: [u8], root: [u8], at: i64) -> Option<Note> needs { std.os.Libc } {
+    let Some(b) = disk.read(disk.join(folder_for(state, root), std.bytes.of_str("$at"))) else { return .None }
+    let out = Note { at, files: 0, held: 0, dirs: [] }
+    let end = b.view_of().find_byte(0, b.len(), 10)
+    let gap = b.view_of().find_byte(0, end, 32)
+    out.files = number(b.view_range(0, gap))
+    out.held = number(b.view_range(std.num.min(gap + 1, end), end))
+    let i = end + 1
+    while i < b.len() {
+        let to = b.view_of().find_byte(i, b.len(), 0)
+        let gap = b.view_of().find_byte(i, to, 32)
+        if gap < to { out.dirs.push((b.view_range(gap + 1, to).to_vec(), number(b.view_range(i, gap)))) }
+        i = to + 1
+    }
+    .Some(out)
+}
+
+priv fn number(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in b { if c >= '0' && c <= '9' { n = n.wrapping_mul(10).wrapping_add((c - '0').to_u64()) } }
+    n
+}
+
+/// What changed since a note, the largest change first. A folder is left out when one in it
+/// changed just as much: that says it better.
+pub fn Survey.grown(s: Survey, n: Note, least: u64) -> Vec<Grown> {
+    let was: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..n.dirs.len() { let _ = was.insert(n.dirs[i].0.clone(), i) }
+    let seen: Vec<bool> = Vec.filled(n.dirs.len(), false)
+    // By how much each changed.
+    let by: Vec<i64> = Vec.filled(s.dirs.len(), 0)
+    let before: Vec<u64> = Vec.filled(s.dirs.len(), 0)
+    let known: Vec<bool> = Vec.filled(s.dirs.len(), false)
+    let out: Vec<Grown> = []
+    by[0] = s.dirs[0].held.to_i64() - n.held.to_i64()
+    before[0] = n.held
+    known[0] = true
+    for i in 1..s.dirs.len() {
+        let d = s.dirs[i]
+        // Without a note it was below the limit: new, or it grew past it.
+        if d.held < WORTH / 2 && !known[d.up.to_u64()] { continue }
+        if d.held < WORTH / 2 { continue }
+        let path = disk.below(s.path(i), s.root).to_vec()
+        match was.lookup(path) {
+            .Some(k) => {
+                seen[k] = true
+                before[i] = n.dirs[k].1
+            }
+            .None => {}
+        }
+        known[i] = true
+        by[i] = d.held.to_i64() - before[i].to_i64()
+    }
+    // The largest change among those right in each.
+    let inner: Vec<i64> = Vec.filled(s.dirs.len(), 0)
+    for i in 1..s.dirs.len() { if known[i] && by[i].abs() > inner[s.dirs[i].up.to_u64()].abs() { inner[s.dirs[i].up.to_u64()] = by[i] } }
+    for i in 1..s.dirs.len() {
+        if !known[i] || by[i].unsigned_abs() < least { continue }
+        // Nine tenths of it happened in one folder in it.
+        if inner[i].abs() * 10 > by[i].abs() * 9 && (inner[i] > 0) == (by[i] > 0) { continue }
+        out.push(Grown { path: s.path(i), was: before[i], is: s.dirs[i].held })
+    }
+    for k in 0..n.dirs.len() {
+        if seen[k] || n.dirs[k].1 < least { continue }
+        let up = disk.parent(n.dirs[k].0).to_vec()
+        // Only the topmost of what's gone.
+        if was.lookup(up) is .Some(u) { if !seen[u] { continue } }
+        if s.at(disk.join(s.root, n.dirs[k].0)) is .Some(_) { continue }
+        out.push(Grown { path: disk.join(s.root, n.dirs[k].0), was: n.dirs[k].1, is: 0 })
+    }
+    out.sort_by(|a: Grown, b: Grown| -> std.Ordering { (b.is.to_i64() - b.was.to_i64()).abs().cmp((a.is.to_i64() - a.was.to_i64()).abs()) })
+    out
+}

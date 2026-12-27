@@ -1,0 +1,135 @@
+/// What the computer's memory is used for, and by which programs.
+namespace stock
+
+pub struct Eater {
+    /// What the program is called, and how many of it run.
+    pub name: str
+    pub runs: u64
+    /// Its fair share: what several programs use together is divided among them.
+    pub held: u64
+    /// What of it lies on the disk for want of room.
+    pub swapped: u64
+    /// Those that can be told to end.
+    pub pids: Vec<u32>
+    pub mine: bool
+}
+
+pub struct Memory {
+    pub all: u64
+    /// What a program could still get.
+    pub free: u64
+    /// Files kept in memory because they may be wanted again: given up as soon as there's need.
+    pub files: u64
+    /// Files in folders that only exist in memory.
+    pub shared: u64
+    pub kernel: u64
+    pub swap: u64
+    pub swap_free: u64
+    /// What takes most first.
+    pub eaters: Vec<Eater>
+}
+
+/// The number after `name` in a file of such lines, in bytes.
+priv fn line_of(b: [u8], name: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < b.len() {
+        let end = b.find_byte(at, b.len(), 10)
+        if end - at > name.len() && b[at..(at + name.len())] == name { return number(b[(at + name.len())..end]) * 1024 }
+        at = end + 1
+    }
+    0
+}
+
+struct Seen { pid: u32, up: u32, name: Vec<u8>, held: u64, swapped: u64, mine: bool }
+
+/// The program in a process: the file it was started from, or what it calls itself.
+priv fn look(pid: u32, me: u32) -> Option<Seen> needs { std.os.Libc } {
+    let dir = std.bytes.of_str("/proc/$pid")
+    let Some(stat) = disk.read(disk.join(dir, "status")) else { return .None }
+    // Threads of the kernel have no memory of their own.
+    if line_of(stat, b"VmRSS:") == 0 { return .None }
+    let name = stat.view_range(std.num.min(6, stat.len()), stat.view_of().find_byte(0, stat.len(), 10)).to_vec()
+    let words = disk.read_upto(disk.join(dir, "cmdline"), 4096) ?? []
+    let first = words.view_range(0, words.view_of().find_byte(0, words.len(), 0))
+    let leaf = disk.name_of(first)
+    // The kernel cuts names off after 15 letters.
+    if leaf.len() > name.len() && leaf[0..name.len()] == name.view_of() && leaf.find_byte(0, leaf.len(), ' ') == leaf.len() { name = leaf.to_vec() }
+    let up = (line_of(stat, b"PPid:") / 1024).to_u32()
+    let owner = (line_of(stat, b"Uid:") / 1024).to_u32()
+    let share = disk.read(disk.join(dir, "smaps_rollup")) ?? []
+    let (held, swapped) = if share.len() > 0 { (line_of(share, b"Pss:"), line_of(share, b"SwapPss:")) } else { (line_of(stat, b"RssAnon:") + line_of(stat, b"RssShmem:"), line_of(stat, b"VmSwap:")) }
+    .Some(Seen { pid, up, name, held, swapped, mine: owner == me })
+}
+
+/// What a browser or an editor calls its parts belongs to it: those with the name of the program
+/// that started them, and helpers of one.
+priv fn family(all: Vec<Seen>, i: u64, by_pid: Map<u32, u64>) -> u64 {
+    let at = i
+    for _ in 0..12 {
+        let Some(u) = by_pid.lookup(all[at].up) else { return at }
+        let (a, b) = (all[at].name.view_of(), all[u].name.view_of())
+        if a == b || helper(a) && !shell(b) { at = u } else { return at }
+    }
+    at
+}
+
+priv const HELPERS: [[u8]; 9] = [b"Web Content", b"Isolated Web Co", b"WebExtensions", b"Privileged Cont", b"RDD Process", b"Socket Process", b"Utility Process", b"forkserver", b"chrome_crashpad"]
+priv const SHELLS: [[u8]; 10] = [b"systemd", b"bash", b"zsh", b"fish", b"sh", b"Hyprland", b"init", b"login", b"sshd", b"uwsm"]
+
+priv fn helper(n: [u8]) -> bool {
+    for h in HELPERS { if n.starts_with(h) { return true } }
+    false
+}
+
+priv fn shell(n: [u8]) -> bool {
+    for h in SHELLS { if n == h { return true } }
+    false
+}
+
+pub fn memory() -> Memory needs { std.os.Libc, std.tasks.Tasks } {
+    let b = disk.read("/proc/meminfo") ?? []
+    let m = Memory {
+        all: line_of(b, b"MemTotal:"), free: line_of(b, b"MemAvailable:"), files: line_of(b, b"Cached:") + line_of(b, b"Buffers:") - std.num.min(line_of(b, b"Shmem:"), line_of(b, b"Cached:"))
+        shared: line_of(b, b"Shmem:"), kernel: line_of(b, b"SUnreclaim:") + line_of(b, b"KernelStack:") + line_of(b, b"PageTables:"), swap: line_of(b, b"SwapTotal:"), swap_free: line_of(b, b"SwapFree:"), eaters: []
+    }
+    let pids: Vec<u32> = []
+    if (try disk.list_path("/proc", false)) is .Ok(l) {
+        for e in l.entries {
+            let n = l.name(e)
+            if n[0] >= '1' && n[0] <= '9' { pids.push(number(n).to_u32()) }
+        }
+    }
+    let me = match disk.stat("/proc/self") { .Some(s) => s.uid, .None => 0 }
+    let next = std.sync.Atomic.new<u64>(0)
+    let all: Vec<Seen> = []
+    for part in move std.tasks.run_workers<Vec<Seen>>(std.num.min(std.os.cpu_count(), 8), |_w: u64| -> Vec<Seen> {
+        let mine: Vec<Seen> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= pids.len() { break }
+            if look(pids[i], me) is .Some(s) { mine.push(move s) }
+        }
+        mine
+    }) { all.append_move(move part) }
+    let _ = std.sync.Atomic.into_inner(move next)
+    let by_pid: Map<u32, u64> = Map.new()
+    for i in 0..all.len() { let _ = by_pid.insert(all[i].pid, i) }
+    let at_name: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..all.len() {
+        let h = family(all, i, by_pid)
+        let k = match at_name.lookup(all[h].name) {
+            .Some(k) => k
+            .None => {
+                let _ = at_name.insert(all[h].name.clone(), m.eaters.len())
+                m.eaters.push(Eater { name: std.text.from_utf8_lossy(all[h].name), runs: 0, held: 0, swapped: 0, pids: [], mine: all[h].mine })
+                m.eaters.len() - 1
+            }
+        }
+        m.eaters[k].held += all[i].held
+        m.eaters[k].swapped += all[i].swapped
+        m.eaters[k].runs += 1
+        m.eaters[k].pids.push(all[i].pid)
+    }
+    m.eaters.sort_by(|a: Eater, b: Eater| -> std.Ordering { if a.held != b.held { b.held.cmp(a.held) } else { a.name.cmp(b.name) } })
+    m
+}

@@ -1,0 +1,112 @@
+/// Files with the same contents. First those of one size, then those that start alike, and only
+/// what's left is read whole.
+namespace stock
+
+/// This much of each is compared before any is read whole.
+const HEAD: u64 = 16 * 1024
+
+pub struct Twins {
+    pub size: u64
+    pub held: u64
+    /// Which part, and which file of it.
+    pub files: Vec<(u32, u32)>
+}
+
+/// What the others take that needn't be there.
+pub fn Twins.waste(t: Twins) -> u64 { t.held * (t.files.len() - 1) }
+
+@derive(Copy)
+struct One { part: u32, at: u32, size: u64, sum: [u8; 32] }
+
+priv fn order(a: One, b: One) -> std.Ordering {
+    if a.size != b.size { return b.size.cmp(a.size) }
+    std.bytes.cmp(a.sum, b.sum)
+}
+
+priv fn sum_of(path: [u8], most: u64, mut buf: Vec<u8>, g: Gauge) -> Option<[u8; 32]> needs { std.os.Libc } {
+    let opened = try std.os.open_bytes(path, std.os.O_RDONLY | 0x800, 0)
+    let Ok(fd) = move opened else { return .None }
+    let h = std.hash.Blake3.new()
+    let left = most
+    let ok = true
+    while left > 0 {
+        buf.clear()
+        let want = std.num.min(left, 256 * 1024)
+        match (try buf.read_from_fd_upto(fd, want)) {
+            .Ok(n) => {
+                if n == 0 { break }
+                h.update(buf)
+                left -= n
+                if n < want { break }
+            }
+            .Err(_) => {
+                ok = false
+                break
+            }
+        }
+        if g.stop.load(.Relaxed) {
+            ok = false
+            break
+        }
+    }
+    std.os.close_quiet(move fd)
+    if ok { .Some(h.finish()) } else { .None }
+}
+
+/// Only those that aren't alone, side by side.
+priv fn alike(move all: Vec<One>) -> Vec<One> {
+    all.sort_unstable_by(|a: One, b: One| -> std.Ordering { order(a, b) })
+    let out: Vec<One> = []
+    for i in 0..all.len() { if i > 0 && order(all[i - 1], all[i]) == .Equal || i + 1 < all.len() && order(all[i], all[i + 1]) == .Equal { out.push(all[i]) } }
+    out
+}
+
+priv fn sift(s: Survey, list: Vec<One>, most: u64, g: Gauge) -> Vec<One> needs { std.os.Libc, std.tasks.Tasks } {
+    let next = std.sync.Atomic.new<u64>(0)
+    let all: Vec<One> = []
+    for part in move std.tasks.run_workers<Vec<One>>(if list.len() < 4 { 1 } else { std.os.cpu_count() }, |_w: u64| -> Vec<One> {
+        let mine: Vec<One> = []
+        let buf: Vec<u8> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= list.len() || g.stop.load(.Relaxed) { break }
+            let c = list[i]
+            let f = s.parts[c.part.to_u64()].files[c.at.to_u64()]
+            if sum_of(s.file_path(c.part.to_u64(), f), most, mut buf, g) is .Some(x) {
+                c.sum = x
+                mine.push(c)
+            }
+            let _ = g.bytes.fetch_add(std.num.min(c.size, most), .Relaxed)
+        }
+        mine
+    }) { all.append_move(move part) }
+    let _ = std.sync.Atomic.into_inner(move next)
+    alike(move all)
+}
+
+/// Files of at least `least` bytes that are the same, those that waste most first.
+pub fn Survey.twins(s: Survey, least: u64, g: Gauge) -> Vec<Twins> needs { std.os.Libc, std.tasks.Tasks } {
+    let list: Vec<One> = []
+    for p in 0..s.parts.len() { for k in 0..s.parts[p].files.len() {
+        let f = s.parts[p].files[k]
+        if f.bits & (AGAIN | LINK | ODD) == 0 && f.size >= std.num.max(least, 1) { list.push(One { part: p.to_u32(), at: k.to_u32(), size: f.size, sum: [0; 32] }) }
+    } }
+    list = sift(s, alike(move list), HEAD, g)
+    let (small, large): (Vec<One>, Vec<One>) = ([], [])
+    for c in list { if c.size > HEAD { large.push(c) } else { small.push(c) } }
+    small.append_move(sift(s, large, std.u64.MAX, g))
+    let out: Vec<Twins> = []
+    let i: u64 = 0
+    while i < small.len() {
+        let t = Twins { size: small[i].size, held: s.parts[small[i].part.to_u64()].files[small[i].at.to_u64()].held, files: [] }
+        let j = i
+        while j < small.len() && order(small[i], small[j]) == .Equal {
+            t.files.push((small[j].part, small[j].at))
+            j += 1
+        }
+        i = j
+        out.push(move t)
+    }
+    out.sort_by(|a: Twins, b: Twins| -> std.Ordering { b.waste().cmp(a.waste()) })
+    out
+}

@@ -1,0 +1,358 @@
+/// `efblood storage` and `efblood memory`: what takes the room on the disk and in the computer's
+/// memory, what can go, what's there twice, and what grew.
+namespace efblood
+
+priv const ROOM_WORDS: [str; 15] = ["--depth", "--top", "--by", "--remove", "--since", "--kind", "--ext", "--older", "--unread", "--min-size", "--owner", "--name", "--skip", "--limit", "--sort"]
+
+/// `efblood storage` with nothing but options or one place; `efblood storage bucket` stays a search
+/// unless there is such a folder.
+pub fn is_storage(first: str, rest: [Vec<u8>], at: Place) -> bool needs { std.os.Libc } {
+    if first == "memory" { return plain(rest, ["--limit"]).len() == 0 }
+    if first != "storage" { return false }
+    let p = plain(rest, ROOM_WORDS)
+    p.len() == 0 || p.len() == 1 && disk.is_dir(at.path(p[0]))
+}
+
+/// `part` of `all` as a bar of `wide` letters, to an eighth of one.
+priv fn share_bar(part: u64, all: u64, wide: u64) -> str {
+    let eights = if all == 0 { 0 } else { (part.to_f64() / all.to_f64() * (wide * 8).to_f64() + 0.5).to_u64() }
+    let some: [str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
+    let out = ""
+    for _ in 0..(eights / 8) { out.push("█") }
+    out.push(some[eights % 8])
+    for _ in (eights + 7) / 8..wide { out.push(" ") }
+    out
+}
+
+priv fn percent(part: u64, all: u64) -> str {
+    let t = if all == 0 { 0 } else { (part.to_f64() / all.to_f64() * 1000.0 + 0.5).to_u64() }
+    to_right("${t / 10}.${t % 10}%", 6)
+}
+
+priv fn to_right(s: str, to: u64) -> str {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    let out = ""
+    for _ in std.num.min(n, to)..to { out.push(" ") }
+    "$out$s"
+}
+
+priv fn share_line(name: str, held: u64, all: u64, deep: u64) -> str {
+    let pad = ""
+    for _ in 0..deep { pad.push("  ") }
+    "${to_right(kinds.size(held), 8)} ${percent(held, all)}  ${share_bar(held, all, 16)} $pad$name\n"
+}
+
+priv struct Shares { out: str, all: u64, depth: u64, limit: u64, held: bool }
+
+/// The parts of a folder, those worth it, and theirs.
+priv fn Shares.folder(mut r: Shares, s: stock.Survey, id: u64, deep: u64) {
+    let subs = s.subs(id, r.held)
+    let files = s.files(id, r.held)
+    let d = s.dirs[id]
+    let part: view stock.Part = s.parts[d.files_in.to_u64()]
+    let n: u64 = 0
+    let (i, k): (u64, u64) = (0, 0)
+    while (i < subs.len() || k < files.len()) && n < r.limit {
+        let a = if i < subs.len() { if r.held { s.dirs[subs[i].to_u64()].held } else { s.dirs[subs[i].to_u64()].size } } else { 0 }
+        let b = if k < files.len() { if r.held { part.files[files[k].to_u64()].held } else { part.files[files[k].to_u64()].size } } else { 0 }
+        // Less than a two-hundredth of everything is no use to know.
+        if std.num.max(a, b) * 200 < r.all { break }
+        if i < subs.len() && a >= b {
+            let x = subs[i].to_u64()
+            r.out.push(share_line("${shown(s.name(x))}/", a, r.all, deep))
+            if deep + 1 < r.depth { r.folder(s, x, deep + 1) }
+            i += 1
+        } else {
+            r.out.push(share_line(shown(part.name(part.files[files[k].to_u64()])), b, r.all, deep))
+            k += 1
+        }
+        n += 1
+    }
+    let (left, small) = (subs.len() - i + files.len() - k, d.held)
+    if left > 0 && n > 0 && deep == 0 {
+        for x in 0..i { small = small.saturating_sub(s.dirs[subs[x].to_u64()].held) }
+        for x in 0..k { small = small.saturating_sub(part.files[files[x].to_u64()].held) }
+        if r.held { r.out.push(share_line("… $left smaller", small, r.all, deep)) }
+    }
+}
+
+priv fn kind_called(w: str) -> Option<kinds.Is> {
+    let low = shown(search.lower_bytes(std.bytes.of_str(w)))
+    for k in stock.KINDS { if shown(search.lower_bytes(std.bytes.of_str(k.word()))) == low || k.icon() == low { return .Some(k) } }
+    .None
+}
+
+/// Which files the options mean.
+priv fn files_meant(argv: [Vec<u8>], now: i64) -> Option<stock.Which> needs { std.os.Libc, std.sys.Stdio } {
+    let w = stock.Which {}
+    if value(argv, "--kind") is .Some(v) {
+        w.kind = kind_called(shown(v))
+        if w.kind is .None {
+            say("--kind: there's no '${shown(v)}'; try image, video, audio, archive, code, text, document, program, data, other")
+            return .None
+        }
+    }
+    if value(argv, "--ext") is .Some(v) { w.end = .Some(search.lower_bytes(v)) }
+    if value(argv, "--name") is .Some(v) { w.word = search.lower_bytes(v) }
+    if value(argv, "--min-size") is .Some(v) {
+        match search.parse_size("+${shown(v)}") { .Some(.AtLeast(n)) => { w.least = n }, _ => {
+            say("--min-size: can't read '${shown(v)}' (try 1k or 10MB)")
+            return .None
+        } }
+    }
+    for (name, unread) in [("--older", false), ("--unread", true)] {
+        let Some(v) = value(argv, name) else { continue }
+        let Some(ns) = search.parse_duration(shown(v)) else {
+            say("$name: can't read '${shown(v)}' (try 6months or 1y)")
+            return .None
+        }
+        let t = std.num.max(now - ns / 1_000_000_000, 0).to_u32()
+        if unread { w.unread = t } else { w.before = t }
+    }
+    if value(argv, "--owner") is .Some(v) {
+        let name = shown(v)
+        for a in search.accounts("/etc/passwd") { if a.0 == name { w.owner = .Some(a.1) } }
+        if (try std.num.parse_u64(name)).ok() is .Some(n) { w.owner = .Some(n.to_u32()) }
+        if w.owner is .None {
+            say("--owner: nobody is called '$name'")
+            return .None
+        }
+    }
+    .Some(w)
+}
+
+priv const AGE_NAMES: [str; 7] = ["this week", "this month", "half a year", "a year", "two years", "five years", "longer ago"]
+priv const STEP_NAMES: [str; 7] = ["up to 4 KB", "up to 64 KB", "up to 1 MB", "up to 16 MB", "up to 256 MB", "up to 4 GB", "larger"]
+
+/// (what, sum) of everything by kind, ending, owner, age or size.
+priv fn by_what(t: stock.Tally, by: str) -> Vec<(str, stock.Sum)> needs { std.os.Libc } {
+    let out: Vec<(str, stock.Sum)> = []
+    match by {
+        "kind" | "kinds" | "type" => {
+            for i in 0..14u64 { if t.kinds[i].files > 0 { out.push((stock.KINDS[i].word(), t.kinds[i])) } }
+            out.sort_by(|a: (str, stock.Sum), b: (str, stock.Sum)| -> std.Ordering { b.1.held.cmp(a.1.held) })
+        }
+        "ext" | "ending" => { for e in t.ends { out.push((if e.0.len() == 0 { "(none)" } else { ".${shown(e.0)}" }, e.1)) } }
+        "owner" => {
+            let db = search.accounts("/etc/passwd")
+            for o in t.owners { out.push((search.account_name(db, o.0), o.1)) }
+        }
+        "age" | "changed" => { for i in 0..7u64 { out.push((AGE_NAMES[i].clone(), t.changed[i])) } }
+        "read" => { for i in 0..7u64 { out.push((AGE_NAMES[i].clone(), t.read[i])) } }
+        "size" => { for i in 0..7u64 { out.push((STEP_NAMES[i].clone(), t.steps[i])) } }
+        _ => {}
+    }
+    out
+}
+
+priv fn sum_json(name: str, s: stock.Sum) -> str { "{\"name\":${quote(name)},\"files\":${s.files},\"size\":${s.size},\"held\":${s.held}}" }
+
+/// Text for a table of commas: with quotes where it has to have them.
+priv fn csv_cell(b: [u8]) -> str {
+    let risky = false
+    for c in b { if c == ',' || c == '"' || c == 10 || c == 13 { risky = true } }
+    if !risky { return shown(b) }
+    let out: Vec<u8> = [34]
+    for c in b {
+        if c == '"' { out.push(34) }
+        out.push(c)
+    }
+    out.push(34)
+    shown(out)
+}
+
+/// Folders down to `depth`, as a table or as lines of JSON.
+priv fn folders_as(s: stock.Survey, id: u64, deep: u64, depth: u64, json: bool, mut out: str) {
+    let d = s.dirs[id]
+    let p = s.path(id)
+    out.push(if json { "{\"path\":${quote(shown(p))},\"depth\":$deep,\"size\":${d.size},\"held\":${d.held},\"files\":${d.files},\"folders\":${d.dirs},\"changed\":${d.changed}}\n" } else { "${csv_cell(p)},$deep,${d.size},${d.held},${d.files},${d.dirs},${search.format_utc(search.Time { s: d.changed.to_i64(), ns: 0 })}\n" })
+    if deep < depth { for x in s.subs(id, true) { folders_as(s, x.to_u64(), deep + 1, depth, json, mut out) } }
+}
+
+pub fn storage_main(argv: [Vec<u8>], at: Place) -> u8 needs { ipc.Messages, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let typed = plain(argv, ROOM_WORDS)
+    let root = if typed.len() > 0 { at.path(typed[0]) } else { at.cwd.clone() }
+    root = disk.real_dir(root) ?? root
+    if !disk.is_dir(root) { return failed("${shown(root)} isn't a folder") }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let Some(w) = files_meant(argv, now) else { return 2 }
+    let json = flag(argv, "--json")
+    let how = stock.How { across: flag(argv, "--across") }
+    for i in 0..argv.len() { if shown(argv[i]) == "--skip" && i + 1 < argv.len() { how.skip.push(argv[i + 1].clone()) } }
+    let g = stock.Gauge.new()
+    let state = disk.join(at.places.state, "blood_file")
+    let s = stock.survey(root, how, g)
+    let top = s.dirs[0]
+    let plain_look = w.kind is .None && w.end is .None && w.owner is .None && w.least == 0 && w.word.len() == 0 && how.skip.len() == 0 && !how.across
+    let out = ""
+    let limit = number_after(argv, "--limit", 20)
+    if flag(argv, "--same") || flag(argv, "--dupes") {
+        let all = s.twins(std.num.max(w.least, 1), g)
+        let waste: u64 = 0
+        for t in all { waste += t.waste() }
+        for i in 0..all.len() {
+            if i >= limit && !json { break }
+            let t: view stock.Twins = all[i]
+            if json {
+                let l = ""
+                for f in t.files { l = if l == "" { quote(shown(its_path(s, f))) } else { "$l,${quote(shown(its_path(s, f)))}" } }
+                out.push("{\"size\":${t.size},\"waste\":${t.waste()},\"paths\":[$l]}\n")
+            } else {
+                out.push("${to_right(kinds.size(t.waste()), 8)} wasted: ${t.files.len()} times ${kinds.size(t.size)}\n")
+                for f in t.files { out.push("          ${shown(its_path(s, f))}\n") }
+            }
+        }
+        if !json { out.push(if all.len() == 0 { "Nothing is there twice.\n" } else { "${all.len()} sets of files are the same; ${kinds.size(waste)} could be free.\n" }) }
+        return out_with(out)
+    }
+    if flag(argv, "--clean") || value(argv, "--remove") is .Some(_) { return clean_up(s, argv, json, limit, now, at) }
+    if flag(argv, "--grown") || value(argv, "--since") is .Some(_) {
+        let all = stock.notes(state, root)
+        let back = match value(argv, "--since") {
+            .Some(v) => match search.parse_duration(shown(v)) { .Some(ns) => now - ns / 1_000_000_000, .None => { return failed("--since: can't read '${shown(v)}' (try 7d or 1month)") } }
+            .None => now
+        }
+        // The last note before then, or the oldest there is.
+        let pick: Option<i64> = .None
+        for n in all { if pick is .None || n > back { pick = .Some(n) } }
+        for n in all { if n <= back {
+            pick = .Some(n)
+            break
+        } }
+        let old: Option<stock.Note> = if pick is .Some(n) { stock.note_of(state, root, n) } else { .None }
+        s.note(state, now)
+        let Some(n) = old else { return out_with("There was nothing to compare with yet. It's noted down now: ask again later.\n") }
+        let grown = s.grown(n, std.num.max(w.least, 1 << 20))
+        let (a, b) = (top.held, n.held)
+        if !json { out.push("${kinds.size(b)} ${search.ago(search.Time { s: n.at, ns: 0 }, search.Time { s: now, ns: 0 })}, ${kinds.size(a)} now\n\n") }
+        for i in 0..std.num.min(grown.len(), if json { grown.len() } else { limit }) {
+            let x: view stock.Grown = grown[i]
+            let more = x.is >= x.was
+            let by = if more { x.is - x.was } else { x.was - x.is }
+            out.push(if json { "{\"path\":${quote(shown(x.path))},\"was\":${x.was},\"is\":${x.is}}\n" } else { "${to_right("${if more { "+" } else { "−" }}${kinds.size(by)}", 9)}  ${shown(x.path)}${if x.was == 0 { "  (new)" } else if x.is == 0 { "  (gone)" } else { "" }}\n" })
+        }
+        if grown.len() == 0 && !json { out.push("Nothing changed by a megabyte or more.\n") }
+        return out_with(out)
+    }
+    if plain_look && value(argv, "--depth") is .None || flag(argv, "--note") { s.note(state, now) }
+    if value(argv, "--top") is .Some(_) || !plain_look || w.before != 0xFFFF_FFFF || w.unread != 0xFFFF_FFFF {
+        if value(argv, "--by") is .None {
+            let by: stock.By = match value(argv, "--sort") { .Some(v) => match shown(v) { "oldest" | "age" => .Oldest, "newest" => .Newest, "unread" => .Unread, _ => .Size }, .None => .Size }
+            let sum = s.tally(w, now).all
+            for f in s.pick(w, by, number_after(argv, "--top", limit)) {
+                let x = s.parts[f.0.to_u64()].files[f.1.to_u64()]
+                let p = shown(its_path(s, f))
+                out.push(if json { "{\"path\":${quote(p)},\"size\":${x.size},\"held\":${x.held},\"changed\":${x.changed},\"read\":${x.read}}\n" } else { "${to_right(kinds.size(x.held), 8)}  ${to_right(search.ago(search.Time { s: x.changed.to_i64(), ns: 0 }, search.Time { s: now, ns: 0 }), 13)}  $p\n" })
+            }
+            if !json { out.push("${kinds.size(sum.held)} in ${kinds.count(sum.files)} files\n") }
+            return out_with(out)
+        }
+    }
+    if value(argv, "--by") is .Some(v) {
+        let by = shown(v)
+        let t = s.tally(w, now)
+        let rows = by_what(t, by)
+        if rows.len() == 0 && t.all.files > 0 { return failed("--by: kind, ext, age, read, size or owner") }
+        for i in 0..rows.len() {
+            if i >= limit && !json { break }
+            out.push(if json { "${sum_json(rows[i].0, rows[i].1)}\n" } else { "${to_right(kinds.size(rows[i].1.held), 8)} ${percent(rows[i].1.held, t.all.held)}  ${share_bar(rows[i].1.held, t.all.held, 16)} ${rows[i].0}  ${kinds.count(rows[i].1.files)}\n" })
+        }
+        return out_with(out)
+    }
+    if json || flag(argv, "--csv") {
+        if !json { out.push("path,depth,size,held,files,folders,changed\n") }
+        folders_as(s, 0, 0, number_after(argv, "--depth", 3), json, mut out)
+        return out_with(out)
+    }
+    let r = Shares { out: "", all: std.num.max(top.held, 1), depth: number_after(argv, "--depth", 2), limit, held: !flag(argv, "--apparent") }
+    if !r.held { r.all = std.num.max(top.size, 1) }
+    r.out.push("${shown(root)}\n${kinds.size(top.held)} in ${kinds.count(top.files.to_u64())} files and ${kinds.count(top.dirs.to_u64())} folders")
+    if kernel.room(root) is .Some(m) { r.out.push("; ${kinds.size(m.free)} of ${kinds.size(m.all)} free on this drive") }
+    r.out.push("\n\n")
+    r.folder(s, 0, 0)
+    let spare: u64 = 0
+    for g in s.spare(at.places.home, at.places.downloads(), now) { if g.safe { spare += g.held } }
+    if spare > 10_000_000 { r.out.push("\n${kinds.size(spare)} can go: efblood storage --clean\n") }
+    if s.shut > 0 { r.out.push("${s.shut} folders couldn't be read.\n") }
+    out_with(r.out)
+}
+
+priv fn out_with(s: str) -> u8 needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(s)
+    0
+}
+
+priv fn its_path(s: stock.Survey, f: (u32, u32)) -> Vec<u8> { s.file_path(f.0.to_u64(), s.parts[f.0.to_u64()].files[f.1.to_u64()]) }
+
+/// Shows what can go; with `--remove NAMES` it goes to the Trash, or with `--for-good` it's gone.
+priv fn clean_up(s: stock.Survey, argv: [Vec<u8>], json: bool, limit: u64, now: i64, at: Place) -> u8 needs { ipc.Messages, kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let groups = s.spare(at.places.home, at.places.downloads(), now)
+    if value(argv, "--remove") is .Some(v) {
+        let paths: Vec<Vec<u8>> = []
+        let held: u64 = 0
+        let gone = flag(argv, "--for-good")
+        for name in shown(v).split(",") {
+            let known = false
+            for g in groups { if g.key == name.trim() {
+                known = true
+                held += g.held
+                for i in g.items { paths.push(s.item_path(i.it)) }
+            } }
+            if !known { return failed("nothing here is called '$name': see efblood storage --clean") }
+        }
+        if value(argv, "--remove") is .Some(v) && shown(v).contains("trash") && !gone { return failed("the Trash can only be emptied: add --for-good") }
+        if flag(argv, "--dry-run") {
+            let out = ""
+            for p in paths { out.push("${shown(p)}\n") }
+            return out_with(out)
+        }
+        let meter = ops.Meter.new()
+        let r = if gone { ops.delete(paths, meter, std.tasks.Tasks.width()) } else { ops.trash(paths, meter, at.places.home) }
+        let bad = r.troubles.len()
+        let code = finish(r, "Moved ${things(paths.len())} to the Trash", at)
+        if bad == 0 { print(if gone { "${kinds.size(held)} are free." } else { "${kinds.size(held)} are in the Trash: efblood empty makes the room, efblood undo brings them back." }) }
+        return code
+    }
+    let out = ""
+    let safe: u64 = 0
+    for g in groups {
+        if g.safe { safe += g.held }
+        if json {
+            let l = ""
+            for i in g.items { l = "$l${if l == "" { "" } else { "," }}{\"path\":${quote(shown(s.item_path(i.it)))},\"held\":${i.held}}" }
+            out.push("{\"key\":${quote(g.key)},\"name\":${quote(g.name)},\"safe\":${g.safe},\"held\":${g.held},\"items\":[$l]}\n")
+            continue
+        }
+        out.push("${to_right(kinds.size(g.held), 8)}  ${g.name} (${g.key}): ${g.says}\n")
+        for i in 0..std.num.min(g.items.len(), std.num.min(limit, 5)) { out.push("          ${to_right(kinds.size(g.items[i].held), 8)}  ${shown(s.item_path(g.items[i].it))}\n") }
+        if g.items.len() > 5 { out.push("                    and ${kinds.count(g.items.len() - 5)} more\n") }
+    }
+    if !json { out.push(if groups.len() == 0 { "Nothing here looks like it could go.\n" } else { "\n${kinds.size(safe)} of it isn't missed by anyone. efblood storage --remove caches,builds moves those to the Trash;\n--for-good deletes them, --dry-run only names them.\n" }) }
+    out_with(out)
+}
+
+pub fn memory_main(argv: [Vec<u8>]) -> u8 needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } {
+    let m = stock.memory()
+    let out = ""
+    if flag(argv, "--json") {
+        out.push("{\"all\":${m.all},\"free\":${m.free},\"files\":${m.files},\"shared\":${m.shared},\"kernel\":${m.kernel},\"swap\":${m.swap},\"swap_free\":${m.swap_free}}\n")
+        for e in m.eaters {
+            let p = ""
+            for x in e.pids { p = if p == "" { "$x" } else { "$p,$x" } }
+            out.push("{\"name\":${quote(e.name)},\"runs\":${e.runs},\"held\":${e.held},\"swapped\":${e.swapped},\"pids\":[$p]}\n")
+        }
+        return out_with(out)
+    }
+    let used = m.all - m.free
+    out.push("${kinds.size(used)} of ${kinds.size(m.all)} used, ${kinds.size(m.free)} free for programs")
+    if m.swap > m.swap_free { out.push("; ${kinds.size(m.swap - m.swap_free)} moved to the disk") }
+    out.push("\n\n")
+    for i in 0..std.num.min(m.eaters.len(), number_after(argv, "--limit", 20)) {
+        let e: view stock.Eater = m.eaters[i]
+        out.push("${to_right(kinds.size(e.held), 8)} ${percent(e.held, m.all)}  ${share_bar(e.held, m.all, 16)} ${e.name}${if e.runs > 1 { "  ${e.runs} processes" } else { "" }}${if e.swapped > 1 << 20 { ", ${kinds.size(e.swapped)} on the disk" } else { "" }}\n")
+    }
+    out.push("${to_right(kinds.size(m.kernel), 8)} ${percent(m.kernel, m.all)}  ${share_bar(m.kernel, m.all, 16)} the system itself\n")
+    out.push("${to_right(kinds.size(m.files), 8)} ${percent(m.files, m.all)}  ${share_bar(m.files, m.all, 16)} files kept at hand, given up when there's need\n")
+    out_with(out)
+}

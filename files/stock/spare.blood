@@ -1,0 +1,176 @@
+/// What can go without being missed: caches, what builds leave behind, the Trash, downloads that
+/// broke off or were forgotten, logs, and what's empty. Nothing here removes anything.
+namespace stock
+
+/// A folder, or a file: which part it's in and which one there.
+@derive(Copy, Eq)
+pub enum It { Dir { id: u32 }, File { part: u32, at: u32 } }
+
+@derive(Copy)
+pub struct Item { pub it: It, pub held: u64 }
+
+pub struct Group {
+    /// For programs, and for people.
+    pub key: str
+    pub name: str
+    pub says: str
+    /// Nothing is lost with it: programs make it again.
+    pub safe: bool
+    pub held: u64
+    pub items: Vec<Item>
+}
+
+const CACHES: [[u8]; 14] = [b"__pycache__", b".pytest_cache", b".mypy_cache", b".ruff_cache", b"_cacache", b"CacheStorage", b"Cache", b"Code Cache", b"GPUCache", b"ShaderCache", b"DawnCache", b"CachedData", b".sass-cache", b".parcel-cache"]
+const BUILDS: [[u8]; 9] = [b"node_modules", b"target", b".gradle", b".next", b".nuxt", b".turbo", b"zig-cache", b".zig-cache", b"DerivedData"]
+const BROKEN: [[u8]; 6] = [b"part", b"crdownload", b"partial", b"download", b"aria2", b"!qb"]
+
+/// Half a year, and a year.
+const HALF: u32 = 182 * 86400
+const YEAR: u32 = 365 * 86400
+/// Large enough that being old is worth a look.
+pub const LARGE: u64 = 100_000_000
+
+priv fn among(list: [[u8]], name: [u8]) -> bool {
+    for x in list { if name == x { return true } }
+    false
+}
+
+fn Group.new(move key: str, move name: str, move says: str, safe: bool) -> Group { Group { key, name, says, safe, held: 0, items: [] } }
+
+fn Group.put(mut g: Group, it: It, held: u64) {
+    g.held += held
+    g.items.push(Item { it, held })
+}
+
+/// Where a path lies in a survey, if it's a folder in it.
+pub fn Survey.at(s: Survey, path: [u8]) -> Option<u32> {
+    if path == s.root.view_of() { return .Some(0) }
+    if !disk.is_under(path, s.root) { return .None }
+    let id: u64 = 0
+    let from = s.root.len()
+    while from < path.len() {
+        if path[from] == '/' {
+            from += 1
+            continue
+        }
+        let to = path.find_byte(from, path.len(), '/')
+        let d = s.dirs[id]
+        let next: u64 = 0
+        for i in d.sub..(d.sub + d.subs) { if s.name(i.to_u64()) == path[from..to] { next = i.to_u64() } }
+        if next == 0 { return .None }
+        id = next
+        from = to
+    }
+    .Some(id.to_u32())
+}
+
+/// Everything that can go, in groups, each with what takes most first. `home`: the user's;
+/// `downloads`: where the browser puts things.
+pub fn Survey.spare(s: Survey, home: [u8], downloads: [u8], now: i64) -> Vec<Group> {
+    let today = std.num.max(now, 0).to_u32()
+    let caches = Group.new("caches", "Caches", "Programs make them again when they need them.", true)
+    let builds = Group.new("builds", "Build leftovers", "Made from your sources: the next build or install brings them back.", true)
+    let trash = Group.new("trash", "Trash", "What you've thrown away already.", true)
+    let broken = Group.new("broken", "Broken downloads", "Downloads that never finished.", true)
+    let logs = Group.new("logs", "Logs and crash reports", "What programs wrote down about themselves.", true)
+    let old = Group.new("downloads", "Forgotten downloads", "In Downloads for half a year, and not opened since.", false)
+    let still = Group.new("large", "Large and untouched", "Over 100 MB, and not opened for a year.", false)
+    let empty = Group.new("empty", "Empty", "Folders with nothing in them, and files without a byte.", false)
+    let cache_home = s.at(disk.join(home, ".cache"))
+    let trash_home = s.at(disk.join(home, ".local/share/Trash"))
+    let load = s.at(downloads)
+    let n = s.dirs.len()
+    // What's in something that's listed isn't listed again; `in_load`: below Downloads.
+    let taken: Vec<bool> = Vec.filled(n, false)
+    let in_load: Vec<bool> = Vec.filled(n, false)
+    // Hidden folders belong to programs: what's empty or old there is their business.
+    let theirs: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        let d = s.dirs[i]
+        let up = d.up.to_u64()
+        let id = i.to_u32()
+        let name = s.name(i)
+        if i > 0 {
+            taken[i] = taken[up]
+            in_load[i] = in_load[up]
+            theirs[i] = theirs[up] || name.len() > 0 && name[0] == '.'
+        }
+        if load is .Some(l) { if l == id && i > 0 { in_load[i] = true } }
+        if taken[i] || i == 0 || d.flags & ELSEWHERE != 0 { continue }
+        let it = It.Dir { id }
+        let mine = if cache_home is .Some(c) { c == d.up } else { false }
+        if trash_home is .Some(t) { if t == id {
+            taken[i] = true
+            if d.files > 0 { trash.put(it, d.held) }
+            continue
+        } }
+        if name.starts_with(b".Trash-") {
+            taken[i] = true
+            if d.files > 0 { trash.put(it, d.held) }
+            continue
+        }
+        if (among(BUILDS, name) && (name != b"target" || d.flags & TAGGED != 0) || d.flags & ENVIRONMENT != 0) && d.files > 0 {
+            taken[i] = true
+            builds.put(it, d.held)
+            continue
+        }
+        if (mine || d.flags & TAGGED != 0 || among(CACHES, name)) && d.files > 0 {
+            taken[i] = true
+            caches.put(it, d.held)
+            continue
+        }
+        if d.files == 0 && d.flags & SHUT == 0 && !theirs[i] && !hollow(s, id) {
+            // The topmost of folders with nothing but folders in them stands for all.
+            taken[i] = true
+            empty.put(it, d.held)
+        }
+    }
+    for p in 0..s.parts.len() {
+        let part: view Part = s.parts[p]
+        for k in 0..part.files.len() {
+            let f = part.files[k]
+            let up = f.up.to_u64()
+            if taken[up] || f.bits & (AGAIN | LINK | ODD) != 0 { continue }
+            let name = part.name(f)
+            let end = kinds.ending(name)
+            let it = It.File { part: p.to_u32(), at: k.to_u32() }
+            let seen = std.num.max(f.read, f.changed)
+            if end.len() > 0 && among(BROKEN, end) && today.saturating_sub(f.changed) > 86400 { broken.put(it, f.held) }
+            else if end == b"log" && f.size > 1 << 20 || name.starts_with(b"core.") && f.size > 1 << 20 && f.bits & RUNS == 0 && kinds.ending(name).len() > 0 && digits(kinds.ending(name)) { logs.put(it, f.held) }
+            else if in_load[up] && today.saturating_sub(seen) > HALF { old.put(it, f.held) }
+            else if f.size >= LARGE && today.saturating_sub(seen) > YEAR && !theirs[up] { still.put(it, f.held) }
+            else if f.size == 0 && !theirs[up] && !kept_empty(name) { empty.put(it, 0) }
+        }
+    }
+    let out: Vec<Group> = []
+    let all: Vec<Group> = [move caches, move builds, move trash, move broken, move logs, move old, move still, move empty]
+    for g in move all {
+        let g = move g
+        if g.items.len() == 0 { continue }
+        g.items.sort_unstable_by(|a: Item, b: Item| -> std.Ordering { if a.held != b.held { b.held.cmp(a.held) } else { mark(a.it).cmp(mark(b.it)) } })
+        out.push(move g)
+    }
+    out
+}
+
+priv fn mark(i: It) -> u64 { match i { .Dir { id } => id.to_u64(), .File { part, at } => (part.to_u64() + 1) << 32 | at.to_u64() } }
+
+/// Something in it couldn't be read or lies on another drive, so it only looks empty.
+priv fn hollow(s: Survey, id: u32) -> bool {
+    let d = s.dirs[id.to_u64()]
+    if d.flags & (SHUT | ELSEWHERE) != 0 { return true }
+    for i in d.sub..(d.sub + d.subs) { if hollow(s, i) { return true } }
+    false
+}
+
+priv fn digits(b: [u8]) -> bool {
+    for c in b { if c < '0' || c > '9' { return false } }
+    true
+}
+
+/// Files that mean something by being there.
+priv fn kept_empty(name: [u8]) -> bool { name == b"__init__.py" || name[0] == '.' || kinds.ending(name) == b"lock" || kinds.ending(name) == b"typed" }
+
+pub fn Survey.item_path(s: Survey, i: It) -> Vec<u8> {
+    match i { .Dir { id } => s.path(id.to_u64()), .File { part, at } => s.file_path(part.to_u64(), s.parts[part.to_u64()].files[at.to_u64()]) }
+}
