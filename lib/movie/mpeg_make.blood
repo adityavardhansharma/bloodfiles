@@ -1,0 +1,580 @@
+/// Making MPEG-1 and MPEG-2 pictures (ISO/IEC 13818-2, sections 6.2.4 to 7.6): row after row of
+/// squares, each copied from somewhere, made of waves, or both.
+namespace movie
+
+/// What a maker has at hand, in its room: a square's waves, and how coarse they are, in the order
+/// they come in.
+const R2_CO: u64 = 0
+const R2_COARSE: u64 = 2048
+/// Where one goes on looking at the stream rather than at what's at hand.
+priv const FEW: u64 = 28
+
+struct Make2 {
+    room: u64, head: Head2 = Head2 {}, d: Vec<u8> = [], at: u64 = 0, end: u64 = 0
+    pic: Pic = Pic {}, refs: [Pic; 2] = [Pic {}; 2], has: [bool; 2] = [false; 2], known: [u32; 2] = [0; 2]
+    /// The other half of the same picture was made already; nobody's to be told yet.
+    second: bool = false, quiet: bool = false
+    across: u64 = 0, down: u64 = 0, next: u64 = 0
+    /// How coarse, the last means, and the last movements: for both directions, both halves.
+    q: u32 = 2, means: [i32; 4] = [0; 4], last: [i32; 8] = [0; 8]
+    /// The square's own: from where (8 before, 4 after), how, the movements, and which half they're
+    /// from.
+    from: u32 = 0, way: Way2 = .Whole, mv: [i32; 16] = [0; 16], side: [u64; 4] = [0; 4]
+}
+
+/// In one piece, the halves apart, the upper and the lower part of a half apart, or a mean of both halves.
+@derive(Copy, Eq)
+enum Way2 { Whole, Halves, Parts, Both }
+
+@inline(always)
+@overflow(wrap)
+priv fn seen2(d: [u8], at: u64) -> u64 { std.bytes.load_u64_be(d, std.num.min(at >> 3, d.len() - 8)) << (at & 7) }
+
+@inline(always)
+@overflow(wrap)
+priv fn Make2.n(mut h: Make2, n: u64) -> u32 {
+    let v = seen2(h.d, h.at) >> (64 - n)
+    h.at += n
+    v.to_u32()
+}
+
+@overflow(wrap)
+fn Make2.make(mut h: Make2, mut mem: World, d: [u8], pool: Pool, mine: u64) needs { std.Unsafe, Near, Own } {
+    let r = Reader { at: 8 }
+    h.pic = r.pic(d)
+    let many = std.num.min(r.n(d), 100)
+    set_number(mine + 8, many)
+    for k in 0..many { set_number(mine + 16 + k * 8, r.n(d)) }
+    set_number(mine, h.pic.done)
+    for i in 0..2u64 {
+        h.has[i] = r.n(d) == 1
+        h.known[i] = 0
+        if h.has[i] { h.refs[i] = r.pic(d) }
+    }
+    let heads = std.num.min(r.n(d), 2)
+    for k in 0..heads {
+        h.head = r.head2(d)
+        let (a, b) = r.span(d)
+        h.d = Vec.with_capacity(b - a + 16)
+        h.d.push_bytes(d[a..b])
+        for _ in 0..16 { h.d.push(0) }
+        h.second = k == 1
+        h.quiet = h.head.lines != 3 && k == 0
+        h.squares(mut mem)
+        if h.quiet && heads == 1 { h.doubled(mut mem) }
+    }
+    h.pic.tell(0, ALL_DONE)
+    set_number(mine, 0)
+    for k in 0..many { pool.drop(number(mine + 16 + k * 8).to_u32()) }
+}
+
+/// Only every other line came: the ones between are like them.
+@overflow(wrap)
+priv fn Make2.doubled(h: Make2, mut mem: World) {
+    let p = h.pic
+    let odd = h.head.lines - 1
+    for (at, s, w, n) in [(p.y, p.ys, p.w, p.h), (p.u, p.cs, p.cw, p.ch), (p.v, p.cs, p.cw, p.ch)] {
+        for y in 0..(n / 2) { copied(mut mem, at + (y * 2 + (odd ^ 1)) * s, at + (y * 2 + odd) * s, w) }
+        frame(mut mem, at, s, w, n, 0, n, false)
+    }
+}
+
+/// All of a picture, or of one of its halves.
+@overflow(wrap)
+priv fn Make2.squares(mut h: Make2, mut mem: World) needs { std.Unsafe, Near, Own } {
+    h.across = h.pic.w >> 4
+    h.down = h.pic.h >> 4 >> h.by()
+    h.next = 0
+    let scan: u64 = if h.head.down { 64 } else { 0 }
+    for k in 0..4u64 { for i in 0..64u64 { p16(mut mem, h.room + R2_COARSE + k * 128 + i * 2, h.head.coarse[k][SCAN2[scan + i & 127].to_u64() & 63].to_i16()) } }
+    let len = h.d.len() - 16
+    let i = begins2(h.d, 0)
+    while i + 4 < len {
+        let to = std.num.min(begins2(h.d, i + 4), len)
+        let c = h.d[i + 3].to_u64()
+        if c > 0 && c < 0xB0 {
+            h.at = i * 8 + 32
+            h.end = to * 8
+            h.slice(mut mem, c - 1)
+        }
+        i = to
+    }
+    h.missing(mut mem, h.across * h.down)
+}
+
+/// How far apart its lines are: twice as far where it's one of two halves.
+@inline(always)
+priv fn Make2.by(h: Make2) -> u64 { if h.head.lines == 3 { 0 } else { 1 } }
+
+/// A row is finished.
+@overflow(wrap)
+priv fn Make2.told(h: Make2, mut mem: World, row: u64) needs { std.Unsafe, Near, Own } {
+    if h.quiet { return }
+    let p = h.pic
+    let by = 4 + h.by()
+    let (a, b) = (row << by, row + 1 << by)
+    frame(mut mem, p.y, p.ys, p.w, p.h, a, b, false)
+    let c = if p.ch == p.h { 0u64 } else { 1 }
+    frame(mut mem, p.u, p.cs, p.cw, p.ch, a >> c, b >> c, false)
+    frame(mut mem, p.v, p.cs, p.cw, p.ch, a >> c, b >> c, false)
+    if row + 1 < h.down { p.tell(0, b.to_u32()) }
+}
+
+/// Up to square `to` nothing came: it's as before.
+@overflow(wrap)
+priv fn Make2.missing(mut h: Make2, mut mem: World, to: u64) needs { std.Unsafe, Near, Own } {
+    while h.next < to {
+        if h.has[0] || h.second {
+            h.still()
+            h.taken(mut mem)
+        } else {
+            for b in 0..(if h.pic.ch == h.pic.h { 8u64 } else { 6 }) {
+                p16(mut mem, h.room + R2_CO + b * 128, 1024)
+                h.put(mut mem, b, false, true, true)
+            }
+        }
+        h.on(mut mem)
+    }
+}
+
+/// As the one before, at the same place.
+@inline(always)
+priv fn Make2.still(mut h: Make2) {
+    h.from = 8
+    h.way = .Whole
+    h.mv = [0; 16]
+    h.side = [h.head.lines - 1 & 1; 4]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Make2.on(mut h: Make2, mut mem: World) needs { std.Unsafe, Near, Own } {
+    h.next += 1
+    if h.next % h.across == 0 { h.told(mut mem, h.next / h.across - 1) }
+}
+
+@inline(always)
+priv fn Make2.anew(mut h: Make2) {
+    let m = 128i32 << h.head.dc.to_i32()
+    h.means = [m; 4]
+}
+
+/// How far to the next one; nothing at the end.
+@inline(always)
+@overflow(wrap)
+priv fn Make2.step(mut h: Make2) -> Option<u64> {
+    let n: u64 = 0
+    loop {
+        let e = STEPS2[seen2(h.d, h.at) >> 53].to_u64()
+        if e == 0 { return .None }
+        h.at += e >> 8
+        let v = e & 255
+        if v == 35 || h.at > h.end { return .None }
+        if v < 33 { return .Some(n + v) }
+        if v == 33 { n += 33 }
+    }
+}
+
+@inline(always)
+priv fn Make2.fineness(mut h: Make2) { h.q = FINE2[(if h.head.steps { 0u64 } else { 32 }) + h.n(5).to_u64() & 63].to_u32() }
+
+/// A stretch of squares that's read without knowing any other.
+@overflow(wrap)
+priv fn Make2.slice(mut h: Make2, mut mem: World, row: u64) needs { std.Unsafe, Near, Own } {
+    let row = row
+    if h.head.tall { row += h.n(3).to_u64() << 7 }
+    h.fineness()
+    if h.q == 0 { return }
+    while h.n(1) == 1 && h.at < h.end { h.at += 8 }
+    let Some(first) = h.step() else { return }
+    let at = row * h.across + first
+    let all = h.across * h.down
+    if row >= h.down || at < h.next || at >= all { return }
+    h.missing(mut mem, at)
+    h.anew()
+    h.last = [0; 8]
+    let kind = h.head.kind
+    while h.square(mut mem, kind) {
+        h.on(mut mem)
+        if h.next >= all || seen2(h.d, h.at) >> 41 == 0 { return }
+        let Some(n) = h.step() else { return }
+        if n == 0 { continue }
+        if kind == 1 || h.next + n >= all { return }
+        // As the ones before.
+        h.anew()
+        if kind == 2 {
+            h.still()
+            h.last = [0; 8]
+        } else {
+            h.way = .Whole
+            h.side = [h.head.lines - 1 & 1; 4]
+            for i in 0..2u64 { for k in 0..2u64 { h.mv[i * 8 + k] = h.last[i * 4 + k] } }
+        }
+        for _ in 0..n {
+            h.taken(mut mem)
+            h.on(mut mem)
+        }
+    }
+    // It broke off somewhere: nothing's to be left for the next.
+    for i in 0..192u64 { p64(mut mem, h.room + R2_CO + i * 8, 0) }
+}
+
+/// How something moved, from how the last did.
+@inline(always)
+@overflow(wrap)
+priv fn Make2.motion(mut h: Make2, far: u32, last: i32) -> i32 {
+    let w = seen2(h.d, h.at)
+    let e = MOVES2[w >> 54].to_u64()
+    let n = e >> 8
+    let v = (e & 255).to_i32()
+    if v == 0 {
+        h.at += std.num.max(n, 1)
+        return last
+    }
+    let less = w << n >> 63 == 1
+    let r = far.to_u64() - 1 & 15
+    let more = if r > 0 { (w << (n + 1) >> (64 - r)).to_i32() } else { 0 }
+    h.at += n + 1 + r
+    let v = (v - 1 << r.to_i32()) + more + 1
+    let by = 27 - r.to_i32()
+    last + (if less { -v } else { v }) << by >> by
+}
+@inline(always)
+priv fn Make2.little(mut h: Make2) -> i32 { if h.n(1) == 0 { 0 } else if h.n(1) == 0 { 1 } else { -1 } }
+
+/// The next square; whether there was one.
+@overflow(wrap)
+priv fn Make2.square(mut h: Make2, mut mem: World, kind: u64) -> bool needs { std.Unsafe, Near, Own } {
+    let whole = h.head.lines == 3
+    let what: u32 = if kind == 1 {
+        let w = seen2(h.d, h.at) >> 62
+        h.at += if w >= 2 { 1 } else { 2 }
+        if w >= 2 { 1u32 } else if w == 1 { 17 } else { return false }
+    } else {
+        let e = SQUARES2[(kind - 2) * 64 + (seen2(h.d, h.at) >> 58) & 127].to_u32()
+        if e == 0 { return false }
+        h.at += (e >> 8).to_u64()
+        e & 255
+    }
+    let apart = false
+    if what & 1 == 1 {
+        if whole && !h.head.plain { apart = h.n(1) == 1 }
+        if what & 16 != 0 { h.fineness() }
+        if h.head.hint {
+            if !whole { h.at += 1 }
+            for k in 0..2u64 {
+                let v = h.motion(h.head.far[0][k], h.last[k])
+                h.last[k] = v
+                h.last[2 + k] = v
+            }
+            h.at += 1
+        } else { h.last = [0; 8] }
+        for b in 0..(if h.head.lines != 0 && h.pic.ch == h.pic.h { 8u64 } else { 6 }) {
+            let some = h.whole_block(mut mem, b)
+            if some < 0 { return false }
+            h.put(mut mem, b, apart, true, some == 0)
+        }
+        return h.at <= h.end
+    }
+    if what & 12 == 0 {
+        h.still()
+        h.last[0] = 0
+        h.last[1] = 0
+        h.last[2] = 0
+        h.last[3] = 0
+        if whole && !h.head.plain { apart = h.n(1) == 1 }
+        if what & 16 != 0 { h.fineness() }
+    } else {
+        let how: u32 = if whole && h.head.plain { 2 } else { h.n(2) }
+        if whole && !h.head.plain && what & 2 != 0 { apart = h.n(1) == 1 }
+        if what & 16 != 0 { h.fineness() }
+        h.from = what & 12
+        if !h.moves(how, whole) { return false }
+    }
+    h.anew()
+    if h.at > h.end { return false }
+    h.taken(mut mem)
+    if what & 2 != 0 {
+        let e = PARTS2[seen2(h.d, h.at) >> 55].to_u32()
+        if e == 0 { return false }
+        h.at += (e >> 8).to_u64()
+        let some = (e & 255) << 6
+        let many = 6u64
+        if h.pic.ch == h.pic.h {
+            some |= h.n(2) << 4
+            many = 8
+        }
+        for b in 0..many { if some >> (11 - b.to_u32()) & 1 == 1 {
+            let got = h.other_block(mut mem, b)
+            if got < 0 { return false }
+            h.put(mut mem, b, apart, false, got == 0)
+        } }
+    }
+    h.at <= h.end
+}
+
+/// The movements of a square.
+@overflow(wrap)
+priv fn Make2.moves(mut h: Make2, how: u32, whole: bool) -> bool {
+    if how == 0 || how == 3 && h.head.whole { return false }
+    for i in 0..2u64 {
+        if h.from & (if i == 0 { 8u32 } else { 4 }) == 0 { continue }
+        let far = h.head.far[i]
+        let (l, m) = (i * 4, i * 8)
+        if how == 2 && whole || how == 1 && !whole {
+            h.way = .Whole
+            if !whole { h.side[i * 2] = h.n(1).to_u64() }
+            for k in 0..2u64 {
+                let v = h.motion(far[k], h.last[l + k])
+                h.last[l + k] = v
+                h.last[l + 2 + k] = v
+                h.mv[m + k] = if h.head.full[i] { v * 2 } else { v }
+            }
+        } else if how == 2 {
+            h.way = .Parts
+            for j in 0..2u64 {
+                h.side[i * 2 + j] = h.n(1).to_u64()
+                for k in 0..2u64 {
+                    let v = h.motion(far[k], h.last[l + j * 2 + k])
+                    h.last[l + j * 2 + k] = v
+                    h.mv[m + j * 2 + k] = v
+                }
+            }
+        } else if how == 1 {
+            h.way = .Halves
+            for j in 0..2u64 {
+                h.side[i * 2 + j] = h.n(1).to_u64()
+                let x = h.motion(far[0], h.last[l + j * 2])
+                h.last[l + j * 2] = x
+                h.mv[m + j * 2] = x
+                let y = h.motion(far[1], h.last[l + j * 2 + 1] >> 1)
+                h.last[l + j * 2 + 1] = y * 2
+                h.mv[m + j * 2 + 1] = y
+            }
+        } else {
+            // From both halves: once told, once worked out for the other, which is a little earlier or later.
+            h.way = .Both
+            let s: i32 = if whole { 1 } else { 0 }
+            let x = h.motion(far[0], h.last[l])
+            let dx = h.little()
+            let y = h.motion(far[1], h.last[l + 1] >> s)
+            let dy = h.little()
+            h.last[l] = x
+            h.last[l + 2] = x
+            h.last[l + 1] = y << s
+            h.last[l + 3] = y << s
+            h.mv[m] = x
+            h.mv[m + 1] = y
+            h.mv[m + 2] = x
+            h.mv[m + 3] = y
+            let (xs, ys): (i32, i32) = (if x > 0 { 1 } else { 0 }, if y > 0 { 1 } else { 0 })
+            if whole {
+                let n: i32 = if h.head.top_first { 1 } else { 3 }
+                h.mv[m + 4] = (x * n + xs >> 1) + dx
+                h.mv[m + 5] = (y * n + ys >> 1) + dy - 1
+                h.mv[m + 6] = (x * (4 - n) + xs >> 1) + dx
+                h.mv[m + 7] = (y * (4 - n) + ys >> 1) + dy + 1
+            } else {
+                h.mv[m + 4] = (x + xs >> 1) + dx
+                h.mv[m + 5] = (y + ys >> 1) + dy + (if h.head.lines == 1 { -1 } else { 1 })
+            }
+        }
+    }
+    true
+}
+
+/// The square as it was elsewhere.
+@overflow(wrap)
+priv fn Make2.taken(mut h: Make2, mut mem: World) needs { std.Unsafe, Near, Own } {
+    let mean = false
+    let whole = h.head.lines == 3
+    for i in 0..2u64 {
+        if h.from & (if i == 0 { 8u32 } else { 4 }) == 0 { continue }
+        let (m, s) = (i * 8, i * 2)
+        // The half that was just made belongs to this picture.
+        let ours = !whole && h.second && h.head.kind == 2
+        let mine = h.head.lines - 1
+        match h.way {
+            .Whole => if whole { h.one(mut mem, i, 0, 0, 0, 16, 0, h.mv[m], h.mv[m + 1], mean) } else { h.one(mut mem, if ours && h.side[s] != mine { 2 } else { i }, 1, h.side[s], mine, 16, 0, h.mv[m], h.mv[m + 1], mean) }
+            .Halves => for j in 0..2u64 { h.one(mut mem, i, 1, h.side[s + j], j, 8, 0, h.mv[m + j * 2], h.mv[m + j * 2 + 1], mean) }
+            .Parts => for j in 0..2u64 { h.one(mut mem, if ours && h.side[s + j] != mine { 2 } else { i }, 1, h.side[s + j], mine, 8, j * 8, h.mv[m + j * 2], h.mv[m + j * 2 + 1], mean) }
+            .Both => if whole {
+                for k in 0..2u64 { for j in 0..2u64 { h.one(mut mem, i, 1, j ^ k, j, 8, 0, h.mv[m + k * 4 + j * 2], h.mv[m + k * 4 + j * 2 + 1], mean || k == 1) } }
+            } else {
+                h.one(mut mem, i, 1, mine, mine, 16, 0, h.mv[m], h.mv[m + 1], mean)
+                h.one(mut mem, if ours { 2 } else { i }, 1, mine ^ 1, mine, 16, 0, h.mv[m + 4], h.mv[m + 5], true)
+            }
+        }
+        mean = true
+    }
+}
+
+/// One movement: from picture `who` (2: this one), whose lines lie `by` doublings apart and begin
+/// at `side`, to those from `to` on; `n` lines from line `off` of the square on.
+@inline
+@overflow(wrap)
+priv fn Make2.one(mut h: Make2, mut mem: World, who: u64, by: u64, side: u64, to: u64, n: u64, off: u64, mx: i32, my: i32, mean: bool) needs { std.Unsafe, Near, Own } {
+    let p = h.pic
+    let r = if who == 2 || !h.has[who & 1] { p } else { h.refs[who & 1] }
+    let (col, row) = (h.next % h.across, h.next / h.across)
+    // Where halves of a whole picture move, a square is eight lines of each.
+    let y0 = (if n == 8 && off == 0 && h.head.lines == 3 { row * 8 } else { row * 16 }) + off
+    let (w, all) = (p.w.to_i32(), (p.h >> by).to_i32())
+    let (hx, hy) = (mx & 1, my & 1)
+    let x = std.num.max(0i32, std.num.min((col * 16).to_i32() + (mx >> 1), w - 16 - hx))
+    let y = std.num.max(0i32, std.num.min(y0.to_i32() + (my >> 1), all - n.to_i32() - hy))
+    if who < 2 && h.has[who & 1] {
+        let need = std.num.min((y.to_u64() + n + 1) << by, p.h).to_u32()
+        if need > h.known[who & 1] { h.known[who & 1] = r.wait(0, need) }
+    }
+    movie.waves2.moved(mut mem, p.y + to * p.ys + (y0 * p.ys << by) + col * 16, r.y + side * p.ys + (y.to_u64() * p.ys << by) + x.to_u64(), p.ys << by, n, (hx + hy * 2).to_u32(), true, mean)
+    // Colour has half as many points across, and most of the time half as many lines.
+    let cx = mx + (mx >> 31 & 1) >> 1
+    let low: u64 = if p.ch == p.h { 0 } else { 1 }
+    let cy = if low == 1 { my + (my >> 31 & 1) >> 1 } else { my }
+    let (hx, hy, n, y0) = (cx & 1, cy & 1, n >> low, y0 >> low)
+    let x = std.num.max(0i32, std.num.min((col * 8).to_i32() + (cx >> 1), (w >> 1) - 8 - hx)).to_u64()
+    let y = std.num.max(0i32, std.num.min(y0.to_i32() + (cy >> 1), (all >> low.to_i32()) - n.to_i32() - hy)).to_u64()
+    let (a, b) = (to * p.cs + (y0 * p.cs << by) + col * 8, side * p.cs + (y * p.cs << by) + x)
+    movie.waves2.moved(mut mem, p.u + a, r.u + b, p.cs << by, n, (hx + hy * 2).to_u32(), false, mean)
+    movie.waves2.moved(mut mem, p.v + a, r.v + b, p.cs << by, n, (hx + hy * 2).to_u32(), false, mean)
+}
+
+/// Block `b` of the square: put down, or added. `apart`: the halves have waves of their own;
+/// `flat`: it's only a mean.
+@inline
+@overflow(wrap)
+priv fn Make2.put(h: Make2, mut mem: World, b: u64, apart: bool, whole: bool, flat: bool) {
+    let p = h.pic
+    let c = h.room + R2_CO + b * 128
+    let (col, row) = (h.next % h.across, h.next / h.across)
+    let by = h.by()
+    let low = p.ch != p.h
+    let (at, s, x, y) = if b < 4 { (p.y, p.ys, col * 16 + (b & 1) * 8, row * 16) } else { (if b & 1 == 0 { p.u } else { p.v }, p.cs, col * 8, if low { row * 8 } else { row * 16 }) }
+    let lower = if b < 4 { b >> 1 } else { b - 4 >> 1 }
+    let split = apart && (b < 4 || !low)
+    let to = at + (if by == 1 { (h.head.lines - 1) * s } else { 0 }) + (y * s << by) + x + (if split { lower * s } else { lower * 8 * s << by })
+    let step = if split { s * 2 } else { s << by }
+    if flat { movie.waves2.flat8(mut mem, to, step, c, whole) } else if whole { movie.waves2.whole8(mut mem, to, step, c) } else { movie.waves2.added8(mut mem, to, step, c) }
+}
+
+/// A block that stands on its own: below nothing when it's broken, nothing when it's only a mean.
+@overflow(wrap)
+priv fn Make2.whole_block(mut h: Make2, mut mem: World, b: u64) -> i32 {
+    let c: u64 = if b < 4 { 0 } else { 1 + (b & 1) }
+    let w = seen2(h.d, h.at)
+    let e = FLATS2[(if b < 4 { 0u64 } else { 1024 }) + (w >> 54)].to_u64()
+    if e == 0 { return -1 }
+    let (n, k) = (e >> 4, e & 15)
+    if k > 0 {
+        let v = (w << n >> (64 - k)).to_i32()
+        let less = w << n >> 63 == 0
+        h.means[c] += if less { v - (1i32 << k.to_i32()) + 1 } else { v }
+    }
+    h.at += n + k
+    let mean = h.means[c]
+    let set: u64 = if b < 4 { 0 } else { 256 }
+    let to = h.room + R2_CO + b * 128
+    let lies: u64 = if h.head.down { 64 } else { 0 }
+    let coarse = h.room + R2_COARSE + set
+    if !h.head.two {
+        p16(mut mem, to, (mean * 8).to_i16())
+        return waves2_of(h.d, mut h.at, mut mem, to, coarse, h.q, 0, 0, 0, 0, true, false)
+    }
+    let v = mean << 3 - h.head.dc.to_i32()
+    p16(mut mem, to, v.to_i16())
+    waves2_of(h.d, mut h.at, mut mem, to, coarse, h.q, lies, if h.head.other { 1536 } else { 0 }, 0, v ^ 1, true, true)
+}
+
+/// A block that's added.
+@overflow(wrap)
+priv fn Make2.other_block(mut h: Make2, mut mem: World, b: u64) -> i32 {
+    let to = h.room + R2_CO + b * 128
+    let coarse = h.room + R2_COARSE + (if b < 4 { 128u64 } else { 384 })
+    if h.head.two { waves2_of(h.d, mut h.at, mut mem, to, coarse, h.q, if h.head.down { 64 } else { 0 }, 0, 0 - 1, 1, false, true) } else { waves2_of(h.d, mut h.at, mut mem, to, coarse, h.q, 0, 0, 0 - 1, 0, false, false) }
+}
+
+/// The waves of a block. `i`: which was the last; `odd`: what they come to so far, of which only
+/// whether it's even counts.
+@inline(always)
+@overflow(wrap)
+priv fn waves2_of(d: [u8], mut from: u64, mut mem: World, to: u64, coarse: u64, q: u32, lies: u64, table: u64, first: u64, sum: i32, whole: bool, two: bool) -> i32 {
+    let (at, i, odd) = (from, first, sum)
+    let w = seen2(d, at)
+    let left: u64 = 57
+    let q = q.to_i32()
+    if !whole && w >> 63 == 1 {
+        // The shortest means something else in the beginning.
+        let v = 3 * q * m2_g16(mem, coarse) >> 5
+        if !two { v = v - 1 | 1 }
+        let v = if w >> 62 & 1 == 1 { -v } else { v }
+        m2_p16(mut mem, to, v)
+        odd ^= v
+        i = 0
+        w <<= 2
+        left -= 2
+        at += 2
+    }
+    loop {
+        if left < FEW {
+            w = seen2(d, at)
+            left = 57
+        }
+        let e = COEFS2[table + (w >> 55) & 4095]
+        if e == 0 { e = COEFS2[table + 512 + (w >> 48 & 1023) & 4095] }
+        let n = (e & 255).to_u64()
+        let v = (e >> 16).to_i32()
+        let less: i32 = 0
+        if v != 0 {
+            i += (e >> 8 & 255).to_u64()
+            less = -(w << n >> 63).to_i32()
+            w <<= n + 1
+            left -= n + 1
+            at += n + 1
+        } else {
+            if e & 0xFF00 == 0 {
+                from = at + n
+                if n == 0 { return -1 }
+                break
+            }
+            // Told outright.
+            i += (w >> 52 & 63) + 1
+            let used: u64 = 24
+            v = ((w << 12).to_i64() >> 52).to_i32()
+            if !two {
+                v = ((w << 12).to_i64() >> 56).to_i32()
+                used = 20
+                if v == -128 {
+                    v = (w << 20 >> 56).to_i32() - 256
+                    used = 28
+                } else if v == 0 {
+                    v = (w << 20 >> 56).to_i32()
+                    used = 28
+                }
+            }
+            less = v >> 31
+            v = (v ^ less) - less
+            w <<= used
+            left -= used
+            at += used
+        }
+        if i > 63 { return -1 }
+        let m = m2_g16(mem, coarse + i * 2)
+        let v = if whole { v * q * m >> 4 } else { (v * 2 + 1) * q * m >> 5 }
+        if !two { v = std.num.max(v - 1 | 1, 0) }
+        let v = std.num.min((v ^ less) - less, 2047)
+        if v < -2048 { v = -2048 }
+        odd ^= v
+        m2_p16(mut mem, to + LIES2[lies + i & 127].to_u64() * 2, v)
+    }
+    if two && odd & 1 == 1 {
+        // Not all of them may be even together.
+        m2_p16(mut mem, to + 126, m2_g16(mem, to + 126) ^ 1)
+        return 1
+    }
+    if i == 0 { 0 } else { 1 }
+}
+@inline(always)
+priv fn m2_g16(mem: World, p: u64) -> i32 { std.bytes.load_u16_le(mem.v, p & SEA).to_i16().to_i32() }
+@inline(always)
+priv fn m2_p16(mut mem: World, p: u64, v: i32) { std.bytes.store_u16_le_slice(mut mem.v, p & SEA, v.to_i16().to_u16()) }
