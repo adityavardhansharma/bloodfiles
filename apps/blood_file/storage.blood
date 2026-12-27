@@ -1,0 +1,611 @@
+/// What takes the room, and what could go. One worker keeps the survey of a folder for as long as
+/// its page is open and answers questions about it; the window only ever sees the answers.
+///
+/// The place is `storage:/the/folder`; `storage:` alone shows the drives and the memory.
+namespace blood_file
+
+const LOOKS: [str; 7] = ["Flow", "Largest", "What it is", "Clean up", "Twice", "Grown", "Memory"]
+const FLOW: u64 = 0
+const LARGEST: u64 = 1
+const WHAT: u64 = 2
+const CLEAN: u64 = 3
+const TWICE: u64 = 4
+const GROWN: u64 = 5
+const MEMORY: u64 = 6
+
+/// What a press on a line does.
+enum Leads { Nowhere, In { path: Vec<u8> }, At { path: Vec<u8> }, Kind { n: u64 }, End { pids: Vec<u32>, name: str } }
+
+struct Ware { icon: str, name: str, about: str = "", held: u64, share: f32, leads: Leads = .Nowhere, more: bool = false, quiet: bool = false }
+
+/// What becomes of a shelf's things when they're cleared away.
+@derive(Copy, Eq, Show)
+enum Way { Stays, Trash, Gone, Empties }
+
+struct Shelf { name: str = "", about: str = "", held: u64 = 0, way: Way = .Stays, paths: Vec<Vec<u8>> = [], wares: Vec<Ware> = [] }
+
+/// One branch of the picture: `level` 1 leaves the trunk, 2 leaves branch `up`. Heights are in
+/// points, in a picture `FLOW_H` high.
+struct Bough { level: u64, up: u64, name: str, held: u64, path: Vec<u8>, dir: bool, thick: f32, from: f32, at: f32 }
+
+const FLOW_H: f32 = 330.0
+
+struct Stocked { all: u64 = 0, files: u64 = 0, dirs: u64 = 0, shut: u64 = 0, trunk: f32 = 0.0, boughs: Vec<Bough> = [], shelves: Vec<Shelf> = [], why: str = "" }
+
+struct Store {
+    /// The request that's under way, and whether it is.
+    turn: u64 = 0
+    waits: bool = false
+    tab: u64 = 0
+    kind: Option<u64> = .None
+    /// What was asked for last: the folder, the tab and the kind.
+    path: Vec<u8> = []
+    of: u64 = 99
+    only: u64 = 0
+    /// Something was thrown away: everything has to be read again.
+    stale: bool = false
+    shows: Stocked = Stocked {}
+    /// How far the survey is.
+    files: u64 = 0
+    bytes: u64 = 0
+    jobs: Vec<StoreJob> = []
+    /// The survey under way is of no use any more.
+    halt: bool = false
+}
+
+struct StoreJob { turn: u64, path: Vec<u8>, tab: u64, kind: Option<u64>, fresh: bool }
+
+enum StoreIt { Tab { n: u64 }, Clear { shelf: u64 }, End { pids: Vec<u32>, name: str }, Again, AnyKind, Kind { n: u64 } }
+
+fn storage_path(path: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str("storage:")
+    out.push_bytes(path)
+    move out
+}
+
+/// Asks for what the page needs, when it shows something else than it did.
+fn App.at_store(mut a: App) {
+    let place = where_of(a.pane().path)
+    let path: Vec<u8> = if place is .Storage { path } { path.clone() } else { [] }
+    if !(place is .Storage { .. }) || path.len() == 0 {
+        // The survey of a whole disk is large: it goes when nobody looks.
+        if a.store.path.len() > 0 {
+            a.store.turn += 1
+            a.store.path = []
+            a.store.waits = false
+            a.store.shows = Stocked {}
+            a.store.jobs.push(StoreJob { turn: a.store.turn, path: [], tab: 0, kind: .None, fresh: false })
+        }
+        return
+    }
+    let now = (a.store.tab, if a.store.kind is .Some(k) { k + 1 } else { 0 })
+    if a.store.path.view_of() == path.view_of() && a.store.of == now.0 && a.store.only == now.1 && !a.store.stale { return }
+    a.store.turn += 1
+    if !disk.is_under(path, a.store.path) { a.store.halt = true }
+    a.store.waits = true
+    a.store.path = path.clone()
+    a.store.of = now.0
+    a.store.only = now.1
+    a.store.jobs.push(StoreJob { turn: a.store.turn, path: move path, tab: a.store.tab, kind: a.store.kind, fresh: a.store.stale })
+    a.store.stale = false
+}
+
+fn App.stocked(mut a: App, turn: u64, move x: Stocked) {
+    if turn != a.store.turn { return }
+    a.store.waits = false
+    a.store.shows = move x
+}
+
+fn App.store_do(mut a: App, do: StoreIt, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.os.Libc, std.sys.Clock } {
+    match do {
+        .Tab { n } => {
+            a.store.tab = n
+            a.store.kind = .None
+            if !(where_of(a.pane().path) is .Storage { path } && path.len() > 0) { a.open(storage_path("/"), true, "") }
+            a.store.shows = Stocked { all: a.store.shows.all, files: a.store.shows.files, dirs: a.store.shows.dirs }
+        }
+        .Kind { n } => {
+            a.store.tab = LARGEST
+            a.store.kind = .Some(n)
+        }
+        .AnyKind => a.store.kind = .None
+        .Again => a.store.stale = true
+        .End { pids, name } => {
+            a.doubt = .Some(Doubt { title: "End $name?", text: "It's asked to stop. What isn't saved in it may be lost.", yes: "End it", name: "", work: .End { pids: pids.clone() } })
+            a.over = .Doubt
+        }
+        .Clear { shelf } => {
+            if shelf >= a.store.shows.shelves.len() { return }
+            let s: view Shelf = a.store.shows.shelves[shelf]
+            let paths = s.paths.clone()
+            let size = kinds.size(s.held)
+            match s.way {
+                .Stays => {}
+                .Trash => a.work("Moving to the Trash", .Trash { paths: move paths })
+                .Gone => {
+                    a.doubt = .Some(Doubt { title: "Clear ${s.name}?", text: "$size are freed at once. Programs make these again when they need them.", yes: "Clear", name: "Clearing ${s.name}", work: .Delete { paths: move paths } })
+                    a.over = .Doubt
+                }
+                .Empties => {
+                    a.doubt = .Some(Doubt { title: "Empty the Trash?", text: "$size are freed. What's in it is gone for good.", yes: "Empty it", name: "Emptying the Trash", work: .Empty })
+                    a.over = .Doubt
+                }
+            }
+        }
+    }
+}
+
+// ---- The worker ----
+
+/// Answers one question after another about one survey.
+fn Desk.stock(d: Desk) needs { std.sys.Clock, std.os.Libc, std.tasks.Tasks, kernel.Calls } {
+    let held: Option<stock.Survey> = .None
+    loop {
+        let next = try d.stores.recv()
+        let Ok(j) = move next else { break }
+        // Only the last question matters.
+        let j = move j
+        loop {
+            let more = d.stores.try_recv()
+            let Ok(x) = move more else { break }
+            let fresh = j.fresh || x.fresh
+            j = move x
+            j.fresh = fresh
+        }
+        if j.path.len() == 0 {
+            held = .None
+            continue
+        }
+        let now = std.time.wall_ns() / 1_000_000_000
+        if j.tab == MEMORY {
+            d.tell(.Stocked { turn: j.turn, x: memory_shelves() })
+            continue
+        }
+        let known = if held is .Some(s) { !j.fresh && disk.is_under(j.path, s.root) } else { false }
+        if !known {
+            // A folder deeper in the one that's known is no reason to forget the rest.
+            let root = if held is .Some(s) && disk.is_under(j.path, s.root) { s.root.clone() } else { j.path.clone() }
+            held = .None
+            d.gauge.files.store(0, .Relaxed)
+            d.gauge.bytes.store(0, .Relaxed)
+            d.gauge.stop.store(false, .Relaxed)
+            let s = stock.survey(root, stock.How { width: std.num.max(d.width * 9 / 16, 2) }, d.gauge)
+            if d.gauge.stop.load(.Relaxed) { continue }
+            held = .Some(move s)
+        }
+        let Some(s) = held else { continue }
+        let x = d.shelve(s, j, now)
+        d.tell(.Stocked { turn: j.turn, x: move x })
+    }
+}
+
+priv fn Desk.shelve(d: Desk, s: stock.Survey, j: StoreJob, now: i64) -> Stocked needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock } {
+    let out = Stocked { shut: s.shut }
+    let Some(id) = s.at(j.path) else { return Stocked { why: "This folder can't be looked at", ..out } }
+    let top = s.dirs[id.to_u64()]
+    out.all = top.held
+    out.files = top.files.to_u64()
+    out.dirs = top.dirs.to_u64()
+    let state = d.places.state
+    match j.tab {
+        FLOW => {
+            grow(s, id, mut out)
+            out.shelves = [parts_shelf(s, id)]
+            if id == 0 { s.note(state, now) }
+        }
+        LARGEST => {
+            let w = stock.Which { under: id, kind: if j.kind is .Some(k) { .Some(stock.KINDS[k]) } else { .None } }
+            let shelf = Shelf {}
+            for f in s.pick(w, .Size, 200) {
+                let p = s.file_path(f.0.to_u64(), s.parts[f.0.to_u64()].files[f.1.to_u64()])
+                let x = s.parts[f.0.to_u64()].files[f.1.to_u64()]
+                shelf.wares.push(file_ware(p, x.held, top.held, "${short(disk.parent(p), s.root)}  ·  ${kinds.when(x.changed.to_i64(), now, 0)}"))
+            }
+            scaled(mut shelf)
+            out.shelves.push(move shelf)
+        }
+        WHAT => out.shelves = what_shelves(s, id, now)
+        CLEAN => for g in s.spare(d.home, d.places.downloads(), now) {
+            let shelf = Shelf { name: g.name.clone(), about: g.says.clone(), held: g.held, way: if g.key == "trash" { .Empties } else if g.safe { .Gone } else { .Trash } }
+            for i in 0..g.items.len() {
+                let p = s.item_path(g.items[i].it)
+                if i < 5 {
+                    let is_dir = g.items[i].it is .Dir { .. }
+                    let ware = Ware { icon: if is_dir { "folder.line" } else { "file" }, name: std.text.from_utf8_lossy(disk.name_of(p)), about: short(disk.parent(p), s.root), held: g.items[i].held, share: part_of(g.items[i].held, g.held), leads: .Nowhere }
+                    ware.leads = if is_dir { .In { path: p.clone() } } else { .At { path: p.clone() } }
+                    shelf.wares.push(move ware)
+                }
+                shelf.paths.push(move p)
+            }
+            if g.items.len() > 5 { shelf.wares.push(Ware { icon: "", name: "and ${kinds.count(g.items.len() - 5)} more", held: 0, share: 0.0, quiet: true }) }
+            out.shelves.push(move shelf)
+        }
+        TWICE => {
+            // Of each the oldest stays.
+            let all = s.twins(1 << 16, d.gauge)
+            for i in 0..std.num.min(all.len(), 60) {
+                let t: view stock.Twins = all[i]
+                let first: u64 = 0
+                for x in 1..t.files.len() { if when_changed(s, t.files[x]) < when_changed(s, t.files[first]) { first = x } }
+                let shelf = Shelf { held: t.waste(), way: .Trash }
+                for x in 0..t.files.len() {
+                    let f = t.files[x]
+                    let p = s.file_path(f.0.to_u64(), s.parts[f.0.to_u64()].files[f.1.to_u64()])
+                    if x == first { shelf.name = std.text.from_utf8_lossy(disk.name_of(p)) }
+                    if x < 6 { shelf.wares.push(Ware { icon: if x == first { "check" } else { "copy" }, name: std.text.from_utf8_lossy(disk.name_of(p)), about: "${if x == first { "stays  ·  " } else { "" }}${short(disk.parent(p), s.root)}", held: t.held, share: 0.0, leads: .At { path: p.clone() } }) }
+                    if x != first { shelf.paths.push(move p) }
+                }
+                shelf.about = "${t.files.len()} times ${kinds.size(t.size)}"
+                out.shelves.push(move shelf)
+            }
+        }
+        _ => {
+            let shelf = Shelf {}
+            // Two looks at a folder within the hour are one; the one before it is what counts.
+            let all = stock.notes(state, s.root)
+            let pick: Option<i64> = .None
+            for n in all { if pick is .None && now - n > 3600 { pick = .Some(n) } }
+            if pick is .Some(n) && stock.note_of(state, s.root, n) is .Some(old) {
+                shelf.name = "Since ${kinds.when(n, now, 0)}"
+                shelf.about = "${kinds.size(old.held)} then, ${kinds.size(s.dirs[0].held)} now"
+                for g in s.grown(old, 1 << 20) {
+                    if shelf.wares.len() >= 200 { break }
+                    let more = g.is >= g.was
+                    let by = if more { g.is - g.was } else { g.was - g.is }
+                    let ware = Ware { icon: if more { "up" } else { "down" }, name: std.text.from_utf8_lossy(disk.name_of(g.path)), about: "${short(disk.parent(g.path), s.root)}${if g.was == 0 { "  ·  new" } else if g.is == 0 { "  ·  gone" } else { "" }}", held: by, share: 0.0, more, quiet: !more }
+                    if g.is > 0 { ware.leads = .In { path: g.path.clone() } }
+                    shelf.wares.push(move ware)
+                }
+                scaled(mut shelf)
+            }
+            out.shelves.push(move shelf)
+        }
+    }
+    move out
+}
+
+priv fn when_changed(s: stock.Survey, f: (u32, u32)) -> u32 { s.parts[f.0.to_u64()].files[f.1.to_u64()].changed }
+
+priv fn part_of(x: u64, all: u64) -> f32 { if all == 0 { 0.0 } else { (x.to_f64() / all.to_f64()).to_f32() } }
+
+/// Bars as long as the largest needs.
+priv fn scaled(mut s: Shelf) {
+    let most: u64 = 1
+    for w in s.wares { most = std.num.max(most, w.held) }
+    for i in 0..s.wares.len() { s.wares[i].share = part_of(s.wares[i].held, most) }
+}
+
+/// A path as far as it says something: from the folder that was looked through.
+priv fn short(path: [u8], root: [u8]) -> str {
+    if path == root { return "right here" }
+    std.text.from_utf8_lossy(if disk.is_under(path, root) { disk.below(path, root) } else { path })
+}
+
+priv fn file_ware(p: [u8], held: u64, all: u64, about: str) -> Ware {
+    let kind = kinds.of(disk.name_of(p), false, false)
+    Ware { icon: "file", name: std.text.from_utf8_lossy(disk.name_of(p)), about: about.clone(), held, share: part_of(held, all), leads: .At { path: p.to_vec() } }
+}
+
+/// Everything right in a folder, the largest first.
+priv fn parts_shelf(s: stock.Survey, id: u32) -> Shelf {
+    let out = Shelf {}
+    let top = s.dirs[id.to_u64()]
+    let here = s.path(id.to_u64())
+    for x in s.subs(id.to_u64(), true) {
+        if out.wares.len() >= 200 { break }
+        let c = s.dirs[x.to_u64()]
+        let odd = if c.flags & stock.SHUT != 0 { "couldn't be read" } else if c.flags & stock.ELSEWHERE != 0 { "another drive" } else { "${kinds.count(c.files.to_u64())} files" }
+        out.wares.push(Ware { icon: "folder.line", name: std.text.from_utf8_lossy(s.name(x.to_u64())), about: move odd, held: c.held, share: part_of(c.held, top.held), leads: .In { path: s.path(x.to_u64()) } })
+    }
+    let part: view stock.Part = s.parts[top.files_in.to_u64()]
+    for x in s.files(id.to_u64(), true) {
+        if out.wares.len() >= 400 { break }
+        let f = part.files[x.to_u64()]
+        out.wares.push(file_ware(disk.join(here, part.name(f)), f.held, top.held, ""))
+    }
+    out.wares.sort_by(|a: Ware, b: Ware| -> std.Ordering { b.held.cmp(a.held) })
+    move out
+}
+
+/// The picture: the trunk, up to eight branches, and what's worth it in those.
+priv fn grow(s: stock.Survey, id: u32, mut out: Stocked) {
+    let all = parts_shelf(s, id)
+    if out.all == 0 { return }
+    let most: u64 = 0
+    while most < all.wares.len() && most < 8 && (most < 2 || all.wares[most].held * 80 >= out.all) { most += 1 }
+    let rest: u64 = out.all
+    for i in 0..most { rest = rest.saturating_sub(all.wares[i].held) }
+    let sizes: Vec<u64> = []
+    for i in 0..most { sizes.push(all.wares[i].held) }
+    let others = all.wares.len() - most
+    if others > 0 && rest * 200 > out.all { sizes.push(rest) }
+    // As thick as fits with room for every name.
+    let gap: f32 = 9.0
+    let scale: f32 = 0.74
+    let need: f32 = 0.0
+    loop {
+        need = 0.0
+        for x in sizes { need += room_for(part_of(x, out.all) * FLOW_H * scale) + gap }
+        need -= gap
+        if need <= FLOW_H || scale < 0.05 { break }
+        scale *= 0.96
+    }
+    let trunk = FLOW_H * scale
+    out.trunk = trunk
+    let y = (FLOW_H - need) * 0.5
+    let from = (FLOW_H - trunk) * 0.5
+    for i in 0..sizes.len() {
+        let t = std.num.max(part_of(sizes[i], out.all) * trunk, 1.6)
+        let room = room_for(t)
+        let b = Bough { level: 1, up: 0, name: if i < most { all.wares[i].name.clone() } else { "${kinds.count(others)} more" }, held: sizes[i], path: [], dir: false, thick: t, from: from + t * 0.5, at: y + room - t * 0.5 }
+        if i < most && all.wares[i].leads is .In { path } {
+            b.path = path.clone()
+            b.dir = true
+        } else if i < most && all.wares[i].leads is .At { path } { b.path = path.clone() }
+        out.boughs.push(move b)
+        from += part_of(sizes[i], out.all) * trunk
+        y += room + gap
+    }
+    // The second round: a dozen at most, the largest first, then in the order of their branches.
+    let kids: Vec<(u64, Ware)> = []
+    for i in 0..most { if out.boughs[i].dir {
+        let Some(at) = s.at(out.boughs[i].path) else { continue }
+        let inside = parts_shelf(s, at)
+        for n in 0..std.num.min(inside.wares.len(), 4) { if inside.wares[n].held * 40 >= out.all { kids.push((i, inside.wares[n].clone())) } }
+    } }
+    kids.sort_by(|a: (u64, Ware), b: (u64, Ware)| -> std.Ordering { b.1.held.cmp(a.1.held) })
+    while kids.len() > 0 {
+        need = 0.0
+        for x in kids { need += std.num.max(part_of(x.1.held, out.all) * trunk, 24.0) + 6.0 }
+        if need - 6.0 <= FLOW_H && kids.len() <= 12 { break }
+        let _ = (try kids.pop()).ok()
+    }
+    let y = (FLOW_H - need + 6.0) * 0.5
+    let first = out.boughs.len()
+    for i in 0..first {
+        let from = out.boughs[i].at - out.boughs[i].thick * 0.5
+        for x in kids { if x.0 == i {
+            let t = std.num.max(part_of(x.1.held, out.all) * trunk, 1.6)
+            let room = std.num.max(t, 24.0)
+            let b = Bough { level: 2, up: i, name: x.1.name.clone(), held: x.1.held, path: [], dir: false, thick: t, from: from + t * 0.5, at: y + room * 0.5 }
+            if x.1.leads is .In { path } {
+                b.path = path.clone()
+                b.dir = true
+            } else if x.1.leads is .At { path } { b.path = path.clone() }
+            out.boughs.push(move b)
+            from += t
+            y += room + 6.0
+        } }
+    }
+}
+
+/// A thin branch has its name above it.
+priv fn room_for(t: f32) -> f32 { if t >= 26.0 { t } else { std.num.max(t, 1.6) + 18.0 } }
+
+priv fn what_shelves(s: stock.Survey, id: u32, now: i64) -> Vec<Shelf> needs { std.os.Libc, std.tasks.Tasks } {
+    let t = s.tally(stock.Which { under: id }, now)
+    let of = Shelf { name: "Kinds", about: "Press one for its largest files" }
+    for i in 0..14u64 { if t.kinds[i].files > 0 { of.wares.push(Ware { icon: stock.KINDS[i].icon(), name: stock.KINDS[i].word(), about: "${kinds.count(t.kinds[i].files)} files", held: t.kinds[i].held, share: part_of(t.kinds[i].held, t.all.held), leads: .Kind { n: i } }) } }
+    of.wares.sort_by(|a: Ware, b: Ware| -> std.Ordering { b.held.cmp(a.held) })
+    let ages: [str; 7] = ["This week", "This month", "Half a year", "A year", "Two years", "Five years", "Longer ago"]
+    let changed = Shelf { name: "Last changed" }
+    let read = Shelf { name: "Last read" }
+    for i in 0..7u64 {
+        changed.wares.push(Ware { icon: "clock", name: ages[i].clone(), about: "${kinds.count(t.changed[i].files)} files", held: t.changed[i].held, share: part_of(t.changed[i].held, t.all.held) })
+        read.wares.push(Ware { icon: "clock", name: ages[i].clone(), about: "${kinds.count(t.read[i].files)} files", held: t.read[i].held, share: part_of(t.read[i].held, t.all.held) })
+    }
+    let ends = Shelf { name: "Endings" }
+    for i in 0..std.num.min(t.ends.len(), 14) { ends.wares.push(Ware { icon: t.ends[i].2.icon(), name: if t.ends[i].0.len() == 0 { "none" } else { ".${std.text.from_utf8_lossy(t.ends[i].0)}" }, about: "${kinds.count(t.ends[i].1.files)} files", held: t.ends[i].1.held, share: part_of(t.ends[i].1.held, t.all.held) }) }
+    let steps: [str; 7] = ["Up to 4 KB", "Up to 64 KB", "Up to 1 MB", "Up to 16 MB", "Up to 256 MB", "Up to 4 GB", "Larger"]
+    let sizes = Shelf { name: "Sizes" }
+    for i in 0..7u64 { sizes.wares.push(Ware { icon: "file", name: steps[i].clone(), about: "${kinds.count(t.steps[i].files)} files", held: t.steps[i].held, share: part_of(t.steps[i].held, t.all.held) }) }
+    [move of, move ends, move changed, move read, move sizes]
+}
+
+priv fn memory_shelves() -> Stocked needs { std.os.Libc, std.tasks.Tasks } {
+    let m = stock.memory()
+    let use = Shelf { name: "In use", about: "${kinds.size(m.free)} of ${kinds.size(m.all)} can still be had" }
+    let taken = m.all.saturating_sub(m.free)
+    use.wares.push(Ware { icon: "app", name: "Programs and the system", held: taken, share: part_of(taken, m.all) })
+    use.wares.push(Ware { icon: "file", name: "Files kept ready", about: "given up as soon as there's need", held: m.files, share: part_of(m.files, m.all), quiet: true })
+    if m.shared > 0 { use.wares.push(Ware { icon: "folder.line", name: "Files that only exist in memory", held: m.shared, share: part_of(m.shared, m.all) }) }
+    if m.swap > 0 { use.wares.push(Ware { icon: "drive", name: "Moved out to the disk", about: "of ${kinds.size(m.swap)}", held: m.swap - m.swap_free, share: part_of(m.swap - m.swap_free, m.swap) }) }
+    let who = Shelf { name: "Programs", about: "What several share is divided among them" }
+    for i in 0..std.num.min(m.eaters.len(), 40) {
+        let e: view stock.Eater = m.eaters[i]
+        let ware = Ware { icon: "app", name: e.name.clone(), about: "${if e.runs > 1 { "${e.runs} running" } else { "" }}${if e.swapped > (1 << 20) { "${if e.runs > 1 { "  ·  " } else { "" }}${kinds.size(e.swapped)} on the disk" } else { "" }}", held: e.held, share: part_of(e.held, m.all) }
+        if e.mine { ware.leads = .End { pids: e.pids.clone(), name: e.name.clone() } }
+        who.wares.push(move ware)
+    }
+    Stocked { all: taken, shelves: [move use, move who] }
+}
+
+// ---- The page ----
+
+fn storage_body(a: App, path: [u8], w: f32, k: Looks, mut v: ui.View<Msg>) {
+    if path.len() == 0 { return v.scroll("drives", ui.Box { h: .Fill }) { mut v => stores(a, w, k, mut v) } }
+    let s: view Stocked = a.store.shows
+    let wide = std.num.min(w - 28.0, 980.0)
+    if a.store.waits && s.shelves.len() == 0 && a.store.tab != MEMORY {
+        // Nobody waits long, but a large disk that hasn't been read since the start takes a moment.
+        return v.col("wait", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0, style: k.rise }) { mut v =>
+            v.canvas("beat", ui.Size { w: 90.0, h: 90.0 }) { mut c, _t =>
+                for i in 0..3u64 { c.arc(ui.canvas.Pt.new(45.0, 45.0), 18.0 + i.to_f32() * 10.0, 0.0, 6.28, ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.from_rgb(RED, 0.9 - i.to_f32() * 0.25), s0: 0.0, s1: 0.3, tail_feather_px: 24.0, drift: .Slide { period_ns: 1_100_000_000 + i * 500_000_000 } }) }
+            }
+            v.text("t", if a.store.tab == TWICE { "Comparing files" } else { "Looking through everything" }, k.named)
+            v.text("n", "${kinds.count(a.store.files)} files, ${kinds.size(a.store.bytes)}", k.about)
+        }
+    }
+    if s.why.len() > 0 { return empty(mut v, "lock", s.why, k) }
+    v.scroll("storage${a.store.tab}", ui.Box { h: .Fill }) { mut v => v.col("all", ui.Box { w: .Fixed(wide + 24.0), h: .Hug, pad: ui.Insets { left: 10.0, right: 14.0, bottom: 28.0 } }) { mut v =>
+        if a.store.tab == FLOW && s.boughs.len() > 0 && wide > 460.0 { flow(a, s, wide, k, mut v) }
+        if a.store.kind is .Some(n) && a.store.tab == LARGEST { v.row("only", ui.Box { h: .Fixed(38.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.text_box("t", "Only ${stock.KINDS[n].word()}", .Fill, .Fixed(18.0), k.named)
+            press(mut v, 0, "Every kind", false, .Store { do: .AnyKind }, k)
+        } }
+        let any = false
+        for i in 0..s.shelves.len() {
+            if s.shelves[i].wares.len() > 0 { any = true }
+            shelf(s.shelves[i], i, wide, k, mut v)
+        }
+        if !any && !a.store.waits { v.col("none", ui.Box { h: .Fixed(220.0) }) { mut v => empty(mut v, "drop", match a.store.tab { CLEAN => "Nothing here needs to go", TWICE => "Nothing is here twice", GROWN => "This was noted down now. Come back later to see what grew", _ => "Nothing in here" }, k) } }
+        if s.shut > 0 { v.row("shut", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", "${kinds.count(s.shut)} folders couldn't be read: they belong to the system.", k.about) } }
+    } }
+}
+
+priv fn shelf(s: Shelf, i: u64, wide: f32, k: Looks, mut v: ui.View<Msg>) {
+    if s.name.len() > 0 { v.row_at("head", i, ui.Box { h: .Fixed(58.0), align: .End, gap: 12.0, pad: ui.Insets { left: 10.0, right: 10.0, bottom: 8.0 } }) { mut v =>
+        v.col("t", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("n", s.name, .Fill, .Fixed(19.0), k.named)
+            if s.about.len() > 0 { v.text_box("a", s.about, .Fill, .Fixed(16.0), k.about) }
+        }
+        if s.way != .Stays {
+            v.row("do", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 12.0 }) { mut v =>
+                v.text("h", kinds.size(s.held), k.named)
+                press(mut v, 0, match s.way { .Empties => "Empty", .Gone => "Clear", _ => "Move to the Trash" }, s.way == .Gone, .Store { do: .Clear { shelf: i } }, k)
+            }
+        }
+    } }
+    for n in 0..s.wares.len() { ware(s.wares[n], i * 1000 + n, wide, k, mut v) }
+}
+
+priv fn ware(x: Ware, n: u64, wide: f32, k: Looks, mut v: ui.View<Msg>) {
+    let still = x.leads is .Nowhere
+    v.row_at("ware", n, ui.Box { h: .Fixed(36.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(10.0, 0.0), style: if still { k.button_off } else { k.row } }) { mut v =>
+        if x.leads is .In { .. } && x.icon == "folder.line" { emblem.draw(mut v, 20.0, std.bytes.of_str(x.name), .Folder, false, k.marks) } else if x.leads is .At { .. } && x.icon == "file" { emblem.draw(mut v, 20.0, std.bytes.of_str(x.name), kinds.of(std.bytes.of_str(x.name), false, false), false, k.marks) }
+        else if x.icon.len() > 0 { v.system_symbol("i", x.icon, 16.0, 16.0, 1, .Color(ink(if x.more { RED } else { DIM }))) } else { v.spacer("i", .Fixed(16.0), .Fixed(1.0)) }
+        v.text_box("n", x.name, .Fill, .Fixed(18.0), if x.quiet { k.about } else { k.name })
+        if x.about.len() > 0 && wide > 420.0 { v.text_box("a", x.about, .Fixed(wide * 0.34), .Fixed(16.0), k.about) }
+        if x.share > 0.0 { bar(x.share, 96.0, k, mut v) }
+        if x.held > 0 || x.share > 0.0 { v.text_box("s", kinds.size(x.held), .Fixed(66.0), .Fixed(17.0), k.head_on_right) }
+    }
+    match x.leads {
+        .Nowhere => {}
+        .In { path } => v.on_click(.Go { path: storage_path(path) })
+        .At { path } => v.on_click(.GoTo { path: disk.parent(path).to_vec(), seek: disk.name_of(path).to_vec() })
+        .Kind { n } => v.on_click(.Store { do: .Kind { n } })
+        .End { pids, name } => v.on_click(.Store { do: .End { pids: pids.clone(), name: name.clone() } })
+    }
+}
+
+priv fn bar(share: f32, wide: f32, k: Looks, mut v: ui.View<Msg>) {
+    let full = v.spring("full", share, ui.motion.GLIDE)
+    v.stack("bar", ui.Box { w: .Fixed(wide), h: .Fixed(5.0), style: k.bar }) { mut v => v.rect("in", ui.Box { w: .Fixed(std.num.max(full * wide, 2.0)), h: .Fixed(5.0), style: k.bar_full }) }
+}
+
+/// The folder as blood that spreads into its parts: as thick as what they take.
+priv fn flow(a: App, s: Stocked, wide: f32, k: Looks, mut v: ui.View<Msg>) {
+    let x1 = wide * 0.25
+    let run = wide * 0.24
+    let x2 = wide * 0.76
+    let hot: u64 = 99
+    for i in 0..s.boughs.len() { if v.hover_within(v.id_at("b", i)) { hot = i } }
+    let grown = v.spring("grown", 1.0, ui.motion.DRIFT)
+    v.stack("flow", ui.Box { w: .Fixed(wide), h: .Fixed(FLOW_H + 24.0) }) { mut v =>
+        v.canvas("blood", ui.Size { w: wide, h: FLOW_H + 24.0 }) { mut c, _t =>
+            let mid = FLOW_H * 0.5 + 12.0
+            // The trunk comes in from the edge.
+            c.line(ui.canvas.Pt.new(-30.0, mid), ui.canvas.Pt.new(12.0, mid), ui.canvas.StrokeStyle { width: s.trunk, ink: ink(0x4a1220) })
+            for r in 0..s.boughs.len() {
+                // The thin ones last, on top.
+                let b: view Bough = s.boughs[r]
+                let lit = hot == r || (hot < 99 && s.boughs[hot].level == 2 && s.boughs[hot].up == r) || (hot < 99 && b.level == 2 && b.up == hot)
+                let tone = if !b.dir { if lit { 0x4c4c4c } else { 0x2c2c2c } } else if lit { 0xb02a40 } else if b.level == 1 { blood_of(r) } else { blood_of(b.up + 2) }
+                let (xa, xb): (f32, f32) = if b.level == 1 { (11.0, x1) } else { (x1 + run - 1.0, x2) }
+                let (ya, yb) = (b.from + 12.0, b.at + 12.0)
+                let (xm, ym) = ((xa + xb) * 0.5, (ya + yb) * 0.5)
+                let st = ui.canvas.StrokeStyle { width: b.thick, ink: ink(tone) }
+                let bend = (xb - xa) * 0.27
+                c.quad_bezier(ui.canvas.Pt.new(xa, ya), ui.canvas.Pt.new(xm - bend, ya), ui.canvas.Pt.new(xm, ym), st)
+                c.quad_bezier(ui.canvas.Pt.new(xm, ym), ui.canvas.Pt.new(xm + bend, yb), ui.canvas.Pt.new(xb, yb), st)
+                c.line(ui.canvas.Pt.new(xb - 0.5, yb), ui.canvas.Pt.new(xb + (if b.level == 1 { run } else { 10.0 }), yb), st)
+                if hot == r {
+                    // What's pointed at is alive.
+                    let pulse = ui.canvas.StrokeStyle { width: std.num.min(b.thick, 5.0), ink: ui.Color.from_rgb(BLUSH, 0.85), s0: 0.0, s1: 0.3, tail_feather_px: 40.0, drift: .Slide { period_ns: 1_300_000_000 } }
+                    c.quad_bezier(ui.canvas.Pt.new(xa, ya), ui.canvas.Pt.new(xm - bend, ya), ui.canvas.Pt.new(xm, ym), pulse)
+                    c.quad_bezier(ui.canvas.Pt.new(xm, ym), ui.canvas.Pt.new(xm + bend, yb), ui.canvas.Pt.new(xb, yb), pulse)
+                }
+            }
+        }
+        for i in 0..s.boughs.len() {
+            let b: view Bough = s.boughs[i]
+            let first = b.level == 1
+            let thin = first && b.thick < 26.0
+            let y = b.at + 12.0 + (if thin { -b.thick * 0.5 - 18.0 } else { -12.0 })
+            let x = if first { x1 + (if thin { 0.0 } else { 12.0 }) } else { x2 + 16.0 }
+            let room = if first { run - (if thin { 4.0 } else { 20.0 }) } else { wide - x2 - 16.0 }
+            v.col_at("place", i, ui.Box { h: .Fill, pad: ui.Insets { left: x, top: std.num.max(y, 0.0) } }) { mut v =>
+                v.row_at("b", i, ui.Box { w: .Fixed(room), h: .Fixed(if thin { 18.0 } else { 24.0 }), align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("n", b.name, .Fill, .Fixed(17.0), k.foot_on)
+                    v.text("s", kinds.size(b.held), if first && !thin { k.foot_on } else { k.about })
+                }
+                if b.dir { v.on_click(.Go { path: storage_path(b.path) }) } else if b.path.len() > 0 { v.on_click(.GoTo { path: disk.parent(b.path).to_vec(), seek: disk.name_of(b.path).to_vec() }) }
+            }
+        }
+    }
+}
+
+/// The largest is the brightest.
+priv fn blood_of(rank: u64) -> u32 {
+    let all: [u32; 6] = [0x98223a, 0x831d32, 0x6f192b, 0x5e1626, 0x501321, 0x44111d]
+    all[std.num.min(rank, 5)]
+}
+
+/// Every drive with how full it is, home, and the memory: where a look begins.
+fn stores(a: App, w: f32, k: Looks, mut v: ui.View<Msg>) {
+    let wide = std.num.min(w - 28.0, SET_W)
+    v.col("stores", ui.Box { w: .Fixed(wide + 24.0), h: .Hug, gap: 2.0, pad: ui.Insets { left: 10.0, right: 14.0, top: 6.0, bottom: 28.0 } }) { mut v =>
+        let n: u64 = 0
+        store_line(mut v, 90, "home", "Home", "Your own files", .None, a.home, k)
+        for d in a.drives {
+            if !real(d.path) || d.room is .None { continue }
+            store_line(mut v, n, if d.of == .Windows { "panes" } else { "drop" }, d.name, "", d.room, d.path, k)
+            n += 1
+        }
+        store_line(mut v, 91, "app", "Memory", "What programs hold right now", .None, [], k)
+    }
+}
+
+priv fn store_line(mut v: ui.View<Msg>, i: u64, icon: str, name: str, about: str, room: Option<kernel.Room>, path: [u8], k: Looks) {
+    v.row_at("store", i, ui.Box { h: .Fixed(64.0), align: .Center, gap: 16.0, pad: ui.Insets.xy(12.0, 0.0), style: k.row }) { mut v =>
+        v.system_symbol("i", icon, 24.0, 24.0, 1, .Color(ink(if room is .Some(_) { RED } else { DIM })))
+        v.col("t", ui.Box { h: .Hug, gap: 7.0 }) { mut v =>
+            v.text_box("n", name, .Fill, .Fixed(18.0), k.name)
+            if room is .Some(r) {
+                let used = r.all.saturating_sub(r.free)
+                v.row("r", ui.Box { h: .Fixed(16.0), align: .Center, gap: 12.0 }) { mut v =>
+                    bar(part_of(used, r.all), 220.0, k, mut v)
+                    v.text("a", "${kinds.size(used)} of ${kinds.size(r.all)}, ${kinds.size(r.free)} free", k.about)
+                }
+            } else { v.text("a", about, k.about) }
+        }
+        v.system_symbol("go", "chevron.right", 12.0, 12.0, 1, .Color(ink(FAINT)))
+    }
+    if path.len() == 0 { v.on_click(.Store { do: .Tab { n: MEMORY } }) } else { v.on_click(.Go { path: storage_path(path) }) }
+}
+
+/// Beside the title.
+fn store_tally(a: App, path: [u8]) -> str {
+    if path.len() == 0 { return "" }
+    let s: view Stocked = a.store.shows
+    if s.all == 0 { return "" }
+    if a.store.tab == MEMORY { return "${kinds.size(s.all)} of memory in use" }
+    "${kinds.size(s.all)}, ${kinds.count(s.files)} files in ${kinds.count(s.dirs)} folders"
+}
+
+/// Where the folder is, each part of the way a step back up.
+fn store_way(a: App, path: [u8], k: Looks, mut v: ui.View<Msg>) {
+    if path.len() == 0 { return v.text("w", "What takes the room, and what could go", k.word) }
+    v.text("s", "Storage", k.path_text)
+    v.on_click(.Go { path: storage_path("") })
+    let ends: Vec<u64> = [1]
+    for i in 1..path.len() { if path[i] == '/' { ends.push(i) } }
+    // The last few steps are those that matter.
+    for n in ends.len().saturating_sub(4)..ends.len() {
+        let up = path[0..ends[n]]
+        if up == path { continue }
+        v.system_symbol("n$n", "chevron.right", 10.0, 10.0, 1, .Color(ink(FAINT)))
+        v.text("t$n", a.title(up), k.path_text)
+        v.on_click(.Go { path: storage_path(up) })
+    }
+}
