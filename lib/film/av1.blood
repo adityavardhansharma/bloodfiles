@@ -314,6 +314,16 @@ struct Order {
     apart: bool = false
     grain: bool = false
     layers: u64 = 0
+    /// Bits by which an earlier frame's number is told.
+    id_step: u64 = 0
+    /// What blocks may do: half guessed and half copied, masks, bending, a filter for each way,
+    /// mixing by how far away frames are, and ways of earlier frames.
+    half_guessed: bool = false
+    masked: bool = false
+    warped: bool = false
+    two_filters: bool = false
+    by_distance: bool = false
+    field: bool = false
 }
 
 /// What's said of a stretch of the picture: how it differs from the rest, by kind.
@@ -332,6 +342,8 @@ struct Av {
     o: Order = Order {}
     cdf: [i16; 8216] = [0; 8216]
     first: Vec<i16> = []
+    /// What this frame has to do with others.
+    f: Told1 = Told1 {}
     /// As it's kept, and as wide as it's shown.
     w: u64 = 0
     shown: u64 = 0
@@ -378,7 +390,10 @@ struct Av {
     /// Smoothing edges.
     level: [i32; 4] = [0; 4]
     sharp: i32 = 0
-    level_more: i32 = 0
+    /// By where a block comes from, and by how: other strengths.
+    mores: [i32; 8] = MORES
+    way_mores: [i32; 2] = [0; 2]
+    more: bool = false
     /// Ringing: how far it goes, and strengths by choice.
     damping: i32 = 3
     ring_bits: u64 = 0
@@ -421,6 +436,11 @@ struct Av {
     sizes: Vec<u8> = []
     tree_across: [u8; 32] = [0; 32]
     tree_down: [u8; 32] = [0; 32]
+    /// By fours, what the last 64 rows left behind; by eights, for later frames: from which frame
+    /// blocks came, and how.
+    mi: Vec<Mi> = []
+    went_from: Vec<u8> = []
+    went: Vec<u32> = []
     /// Something was copied from where nothing is.
     lost: bool = false
     /// What's done already of the large square, for each plane.
@@ -449,9 +469,10 @@ struct Beside {
     copied: bool = false
     paints: [u8; 2] = [0; 2]
     mv: [i32; 2] = [0; 2]
+    zone_same: bool = false
 }
 
-priv fn leb(d: [u8], mut at: u64) -> u64 {
+fn leb(d: [u8], mut at: u64) -> u64 {
     let v: u64 = 0
     for i in 0..8u64 {
         let b = if at < d.len() { d[at] } else { 0 }
@@ -495,7 +516,8 @@ pub fn av1(setup: [u8], data: [u8], most: u64) -> Frame needs { std.tasks.Tasks 
         if (kind == 3 || kind == 6) && !begun {
             if !known { fail Trouble.Broken }
             s.o = o
-            s.header(mut b)?
+            s.header(mut b, [Past {}; 8])?
+            if s.f.kind & 1 == 1 || s.f.again { fail Trouble.Unsupported }
             if b.over() { fail Trouble.Broken }
             s.rough = rough(s.shown, s.h, most)
             s.ready()
@@ -510,11 +532,11 @@ pub fn av1(setup: [u8], data: [u8], most: u64) -> Frame needs { std.tasks.Tasks 
         }
     }
     if !begun || tiles.len() < all { fail Trouble.Broken }
-    s.decoded(tiles, bytes)?
+    s.decoded(tiles, bytes, Refs1 {})?
 }
 
 /// The sequence header.
-priv fn ordered(mut b: Bits) -> Order fails { Trouble } {
+fn ordered(mut b: Bits) -> Order fails { Trouble } {
     let o = Order {}
     let profile = b.n(3)
     if profile > 2 { fail Trouble.Unsupported }
@@ -559,14 +581,21 @@ priv fn ordered(mut b: Bits) -> Order fails { Trouble } {
     if !o.still { if b.flag() {
         let n = b.n(4).to_u64() + 2
         o.ids = n + b.n(3).to_u64() + 1
+        o.id_step = n
     } }
     o.big = b.flag()
     o.spread = b.flag()
     o.soft = b.flag()
     if !o.still {
-        b.skip(4)
+        o.half_guessed = b.flag()
+        o.masked = b.flag()
+        o.warped = b.flag()
+        o.two_filters = b.flag()
         let counted = b.flag()
-        if counted { b.skip(2) }
+        if counted {
+            o.by_distance = b.flag()
+            o.field = b.flag()
+        }
         o.screen = if b.flag() { 2 } else { b.bit() }
         if o.screen > 0 { o.whole = if b.flag() { 2 } else { b.bit() } }
         if counted { o.counted = b.n(3).to_u64() + 1 }
@@ -602,15 +631,15 @@ priv fn ordered(mut b: Bits) -> Order fails { Trouble } {
 }
 
 /// Seven bits with a sign.
-priv fn little(mut b: Bits) -> i32 {
+fn little(mut b: Bits) -> i32 {
     let v = b.n(7).to_i32()
     if v >= 64 { v - 128 } else { v }
 }
 
-priv fn maybe(mut b: Bits) -> i32 { if b.flag() { little(mut b) } else { 0 } }
+fn maybe(mut b: Bits) -> i32 { if b.flag() { little(mut b) } else { 0 } }
 
 /// A number below `n` in as few bits as it takes.
-priv fn under(mut b: Bits, n: u64) -> u64 {
+fn under(mut b: Bits, n: u64) -> u64 {
     let w: u64 = 0
     while n >> w > 0 { w += 1 }
     let m = (1u64 << w) - n
@@ -619,175 +648,14 @@ priv fn under(mut b: Bits, n: u64) -> u64 {
 }
 
 /// How often `size` is doubled to reach `want`.
-priv fn doublings(size: u64, want: u64) -> u64 {
+fn doublings(size: u64, want: u64) -> u64 {
     let k: u64 = 0
     while size << k < want { k += 1 }
     k
 }
 
-/// The frame header, for frames that need no others.
-priv fn Av.header(mut s: Av, mut b: Bits) fails { Trouble } {
-    let o = s.o
-    let (key, shown, showable, steady) = (true, true, false, true)
-    if !o.still {
-        if b.flag() { fail Trouble.Unsupported }
-        let kind = b.n(2)
-        if kind & 1 == 1 { fail Trouble.Unsupported }
-        key = kind == 0
-        shown = b.flag()
-        if shown && o.model && !o.even { b.skip(o.due) }
-        showable = if shown { !key } else { b.flag() }
-        if !key || !shown { steady = b.flag() }
-    }
-    s.fixed = b.flag()
-    s.screen = if o.screen == 2 { b.flag() } else { o.screen == 1 }
-    if s.screen && o.whole == 2 { b.skip(1) }
-    b.skip(o.ids)
-    let sized = if o.still { false } else { b.flag() }
-    b.skip(o.counted)
-    if o.model { if b.flag() { for i in 0..o.points {
-        // Which layers a frame is in matters only with several.
-        if o.timed >> i.to_u32() & 1 == 1 { b.skip(o.removal) }
-    } } }
-    let all = key && shown
-    if !all { all = b.n(8) == 255 }
-    if !all && steady && o.counted > 0 { b.skip(8 * o.counted) }
-    let (w, h) = (o.most[0], o.most[1])
-    if sized {
-        w = b.n(o.wide[0]).to_u64() + 1
-        h = b.n(o.wide[1]).to_u64() + 1
-    }
-    s.shown = w
-    s.h = h
-    if o.narrow { if b.flag() { s.denom = b.n(3).to_u64() + 9 } }
-    s.w = (w * 8 + s.denom / 2) / s.denom
-    s.cols = 2 * (s.w + 7 >> 3)
-    s.rows = 2 * (h + 7 >> 3)
-    if w * h > 100_000_000 || w > 65536 || h > 65536 { fail Trouble.Unsupported }
-    if b.flag() { b.skip(32) }
-    if s.screen && s.denom == 8 { s.copies = b.flag() }
-    if !(o.still || s.fixed) { b.skip(1) }
-    s.tiles(mut b)?
-    s.planes = if o.grey { 1 } else { 3 }
-    s.top = (1i32 << o.bits.to_i32()) - 1
-    // How fine numbers are.
-    s.q = b.n(8).to_i32()
-    s.qd[0] = maybe(mut b)
-    if s.planes > 1 {
-        let two = o.apart && b.flag()
-        s.qd[1] = maybe(mut b)
-        s.qd[2] = maybe(mut b)
-        s.qd[3] = if two { maybe(mut b) } else { s.qd[1] }
-        s.qd[4] = if two { maybe(mut b) } else { s.qd[2] }
-    }
-    s.weigh = b.flag()
-    if s.weigh {
-        let y = b.n(4).to_u64()
-        let u = b.n(4).to_u64()
-        s.weights = [y, u, if o.apart { b.n(4).to_u64() } else { u }]
-    }
-    s.zoned = b.flag()
-    if s.zoned { for i in 0..8u64 { for j in 0..8u64 { if b.flag() {
-        let n: u64 = [8u64, 6, 6, 6, 6, 3, 0, 0][j]
-        // Of those with a sign, the sign comes first.
-        let below = j < 5 && b.flag()
-        let v = b.n(n).to_i32()
-        if below { v = v - (1i32 << n.to_i32()) }
-        s.zones[i].has[j] = true
-        s.zones[i].by[j] = v
-        s.zone_last = i
-        if j >= 5 { s.zone_first = true }
-    } } } }
-    if s.q > 0 { s.finer = b.flag() }
-    if s.finer {
-        s.finer_by = b.n(2).to_i32()
-        if !s.copies { s.leveled = b.flag() }
-        if s.leveled {
-            s.leveled_by = b.n(2).to_i32()
-            s.leveled_each = b.flag()
-        }
-    }
-    s.lossless = true
-    let same = s.qd[0] == 0 && s.qd[1] == 0 && s.qd[2] == 0 && s.qd[3] == 0 && s.qd[4] == 0
-    for i in 0..8u64 {
-        s.zones[i].lossless = same && s.fineness(i, s.q) == 0
-        if !s.zones[i].lossless { s.lossless = false }
-    }
-    if !s.lossless && !s.copies {
-        s.level[0] = b.n(6).to_i32()
-        s.level[1] = b.n(6).to_i32()
-        if s.planes > 1 && (s.level[0] > 0 || s.level[1] > 0) {
-            s.level[2] = b.n(6).to_i32()
-            s.level[3] = b.n(6).to_i32()
-        }
-        s.sharp = b.n(3).to_i32()
-        if b.flag() {
-            s.level_more = 1
-            if b.flag() { for i in 0..10u64 { if b.flag() {
-                let v = little(mut b)
-                if i == 0 { s.level_more = v }
-            } } }
-        }
-        if o.ringing {
-            s.damping = b.n(2).to_i32() + 3
-            s.ring_bits = b.n(2).to_u64()
-            for i in 0..(1u64 << s.ring_bits) { for k in 0..(if s.planes > 1 { 2u64 } else { 1 }) {
-                s.ring[i][k * 2] = b.n(4).to_i32()
-                let v = b.n(2).to_i32()
-                s.ring[i][k * 2 + 1] = if v == 3 { 4 } else { v }
-            } }
-        }
-    }
-    if !(s.lossless && s.denom == 8) && !s.copies && o.mending {
-        let (any, colour) = (false, false)
-        for i in 0..s.planes {
-            s.mend[i] = [0u8, 3, 1, 2][b.n(2).to_u64()]
-            if s.mend[i] > 0 {
-                any = true
-                if i > 0 { colour = true }
-            }
-        }
-        if any {
-            let k = b.bit().to_u64()
-            if o.big { k += 1 } else if k == 1 { k += b.bit().to_u64() }
-            let less: u64 = if o.sub[0] == 1 && o.sub[1] == 1 && colour { b.bit().to_u64() } else { 0 }
-            s.mend_size = [64u64 << k, 64u64 << k >> less, 64u64 << k >> less]
-        }
-    }
-    if !s.lossless { s.tx_said = b.flag() }
-    s.few = b.flag()
-    if o.grain && (shown || showable) { grain(mut b, o) }
-}
-
-/// Noise that's to be added when a frame is shown: read past, as it's left out here.
-priv fn grain(mut b: Bits, o: Order) {
-    if !b.flag() { return }
-    b.skip(16)
-    let ny = b.n(4).to_u64()
-    b.skip(16 * ny)
-    let from_y = if o.grey { false } else { b.flag() }
-    let (nu, nv): (u64, u64) = (0, 0)
-    if !(o.grey || from_y || o.sub[0] == 1 && o.sub[1] == 1 && ny == 0) {
-        nu = b.n(4).to_u64()
-        b.skip(16 * nu)
-        nv = b.n(4).to_u64()
-        b.skip(16 * nv)
-    }
-    b.skip(2)
-    let lag = b.n(2).to_u64()
-    let n = 2 * lag * (lag + 1)
-    let nc = if ny > 0 { n + 1 } else { n }
-    if ny > 0 { b.skip(8 * n) }
-    if from_y || nu > 0 { b.skip(8 * nc) }
-    if from_y || nv > 0 { b.skip(8 * nc) }
-    b.skip(4)
-    if nu > 0 { b.skip(25) }
-    if nv > 0 { b.skip(25) }
-    b.skip(2)
-}
-
 /// How a frame is divided into tiles.
-priv fn Av.tiles(mut s: Av, mut b: Bits) fails { Trouble } {
+fn Av.tiles(mut s: Av, mut b: Bits) fails { Trouble } {
     let by: u64 = if s.o.big { 5 } else { 4 }
     let (sc, sr) = (s.cols + (1u64 << by) - 1 >> by, s.rows + (1u64 << by) - 1 >> by)
     let (wide, area) = (4096u64 >> by + 2, (4096u64 * 2304) >> 2 * (by + 2))
@@ -834,7 +702,7 @@ priv fn Av.tiles(mut s: Av, mut b: Bits) fails { Trouble } {
     s.tile_c.push(s.cols)
     s.tile_r.push(s.rows)
     if s.tile_bits > 0 {
-        b.skip(s.tile_bits)
+        s.f.teacher = b.n(s.tile_bits).to_u64()
         s.tile_size = b.n(2).to_u64() + 1
     }
 }
@@ -842,8 +710,27 @@ priv fn Av.tiles(mut s: Av, mut b: Bits) fails { Trouble } {
 /// How fine numbers are in a zone.
 fn Av.fineness(s: Av, zone: u64, q: i32) -> i32 { if s.zoned && s.zones[zone].has[0] { clamp(0, 255, q + s.zones[zone].by[0]) } else { q } }
 
+/// How likely everything is if nobody has learnt anything yet.
+priv fn Av.fresh_ones(mut s: Av) {
+    for v in CDF_MODES { s.first.push(v.to_i16()) }
+    let k: u64 = if s.q <= 20 { 0 } else if s.q <= 60 { 1 } else if s.q <= 120 { 2 } else { 3 }
+    for i in 0..CDF_EACH { s.first.push(CDF_NUMBERS[k * CDF_EACH + i].to_i16()) }
+    if !s.o.still { for v in CDF_FILM { s.first.push(v.to_i16()) } }
+}
+
+/// Nobody has met anything yet. How often is kept behind the last zero of each.
+fn calmed(mut c: Vec<i16>) {
+    for i in 0..c.len() { if told_first(i) == 0 && (i + 1 >= c.len() || told_first(i + 1) != 0) { c[i] = 0 } }
+}
+
+@inline
+priv fn told_first(i: u64) -> u16 {
+    let n = CDF_MODES.len()
+    if i < n { CDF_MODES[i] } else if i < n + CDF_EACH { CDF_NUMBERS[i - n] } else { CDF_FILM[i - n - CDF_EACH] }
+}
+
 /// Room for everything, once it's known how large the frame is.
-priv fn Av.ready(mut s: Av) {
+fn Av.ready(mut s: Av) {
     let mw = s.cols + 31 >> 5 << 5
     let mh = s.rows + 31 >> 5 << 5
     s.mw = mw
@@ -852,10 +739,7 @@ priv fn Av.ready(mut s: Av) {
     s.base = [0, w * h, w * h + cw * ch]
     s.wide = [w, cw, cw]
     s.many = if s.planes == 1 { w * h } else { w * h + 2 * cw * ch }
-    s.first = []
-    for v in CDF_MODES { s.first.push(v.to_i16()) }
-    let k: u64 = if s.q <= 20 { 0 } else if s.q <= 60 { 1 } else if s.q <= 120 { 2 } else { 3 }
-    for i in 0..CDF_EACH { s.first.push(CDF_NUMBERS[k * CDF_EACH + i].to_i16()) }
+    if s.first.len() == 0 { s.fresh_ones() }
     s.up = std.Vec.filled(mw, Beside {})
     for p in 0..3u64 {
         s.up_some[p] = std.Vec.zeroed_u8(mw + 16)
@@ -870,6 +754,13 @@ priv fn Av.ready(mut s: Av) {
         s.kinds = std.Vec.zeroed_u8(mw * mh)
         s.moved = std.Vec.filled(mw * mh, Moved {})
         s.sizes = std.Vec.zeroed_u8(1024)
+    }
+    if s.f.kind & 1 == 1 {
+        s.kinds = std.Vec.zeroed_u8(mw * mh)
+        s.sizes = std.Vec.zeroed_u8(1024)
+        s.mi = std.Vec.filled(mw * MI_ROWS, Mi {})
+        s.went_from = std.Vec.zeroed_u8((s.cols >> 1) * (s.rows >> 1))
+        s.went = std.Vec.filled((s.cols >> 1) * (s.rows >> 1), 0u32)
     }
     s.order = orders()
     for p in 0..s.planes {
@@ -910,7 +801,7 @@ priv fn whole_matrix(level: u64, colour: u64) -> Vec<u8> {
 }
 
 /// The tiles in a group, from a byte on, one after another.
-priv fn Av.group(mut s: Av, from: u64, mut tiles: Vec<Tile1>, mut bytes: Vec<Vec<u8>>) fails { Trouble } {
+fn Av.group(mut s: Av, from: u64, mut tiles: Vec<Tile1>, mut bytes: Vec<Vec<u8>>) fails { Trouble } {
     let across = s.tile_c.len() - 1
     let all = across * (s.tile_r.len() - 1)
     let (first, last) = (0u64, all - 1)
@@ -934,14 +825,19 @@ priv fn Av.group(mut s: Av, from: u64, mut tiles: Vec<Tile1>, mut bytes: Vec<Vec
 const PARCEL: u64 = 4
 
 /// Everything there is to do with the tiles.
-priv fn Av.decoded(mut s: Av, places: Vec<Tile1>, bytes: Vec<Vec<u8>>) -> Frame needs { std.tasks.Tasks } fails { Trouble } {
+fn Av.decoded(mut s: Av, places: Vec<Tile1>, bytes: Vec<Vec<u8>>, old: Refs1) -> Frame needs { std.tasks.Tasks } fails { Trouble } {
     let tiles = places.clone()
     // A few large squares are done sooner than others can be called.
     if s.copies || s.cols * s.rows < 16384 {
         s.px = std.Vec.filled(s.many, 0u16)
         s.know(s.many / s.wide[0])
         let none: Vec<Row> = []
-        for x in tiles { if (try s.read_tile(x, bytes[x.part], none, .None)) is .Err(_) { s.lost = true } }
+        let learnt: Vec<i16> = []
+        for i in 0..tiles.len() {
+            if (try s.read_tile(tiles[i], bytes[tiles[i].part], old, none, .None)) is .Err(_) { s.lost = true }
+            if s.f.learns && i == s.f.teacher { learnt = s.cdf[0..s.first.len()].to_vec() }
+        }
+        if learnt.len() > 0 { s.first = move learnt }
         if s.lost {
             for r in move none { r.release() }
             fail Trouble.Broken
@@ -1005,8 +901,8 @@ priv fn Av.decoded(mut s: Av, places: Vec<Tile1>, bytes: Vec<Vec<u8>>) -> Frame 
     let (reads, next, lost) = (std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u32>(0))
     let shop = Shop1.new()
     let held: view Av = s
-    let mended: Vec<[Vec<Mended>; 3]> = []
-    for w in move std.tasks.run_workers<Vec<[Vec<Mended>; 3]>>(std.num.min(10u64, jobs.len() + 3), |_: u64| -> Vec<[Vec<Mended>; 3]> { work1(held, tiles, bytes, rows, holes, jobs, shop, reads, next, lost) }) { mended.append_move(move w) }
+    let learnt: Vec<Learnt1> = []
+    for w in move std.tasks.run_workers<Vec<Learnt1>>(std.num.min(10u64, jobs.len() + 3), |_: u64| -> Vec<Learnt1> { work1(held, tiles, bytes, old, rows, holes, jobs, shop, reads, next, lost) }) { learnt.append_move(move w) }
     for r in move rows { r.release() }
     let planes = shop.close()
     let _ = (std.sync.Atomic.into_inner(move reads), std.sync.Atomic.into_inner(move next))
@@ -1014,7 +910,25 @@ priv fn Av.decoded(mut s: Av, places: Vec<Tile1>, bytes: Vec<Vec<u8>>) -> Frame 
     for h in move holes { h.release() }
     if gone { fail Trouble.Broken }
     // Each reader knows of its own tile how that's mended.
-    for m in mended { for p in 0..s.planes { for i in 0..m[p].len() { if m[p][i].how != 0 { s.mended[p][i] = m[p][i] } } } }
+    for l in move learnt {
+        let l = move l
+        for p in 0..s.planes { for i in 0..l.mended[p].len() { if l.mended[p][i].how != 0 { s.mended[p][i] = l.mended[p][i] } } }
+        if l.first.len() > 0 { s.first = std.mem.take(mut l.first) }
+        // What later frames want to know, of the part that this one read.
+        if tiles.len() == 1 {
+            s.went_from = std.mem.take(mut l.went_from)
+            s.went = std.mem.take(mut l.went)
+            s.zone_map = std.mem.take(mut l.zones)
+            continue
+        }
+        let x = tiles[l.tile]
+        if l.went.len() > 0 { for y in (x.r0 >> 1)..(x.r1 >> 1) {
+            let (a, b) = (y * (s.cols >> 1) + (x.c0 >> 1), y * (s.cols >> 1) + (x.c1 >> 1))
+            let _ = std.slice.copy_from(mut s.went_from[a..b], l.went_from[a..b])
+            let _ = std.slice.copy_from(mut s.went[a..b], l.went[a..b])
+        } }
+        if l.zones.len() > 0 { for y in x.r0..x.r1 { let _ = std.slice.copy_from(mut s.zone_map[(y * s.mw + x.c0)..(y * s.mw + x.c1)], l.zones[(y * s.mw + x.c0)..(y * s.mw + x.c1)]) } }
+    }
     s.finish(move planes)
 }
 
@@ -1026,22 +940,29 @@ struct Tile1 { part: u64, from: u64, to: u64, r0: u64, r1: u64, c0: u64, c1: u64
 @derive(Copy)
 struct Job1 { strip: bool, n: u64 }
 
+/// What the reader of a tile knows that the frame has to know.
+struct Learnt1 { tile: u64, mended: [Vec<Mended>; 3], first: Vec<i16>, went_from: Vec<u8>, went: Vec<u32>, zones: Vec<u8> }
+
 /// First reads what still has to be read, each tile with what the frame says for itself; whoever
 /// comes after that gets the room for all of it, and then they build. Gives how tiles are mended.
-priv fn work1(s: Av, tiles: Vec<Tile1>, bytes: Vec<Vec<u8>>, rows: Vec<Row>, holes: Vec<Hole1>, jobs: Vec<Job1>, shop: Shop1, reads: std.sync.Atomic<u64>, next: std.sync.Atomic<u64>, lost: std.sync.Atomic<u32>) -> Vec<[Vec<Mended>; 3]> {
-    let out: Vec<[Vec<Mended>; 3]> = []
+priv fn work1(s: Av, tiles: Vec<Tile1>, bytes: Vec<Vec<u8>>, old: Refs1, rows: Vec<Row>, holes: Vec<Hole1>, jobs: Vec<Job1>, shop: Shop1, reads: std.sync.Atomic<u64>, next: std.sync.Atomic<u64>, lost: std.sync.Atomic<u32>) -> Vec<Learnt1> {
+    let out: Vec<Learnt1> = []
     loop {
         let i = reads.fetch_add(1, .AcqRel)
         if i < tiles.len() {
             let t = s.clone()
             t.know(if s.o.big { 128 } else { 64 })
-            if (try t.read_tile(tiles[i], bytes[tiles[i].part], rows, .Some(shop))) is .Err(_) { lost.store(1, .Release) }
+            if (try t.read_tile(tiles[i], bytes[tiles[i].part], old, rows, .Some(shop))) is .Err(_) { lost.store(1, .Release) }
             let end = if i + 1 < tiles.len() { tiles[i + 1].row } else { rows.len() }
             for j in tiles[i].row..end {
                 rows[j].load.close()
                 rows[j].maps.close()
             }
-            out.push([std.mem.take(mut t.mended[0]), std.mem.take(mut t.mended[1]), std.mem.take(mut t.mended[2])])
+            out.push(Learnt1 {
+                tile: i, mended: [std.mem.take(mut t.mended[0]), std.mem.take(mut t.mended[1]), std.mem.take(mut t.mended[2])]
+                first: if s.f.learns && i == s.f.teacher { t.cdf[0..s.first.len()].to_vec() } else { [] }
+                went_from: std.mem.take(mut t.went_from), went: std.mem.take(mut t.went), zones: std.mem.take(mut t.zone_map)
+            })
         } else {
             let k = i - tiles.len()
             if k > 2 { break }
@@ -1054,7 +975,7 @@ priv fn work1(s: Av, tiles: Vec<Tile1>, bytes: Vec<Vec<u8>>, rows: Vec<Row>, hol
         if turn >= jobs.len() { break }
         let j = jobs[turn]
         if j.strip { s.hole(j.n, holes[j.n], shop) } else {
-            let b = build(rows, j.n, mut t, shop)
+            let b = build(rows, j.n, old, mut t, shop)
             s.hand_on(rows[j.n], move b, holes, shop)
         }
     }
@@ -1068,7 +989,7 @@ fn Av.know(mut s: Av, high: u64) {
     s.flat = std.Vec.zeroed_u8(many)
     s.size_y = std.Vec.zeroed_u8(many)
     s.size_c = std.Vec.zeroed_u8(if s.planes > 1 { many >> s.o.sub[0] + s.o.sub[1] } else { 0 })
-    s.levels = std.Vec.filled(many, s.strength(0))
+    s.levels = std.Vec.filled(many, s.strength(0, 0, 0))
     s.ring_map = std.Vec.filled((s.mw >> 4) * (n >> 4), 255u8)
 }
 
@@ -1082,9 +1003,9 @@ fn Av.plane(s: Av, p: u64) -> u64 { (if p + 1 < s.planes { s.base[p + 1] } else 
 priv fn Av.ground(s: Av) -> Ground { Ground { base: s.base, wide: s.wide, x: 0, y: 0, sub: s.o.sub, planes: s.planes, bits: s.o.bits, soft: s.o.soft } }
 
 /// Builds what was read so far, right in the picture.
-fn Av.at_once(mut s: Av) {
+fn Av.at_once(mut s: Av, old: Refs1) {
     let g = s.ground()
-    s.load.build(g, mut s.px, mut s.tools)
+    s.load.build(old, g, mut s.px, mut s.tools)
     s.load.clear()
 }
 
@@ -1109,7 +1030,7 @@ priv fn Av.places(s: Av, first: u64, last: u64, from: u64, part: u64) -> Vec<Til
 }
 
 /// Reads a tile. With `rows` each large square goes there, in order.
-priv fn Av.read_tile(mut s: Av, x: Tile1, bytes: Vec<u8>, rows: Vec<Row>, shop: Option<view Shop1>) fails { Trouble } {
+priv fn Av.read_tile(mut s: Av, x: Tile1, bytes: Vec<u8>, old: Refs1, rows: Vec<Row>, shop: Option<view Shop1>) fails { Trouble } {
     s.d = bytes[x.from..x.to].to_vec()
     s.r0 = x.r0
     s.r1 = x.r1
@@ -1118,14 +1039,14 @@ priv fn Av.read_tile(mut s: Av, x: Tile1, bytes: Vec<u8>, rows: Vec<Row>, shop: 
     s.b.start(s.d, 0, s.d.len())
     s.b.fixed = s.fixed
     let _ = std.slice.copy_from(mut s.cdf[0..s.first.len()], s.first)
-    s.tile(rows, x.row, shop)?
+    s.tile(old, rows, x.row, shop)?
 }
 
 /// A symbol, by where its likelihoods are.
 @inline(always)
 fn Av.one(mut s: Av, at: u64, n: u64) -> u64 { s.b.one(s.d, mut s.cdf, at, n) }
 
-priv fn Av.tile(mut s: Av, rows: Vec<Row>, from: u64, shop: Option<view Shop1>) fails { Trouble } {
+priv fn Av.tile(mut s: Av, old: Refs1, rows: Vec<Row>, from: u64, shop: Option<view Shop1>) fails { Trouble } {
     let row = from
     s.now_q = s.q
     s.now_level = [0; 4]
@@ -1154,9 +1075,9 @@ priv fn Av.tile(mut s: Av, rows: Vec<Row>, from: u64, shop: Option<view Shop1>) 
                 for y in 1..(my + 2) { s.done[p][y] = if y <= h && y <= my { 1 } else { 0 } }
                 if s.mend[p] > 0 { s.parts(p, r, c, n) }
             }
-            s.divide(r, c, l)
+            s.divide(r, c, l, old)
             if s.lost || s.b.at > s.b.end + 16 { fail Trouble.Broken }
-            if rows.len() == 0 { s.at_once() } else if j % PARCEL == PARCEL - 1 || c + n >= s.c1 { let _ = rows[row].load.send(std.mem.replace(mut s.load, a_load(shop))) }
+            if rows.len() == 0 { s.at_once(old) } else if j % PARCEL == PARCEL - 1 || c + n >= s.c1 { let _ = rows[row].load.send(std.mem.replace(mut s.load, a_load(shop))) }
         }
         if rows.len() > 0 {
             let _ = rows[row].maps.send(s.known())
@@ -1235,4 +1156,4 @@ priv fn Av.near_last(mut s: Av, lo: i32, hi: i32, k: u64, last: i32) -> i32 {
     back.to_i32() + lo
 }
 
-priv fn around1(r: u32, v: u32) -> u32 { if v > 2 * r { v } else if v & 1 == 1 { r - (v + 1 >> 1) } else { r + (v >> 1) } }
+fn around1(r: u32, v: u32) -> u32 { if v > 2 * r { v } else if v & 1 == 1 { r - (v + 1 >> 1) } else { r + (v >> 1) } }

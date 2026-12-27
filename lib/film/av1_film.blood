@@ -1,0 +1,204 @@
+/// AV1 films: one frame after another, and what's kept of them for later ones.
+namespace film
+
+/// Reads a film. `setup` is what containers keep of it.
+pub struct Av1 {
+    o: Order = Order {}
+    known: bool = false
+    past: [Past; 8] = [Past {}; 8]
+    kept: Vec<Kept> = []
+    wedges: Vec<u8> = []
+    /// The frame that's being put together from several parts.
+    now: Option<Av> = .None
+    tiles: Vec<Tile1> = []
+    bytes: Vec<Vec<u8>> = []
+}
+
+pub fn Av1.new(setup: [u8]) -> Av1 fails { Trouble } {
+    let s = Av1 { wedges: wedges1() }
+    let s = move s
+    if setup.len() > 4 && setup[0] == 0x81 { let _ = s.parts(setup[4..setup.len()].to_vec()) }
+    move s
+}
+
+/// One part of a stream: what it is, and where its bytes are.
+@derive(Copy)
+priv struct Unit1 { kind: u8, from: u64, to: u64 }
+
+/// Reads what it's told about the stream; gives the rest.
+priv fn Av1.parts(mut s: Av1, whole: Vec<u8>) -> Vec<Unit1> {
+    let out: Vec<Unit1> = []
+    let at: u64 = 0
+    while at < whole.len() {
+        let head = whole[at]
+        at += 1
+        if head & 128 != 0 { break }
+        let (layer, layered) = (if at < whole.len() { whole[at] } else { 0 }, head & 4 != 0)
+        if layered { at += 1 }
+        let size = if head & 2 != 0 { leb(whole, mut at) } else if at > whole.len() { 0 } else { whole.len() - at }
+        if at > whole.len() || size > whole.len() - at { break }
+        let kind = head >> 3 & 15
+        if kind == 1 {
+            let b = Bits { d: whole[at..(at + size)].to_vec() }
+            let b = move b
+            if (try ordered(mut b)) is .Ok(o) {
+                s.o = o
+                s.known = true
+            }
+        } else if kind == 3 || kind == 4 || kind == 6 {
+            // Only the layers that belong to the first way of watching it.
+            let mine = !layered || s.o.layers == 0 || s.o.layers >> (layer >> 5).to_u64() & 1 == 1 && s.o.layers >> 8 + (layer >> 3 & 3).to_u64() & 1 == 1
+            if mine { out.push(Unit1 { kind, from: at, to: at + size }) }
+        }
+        at += size
+    }
+    move out
+}
+
+/// What a packet holds: the frames that are to be shown, in order.
+pub fn Av1.packet(mut s: Av1, data: [u8]) -> Vec<Frame> needs { std.tasks.Tasks } fails { Trouble } {
+    let whole = data.to_vec()
+    let out: Vec<Frame> = []
+    for u in s.parts(whole) {
+        if !s.known { fail Trouble.Broken }
+        let b = Bits { d: whole[u.from..u.to].to_vec() }
+        let b = move b
+        if u.kind == 4 {
+            let had = std.mem.replace(mut s.now, .None)
+            if move had is .Some(f) {
+                let f = move f
+                f.d = std.mem.take(mut b.d)
+                f.group(0, mut s.tiles, mut s.bytes)?
+                s.now = .Some(move f)
+            }
+        } else {
+            // A head may be told twice.
+            if u.kind == 3 && s.now is .Some(_) { continue }
+            let f = Av { tools: Tools.new(), o: s.o }
+            let f = move f
+            s.now = .None
+            s.tiles.clear()
+            s.bytes.clear()
+            f.header(mut b, s.past)?
+            if f.f.again {
+                let p = s.past[f.f.which]
+                if !p.there { fail Trouble.Broken }
+                out.push(grained(s.kept[p.kept].px.clone(), p.grain))
+                // A whole one that was hidden so far begins everything anew.
+                if p.kind == 0 { for i in 0..8u64 { s.past[i] = p } }
+                continue
+            }
+            if b.over() { fail Trouble.Broken }
+            f.lay(s.past, s.kept)?
+            f.ready()
+            let from = b.at + 7 >> 3
+            f.d = std.mem.take(mut b.d)
+            if u.kind == 6 { f.group(from, mut s.tiles, mut s.bytes)? }
+            s.now = .Some(move f)
+        }
+        let all = if s.now is .Some(f) { (f.tile_c.len() - 1) * (f.tile_r.len() - 1) } else { 0 }
+        if all == 0 || s.tiles.len() < all { continue }
+        let had = std.mem.replace(mut s.now, .None)
+        if move had is .Some(f) { s.made(move f, mut out)? }
+    }
+    move out
+}
+
+/// Takes over from an earlier frame how likely everything is.
+priv fn Av.lay(mut s: Av, past: [Past; 8], kept: Vec<Kept>) fails { Trouble } {
+    if s.f.heir == 7 { return }
+    let p = past[s.f.from[s.f.heir + 1]]
+    if !p.there { fail Trouble.Broken }
+    s.first = kept[p.kept].cdf.clone()
+}
+
+/// Makes a frame that's all there, and keeps it.
+priv fn Av1.made(mut s: Av1, move f: Av, mut out: Vec<Frame>) needs { std.tasks.Tasks } fails { Trouble } {
+    let f = move f
+    let old = Refs1 { kept: std.mem.take(mut s.kept), wedges: std.mem.take(mut s.wedges) }
+    let old = move old
+    if f.f.kind & 1 == 1 {
+        for i in 1..8u64 {
+            let p = s.past[f.f.from[i]]
+            old.at[i] = p.kept
+            old.size[i] = [(((p.shown << 14) + f.w / 2) / f.w).to_i32(), (((p.h << 14) + f.h / 2) / f.h).to_i32()]
+            old.moved[i] = f.f.moved[i]
+            old.good[i] = leans(f.f.moved[i].by) is .Some(_)
+        }
+        if f.f.field { old.flows(f, s.past) }
+        if f.f.heir < 7 {
+            let p = s.past[f.f.from[f.f.heir + 1]]
+            if p.cols == f.cols && p.rows == f.rows && old.kept[p.kept].zones.len() > 0 { old.zones = .Some(p.kept) }
+        }
+    }
+    let had = try f.decoded(s.tiles, s.bytes, old)
+    s.wedges = std.mem.take(mut old.wedges)
+    s.kept = std.mem.take(mut old.kept)
+    s.tiles.clear()
+    s.bytes.clear()
+    let px = move had?
+    if f.f.shown { out.push(grained(px.clone(), f.f.grain)) }
+    if f.f.into == 0 { return }
+    let cdf = std.mem.take(mut f.first)
+    calmed(mut cdf)
+    let k = Kept { px: move px, cdf: move cdf, from: std.mem.take(mut f.went_from), mv: std.mem.take(mut f.went), zones: std.mem.take(mut f.zone_map) }
+    // In the place of one that nobody needs any more.
+    let used: [bool; 16] = [false; 16]
+    for i in 0..8u64 { if s.past[i].there && f.f.into >> i.to_u32() & 1 == 0 { used[s.past[i].kept] = true } }
+    let to: u64 = 0
+    while to < s.kept.len() && used[to] { to += 1 }
+    if to == s.kept.len() { s.kept.push(move k) } else { s.kept[to] = move k }
+    let p = Past {
+        there: true, kind: f.f.kind, later: f.f.later, id: f.f.id, w: f.w, shown: f.shown, h: f.h, cols: f.cols, rows: f.rows, bits: f.o.bits, sub: f.o.sub
+        turn: f.f.turn, turns: f.f.turns, moved: f.f.moved, mores: f.mores, way_mores: f.way_mores, zones: f.zones, grain: f.f.grain, kept: to
+    }
+    for i in 0..8u64 { if f.f.into >> i.to_u32() & 1 == 1 { s.past[i] = p } }
+}
+
+/// Follows what moved in earlier frames to where it's now.
+priv fn Refs1.flows(mut old: Refs1, f: Av, past: [Past; 8]) {
+    let (w, h) = (f.cols >> 1, f.rows >> 1)
+    old.field = std.Vec.filled(w * h, 0u32)
+    old.span = std.Vec.filled(w * h, 0i8)
+    let turns = f.f.turns
+    if past[f.f.from[1]].turns[7] != turns[4] { let _ = old.flow(f, past, 1, -1) }
+    let left: u64 = 2
+    for i in 5..8u64 { if (i < 7 || left > 0) && f.o.gap(turns[i], f.f.turn) > 0 { if old.flow(f, past, i, 1) { left -= 1 } } }
+    if left > 0 { let _ = old.flow(f, past, 2, -1) }
+}
+
+/// The same for one of them; `side`: whether it lies before (-1) or after.
+@overflow(wrap)
+priv fn Refs1.flow(mut old: Refs1, f: Av, past: [Past; 8], src: u64, side: i32) -> bool {
+    let p = past[f.f.from[src]]
+    if p.rows != f.rows || p.cols != f.cols || p.kind & 1 == 0 { return false }
+    let k = old.at[src]
+    let (w, h) = (f.cols >> 1, f.rows >> 1)
+    if old.kept[k].from.len() < w * h { return false }
+    let to_now = f.o.gap(f.f.turns[src], f.f.turn)
+    if to_now.abs() > 31 { return true }
+    let span: [i32; 8] = [0; 8]
+    for i in 1..8u64 {
+        let d = f.o.gap(f.f.turns[src], p.turns[i])
+        span[i] = if d > 0 && d <= 31 { d } else { 0 }
+    }
+    for y in 0..h { for x in 0..w {
+        let from = old.kept[k].from[y * w + x].to_u64()
+        if from == 0 || span[from & 7] == 0 { continue }
+        let (v, d) = (old.kept[k].mv[y * w + x], span[from & 7])
+        let m = stretched(v, to_now * side, d)
+        let (r, c) = (y.to_i32() + side * sixty_fourth(down2(m)), x.to_i32() + side * sixty_fourth(right2(m)))
+        let (r0, c0) = ((y >> 3 << 3).to_i32(), (x >> 3 << 3).to_i32())
+        if r < 0 || c < 0 || r >= h.to_i32() || c >= w.to_i32() || r < r0 || r >= r0 + 8 || c < c0 - 8 || c >= c0 + 16 { continue }
+        let at = r.to_u64() * w + c.to_u64()
+        old.field[at] = v
+        old.span[at] = d.to_i8()
+    } }
+    true
+}
+
+@inline
+priv fn sixty_fourth(v: i32) -> i32 { if v >= 0 { v >> 6 } else { 0 - (0 - v >> 6) } }
+
+/// Adds the noise that was taken out before it was packed.
+priv fn grained(move f: Frame, g: Grain1) -> Frame { move f }
