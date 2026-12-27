@@ -15,12 +15,19 @@ struct Bench {
     x: [Vec<f32>; 2], out: [Vec<f32>; 2]
     /// Whether it goes out at the rate it came in.
     half: bool
+    /// The noise table, and what of it a packet uses, a row for each band.
+    noise_re: Vec<f32>, noise_im: Vec<f32>, hiss_re: Vec<f32>, hiss_im: Vec<f32>
 }
 
 fn quiet(n: u64) -> Vec<f32> { std.Vec.filled(n, 0.0f32) }
 
 fn Bench.new() -> Bench {
-    Bench { wave: Wave.side(128, 32), c: SbrCodes.new(), tables: StereoTables.new(), pre: quiet(64 * 32), post: quiet(64 * 32), more: quiet(64 * 32), low_re: quiet(32 * ROW), low_im: quiet(32 * ROW), high_re: quiet(64 * ROW), high_im: quiet(64 * ROW), re: [quiet(64 * ROW), quiet(64 * ROW)], im: [quiet(64 * ROW), quiet(64 * ROW)], x: [quiet(1024), quiet(1024)], out: [quiet(2048), quiet(2048)], half: false }
+    let b = Bench { wave: Wave.side(128, 32), c: SbrCodes.new(), tables: StereoTables.new(), pre: quiet(64 * 32), post: quiet(64 * 32), more: quiet(64 * 32), low_re: quiet(32 * ROW), low_im: quiet(32 * ROW), high_re: quiet(64 * ROW), high_im: quiet(64 * ROW), re: [quiet(64 * ROW), quiet(64 * ROW)], im: [quiet(64 * ROW), quiet(64 * ROW)], x: [quiet(1024), quiet(1024)], out: [quiet(2048), quiet(2048)], half: false, noise_re: quiet(520), noise_im: quiet(520), hiss_re: quiet(48 * ROW), hiss_im: quiet(48 * ROW) }
+    for i in 0..520u64 {
+        b.noise_re[i] = SBR_NOISE[2 * (i & 511)]
+        b.noise_im[i] = SBR_NOISE[2 * (i & 511) + 1]
+    }
+    move b
 }
 
 /// 1024 samples as 32 bands of 32 moments each, in `low` from moment 8 on.
@@ -47,13 +54,9 @@ fn Bench.cut(mut b: Bench, mut s: Side, x: [f32], kept: u64, now: u64) {
         let n = if m == 0 { 0 } else if m & 1 == 1 { (m + 1) / 2 } else { 64 - m / 2 }
         let sign: f32 = if m > 0 && m & 1 == 0 { -65536.0 } else { 65536.0 }
         let (h, row) = (n / 32, (31 - n % 32) * ROW + 9)
-        let t: u64 = 0
-        while t < 32 {
-            let sum = all8(0.0)
-            for j in 0..5u64 { sum = mad(at8(past, row + t - h - 2 * j), all8(SBR_WINDOW[2 * (n + 64 * j)] * sign), sum) }
-            to8(mut b.pre, m * 32 + t, sum)
-            t += 8
-        }
+        let by = [all8(0.0); 5]
+        for j in 0..5u64 { by[j] = all8(SBR_WINDOW[2 * ((n & 63) + 64 * j)] * sign) }
+        weighed(past[(row - h - 8)..(row - h + 32)], by, mut b.pre[(m * 32)..(m * 32 + 32)])
     }
     s.past = move past
     b.wave.backs(b.pre, 0, 32, mut b.post)
@@ -77,6 +80,18 @@ fn Bench.cut(mut b: Bench, mut s: Side, x: [f32], kept: u64, now: u64) {
     }
 }
 
+/// Five moments, two apart, each by its weight.
+@inline(always)
+priv fn weighed(a: [f32], by: [simd<f32, 8>; 5], mut out: [f32]) {
+    if a.len() != 40 || out.len() != 32 { return }
+    for i in 0..4u64 {
+        let t = i * 8
+        let sum = at8(a, t + 8) * by[0]
+        for j in 1..5u64 { sum = mad(at8(a, t + 8 - 2 * j), by[j], sum) }
+        to8(mut out, t, sum)
+    }
+}
+
 /// Eight rows are laid down as eight columns, a row of the outcome every `ROW`.
 @inline(always)
 priv fn columns(v: [simd<f32, 8>; 8], mut out: [f32], at: u64) {
@@ -85,17 +100,44 @@ priv fn columns(v: [simd<f32, 8>; 8], mut out: [f32], at: u64) {
     for i in 0..8u64 { to8(mut out, at + i * ROW, at8(tmp, i * 8)) }
 }
 
+@inline(always)
+priv fn other(mut v: [f32]) { if v.len() == 32 { for i in 0..4u64 {
+    let x = at8(v, i * 8)
+    to8(mut v, i * 8, all8(0.0) - x)
+} } }
+
+/// A row moves on by 32 moments and gets `sign` times `a`, less `b`.
+@inline(always)
+priv fn newer(mut v: [f32], a: [f32], b: [f32], sign: f32) {
+    if v.len() != ROW || a.len() != 32 || b.len() != 32 { return }
+    for i in 0..2u64 {
+        let old = at8(v, 32 + i * 8)
+        to8(mut v, i * 8, old)
+    }
+    for i in 0..4u64 { to8(mut v, 16 + i * 8, at8(a, i * 8) * all8(sign) - at8(b, i * 8)) }
+}
+
+@inline(always)
+priv fn joined_row(a: [f32], b: [f32], x: [simd<f32, 8>; 5], y: [simd<f32, 8>; 5], mut out: [f32]) {
+    if a.len() != ROW || b.len() != ROW || out.len() != 32 { return }
+    for i in 0..4u64 {
+        let t = 16 + i * 8
+        let sum = at8(a, t) * x[0]
+        let more = at8(b, t - 1) * y[0]
+        for n in 1..5u64 {
+            sum = mad(at8(a, t - 2 * n), x[n], sum)
+            more = mad(at8(b, t - 1 - 2 * n), y[n], more)
+        }
+        to8(mut out, i * 8, sum + more)
+    }
+}
+
 /// Bands of a channel become 2048 samples.
 priv fn Bench.join(mut b: Bench, mut s: Side, ch: u64, mut out: [f32]) {
     let im = std.mem.take(mut b.im[ch])
     for k in 0..32u64 {
-        let t: u64 = 0
-        while t < 32 {
-            let at = (2 * k + 1) * ROW + t
-            let v = at8(im, at)
-            to8(mut im, at, all8(0.0) - v)
-            t += 8
-        }
+        let r = (2 * k + 1) * ROW
+        other(mut im[r..(r + 32)])
     }
     b.wave.backs(b.re[ch], 0, ROW, mut b.post)
     b.wave.backs(im, 0, ROW, mut b.more)
@@ -104,26 +146,15 @@ priv fn Bench.join(mut b: Bench, mut s: Side, ch: u64, mut out: [f32]) {
     let by = all8(1.0 / (64.0 * 32768.0))
     for k in 0..64u64 {
         let r = k * ROW
-        for i in 0..16u64 {
-            first[r + i] = first[r + 32 + i]
-            second[r + i] = second[r + 32 + i]
+        let (e, o) = ((63 - k) * 32, k * 32)
+        newer(mut first[r..(r + ROW)], b.post[e..(e + 32)], b.more[o..(o + 32)], 1.0)
+        newer(mut second[r..(r + ROW)], b.post[o..(o + 32)], b.more[e..(e + 32)], -1.0)
+        let (x, y) = ([all8(0.0); 5], [all8(0.0); 5])
+        for n in 0..5u64 {
+            x[n] = all8(SBR_WINDOW[128 * n + k]) * by
+            y[n] = all8(SBR_WINDOW[128 * n + 64 + k]) * by
         }
-        let t: u64 = 0
-        while t < 32 {
-            to8(mut first, r + 16 + t, at8(b.post, (63 - k) * 32 + t) - at8(b.more, k * 32 + t))
-            to8(mut second, r + 16 + t, all8(0.0) - at8(b.post, k * 32 + t) - at8(b.more, (63 - k) * 32 + t))
-            t += 8
-        }
-        t = 0
-        while t < 32 {
-            let sum = all8(0.0)
-            for n in 0..5u64 {
-                sum = mad(at8(first, r + 16 + t - 2 * n), all8(SBR_WINDOW[128 * n + k]), sum)
-                sum = mad(at8(second, r + 15 + t - 2 * n), all8(SBR_WINDOW[128 * n + 64 + k]), sum)
-            }
-            to8(mut b.pre, k * 32 + t, sum * by)
-            t += 8
-        }
+        joined_row(first[r..(r + ROW)], second[r..(r + ROW)], x, y, mut b.pre[o..(o + 32)])
     }
     s.first = move first
     s.second = move second
@@ -149,6 +180,7 @@ priv fn turn(re: [f32], im: [f32], r: u64, a: u64, b: u64) -> f32 { re[r + a] * 
 
 /// How a band goes on from its last two moments: what's taken out again so that copies don't ring.
 priv fn goes_on(re: [f32], im: [f32], r: u64) -> [f32; 4] {
+    if re.len() != ROW || im.len() != ROW { return [0.0; 4] }
     // x(n+1) with x(n), x(n+2) with x(n+1), x(n+2) with x(n), and how loud two of them are.
     let (s11, s22, r12, i12, r01, i01, r02, i02): (f32, f32, f32, f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     let one = [all8(0.0); 5]
@@ -196,6 +228,24 @@ priv fn goes_on(re: [f32], im: [f32], r: u64) -> [f32; 4] {
     [a0r, a0i, a1r, a1i]
 }
 
+@inline(always)
+priv fn raised(re: [f32], im: [f32], bent: bool, a0r: simd<f32, 8>, a0i: simd<f32, 8>, a1r: simd<f32, 8>, a1i: simd<f32, 8>, mut or: [f32], mut oi: [f32]) {
+    if re.len() != ROW || im.len() != ROW || or.len() != ROW || oi.len() != ROW { return }
+    if !bent {
+        for i in 0..5u64 {
+            to8(mut or, 2 + i * 8, at8(re, 2 + i * 8))
+            to8(mut oi, 2 + i * 8, at8(im, 2 + i * 8))
+        }
+        return
+    }
+    for k in 0..5u64 {
+        let i = 2 + k * 8
+        let (pr, pi, qr, qi) = (at8(re, i - 1), at8(im, i - 1), at8(re, i - 2), at8(im, i - 2))
+        to8(mut or, i, mad(pr, a0r, mad(qr, a1r, at8(re, i))) - mad(pi, a0i, qi * a1i))
+        to8(mut oi, i, mad(pi, a0r, mad(pr, a0i, mad(qi, a1r, mad(qr, a1i, at8(im, i))))))
+    }
+}
+
 /// Lower bands are copied up.
 priv fn Upper.lifted(mut u: Upper, mut b: Bench, ch: u64) {
     // How much of the ringing is taken out changes slowly.
@@ -208,7 +258,7 @@ priv fn Upper.lifted(mut u: Upper, mut b: Bench, ch: u64) {
     }
     let k = u.kx[1]
     let known: [[f32; 4]; 32] = [[0.0; 4]; 32]
-    for i in 0..std.num.min(u.k0, 32) { known[i] = goes_on(b.low_re, b.low_im, i * ROW) }
+    for i in 0..std.num.min(u.k0, 32) { known[i] = goes_on(b.low_re[(i * ROW)..(i * ROW + ROW)], b.low_im[(i * ROW)..(i * ROW + ROW)], 0) }
     let q: u64 = 0
     for p in u.patches { for x in 0..p.1 {
         while q + 2 < u.hiss.len() && k >= u.hiss[q + 1] { q += 1 }
@@ -216,18 +266,7 @@ priv fn Upper.lifted(mut u: Upper, mut b: Bench, ch: u64) {
         let a = known[(p.0 + x) & 31]
         let (r, o) = ((p.0 + x & 31) * ROW, k * ROW)
         let (a0r, a0i, a1r, a1i) = (all8(a[0] * by), all8(a[1] * by), all8(a[2] * by * by), all8(a[3] * by * by))
-        let i: u64 = 2
-        while i < 42 {
-            let (re, im) = (at8(b.low_re, r + i), at8(b.low_im, r + i))
-            if by != 0.0 {
-                let (pr, pi, qr, qi) = (at8(b.low_re, r + i - 1), at8(b.low_im, r + i - 1), at8(b.low_re, r + i - 2), at8(b.low_im, r + i - 2))
-                re = re + pr * a0r - pi * a0i + qr * a1r - qi * a1i
-                im = im + pi * a0r + pr * a0i + qi * a1r + qr * a1i
-            }
-            to8(mut b.high_re, o + i, re)
-            to8(mut b.high_im, o + i, im)
-            i += 8
-        }
+        raised(b.low_re[r..(r + ROW)], b.low_im[r..(r + ROW)], by != 0.0, a0r, a0i, a1r, a1i, mut b.high_re[o..(o + ROW)], mut b.high_im[o..(o + ROW)])
         k += 1
     } }
     while k < u.kx[1] + u.m[1] {
@@ -275,6 +314,22 @@ const SMOOTH: [f32; 5] = [0.33333333333333, 0.30150283239582, 0.21816949906249, 
 /// For every loudness and band: how much more, how much noise and tone.
 priv struct Gains { gain: [[f32; 48]; 5] = [[0.0; 48]; 5], hiss: [[f32; 48]; 5] = [[0.0; 48]; 5], tone: [[f32; 48]; 5] = [[0.0; 48]; 5], toned: [bool; 48] = [false; 48] }
 
+@inline(always)
+priv fn energy(re: [f32], im: [f32]) -> f32 {
+    let (v, i, n) = (all8(0.0), 0u64, std.num.min(re.len(), im.len()))
+    while i + 8 <= n {
+        let (p, q) = (at8(re, i), at8(im, i))
+        v = mad(p, p, mad(q, q, v))
+        i += 8
+    }
+    let sum = std.simd.f32x8.reduce_add(v)
+    while i < n {
+        sum += re[i] * re[i] + im[i] * im[i]
+        i += 1
+    }
+    sum
+}
+
 priv fn Upper.wanted(u: Upper, b: Bench, ch: u64, mut out: Gains) {
     let (kx, m) = (u.kx[1], u.m[1])
     let envs = u.side[ch].envs
@@ -304,18 +359,8 @@ priv fn Upper.wanted(u: Upper, b: Bench, ch: u64, mut out: Gains) {
             for x in 0..m {
                 let sum: f32 = 0.0
                 let r = (x + kx) * ROW
-                let v = all8(0.0)
-                let i = from
-                while i + 8 <= to {
-                    let (p, q) = (at8(b.high_re, r + i), at8(b.high_im, r + i))
-                    v = mad(p, p, mad(q, q, v))
-                    i += 8
-                }
-                sum = std.simd.f32x8.reduce_add(v)
-                while i < to {
-                    sum += b.high_re[r + i] * b.high_re[r + i] + b.high_im[r + i] * b.high_im[r + i]
-                    i += 1
-                }
+                let (hr, hi): ([f32], [f32]) = (b.high_re[(r + from)..(r + to)], b.high_im[(r + from)..(r + to)])
+                sum = energy(hr, hi)
                 had[x] = sum / (to - from).to_f32()
             }
             if !u.single { for i in 0..(edges.len() - 1) {
@@ -358,6 +403,15 @@ priv fn Upper.wanted(u: Upper, b: Bench, ch: u64, mut out: Gains) {
     }
 }
 
+@inline(always)
+priv fn fitted_row(x: [f32], hiss: [f32], gain: [f32; 48], noise: [f32; 48], mut out: [f32]) {
+    if x.len() != ROW || hiss.len() != ROW || out.len() != ROW { return }
+    for k in 0..5u64 {
+        let i = k * 8
+        to8(mut out, i, mad(at8(x, i + 2), at8(gain, i), at8(hiss, i) * at8(noise, i)))
+    }
+}
+
 /// The copies are made as loud as they should be, with noise and tones, into `new`.
 priv fn Upper.fitted(mut u: Upper, mut b: Bench, ch: u64) {
     let all = Gains {}
@@ -368,6 +422,25 @@ priv fn Upper.fitted(mut u: Upper, mut b: Bench, ch: u64) {
     let (begin, end) = (2 * s.t[0].to_u64(), 2 * s.t[envs].to_u64())
     let was = 2 * s.old_end.to_u64()
     let odd = kx & 1
+    let any = false
+    for e in 0..envs { for x in 0..m { if all.tone[e][x] != 0.0 { any = true } } }
+    // The noise lies in the order of bands, moment after moment: turned round it goes with the rest.
+    let i = begin
+    while i < end {
+        let x: u64 = 0
+        while x < m {
+            let (re, im) = ([all8(0.0); 8], [all8(0.0); 8])
+            for j in 0..8u64 {
+                let k = s.noise_at + (i + j - begin) * m + x + 1 & 511
+                re[j] = at8(b.noise_re, k)
+                im[j] = at8(b.noise_im, k)
+            }
+            columns(re, mut b.hiss_re, x * ROW + i)
+            columns(im, mut b.hiss_im, x * ROW + i)
+            x += 8
+        }
+        i += 8
+    }
     for x in 0..m {
         let r = (x + kx) * ROW
         let g = x * ROW
@@ -376,43 +449,61 @@ priv fn Upper.fitted(mut u: Upper, mut b: Bench, ch: u64) {
             s.gain[g + begin + i] = if u.fresh { all.gain[0][x] } else { s.gain[g + was + i] }
             s.noise[g + begin + i] = if u.fresh { all.hiss[0][x] } else { s.noise[g + was + i] }
         } }
+        let (gain, noise): ([f32; 48], [f32; 48]) = ([0.0; 48], [0.0; 48])
         for e in 0..envs {
             let quick = e.to_i32() == s.sudden[0] || e.to_i32() == s.sudden[1]
-            let (from, to) = (2 * s.t[e].to_u64(), 2 * s.t[e + 1].to_u64())
-            let (gain, noise, t) = (all.gain[e][x], all.hiss[e][x], all.tone[e][x])
-            if !u.steady { for i in from..to {
-                s.gain[g + i + 4] = gain
-                s.noise[g + i + 4] = noise
-            } }
+            let (from, to) = (2 * s.t[e].to_u64(), std.num.min(2 * s.t[e + 1].to_u64(), 40))
+            let (a, n, t) = (all.gain[e][x], all.hiss[e][x], all.tone[e][x])
             for i in from..to {
-                let (a, n) = (gain, noise)
-                if !u.steady && !quick {
-                    a = 0.0
-                    n = 0.0
+                gain[i] = a
+                noise[i] = if quick || t != 0.0 { 0.0 } else { n }
+            }
+            if !u.steady {
+                for i in from..to {
+                    s.gain[g + i + 4] = a
+                    s.noise[g + i + 4] = n
+                }
+                if !quick { for i in from..to {
+                    // Once all five are the same the sum is too.
+                    if i > from + 4 {
+                        gain[i] = gain[i - 1]
+                        noise[i] = noise[i - 1]
+                        continue
+                    }
+                    let (a, n): (f32, f32) = (0.0, 0.0)
                     for j in 0..5u64 {
                         a += s.gain[g + i + 4 - j] * SMOOTH[j]
                         n += s.noise[g + i + 4 - j] * SMOOTH[j]
                     }
-                }
-                let (re, im) = (b.high_re[r + i + 2] * a, b.high_im[r + i + 2] * a)
-                if t != 0.0 { match (s.tone_at + i - begin) & 3 {
-                    0 => re += t
-                    1 => im += if (x + odd) & 1 == 1 { 0.0 - t } else { t }
-                    2 => re -= t
-                    _ => im -= if (x + odd) & 1 == 1 { 0.0 - t } else { t }
-                } } else if !quick {
-                    let k = s.noise_at + (i - begin) * m + x + 1 & 511
-                    re += SBR_NOISE[2 * k] * n
-                    im += SBR_NOISE[2 * k + 1] * n
-                }
-                s.new_re[r + i] = re
-                s.new_im[r + i] = im
+                    gain[i] = a
+                    if t == 0.0 { noise[i] = n }
+                } }
             }
         }
+        fitted_row(b.high_re[r..(r + ROW)], b.hiss_re[g..(g + ROW)], gain, noise, mut s.new_re[r..(r + ROW)])
+        fitted_row(b.high_im[r..(r + ROW)], b.hiss_im[g..(g + ROW)], gain, noise, mut s.new_im[r..(r + ROW)])
+        if any { for e in 0..envs {
+            let t = all.tone[e][x]
+            if t == 0.0 { continue }
+            for i in (2 * s.t[e].to_u64())..(2 * s.t[e + 1].to_u64()) { match (s.tone_at + i - begin) & 3 {
+                0 => s.new_re[r + i] += t
+                1 => s.new_im[r + i] += if (x + odd) & 1 == 1 { 0.0 - t } else { t }
+                2 => s.new_re[r + i] -= t
+                _ => s.new_im[r + i] -= if (x + odd) & 1 == 1 { 0.0 - t } else { t }
+            } }
+        } }
     }
     s.noise_at = s.noise_at + (end - begin) * m & 511
     s.tone_at = s.tone_at + end - begin & 3
     u.side[ch] = move s
+}
+
+const NONE: [f32; 40] = [0.0; 40]
+
+@inline(always)
+priv fn whole_row(x: [f32], mut out: [f32], n: u64) {
+    if x.len() != 40 || out.len() != ROW { return }
+    for i in 0..5u64 { to8(mut out, i * 8, if i < n { at8(x, i * 8) } else { all8(0.0) }) }
 }
 
 /// The lower half and the upper one, each from when it's there.
@@ -422,13 +513,13 @@ priv fn Upper.whole(mut u: Upper, mut b: Bench, ch: u64) {
     let (a0, z0, a1, z1) = (u.kx[0], u.kx[0] + u.m[0], u.kx[1], u.kx[1] + u.m[1])
     for k in 0..64u64 {
         let r = k * ROW
-        let i: u64 = 0
-        let none = all8(0.0)
-        while i < 40 {
-            // All of this packet, then what the last one had left.
-            to8(mut re, r + i, if k < a1 { at8(b.low_re, r + i + 2) } else if k < z1 && i < 32 { at8(u.side[ch].new_re, r + i) } else { none })
-            to8(mut im, r + i, if k < a1 { at8(b.low_im, r + i + 2) } else if k < z1 && i < 32 { at8(u.side[ch].new_im, r + i) } else { none })
-            i += 8
+        // All of this packet, then what the last one had left.
+        if k < a1 {
+            whole_row(b.low_re[(r + 2)..(r + 42)], mut re[r..(r + ROW)], 5)
+            whole_row(b.low_im[(r + 2)..(r + 42)], mut im[r..(r + ROW)], 5)
+        } else {
+            whole_row(if k < z1 { u.side[ch].new_re[r..(r + 40)] } else { NONE[..] }, mut re[r..(r + ROW)], 4)
+            whole_row(if k < z1 { u.side[ch].new_im[r..(r + 40)] } else { NONE[..] }, mut im[r..(r + ROW)], 4)
         }
         for i in 0..turn {
             re[r + i] = if k < a0 && k < 32 { b.low_re[r + i + 2] } else if k >= a0 && k < z0 { u.side[ch].old_re[r + 32 + i] } else { 0.0 }
