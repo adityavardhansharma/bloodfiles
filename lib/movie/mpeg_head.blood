@@ -41,7 +41,7 @@ fn Reader.head2(mut r: Reader, d: [u8]) -> Head2 {
     }
     h
 }
-priv fn yes2(b: bool) -> u64 { if b { 1 } else { 0 } }
+fn yes2(b: bool) -> u64 { if b { 1 } else { 0 } }
 
 @derive(Copy)
 priv struct Kept2 { pic: Pic, look: Look, time: i64 }
@@ -53,11 +53,13 @@ pub struct Front2 {
     priv film: Film2
     /// The pictures before the first whole one need nothing earlier.
     priv closed: bool = false, priv refs: [Option<Kept2>; 2] = [.None; 2], priv late: Option<Shown> = .None, priv waits: Option<Plan2> = .None
-    priv room: Vec<Pic> = [], priv used: u64 = 0, lane: u64, lanes: u64, many: u64 = 0
+    priv rooms: Rooms
+    /// Whether the last unit was a picture (1) that was taken.
+    pub made: u64 = 0
     pub ahead: u64, pub hasty: bool = false, pub out: Vec<Shown> = []
 }
 
-pub fn Front2.lane(ahead: u64, lane: u64, lanes: u64) -> Front2 { Front2 { film: Film2 {}, lane, lanes, ahead } }
+pub fn Front2.lane(ahead: u64, lane: u64, lanes: u64) -> Front2 { Front2 { film: Film2 {}, rooms: Rooms { lane, lanes }, ahead } }
 
 /// Where the next beginning (0, 0, 1 and what it is) lies from `i` on.
 @overflow(wrap)
@@ -111,11 +113,12 @@ pub fn Front2.flush(mut f: Front2, pool: Pool) -> Option<Vec<u8>> needs { Own } 
     let Some(p) = move last else { return .None }
     .Some(f.job(move p))
 }
-pub fn Front2.end(mut f: Front2, pool: Pool) needs { Own } { for p in f.room { pool.left(p.slot) } }
+pub fn Front2.end(mut f: Front2, pool: Pool) needs { Own } { f.rooms.end(pool) }
 
 /// What comes before a picture, the picture, and sometimes its other half.
 @overflow(wrap)
 pub fn Front2.unit(mut f: Front2, d: [u8], time: i64, pool: Pool) -> Option<Vec<u8>> needs { Own } fails { film.Trouble } {
+    f.made = 0
     let i = begins2(d, 0)
     let head: Option<Head2> = .None
     let got: Option<Vec<u8>> = .None
@@ -285,7 +288,7 @@ priv fn Front2.picture(mut f: Front2, h: Head2, d: [u8], time: i64, pool: Pool) 
         [(x / m).to_u32(), (y / m).to_u32()]
     }
     let look = Look { w, h: down, crop: [0, w - s.w, 0, down - s.h], sub: s.sub, prim: s.prim, trans: s.trans, matrix: s.matrix, sar }
-    let pic = f.place(w, down, s.sub, pool)?
+    let pic = f.rooms.place(Pic.new(w, down, s.sub, false, 0, 0, 0, 0, 0, false), f.ahead, pool)?
     let from: [Option<Pic>; 2] = [.None; 2]
     if h.kind == 3 {
         if f.refs[0] is .Some(r) { from[0] = .Some(r.pic) }
@@ -297,6 +300,7 @@ priv fn Front2.picture(mut f: Front2, h: Head2, d: [u8], time: i64, pool: Pool) 
         holds.push(x.slot)
     } } }
     let shown = Shown { pic, time, look }
+    f.made = 1
     pool.hold(pic.slot)
     if h.kind != 3 { f.on() }
     if h.kind == 3 || s.at_once { f.out.push(shown) } else { f.late = .Some(shown) }
@@ -343,14 +347,18 @@ priv fn Front2.job(f: Front2, move p: Plan2) -> Vec<u8> {
     move d
 }
 
-/// Room for a picture: one that's free, or new.
+/// The rooms pictures are made in.
+struct Rooms { all: Vec<Pic> = [], used: u64 = 0, many: u64 = 0, lane: u64, lanes: u64 }
+
+fn Rooms.end(r: Rooms, pool: Pool) needs { Own } { for p in r.all { pool.left(p.slot) } }
+
+/// Room for a picture like `new`: one that's free, or another.
 @overflow(wrap)
-priv fn Front2.place(mut f: Front2, w: u64, h: u64, sub: [u64; 2], pool: Pool) -> Pic needs { Own } fails { film.Trouble } {
-    let new = Pic.new(w, h, sub, false, 0, 0, 0, 0, 0, false)
-    let full = f.room.len() >= 5 + f.ahead
+fn Rooms.place(mut r: Rooms, new: Pic, ahead: u64, pool: Pool) -> Pic needs { Own } fails { film.Trouble } {
+    let full = r.all.len() >= 5 + ahead
     // Only those that are large enough.
     let fit: Vec<Pic> = []
-    for p in f.room { if p.size >= new.size { fit.push(p) } }
+    for p in r.all { if p.size >= new.size { fit.push(p) } }
     let got = pool.take(fit, full && fit.len() > 5)
     let (slot, base, size): (u32, u64, u64) = (0, 0, 0)
     if got is .Some(s) { for p in fit { if p.slot == s {
@@ -358,20 +366,21 @@ priv fn Front2.place(mut f: Front2, w: u64, h: u64, sub: [u64; 2], pool: Pool) -
         base = p.base
         size = p.size
     } } } else {
-        let share = (PICS_END - PICS_AT) / f.lanes & ~0x1F_FFFFu64
-        if f.many >= PLACES / f.lanes || f.used + new.size > share { fail film.Trouble.Unsupported }
-        slot = (f.lane * (PLACES / f.lanes) + f.many).to_u32()
-        f.many += 1
-        base = pool.at - POOL_AT + PICS_AT + f.lane * share + f.used
+        let share = (PICS_END - PICS_AT) / r.lanes & ~0x1F_FFFFu64
+        if r.many >= PLACES / r.lanes || r.used + new.size > share { fail film.Trouble.Unsupported }
+        slot = (r.lane * (PLACES / r.lanes) + r.many).to_u32()
+        r.many += 1
+        base = pool.at - POOL_AT + PICS_AT + r.lane * share + r.used
         // Whole large pages, all of them usable.
         size = new.size + 0x1F_FFFF & ~0x1F_FFFFu64
-        f.used += size
+        r.used += size
         let _ = Own.madvise(base, size, 14)
-        f.room.push(Pic { slot, base, size, done: base })
+        r.all.push(Pic { slot, base, size, done: base })
         if pool.take([Pic { slot }], false) is .None { fail film.Trouble.Broken }
     }
-    let p = Pic.new(w, h, sub, false, 0, 0, 0, slot, base, false)
+    let p = new.moved_to(base)
     p.size = size
+    p.slot = slot
     p.begin()
     p
 }
