@@ -177,27 +177,7 @@ fn turn(mut mem: World, p: u64, w: u64, q: u64, z: u64) {
 
 @inline
 @overflow(wrap)
-priv fn far_apart(a: u32, b: u32) -> bool { (mx_of(a) - mx_of(b)).abs() >= 4 || (my_of(a) - my_of(b)).abs() >= 4 }
-
-/// Whether two squares of four were copied from different places.
-@overflow(wrap)
-fn Make4.parted(h: Make4, mem: World, x: u64, y: u64, x2: u64, y2: u64) -> bool {
-    let n = h.mw * h.mh
-    let (i, j) = ((y >> 1) * h.mw * 2 + (x >> 1), (y2 >> 1) * h.mw * 2 + (x2 >> 1))
-    let (a0, a1) = (s_g8(mem, h.pic.ids + i), s_g8(mem, h.pic.ids + n * 4 + i))
-    let (b0, b1) = (s_g8(mem, h.pic.ids + j), s_g8(mem, h.pic.ids + n * 4 + j))
-    if !((a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0)) { return true }
-    let (i, j) = ((y * h.mw * 4 + x) * 4, (y2 * h.mw * 4 + x2) * 4)
-    let m = n * 64
-    let (v0, w0) = (s_g32(mem, h.pic.mv + i), s_g32(mem, h.pic.mv + j))
-    if a1 == 255 && b1 == 255 { return far_apart(v0, w0) }
-    let (v1, w1) = (s_g32(mem, h.pic.mv + m + i), s_g32(mem, h.pic.mv + m + j))
-    // Of a list that isn't used, nothing counts.
-    let (v0, v1) = (if a0 == 255 { 0 } else { v0 }, if a1 == 255 { 0 } else { v1 })
-    let (w0, w1) = (if b0 == 255 { 0 } else { w0 }, if b1 == 255 { 0 } else { w1 })
-    if a0 != a1 { return if a0 == b0 { far_apart(v0, w0) || far_apart(v1, w1) } else { far_apart(v0, w1) || far_apart(v1, w0) } }
-    (far_apart(v0, w0) || far_apart(v1, w1)) && (far_apart(v0, w1) || far_apart(v1, w0))
-}
+priv fn far_apart(a: u32, b: u32) -> bool { (a - b + 3 & 0xFFFF) > 6 || ((a >> 16) - (b >> 16) + 3 & 0xFFFF) > 6 }
 
 /// Copies `n` bytes, 32 at a time: both ends have room for more.
 @inline(always)
@@ -308,6 +288,48 @@ priv fn strayed4(mem: World, p: u64, q: u64) -> u32 {
     std.simd.boolx4.bitmask(std.simd.u32x4.load(a, 0) == std.simd.u32x4.load(b, 0)) ^ 15
 }
 
+/// A number for each of four squares in a row, from those of two quarters.
+@inline(always)
+@overflow(wrap)
+priv fn squares(a: u16) -> u32 { (a.to_u32() & 255) * 0x101 | (a.to_u32() >> 8) * 0x1010000 }
+@inline(always)
+priv fn rows4(a: [u32; 4]) -> simd<u8, 16> {
+    let b: [u8; 16] = [0; 16]
+    for y in 0..4u64 { std.bytes.store_u32_le_slice(mut b, y * 4, a[y]) }
+    std.simd.u8x16.load(b, 0)
+}
+@inline(always)
+priv fn alike(a: simd<u8, 16>, b: simd<u8, 16>) -> u32 { std.simd.boolx16.bitmask(a == b) }
+/// Sixteen squares against those `back` bytes before them, whose pictures are `c` and `d` where
+/// ours are `a` and `b`: a bit for each that was copied from elsewhere.
+@overflow(wrap)
+priv fn strayed16(mem: World, p: u64, far: u64, row: u64, back: u64, a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>, d: simd<u8, 16>) -> u32 {
+    let none = std.simd.u8x16.splat(255)
+    let (same, crossed) = (alike(a, c) & alike(b, d), alike(a, d) & alike(b, c))
+    // Of a list that isn't used, nothing counts.
+    let (ua, ub) = (~alike(a, none), ~alike(b, none))
+    let near: u32 = 0
+    if same != 0 {
+        let (s, t): (u32, u32) = (0, 0)
+        for y in 0..4u64 {
+            let q = p + y * row
+            s |= strayed4(mem, q, q - back) << (4 * y).to_u32()
+            t |= strayed4(mem, q + far, q + far - back) << (4 * y).to_u32()
+        }
+        near = same & ~(s & ua | t & ub)
+    }
+    if crossed & ~near != 0 {
+        let (s, t): (u32, u32) = (0, 0)
+        for y in 0..4u64 {
+            let q = p + y * row
+            s |= strayed4(mem, q, q + far - back) << (4 * y).to_u32()
+            t |= strayed4(mem, q + far, q - back) << (4 * y).to_u32()
+        }
+        near |= crossed & ~(s & ua | t & ub)
+    }
+    ~near & 0xFFFF
+}
+
 /// For each square whether it was copied from elsewhere than the one to its left, and than the
 /// one above. `v` and `w`: of which that's asked. `even_l`, `even_u`: whether this block and the
 /// one there are of one piece.
@@ -345,12 +367,16 @@ priv fn Make4.strayed_from(h: Make4, mem: World, mx: u64, my: u64, v: u32, w: u3
         }
         return (far_v, far_h)
     }
-    let (x, y) = (mx * 4, my * 4)
-    for k in 0..16u64 {
-        let (i, j) = (x + k % 4, y + k / 4)
-        if v >> k.to_u32() & 1 == 1 && h.parted(mem, i, j, i - 1, j) { far_v |= 1u32 << k.to_u32() }
-        if w >> k.to_u32() & 1 == 1 && h.parted(mem, i, j, i, j - 1) { far_h |= 1u32 << k.to_u32() }
+    // Not so even: all sixteen side by side.
+    let p = h.pic.mv + (my * h.mw * 4 + mx) * 16
+    let (a0, a1, b0, b1) = (squares(s_g16(mem, i)), squares(s_g16(mem, i + up)), squares(s_g16(mem, i + h.n4)), squares(s_g16(mem, i + h.n4 + up)))
+    let (a, b) = (rows4([a0, a0, a1, a1]), rows4([b0, b0, b1, b1]))
+    if v != 0 {
+        let (l0, l1) = (a0 << 8 | s_g8(mem, i - 1).to_u32(), a1 << 8 | s_g8(mem, i + up - 1).to_u32())
+        let (m0, m1) = (b0 << 8 | s_g8(mem, i + h.n4 - 1).to_u32(), b1 << 8 | s_g8(mem, i + h.n4 + up - 1).to_u32())
+        far_v = strayed16(mem, p, h.n64, row, 4, a, b, rows4([l0, l0, l1, l1]), rows4([m0, m0, m1, m1]))
     }
+    if w != 0 { far_h = strayed16(mem, p, h.n64, row, row, a, b, rows4([squares(s_g16(mem, i - up)), a0, a0, a1]), rows4([squares(s_g16(mem, i + h.n4 - up)), b0, b0, b1])) }
     (far_v, far_h)
 }
 
