@@ -1,0 +1,489 @@
+/// The rules a font brings for its glyphs: `GSUB` puts glyphs in the place of others, `GPOS` moves
+/// them. One rule after another goes over the whole line, as OpenType says.
+///
+/// Everything a font counts is read with bounds, and there's a limit to how much is done at all.
+namespace type
+
+/// One glyph on its way.
+@derive(Copy)
+struct Bit {
+    g: u32 = 0, c: u32 = 0
+    /// Which character of the text it came from: the first, where it's many.
+    at: u32 = 0
+    /// Which features go for it.
+    mask: u32 = 1
+    /// 1 letter, 2 ligature, 3 mark, 4 a part of something; and the font's own kinds of marks.
+    class: u8 = 0, group: u8 = 0
+    /// What was made of it: 1 replaced, 2 joined with others, 4 taken apart.
+    made: u8 = 0
+    /// Not to be seen: 1 plain, 2 joins (ZWJ), 3 keeps apart (ZWNJ).
+    hidden: u8 = 0
+    /// The ligature it belongs to, which part of that it's on, or how many parts it has itself.
+    lig: u32 = 0, part: u32 = 0, parts: u32 = 0
+    /// In a syllable: what it is, where it belongs, and which one.
+    cat: u8 = 0, pos: u8 = 0, kind: u8 = 0, syl: u32 = 0
+    step: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0
+    /// Hangs on the glyph so many before it (after, if less than 0): 1 as a mark, 2 like handwriting.
+    hangs: i32 = 0, how: u8 = 0
+}
+
+/// Lookups to go over the line with: which, for whom, and what they look through.
+@derive(Copy)
+struct Pass { n: u64 = 0, mask: u32 = 1, zwj: bool = true, zwnj: bool = true, syl: bool = false }
+
+/// A line being worked on.
+struct Line {
+    b: Vec<Bit>
+    /// Where the table is that's gone by, and its lookups; what glyphs are, and which marks are meant.
+    base: u64 = 0, looks: u64 = 0, moves: bool = false
+    kinds: u64 = 0, groups: u64 = 0, sets: u64 = 0, store: u64 = 0
+    back: bool = false
+    /// The lookup at work.
+    flag: u64 = 0, set: u64 = 0, p: Pass = Pass {}
+    ligs: u32 = 0, left: u64 = 0
+}
+
+priv fn cover(d: [u8], at: u64, g: u32) -> u64 { covered(d, at, g.to_u64()) ?? NONE }
+const NONE: u64 = 0xFFFF_FFFF
+
+/// What a glyph is by the font, or by its character where the font doesn't say.
+fn Line.classify(l: Line, d: [u8], mut b: Bit, keep: u8) {
+    if l.kinds == 0 {
+        if keep != 0 { b.class = keep }
+        return
+    }
+    b.class = class_of(d, l.kinds, b.g.to_u64()).to_u8()
+    b.group = if b.class == 3 && l.groups != 0 { class_of(d, l.groups, b.g.to_u64()).to_u8() } else { 0 }
+}
+
+/// Whether the lookup at work looks past this glyph.
+priv fn Line.past(l: Line, d: [u8], b: Bit) -> bool {
+    if l.flag & 0xFF1E == 0 { return false }
+    match b.class {
+        1 => l.flag & 2 != 0
+        2 => l.flag & 4 != 0
+        3 => {
+            if l.flag & 8 != 0 { return true }
+            if l.flag & 16 != 0 { return cover(d, l.sets + u32_at(d, l.sets + 4 + 4 * l.set), b.g) == NONE }
+            l.flag >> 8 != 0 && l.flag >> 8 != b.group.to_u64()
+        }
+        _ => false
+    }
+}
+
+/// How a glyph is compared with what a rule says: with itself, by a class table, or by a list.
+@derive(Copy)
+enum By { Any, Itself, Class { at: u64 }, List { at: u64 }, Mark }
+
+priv fn fits(d: [u8], by: By, b: Bit, want: u64) -> bool {
+    match by {
+        .Any => true
+        .Itself => b.g.to_u64() == want
+        .Class { at } => class_of(d, at, b.g.to_u64()) == want
+        .List { at } => cover(d, at + want, b.g) != NONE
+        .Mark => b.class != 3
+    }
+}
+
+/// The next glyph from `i` on (or before it) if it's the wanted one; what's looked past isn't in
+/// the way. `around`: in what has to stand before or after, where masks don't matter.
+fn Line.next(l: Line, d: [u8], i: u64, ahead: bool, around: bool, context: bool, by: By, want: u64) -> u64 {
+    let j = i
+    loop {
+        if ahead {
+            j += 1
+            if j >= l.b.len() { return NONE }
+        } else {
+            if j == 0 { return NONE }
+            j -= 1
+        }
+        let b = l.b[j]
+        if l.past(d, b) { continue }
+        let maybe = b.hidden != 0 && b.made & 1 == 0 && (l.moves || (b.hidden != 3 || context && l.p.zwnj) && (b.hidden != 2 || context || l.p.zwj))
+        let may = (around || b.mask & l.p.mask != 0) && (!l.p.syl || b.syl == l.b[i].syl)
+        if may && fits(d, by, b, want) && !(maybe && by is .Any) { return j }
+        if !maybe { return NONE }
+    }
+}
+
+/// How many parts a glyph counts as, and on which one it is.
+fn parts_of(b: Bit) -> u32 { if b.class == 2 && b.parts > 0 { b.parts } else { 1 } }
+fn part_of(b: Bit) -> u32 { if b.parts > 0 { 0 } else { b.part } }
+
+/// The glyphs from `i` on that a rule names, `n` in all, the first being right already.
+priv fn Line.run(l: Line, d: [u8], i: u64, n: u64, words: u64, by: By, context: bool, mut at: Vec<u64>) -> bool {
+    at.clear()
+    at.push(i)
+    if n > 64 { return false }
+    let first = l.b[i]
+    let j = i
+    for k in 1..n {
+        j = l.next(d, j, true, context, context, by, u16_at(d, words + 2 * (k - 1)))
+        if j == NONE { return false }
+        // Marks of different parts of a ligature don't come together.
+        let b = l.b[j]
+        if first.lig != 0 && part_of(first) != 0 {
+            if first.lig != b.lig || part_of(first) != part_of(b) { return false }
+        } else if b.lig != 0 && part_of(b) != 0 && b.lig != first.lig { return false }
+        at.push(j)
+    }
+    true
+}
+
+priv fn Line.replace(mut l: Line, d: [u8], i: u64, g: u32, made: u8, keep: u8) {
+    let b = l.b[i]
+    b.g = g
+    b.made = b.made | made | 1
+    l.classify(d, mut b, keep)
+    l.b[i] = b
+}
+
+/// The same character for all of `from..to`: they can't be told apart any more.
+fn Line.merge(mut l: Line, from: u64, to: u64) {
+    let to = std.num.min(to, l.b.len())
+    if from + 1 >= to { return }
+    let least = l.b[from].at
+    for i in from..to { least = std.num.min(least, l.b[i].at) }
+    // Whatever shares a character with either end goes along.
+    let (a, z) = (from, to)
+    while a > 0 && l.b[a - 1].at == l.b[from].at { a -= 1 }
+    while z < l.b.len() && l.b[z].at == l.b[to - 1].at { z += 1 }
+    for i in a..z { l.b[i].at = least }
+}
+
+fn Line.drop(mut l: Line, i: u64) { let _ = (try l.b.remove(i)).ok() }
+
+/// Joins the glyphs `at` into `g`.
+priv fn Line.join(mut l: Line, d: [u8], at: Vec<u64>, g: u32) {
+    let first = l.b[at[0]]
+    let (marks, others) = (first.class == 3, true)
+    for k in 1..at.len() { if l.b[at[k]].class != 3 {
+        others = false
+        marks = false
+    } }
+    let on_letter = first.class == 1 && others
+    let all: u32 = 0
+    for i in at { all += parts_of(l.b[i]) }
+    let whole = !on_letter && !marks
+    let end = at[at.len() - 1] + 1
+    l.merge(at[0], end)
+    let (was, count) = (first.lig, parts_of(first))
+    let so_far = count
+    let id = l.ligs
+    if whole {
+        l.ligs += 1
+        id = l.ligs
+        l.b[at[0]].lig = id
+        l.b[at[0]].parts = all
+        l.b[at[0]].part = 0
+        if l.b[at[0]].class == 3 { l.b[at[0]].class = 2 }
+    }
+    l.replace(d, at[0], g, 2, if whole { 2 } else { 0 })
+    let gone: u64 = 0
+    let i = at[0] + 1
+    for k in 1..at.len() {
+        while i < at[k] - gone {
+            if whole {
+                let p = part_of(l.b[i])
+                if p == 0 { p = count }
+                l.b[i].lig = id
+                l.b[i].part = so_far - count + std.num.min(p, count)
+                l.b[i].parts = 0
+            }
+            i += 1
+        }
+        was = l.b[i].lig
+        count = parts_of(l.b[i])
+        so_far += count
+        l.drop(i)
+        gone += 1
+    }
+    if !marks && was != 0 && whole {
+        while i < l.b.len() && l.b[i].lig == was && part_of(l.b[i]) != 0 {
+            l.b[i].lig = id
+            l.b[i].part = so_far - count + std.num.min(part_of(l.b[i]), count)
+            i += 1
+        }
+    }
+}
+
+/// Where the subtable of lookup `n` starts, and what kind it is.
+priv fn Line.sub(l: Line, d: [u8], look: u64, k: u64) -> (u64, u64) {
+    let kind = u16_at(d, look)
+    let at = look + u16_at(d, look + 6 + 2 * k)
+    if kind == (if l.moves { 9 } else { 7 }) { (at + u32_at(d, at + 4), u16_at(d, at + 2)) } else { (at, kind) }
+}
+
+/// One lookup at one place. Where to go on, or NONE if it doesn't say anything about it.
+fn Line.once(mut l: Line, f: Font, d: [u8], n: u64, i: u64, depth: u64) -> u64 {
+    if n >= u16_at(d, l.looks) || l.left == 0 { return NONE }
+    let look = l.looks + u16_at(d, l.looks + 2 + 2 * n)
+    let (flag, set) = (l.flag, l.set)
+    l.flag = u16_at(d, look + 2)
+    l.set = if l.flag & 16 != 0 { u16_at(d, look + 6 + 2 * u16_at(d, look + 4)) } else { 0 }
+    let to = NONE
+    if !l.past(d, l.b[i]) { for k in 0..u16_at(d, look + 4) {
+        l.left -= std.num.min(l.left, 1)
+        let (at, kind) = l.sub(d, look, k)
+        to = if l.moves { if kind == 7 || kind == 8 { l.context(f, d, at, kind == 8, u16_at(d, at), i, depth) } else { l.shift_one(f, d, at, kind, i) } } else { l.put_one(f, d, at, kind, i, depth) }
+        if to != NONE { break }
+    } }
+    l.flag = flag
+    l.set = set
+    to
+}
+
+/// One rule of `GSUB`.
+priv fn Line.put_one(mut l: Line, f: Font, d: [u8], at: u64, kind: u64, i: u64, depth: u64) -> u64 {
+    let g = l.b[i].g
+    let format = u16_at(d, at)
+    if kind == 5 || kind == 6 { return l.context(f, d, at, kind == 6, format, i, depth) }
+    if kind == 8 { return NONE }
+    let c = cover(d, at + u16_at(d, at + 2), g)
+    if c == NONE { return NONE }
+    match kind {
+        1 => {
+            let to = if format == 1 { (g.to_u64() + u16_at(d, at + 4)) & 0xFFFF } else if c < u16_at(d, at + 4) { u16_at(d, at + 6 + 2 * c) } else { return NONE }
+            l.replace(d, i, to.to_u32(), 0, 0)
+            i + 1
+        }
+        2 => {
+            if c >= u16_at(d, at + 4) { return NONE }
+            let s = at + u16_at(d, at + 6 + 2 * c)
+            let n = u16_at(d, s)
+            if n == 1 {
+                l.replace(d, i, u16_at(d, s + 2).to_u32(), 0, 0)
+                return i + 1
+            }
+            if n == 0 {
+                l.drop(i)
+                return i
+            }
+            if n > 32 || l.b.len() > 1 << 16 { return NONE }
+            let was = l.b[i]
+            let keep: u8 = if was.class == 2 { 1 } else { 0 }
+            for k in 0..n {
+                if k > 0 { let _ = (try l.b.insert(i + k, was)).ok() }
+                // Which part it is, unless it's a part of something already.
+                if was.lig == 0 {
+                    l.b[i + k].part = k.to_u32()
+                    l.b[i + k].parts = 0
+                }
+                l.replace(d, i + k, u16_at(d, s + 2 + 2 * k).to_u32(), 4, keep)
+            }
+            i + n
+        }
+        3 => {
+            if c >= u16_at(d, at + 4) { return NONE }
+            let s = at + u16_at(d, at + 6 + 2 * c)
+            if u16_at(d, s) == 0 { return NONE }
+            l.replace(d, i, u16_at(d, s + 2).to_u32(), 0, 0)
+            i + 1
+        }
+        4 => {
+            if c >= u16_at(d, at + 4) { return NONE }
+            let s = at + u16_at(d, at + 6 + 2 * c)
+            let where: Vec<u64> = []
+            for k in 0..u16_at(d, s) {
+                let r = s + u16_at(d, s + 2 + 2 * k)
+                let n = u16_at(d, r + 2)
+                if n == 0 { continue }
+                if n == 1 {
+                    l.replace(d, i, u16_at(d, r).to_u32(), 0, 0)
+                    return i + 1
+                }
+                if !l.run(d, i, n, r + 4, .Itself, false, mut where) { continue }
+                l.join(d, where, u16_at(d, r).to_u32())
+                return i + 1
+            }
+            NONE
+        }
+        _ => NONE
+    }
+}
+
+/// What stands before or after: `n` things from `words` on.
+priv fn Line.beside(l: Line, d: [u8], i: u64, ahead: bool, n: u64, words: u64, by: By) -> bool {
+    let j = i
+    for k in 0..n {
+        j = l.next(d, j, ahead, true, true, by, u16_at(d, words + 2 * k))
+        if j == NONE { return false }
+    }
+    true
+}
+
+/// Rules that depend on what's around: the glyphs meant, then more lookups for some of them.
+priv fn Line.context(mut l: Line, f: Font, d: [u8], at: u64, chained: bool, format: u64, i: u64, depth: u64) -> u64 {
+    if depth > 8 { return NONE }
+    let where: Vec<u64> = []
+    if format == 3 {
+        if !chained {
+            let n = u16_at(d, at + 2)
+            if n == 0 || cover(d, at + u16_at(d, at + 6), l.b[i].g) == NONE || !l.run(d, i, n, at + 8, .List { at }, true, mut where) { return NONE }
+            return l.then(f, d, move where, u16_at(d, at + 4), at + 6 + 2 * n, depth)
+        }
+        let nb = u16_at(d, at + 2)
+        let a = at + 4 + 2 * nb
+        let n = u16_at(d, a)
+        let z = a + 2 + 2 * n
+        let nz = u16_at(d, z)
+        if n == 0 || cover(d, at + u16_at(d, a + 2), l.b[i].g) == NONE { return NONE }
+        if !l.run(d, i, n, a + 4, .List { at }, true, mut where) || !l.beside(d, i, false, nb, at + 4, .List { at }) || !l.beside(d, where[n - 1], true, nz, z + 2, .List { at }) { return NONE }
+        return l.then(f, d, move where, u16_at(d, z + 2 + 2 * nz), z + 4 + 2 * nz, depth)
+    }
+    if format != 1 && format != 2 { return NONE }
+    let c = cover(d, at + u16_at(d, at + 2), l.b[i].g)
+    if c == NONE { return NONE }
+    // By the glyphs themselves, or by classes of them.
+    let (before, mine, after, sets): (By, By, By, u64) = if format == 1 { (.Itself, .Itself, .Itself, at + 4) } else if chained { (.Class { at: at + u16_at(d, at + 4) }, .Class { at: at + u16_at(d, at + 6) }, .Class { at: at + u16_at(d, at + 8) }, at + 10) } else { (.Any, .Class { at: at + u16_at(d, at + 4) }, .Any, at + 6) }
+    let row = if mine is .Class { at: k } { class_of(d, k, l.b[i].g.to_u64()) } else { c }
+    if row >= u16_at(d, sets) || u16_at(d, sets + 2 + 2 * row) == 0 { return NONE }
+    let s = at + u16_at(d, sets + 2 + 2 * row)
+    for k in 0..u16_at(d, s) {
+        let r = s + u16_at(d, s + 2 + 2 * k)
+        if !chained {
+            let n = u16_at(d, r)
+            if n == 0 || !l.run(d, i, n, r + 4, mine, true, mut where) { continue }
+            return l.then(f, d, move where, u16_at(d, r + 2), r + 4 + 2 * (n - 1), depth)
+        }
+        let nb = u16_at(d, r)
+        let a = r + 2 + 2 * nb
+        let n = u16_at(d, a)
+        if n == 0 { continue }
+        let z = a + 2 * n
+        let nz = u16_at(d, z)
+        if !l.run(d, i, n, a + 2, mine, true, mut where) || !l.beside(d, i, false, nb, r + 2, before) || !l.beside(d, where[n - 1], true, nz, z + 2, after) { continue }
+        return l.then(f, d, move where, u16_at(d, z + 2 + 2 * nz), z + 4 + 2 * nz, depth)
+    }
+    NONE
+}
+
+/// Does what a rule wants done with the glyphs it found. What's put in or taken out moves the rest.
+priv fn Line.then(mut l: Line, f: Font, d: [u8], move at: Vec<u64>, n: u64, does: u64, depth: u64) -> u64 {
+    let at = move at
+    let end = at[at.len() - 1] + 1
+    for k in 0..n {
+        let i = u16_at(d, does + 4 * k)
+        let look = u16_at(d, does + 4 * k + 2)
+        if i >= at.len() || at[i] >= l.b.len() || l.left == 0 { continue }
+        let was = l.b.len()
+        if l.once(f, d, look, at[i], depth + 1) == NONE { continue }
+        let now = l.b.len()
+        if now == was { continue }
+        if now > was {
+            let more = now - was
+            end += more
+            // What's new comes right after, and is counted.
+            for m in (i + 1)..at.len() { at[m] += more }
+            for m in 0..more { let _ = (try at.insert(i + 1 + m, at[i] + 1 + m)).ok() }
+        } else {
+            let less = was - now
+            end = if end > at[i] + less { end - less } else { at[i] }
+            let less = std.num.min(less, at.len() - i - 1)
+            for _ in 0..less { let _ = (try at.remove(i + 1)).ok() }
+            for m in (i + 1)..at.len() { at[m] = at[m] - std.num.min(was - now, at[m]) }
+        }
+    }
+    std.num.max(std.num.min(end, l.b.len()), at[0])
+}
+
+/// Goes over the whole line with one lookup.
+fn Line.pass(mut l: Line, f: Font, d: [u8], p: Pass) {
+    if p.n >= u16_at(d, l.looks) { return }
+    l.p = p
+    let look = l.looks + u16_at(d, l.looks + 2 + 2 * p.n)
+    let (_, kind) = l.sub(d, look, 0)
+    if !l.moves && kind == 8 { return l.backward(d, look) }
+    let i: u64 = 0
+    while i < l.b.len() {
+        let to = if l.b[i].mask & p.mask != 0 { l.once(f, d, p.n, i, 0) } else { NONE }
+        i = if to == NONE || to < i { i + 1 } else { to }
+        if l.left == 0 { return }
+    }
+}
+
+/// The one kind that goes from the end to the beginning.
+priv fn Line.backward(mut l: Line, d: [u8], look: u64) {
+    l.flag = u16_at(d, look + 2)
+    l.set = if l.flag & 16 != 0 { u16_at(d, look + 6 + 2 * u16_at(d, look + 4)) } else { 0 }
+    let i = l.b.len()
+    while i > 0 {
+        i -= 1
+        if l.b[i].mask & l.p.mask == 0 || l.past(d, l.b[i]) { continue }
+        for k in 0..u16_at(d, look + 4) {
+            let (at, _) = l.sub(d, look, k)
+            let c = cover(d, at + u16_at(d, at + 2), l.b[i].g)
+            if c == NONE { continue }
+            let nb = u16_at(d, at + 4)
+            let z = at + 6 + 2 * nb
+            let nz = u16_at(d, z)
+            let s = z + 2 + 2 * nz
+            if c >= u16_at(d, s) || !l.beside(d, i, false, nb, at + 6, .List { at }) || !l.beside(d, i, true, nz, z + 2, .List { at }) { continue }
+            l.replace(d, i, u16_at(d, s + 2 + 2 * c).to_u32(), 0, 0)
+            break
+        }
+    }
+}
+
+/// Whether a feature would do something with just these glyphs and nothing around them.
+fn would(d: [u8], looks: u64, all: Vec<Pass>, g: [u32], alone: bool) -> bool {
+    for p in all {
+        if p.n >= u16_at(d, looks) { continue }
+        let look = looks + u16_at(d, looks + 2 + 2 * p.n)
+        for k in 0..u16_at(d, look + 4) {
+            let at = look + u16_at(d, look + 6 + 2 * k)
+            let kind = u16_at(d, look)
+            if kind == 7 {
+                kind = u16_at(d, at + 2)
+                at += u32_at(d, at + 4)
+            }
+            if would_one(d, at, kind, g, alone) { return true }
+        }
+    }
+    false
+}
+priv fn would_one(d: [u8], at: u64, kind: u64, g: [u32], alone: bool) -> bool {
+    let format = u16_at(d, at)
+    if kind <= 4 {
+        let c = cover(d, at + u16_at(d, at + 2), g[0])
+        if c == NONE { return false }
+        if kind < 4 { return g.len() == 1 }
+        let s = at + u16_at(d, at + 6 + 2 * c)
+        for k in 0..u16_at(d, s) {
+            let r = s + u16_at(d, s + 2 + 2 * k)
+            if u16_at(d, r + 2) == g.len() && alike(d, g, r + 4, .Itself) { return true }
+        }
+        return false
+    }
+    if kind != 5 && kind != 6 { return false }
+    if format == 3 {
+        if kind == 5 { return u16_at(d, at + 2) == g.len() && cover(d, at + u16_at(d, at + 6), g[0]) != NONE && alike(d, g, at + 8, .List { at }) }
+        let nb = u16_at(d, at + 2)
+        let a = at + 4 + 2 * nb
+        let n = u16_at(d, a)
+        return n == g.len() && (!alone || nb == 0 && u16_at(d, a + 2 + 2 * n) == 0) && cover(d, at + u16_at(d, a + 2), g[0]) != NONE && alike(d, g, a + 4, .List { at })
+    }
+    let c = cover(d, at + u16_at(d, at + 2), g[0])
+    if c == NONE || format != 1 && format != 2 { return false }
+    let by: By = if format == 1 { .Itself } else { .Class { at: at + u16_at(d, at + (if kind == 6 { 6 } else { 4 })) } }
+    let row = if by is .Class { at: k } { class_of(d, k, g[0].to_u64()) } else { c }
+    let sets = at + (if format == 1 { 4 } else if kind == 6 { 10 } else { 6 })
+    if row >= u16_at(d, sets) || u16_at(d, sets + 2 + 2 * row) == 0 { return false }
+    let s = at + u16_at(d, sets + 2 + 2 * row)
+    for k in 0..u16_at(d, s) {
+        let r = s + u16_at(d, s + 2 + 2 * k)
+        if kind == 5 {
+            if u16_at(d, r) == g.len() && alike(d, g, r + 4, by) { return true }
+            continue
+        }
+        let nb = u16_at(d, r)
+        let a = r + 2 + 2 * nb
+        let n = u16_at(d, a)
+        if n == g.len() && (!alone || nb == 0 && u16_at(d, a + 2 * n) == 0) && alike(d, g, a + 2, by) { return true }
+    }
+    false
+}
+priv fn alike(d: [u8], g: [u32], words: u64, by: By) -> bool {
+    for i in 1..g.len() { if !fits(d, by, Bit { g: g[i] }, u16_at(d, words + 2 * (i - 1))) { return false } }
+    true
+}
