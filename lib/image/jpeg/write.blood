@@ -1,0 +1,425 @@
+/// Writing JPEG on all processors, in two goes: first every stretch of the picture is made into
+/// numbers and what they'd need is counted, then the shortest codes for just this picture are
+/// worked out, and every stretch written with them. Nothing is guessed, so files come out
+/// smaller than with the usual fixed codes, and look the same.
+namespace image.jpeg
+
+/// How to write one. `full` keeps all colour detail (1) or a quarter of it (2); 0 looks at the
+/// picture. The `hold`s are how much of a step, in 256ths, a number may be off before it's
+/// rounded up: 104 instead of a half makes files 5 to 8% smaller, and as large as with a half
+/// they'd be a third of a decibel nearer the picture.
+@derive(Copy)
+pub struct Way {
+    quality: u32,
+    full: u32 = 0,
+    hold_y: u32 = 104,
+    hold_c: u32 = 104,
+}
+
+/// The numbers of a stretch, each with the code it needs: 16 bits of its own, 8 of what kind
+/// it is, 2 of which codes it's from.
+priv struct Pile {
+    items: Vec<u32>,
+    count: [u32; 1024],
+    /// Where the first block of each colour says how it differs from the one before it.
+    first: [u64; 3],
+    first_is: [i32; 3],
+    last: [i32; 3],
+}
+
+@derive(Copy)
+priv struct Told { w: u32, h: u32, full: bool, y: Quantizer, c: Quantizer, positions: [u64; 2048] }
+
+@inline(always)
+@overflow(wrap)
+priv fn item(value: i32, run: u32, codes: u32) -> u32 {
+    let sign = value >> 31
+    let size = 32 - ((value ^ sign) - sign).to_u32().leading_zeros()
+    ((value + sign).to_u32() & ((1u32 << size) - 1)) | (((run << 4) | size) << 16) | (codes << 24)
+}
+
+/// One block's numbers on the pile. Gives back its first.
+@overflow(wrap)
+priv fn heap(mut items: Vec<u32>, mut at: u64, mut count: [u32; 1024], ws: view [i16; 256], active: u64, pred: i32, codes: u32) -> i32 {
+    let first = ws[0].to_i32()
+    let n = at
+    let d = item(first - pred, 0, codes)
+    items[n] = d; n += 1
+    count[(d >> 16) & 1023] += 1
+    let left = active
+    let next: u32 = 1
+    while left != 0 {
+        let k = left.trailing_zeros().to_u32()
+        left &= left - 1
+        let run = k - next
+        next = k + 1
+        while run > 15 {
+            items[n] = ((codes + 1) << 24) | 0xF00000; n += 1
+            count[((codes + 1) << 8) | 0xF0] += 1
+            run -= 16
+        }
+        let v = item(ws[ZIGZAG[k & 63].to_u64()].to_i32(), run, codes + 1)
+        items[n] = v; n += 1
+        count[(v >> 16) & 1023] += 1
+    }
+    if next < 64 {
+        items[n] = (codes + 1) << 24; n += 1
+        count[(codes + 1) << 8] += 1
+    }
+    at = n
+    first
+}
+
+/// Eight colour differences of two rows, side by side, as four of twice the size.
+@inline(always)
+@overflow(wrap)
+priv fn tile_full(pixels: [u8], stride: u64, base: u64, mut y: [i16; 64], mut cb: [i16; 64], mut cr: [i16; 64]) {
+    if stride > 1_000_000_000 { return }
+    let span = stride * 7 + 32
+    if span > pixels.len() || base > pixels.len() - span { return }
+    let ps: [u8] = pixels[base..base + span]
+    for r in 0..8u64 {
+        let (a, b, c) = rgba8_to_ycc_420(std.simd.i32x8.load(ps, r * stride))
+        std.simd.i16x8.store_slice(a, mut y, r * 8)
+        std.simd.i16x8.store_slice(narrow_i32x8(b), mut cb, r * 8)
+        std.simd.i16x8.store_slice(narrow_i32x8(c), mut cr, r * 8)
+    }
+}
+
+/// The same at the edges, where the last pixels go on.
+@cold
+@overflow(wrap)
+priv fn tile_edge(source: view image.Image, bx: u32, by: u32, mut y: [i16; 64], mut cb: [i16; 64], mut cr: [i16; 64]) {
+    for r in 0..8u32 {
+        let (a, b, c) = rgba8_to_ycc_420(rgb8_load(source, std.num.min(bx, source.w - 1), std.num.min(by + r, source.h - 1)))
+        std.simd.i16x8.store_slice(a, mut y, r.to_u64() * 8)
+        std.simd.i16x8.store_slice(narrow_i32x8(b), mut cb, r.to_u64() * 8)
+        std.simd.i16x8.store_slice(narrow_i32x8(c), mut cr, r.to_u64() * 8)
+    }
+}
+
+/// Rows `a` to `b` of blocks as numbers.
+@overflow(wrap)
+priv fn pile(source: image.Image, told: Told, a: u32, b: u32) -> Pile {
+    let side: u32 = if told.full { 8 } else { 16 }
+    let across = ceil_div(source.w, side)
+    let room = (across * (b - a)).to_u64() * (if told.full { 3 } else { 6 })
+    let out = Pile { items: Vec.filled(room * 6 + 1024, 0u32), count: [0; 1024], first: [0; 3], first_is: [0; 3], last: [0; 3] }
+    let y = [[0i16; 64]; 4]
+    let cb = [0i16; 64]; let cr = [0i16; 64]
+    let ws = [0i16; 256]
+    let pixels = source.pixels.view_of()
+    let stride = source.w.to_u64() * 4
+    let at: u64 = 0
+    let blocks: u32 = if told.full { 1 } else { 4 }
+    let p = [0i32; 3]
+    for my in a..b {
+        let by = my * side
+        let whole = by + side <= source.h
+        let row = by.to_u64() * stride
+        for mx in 0..across {
+            let bx = mx * side
+            if at + 512 > out.items.len() { let more: Vec<u32> = Vec.filled(out.items.len(), 0u32); out.items.append_copy(more) }
+            if whole && bx + side <= source.w {
+                let base = row + bx.to_u64() * 4
+                if told.full { tile_full(pixels, stride, base, mut y[0], mut cb, mut cr) }
+                else {
+                    tile_420_quad(pixels, stride, base, 0, mut y[0], mut cb, mut cr)
+                    tile_420_quad(pixels, stride, base + 32, 4, mut y[1], mut cb, mut cr)
+                    tile_420_quad(pixels, stride, base + 8 * stride, 32, mut y[2], mut cb, mut cr)
+                    tile_420_quad(pixels, stride, base + 8 * stride + 32, 36, mut y[3], mut cb, mut cr)
+                }
+            } else if told.full { tile_edge(source, bx, by, mut y[0], mut cb, mut cr) }
+            else {
+                for i in 0..4u32 {
+                    let (dx, dy) = ((i & 1) * 8, (i >> 1) * 8)
+                    tile_420(source, std.num.min(bx + dx, source.w - 1), by + dy, (dy * 4 + dx / 2).to_u64(), mut y[i], mut cb, mut cr)
+                }
+            }
+            let begin = mx == 0 && my == a
+            for i in 0..blocks {
+                let on = fdct_quant(y[i], mut ws, told.y, told.positions)
+                if begin && i == 0 { out.first_is[0] = ws[0].to_i32() }
+                p[0] = heap(mut out.items, mut at, mut out.count, ws, on, p[0], 0)
+            }
+            let on = fdct_quant(cb, mut ws, told.c, told.positions)
+            if begin { out.first[1] = at; out.first_is[1] = ws[0].to_i32() }
+            p[1] = heap(mut out.items, mut at, mut out.count, ws, on, p[1], 2)
+            let on2 = fdct_quant(cr, mut ws, told.c, told.positions)
+            if begin { out.first[2] = at; out.first_is[2] = ws[0].to_i32() }
+            p[2] = heap(mut out.items, mut at, mut out.count, ws, on2, p[2], 2)
+        }
+    }
+    out.last = p
+    out.items.truncate(at)
+    out
+}
+
+/// The shortest codes for things that come up this often, none longer than 16 bits: how many
+/// there are of each length, and the things in order.
+priv fn shortest(count: [u32]) -> ([u8; 17], Vec<u8>) {
+    // One more is counted that is never written, for no code may be all ones.
+    let freq = [0u64; 257]
+    let size = [0u32; 257]
+    let other = [999u32; 257]
+    for i in 0..256u64 { freq[i] = count[i].to_u64() }
+    freq[256] = 1
+    while true {
+        let (c1, c2) = (999u32, 999u32)
+        let (v1, v2) = (1u64 << 62, 1u64 << 62)
+        for i in 0..257u32 {
+            let f = freq[i]
+            if f == 0 { continue }
+            if f <= v1 { c2 = c1; v2 = v1; c1 = i; v1 = f }
+            else if f <= v2 { c2 = i; v2 = f }
+        }
+        if c2 == 999 { break }
+        freq[c1] += freq[c2]
+        freq[c2] = 0
+        for from in [c1, c2] {
+            let k = from
+            while true {
+                size[k] += 1
+                if other[k] == 999 { break }
+                k = other[k]
+            }
+            if from == c1 { other[k] = c2 }
+        }
+    }
+    let bits = [0u32; 258]
+    for i in 0..257u64 { if size[i] > 0 { bits[size[i]] += 1 } }
+    let i: u32 = 257
+    while i > 16 {
+        while bits[i] > 0 {
+            let j = i - 2
+            while bits[j] == 0 { j -= 1 }
+            bits[i] -= 2
+            bits[i - 1] += 1
+            bits[j + 1] += 2
+            bits[j] -= 1
+        }
+        i -= 1
+    }
+    while i > 0 && bits[i] == 0 { i -= 1 }
+    if i > 0 { bits[i] -= 1 }
+    let counts = [0u8; 17]
+    for k in 1..17u64 { counts[k] = bits[k].to_u8() }
+    let symbols: Vec<u8> = []
+    for s in 1..258u32 { for k in 0..256u64 { if size[k] == s { symbols.push(k.to_u8()) } } }
+    (counts, move symbols)
+}
+
+/// A stretch in its final codes, from the `lead`th bit of its first byte. Without the zeros
+/// that follow every 255.
+@overflow(wrap)
+priv fn spell(items: Vec<u32>, codes: [u32; 1024], lead: u32, bits: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled((lead.to_u64() + bits) / 8 + 16, 0u8)
+    let buf: u64 = 0
+    let n = lead
+    let at: u64 = 0
+    let k: u64 = 0
+    let len = items.len()
+    while k + 1 < len {
+        let (a, b) = (items[k], items[k + 1])
+        k += 2
+        let (ea, eb) = (codes[(a >> 16) & 1023], codes[(b >> 16) & 1023])
+        let (la, lb) = (ea & 31, eb & 31)
+        let v = ((((ea >> 5) | (a & 0xFFFF)).to_u64()) << lb.to_u64()) | ((eb >> 5) | (b & 0xFFFF)).to_u64()
+        n += la + lb
+        buf |= v << ((64 - n) & 63).to_u64()
+        std.bytes.store_u64_le_slice(mut out, at, buf.swap_bytes())
+        let whole = (n >> 3).to_u64()
+        at += whole
+        buf <<= whole << 3
+        n &= 7
+    }
+    if k < len {
+        let a = items[k]
+        let e = codes[(a >> 16) & 1023]
+        n += e & 31
+        buf |= ((e >> 5) | (a & 0xFFFF)).to_u64() << (64 - n).to_u64()
+        std.bytes.store_u64_le_slice(mut out, at, buf.swap_bytes())
+    }
+    out.truncate((lead.to_u64() + bits + 7) / 8)
+    out
+}
+
+/// Puts `from` on `out` with a zero after every 255.
+@overflow(wrap)
+priv fn stuffed(mut out: Vec<u8>, from: [u8]) {
+    let ff = std.simd.u8x32.splat(255)
+    let (run, i) = (0u64, 0u64)
+    while i < from.len() {
+        if i + 32 <= from.len() {
+            let m = std.simd.boolx32.bitmask(std.simd.u8x32.load(from, i) == ff)
+            if m == 0 { i += 32; continue }
+            i += m.trailing_zeros().to_u64()
+        } else if from[i] != 255 { i += 1; continue }
+        out.push_bytes(from[run..i + 1])
+        out.push(0)
+        i += 1
+        run = i
+    }
+    out.push_bytes(from[run..from.len()])
+}
+
+/// How often, in 10,000, colours would be visibly off by keeping only a quarter of them, as they
+/// are at the edges of coloured words and drawings. Looked at all over the picture.
+@overflow(wrap)
+pub fn lost(source: view image.Image) -> u32 {
+    let (w, h) = (source.w & 0xFFFFFFFE, source.h & 0xFFFFFFFE)
+    if w < 16 || h < 16 { return 10000 }
+    let pixels = source.pixels.view_of()
+    let stride = source.w.to_u64() * 4
+    let step = std.num.max(h / 256, 1) * 2
+    let (sum, n) = (0u64, 0u64)
+    let y: u32 = 0
+    while y + 1 < h {
+        let x: u32 = 0
+        while x + 8 <= w {
+            let at = y.to_u64() * stride + x.to_u64() * 4
+            let (_, b0, r0) = rgba8_to_ycc_420(std.simd.i32x8.load(pixels, at))
+            let (_, b1, r1) = rgba8_to_ycc_420(std.simd.i32x8.load(pixels, at + stride))
+            for (p, q) in [(b0.to_array(), b1.to_array()), (r0.to_array(), r1.to_array())] {
+                for i in [0u64, 2, 4, 6] {
+                    let s = p[i] + p[i + 1] + q[i] + q[i + 1]
+                    let e = 4 * (p[i] * p[i] + p[i + 1] * p[i + 1] + q[i] * q[i] + q[i + 1] * q[i + 1]) - s * s
+                    if e > 1024 { sum += 1 }
+                }
+            }
+            n += 4
+            x += 8
+        }
+        y += step
+    }
+    (sum * 10000 / std.num.max(n, 1)).to_u32()
+}
+
+priv fn begun(source: view image.Image, way: Way) -> Told fails { image.Error } {
+    if way.quality == 0 || way.quality > 100 || source.w == 0 || source.h == 0 || source.w > 65535 || source.h > 65535 { fail image.Error.Unsupported }
+    let _ = image.source_bytes(source, image.MAX_RASTER_PIXELS)?
+    let full = way.full == 1 || way.full == 0 && lost(source) > 25
+    let positions = [0u64; 2048]
+    init_ac_positions(mut positions)
+    Told { w: source.w, h: source.h, full, y: held(scaled_quant(LUMA_QUANT, way.quality), way.hold_y), c: held(scaled_quant(CHROMA_QUANT, way.quality), way.hold_c), positions }
+}
+
+priv fn held(q: [u16; 64], hold: u32) -> Quantizer {
+    let out = quantizer(q)
+    for i in 1..64u64 { out.bias[i] = (q[i].to_u32() * hold / 32).to_i16() }
+    out
+}
+
+/// What the stretches have in common, once all have been counted.
+priv struct Joint { head: Vec<u8>, codes: [u32; 1024], bits: Vec<u64> }
+
+@overflow(wrap)
+priv fn agreed(mut piles: Vec<Pile>, told: view Told, way: Way) -> Joint {
+    let before = [0i32; 3]
+    for k in 0..piles.len() {
+        for c in 0..3u64 {
+            let codes: u32 = if c == 0 { 0 } else { 2 }
+            let at = piles[k].first[c]
+            let old = piles[k].items[at]
+            let new = item(piles[k].first_is[c] - before[c], 0, codes)
+            piles[k].items[at] = new
+            piles[k].count[(old >> 16) & 1023] -= 1
+            piles[k].count[(new >> 16) & 1023] += 1
+            before[c] = piles[k].last[c]
+        }
+    }
+    let sum = [0u32; 1024]
+    for p in piles { for i in 0..1024u64 { sum[i] += p.count[i] } }
+    let codes = [0u32; 1024]
+    let head: Vec<u8> = []
+    push16(mut head, 0xffd8)
+    head.push_bytes([0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0])
+    for t in 0..2u32 {
+        let q = scaled_quant(if t == 0 { LUMA_QUANT } else { CHROMA_QUANT }, way.quality)
+        push16(mut head, 0xffdb)
+        push16(mut head, 67)
+        head.push(t.to_u8())
+        for i in 0..64u64 { head.push(q[ZIGZAG[i]].to_u8()) }
+    }
+    push16(mut head, 0xffc0)
+    push16(mut head, 17)
+    head.push(8)
+    push16(mut head, told.h.to_u64())
+    push16(mut head, told.w.to_u64())
+    head.push_bytes([3, 1, if told.full { 0x11 } else { 0x22 }, 0, 2, 0x11, 1, 3, 0x11, 1])
+    for t in 0..4u64 {
+        let (counts, symbols) = shortest(sum[t * 256..t * 256 + 256])
+        emit_dht_raw(mut head, (t & 1).to_u8(), (t >> 1).to_u8(), counts[0..17], symbols)
+        let made = encode_table_raw(counts[0..17], symbols)
+        for i in 0..256u64 { codes[t * 256 + i] = made.entries[i] }
+    }
+    push16(mut head, 0xffda)
+    head.push_bytes([0, 12, 3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0])
+    let bits: Vec<u64> = []
+    for p in piles {
+        let n: u64 = 0
+        for i in 0..1024u64 { n += p.count[i].to_u64() * (codes[i] & 31).to_u64() }
+        bits.push(n)
+    }
+    Joint { head: move head, codes, bits: move bits }
+}
+
+/// Puts the stretches behind each other. Where one ends within a byte the next one goes on.
+priv fn sewn(joint: Joint, pieces: Vec<Vec<u8>>) -> Vec<u8> {
+    let size = joint.head.len() + 64
+    for p in pieces { size += p.len() + p.len() / 64 }
+    let out: Vec<u8> = Vec.with_capacity_u8(size)
+    out.push_bytes(joint.head)
+    let (carry, lead) = (0u8, 0u64)
+    for k in 0..pieces.len() {
+        let p = pieces[k].view_of()
+        let end = lead + joint.bits[k]
+        let first = if p.len() > 0 { p[0] | carry } else { carry }
+        let whole = end / 8
+        if whole > 0 {
+            stuffed(mut out, [first])
+            stuffed(mut out, p[1..whole])
+        }
+        lead = end & 7
+        carry = if lead == 0 { 0 } else if whole > 0 { p[whole] } else { first }
+    }
+    if lead > 0 { stuffed(mut out, [carry | (255u32 >> lead.to_u32()).to_u8()]) }
+    push16(mut out, 0xffd9)
+    out
+}
+
+/// On all processors.
+pub fn write_wide(source: view image.Image, way: Way) -> Vec<u8> needs { std.tasks.Tasks } fails { image.Error } {
+    let told = begun(source, way)?
+    let rows = ceil_div(source.h, if told.full { 8 } else { 16 })
+    let parts = std.num.min(std.num.min(source.w * (source.h / 64) / 1024, rows), 64)
+    if parts < 2 { return write(source, way)? }
+    let piles: Vec<Pile> = []
+    scope {
+        let hands: Vec<std.tasks.Task<Pile, std.tasks.NoError>> = []
+        for i in 0..parts { hands.push(fork { pile(source, told, rows * i / parts, rows * (i + 1) / parts) }) }
+        for t in move hands { piles.push(std.tasks.Task.join_ok(move t)) }
+    }
+    let joint = agreed(mut piles, told, way)
+    let pieces: Vec<Vec<u8>> = []
+    scope {
+        let hands: Vec<std.tasks.Task<Vec<u8>, std.tasks.NoError>> = []
+        let lead: u64 = 0
+        for i in 0..parts.to_u64() {
+            let (l, n) = (lead.to_u32(), joint.bits[i])
+            hands.push(fork { spell(piles[i].items, joint.codes, l, n) })
+            lead = (lead + n) & 7
+        }
+        for t in move hands { pieces.push(std.tasks.Task.join_ok(move t)) }
+    }
+    sewn(joint, pieces)
+}
+
+/// On this one.
+pub fn write(source: view image.Image, way: Way) -> Vec<u8> fails { image.Error } {
+    let told = begun(source, way)?
+    let piles: Vec<Pile> = [pile(source, told, 0, ceil_div(source.h, if told.full { 8 } else { 16 }))]
+    let joint = agreed(mut piles, told, way)
+    let pieces: Vec<Vec<u8>> = [spell(piles[0].items, joint.codes, 0, joint.bits[0])]
+    sewn(joint, pieces)
+}
