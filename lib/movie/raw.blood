@@ -154,38 +154,31 @@ fn sure(p: u64) -> u64 { p | HERE }
 /// So few bytes that copying them is a single instruction, and is compiled to that everywhere:
 /// reading through `std.ffi.Ptr` is a call in some places, which costs more than all the rest.
 @repr(C)
+@derive(Copy)
 struct One8 { v: u8 = 0 }
 @repr(C)
+@derive(Copy)
 struct One16 { v: i16 = 0 }
 @repr(C)
+@derive(Copy)
 struct One32 { v: u32 = 0 }
 @repr(C)
+@derive(Copy)
 struct One64 { v: u64 = 0 }
 @repr(C)
+@derive(Copy)
 struct Four16 { v: [i16; 4] = [0; 4] }
 @repr(C)
+@derive(Copy)
 struct By16 { v: [u8; 16] = [0; 16] }
 @repr(C)
+@derive(Copy)
 struct By32 { v: [u8; 32] = [0; 32] }
 
 pub shareable extern service Near {
     /// Has a line of memory brought near: the compiler knows an instruction for that. To read or to
     /// write it (1), how near (3: all the way), and that it's data.
     fn soon(at: std.ffi.Ptr<u8>, write: i32, near: i32, data: i32) = "llvm.prefetch.p0";
-    fn g8(mut to: One8, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn g16(mut to: One16, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn g32(mut to: One32, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn g64(mut to: Four16, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn g64w(mut to: One64, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn g128(mut to: By16, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn g256(mut to: By32, from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn p8(to: std.ffi.MutPtr<u8>, from: One8, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn p16(to: std.ffi.MutPtr<u8>, from: One16, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn p32(to: std.ffi.MutPtr<u8>, from: One32, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn p64(to: std.ffi.MutPtr<u8>, from: Four16, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn p64w(to: std.ffi.MutPtr<u8>, from: One64, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn p128(to: std.ffi.MutPtr<u8>, from: By16, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn p256(to: std.ffi.MutPtr<u8>, from: By32, n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
 }
 
 @inline(always)
@@ -280,40 +273,52 @@ fn Pic.begin(p: Pic) needs { Own } {
     set_number(p.done + 8, 0)
     set_number(p.done + 64, 0)
     set_number(p.done + 72, 0)
+    set_number(p.done + 128, 0)
+    set_number(p.done + 136, 0)
 }
 
-/// Waits until a picture is ready to be shown, but not for ever: whether it is.
+/// Waits until a picture is ready to be shown, but not for ever: whether it is. The third counter
+/// is only for this, so that nobody's woken for every line.
 pub fn Pic.finished(p: Pic) -> bool needs { Own } {
     for _ in 0..8u64 {
-        let v = number(p.done) & 0xFFFF_FFFF
-        if v >= ALL_DONE.to_u64() { return true }
-        set_number(p.done + 8, 1)
+        if number(p.done) & 0xFFFF_FFFF >= ALL_DONE.to_u64() { return true }
+        let at = p.done + 128
+        set_number(at + 8, 1)
         std.sync.fence(.SeqCst)
-        // 50 ms: `p.done + 16` holds how long.
-        set_number(p.done + 16, 0)
-        set_number(p.done + 24, 50_000_000)
-        let _ = Own.futex(202, p.done, 0, v, p.done + 16, 0, 0)
+        // 50 ms: `at + 16` holds how long.
+        set_number(at + 16, 0)
+        set_number(at + 24, 50_000_000)
+        if number(p.done) & 0xFFFF_FFFF >= ALL_DONE.to_u64() { return true }
+        let _ = Own.futex(202, at, 0, 0, at + 16, 0, 0)
     }
     false
 }
 
 /// Whoever was at it is gone: it stays as it is.
 fn give_up(done: u64) needs { Own } {
-    for at in [done, done + 64] {
+    for at in [done, done + 64, done + 128] {
         set_number(at, ALL_DONE.to_u64())
         std.sync.fence(.SeqCst)
         let _ = Own.futex(202, at, 1, 0x7FFF_FFFF, 0, 0, 0)
     }
 }
 
-/// Says that so many lines (or rows, with `which` 1) are finished.
+/// Says that so many lines (or rows, with `which` 1) are finished. Beside each count stands how
+/// much the least patient wants: nobody's woken before that.
 fn Pic.tell(p: Pic, which: u64, n: u32) needs { std.Unsafe, Near, Own } {
     let at = p.done + which * 64
     std.sync.fence(.SeqCst)
     p32(at, n)
     std.sync.fence(.SeqCst)
-    // Wakes everyone who waits for it, if there's anyone.
-    if g32(at + 8) != 0 { let _ = Own.futex(202, at, 1, 0x7FFF_FFFF, 0, 0, 0) }
+    let want = g32(at + 8)
+    if want != 0 && n >= want {
+        p32(at + 8, 0)
+        let _ = Own.futex(202, at, 1, 0x7FFF_FFFF, 0, 0, 0)
+    }
+    if which == 0 && n == ALL_DONE && g32(p.done + 136) != 0 {
+        p32(p.done + 128, 1)
+        let _ = Own.futex(202, p.done + 128, 1, 0x7FFF_FFFF, 0, 0, 0)
+    }
 }
 
 /// Waits until so many are; how many really are.
@@ -326,42 +331,45 @@ fn Pic.wait(p: Pic, which: u64, n: u32) -> u32 needs { std.Unsafe, Near, Own } {
         if v >= n { return v }
         tries += 1
         if tries < 300 { continue }
-        p32(at + 8, 1)
+        let want = g32(at + 8)
+        if want == 0 || want > n { p32(at + 8, n) }
         std.sync.fence(.SeqCst)
-        if g32(at) == v { let _ = Own.futex(202, at, 0, v.to_u64(), 0, 0, 0) }
+        // Someone else's wish may have taken the place of ours: after 2 ms we look again.
+        if g32(at) == v {
+            set_number(at + 16, 0)
+            set_number(at + 24, 2_000_000)
+            let _ = Own.futex(202, at, 0, v.to_u64(), at + 16, 0, 0)
+        }
     }
 }
 
 /// Ours alone: only what's in the same file is sure to be compiled into the place it's used.
 @inline(always)
 priv fn r_g16(p: u64) -> i16 needs { std.Unsafe, Near } {
-    let b = One16 {}
-    let _ = Near.g16(mut b, std.ffi.Ptr.from_raw<u8>(p | HERE), 2)
+    let b = std.ffi.Ptr.from_raw<One16>(p | HERE).read()
     b.v
 }
 @inline(always)
 priv fn r_gb(p: u64) -> simd<i16, 16> needs { std.Unsafe, Near } {
-    let b = By32 {}
-    let _ = Near.g256(mut b, std.ffi.Ptr.from_raw<u8>(p | HERE), 32)
+    let b = std.ffi.Ptr.from_raw<By32>(p | HERE).read()
     std.simd.i16x16.load(b.v, 0)
 }
 @inline(always)
 priv fn r_pb(p: u64, v: simd<i16, 16>) needs { std.Unsafe, Near } {
     let b = By32 {}
     std.simd.i16x16.store(v, mut b.v, 0)
-    let _ = Near.p256(std.ffi.MutPtr.from_raw<u8>(p | HERE), b, 32)
+    std.ffi.MutPtr.from_raw<By32>(p | HERE).write(b)
 }
 @inline(always)
 priv fn r_g8x16(p: u64) -> simd<u8, 16> needs { std.Unsafe, Near } {
-    let b = By16 {}
-    let _ = Near.g128(mut b, std.ffi.Ptr.from_raw<u8>(p | HERE), 16)
+    let b = std.ffi.Ptr.from_raw<By16>(p | HERE).read()
     std.simd.u8x16.load(b.v, 0)
 }
 @inline(always)
 priv fn r_put16(p: u64, v: simd<u8, 16>) needs { std.Unsafe, Near } {
     let b = By16 {}
     std.simd.u8x16.store(v, mut b.v, 0)
-    let _ = Near.p128(std.ffi.MutPtr.from_raw<u8>(p | HERE), b, 16)
+    std.ffi.MutPtr.from_raw<By16>(p | HERE).write(b)
 }
 
 /// Copies `n` bytes, 32 at a time: both ends have room for more.

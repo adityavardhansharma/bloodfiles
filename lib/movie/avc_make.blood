@@ -30,10 +30,13 @@ struct Make4 {
     heads: Vec<(u32, i32, i32, i32, i32)> = [], now: u16 = 0, last_qp: i32 = 0, moved: bool = false
     spots: [u8; 64] = [0; 64], level: [i32; 64] = [0; 64]
     small: Vec<i32> = [], large: Vec<i32> = []
-    /// Movements around and in the block at hand: rows of eight, the block itself from 9 on.
-    mvs: [[u32; 40]; 2] = [[0; 40]; 2], refs: [[i8; 40]; 2] = [[0; 40]; 2]
-    /// How far the others are known to be.
-    seen: Vec<u32> = [], seen_col: u32 = 0
+    /// Where the block at hand is, and which of its neighbours it may ask: to the left, above, at
+    /// the corner and ahead.
+    mx: u64 = 0, my: u64 = 0, has_l: bool = false, has_a: bool = false, has_c: bool = false, has_d: bool = false
+    /// Where its movements and what they point at are kept, and how far the second list's are.
+    at_mv: u64 = 0, at_rf: u64 = 0, n64: u64 = 0, n4: u64 = 0
+    /// The picture movements are taken from, and how far that is known to be.
+    col: Pic = Pic {}, col_long: bool = false, seen_col: u32 = 0
     /// For each pair how much counts, when it's by distance in time.
     near: Vec<i32> = [], scale: Vec<i32> = [], home: Vec<i8> = []
     /// Memory of its own: numbers, half made copies, and the line above before it was smoothed.
@@ -47,7 +50,15 @@ const NUMBERS: u64 = 0
 const TALL: u64 = 1024
 const OTHER: u64 = 4096
 const TURNED: u64 = 6144
-const LINES: u64 = 8192
+/// Movements at hand, what they point at, what's put aside of them, numbers of places, how far
+/// pictures are known to be, and where they lie.
+const MOVES: u64 = 8192
+const REFS: u64 = 8704
+const PUT_BY: u64 = 8960
+const IDS: u64 = 9280
+const KNOWN: u64 = 9472
+const PICS: u64 = 10240
+const LINES: u64 = 16384
 
 fn Make4.free(mut h: Make4) needs { Own } { if h.room != 0 { let _ = Own.munmap(h.room, h.room_size) } }
 
@@ -85,6 +96,8 @@ fn Make4.ready(mut h: Make4, pic: Pic, seq: Seq, poc: i32, holder: Option<Pic>) 
     h.holder = holder
     h.mw = seq.mw
     h.mh = seq.mh
+    h.n64 = n * 64
+    h.n4 = n * 4
     h.grey = seq.grey
     h.top = (1i32 << seq.bd.to_i32()) - 1
     h.top_c = (1i32 << seq.bdc.to_i32()) - 1
@@ -194,8 +207,11 @@ fn Make4.slice(mut h: Make4, move d: Vec<u8>, first: u64) -> u64 needs { std.Uns
     }
     let run: u64 = 0
     let counted = false
+    h.mx = at % h.mw
+    h.my = at / h.mw
     while at < n {
         h.of[at] = h.now
+        h.beside_of(at)
         let skipped = false
         if h.head.kind != I {
             if h.arith { skipped = h.skips(at) } else {
@@ -211,13 +227,18 @@ fn Make4.slice(mut h: Make4, move d: Vec<u8>, first: u64) -> u64 needs { std.Uns
                 if run > 0 { run -= 1 } else { counted = false }
             }
         }
-        if h.head.kind != I && at % h.mw > 0 { h.ahead(at % h.mw, at / h.mw) }
+        if h.head.kind != I && h.mx > 0 { h.ahead(h.mx, h.my) }
         if skipped { h.skip(at) } else if (try h.block(at)) is .Err(_) {
             h.of[at] = 0
             return at
         }
         at += 1
-        if at % h.mw == 0 { h.row(at / h.mw - 1) }
+        h.mx += 1
+        if h.mx == h.mw {
+            h.row(h.my)
+            h.mx = 0
+            h.my += 1
+        }
         if h.arith {
             if h.a.over() || h.a.last() { break }
         } else if h.b.at + 1 >= end && run == 0 {
@@ -227,14 +248,22 @@ fn Make4.slice(mut h: Make4, move d: Vec<u8>, first: u64) -> u64 needs { std.Uns
     at
 }
 
+/// What's around the block at `at`, and where its own things are kept.
 @inline(always)
-fn Make4.left(h: Make4, at: u64) -> bool { at % h.mw > 0 && h.of[at - 1] == h.now }
-@inline(always)
-fn Make4.above(h: Make4, at: u64) -> bool { at >= h.mw && h.of[at - h.mw] == h.now }
+@overflow(wrap)
+fn Make4.beside_of(mut h: Make4, at: u64) {
+    let up = h.my > 0
+    h.has_l = h.mx > 0 && h.of[at - 1] == h.now
+    h.has_a = up && h.of[at - h.mw] == h.now
+    h.has_c = up && h.mx > 0 && h.of[at - h.mw - 1] == h.now
+    h.has_d = up && h.mx + 1 < h.mw && h.of[at - h.mw + 1] == h.now
+    h.at_mv = h.pic.mv + (h.my * h.mw * 4 + h.mx) * 16
+    h.at_rf = h.pic.refs + h.my * 4 * h.mw + h.mx * 2
+}
 
 @overflow(wrap)
 fn Make4.skips(mut h: Make4, at: u64) -> bool {
-    let c = (if h.left(at) && h.kind[at - 1] & SKIPPED == 0 { 1u64 } else { 0 }) + (if h.above(at) && h.kind[at - h.mw] & SKIPPED == 0 { 1u64 } else { 0 })
+    let c = (if h.has_l && h.kind[at - 1] & SKIPPED == 0 { 1u64 } else { 0 }) + (if h.has_a && h.kind[at - h.mw] & SKIPPED == 0 { 1u64 } else { 0 })
     h.a.bin((if h.head.kind == B { 24u64 } else { 11 }) + c) == 1
 }
 
@@ -259,21 +288,21 @@ fn Make4.skip(mut h: Make4, at: u64) needs { std.Unsafe, Near, Own } {
     h.far[at] = 0
     h.told[0][at] = [0; 8]
     h.told[1][at] = [0; 8]
-    let (mx, my) = (at % h.mw, at / h.mw)
-    h.around(at, mx, my, 0)
+    let (mx, my) = (h.mx, h.my)
+    h.around(0)
     if h.head.kind == B {
-        h.around(at, mx, my, 1)
+        h.around(1)
         h.kind[at] = COPIED | SKIPPED | DIRECT
-        h.direct(mx, my, 15)
-        h.gather(at, mx, my)
+        let same = h.direct(mx, my, 15)
+        h.gather(at, mx, my, same)
         return
     }
     h.kind[at] = COPIED | SKIPPED | EVEN
-    let (a, b) = (h.refs[0][8], h.refs[0][1])
+    let (a, b) = (h.ref_at(0, 8), h.ref_at(0, 1))
     let v: u32 = 0
-    if a != -2 && b != -2 && !(a == 0 && h.mvs[0][8] == 0) && !(b == 0 && h.mvs[0][1] == 0) { v = h.guess(0, 0, 0, 4, 0) }
+    if a != -2 && b != -2 && !(a == 0 && h.move_at(0, 8) == 0) && !(b == 0 && h.move_at(0, 1) == 0) { v = h.guess(0, 0, 0, 4, 0) }
     h.lay(0, 0, 0, 4, 4, 0, v)
-    h.stow(mx, my, false)
+    h.stow(false)
     h.fetch(mx, my, 0, 0, 4, 4)
 }
 
@@ -283,9 +312,10 @@ fn Make4.lost(mut h: Make4, at: u64) needs { std.Unsafe, Near, Own } {
     let (mx, my) = (at % h.mw, at / h.mw)
     h.of[at] = 0
     h.kind[at] = COPIED | EVEN
-    h.refs = [[-1; 40]; 2]
-    h.mvs = [[0; 40]; 2]
-    h.stow(mx, my, true)
+    h.mx = mx
+    h.my = my
+    h.beside_of(at)
+    h.stow_none()
     // Pictures of a series are all laid out alike.
     let old: Option<Pic> = h.holder
     if old is .Some(o) { let _ = o.wait(0, ALL_DONE) }
@@ -316,8 +346,8 @@ fn Make4.whole_kind(mut h: Make4, c: u64) -> u32 {
 
 @overflow(wrap)
 fn Make4.block(mut h: Make4, at: u64) needs { std.Unsafe, Near, Own } fails { film.Trouble } {
-    let (mx, my) = (at % h.mw, at / h.mw)
-    let (l, a) = (h.left(at), h.above(at))
+    let (mx, my) = (h.mx, h.my)
+    let (l, a) = (h.has_l, h.has_a)
     let up = if a { at - h.mw } else { 0 }
     let side = if l { at - 1 } else { 0 }
     h.clear(at)
@@ -369,9 +399,7 @@ fn Make4.block(mut h: Make4, at: u64) needs { std.Unsafe, Near, Own } fails { fi
             h.told[0][at] = [0; 8]
             h.told[1][at] = [0; 8]
         }
-        h.refs = [[-1; 40]; 2]
-        h.mvs = [[0; 40]; 2]
-        h.stow(mx, my, true)
+        h.stow_none()
         if kind == 25 {
             h.kind[at] = I_RAW
             h.raw(at, mx, my)
@@ -441,8 +469,8 @@ fn Make4.block(mut h: Make4, at: u64) needs { std.Unsafe, Near, Own } fails { fi
     let to = h.y + my * 16 * h.ys + mx * 16 * h.two
     let (s, two, wide) = (h.ys, h.two, h.pic.wide)
     let ones = kind < 32
-    let corner = l && a && h.of[at - h.mw - 1] == h.now && !(alone && h.kind[at - h.mw - 1] & INTRA == 0)
-    let ahead = a && mx + 1 < h.mw && h.of[at - h.mw + 1] == h.now && !(alone && h.kind[at - h.mw + 1] & INTRA == 0)
+    let corner = l && a && h.has_c && !(alone && h.kind[at - h.mw - 1] & INTRA == 0)
+    let ahead = a && h.has_d && !(alone && h.kind[at - h.mw + 1] & INTRA == 0)
     let above = h.line[0] + mx * 16 * two
     if whole {
         whole16(to, s, above, 16, ((kind - 1) % 4).to_u8(), gl, ga, h.top, wide)

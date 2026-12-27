@@ -1,6 +1,93 @@
 /// Where the blocks of an H.264 picture are copied from (sections 8.4.1 and 8.4.2).
 namespace movie
 
+/// Ours alone: only what's in the same file is sure to be compiled into the place it's used.
+@inline(always)
+priv fn v_g8(p: u64) -> u8 needs { std.Unsafe, Near } {
+    let b = std.ffi.Ptr.from_raw<One8>(p | HERE).read()
+    b.v
+}
+@inline(always)
+priv fn v_g16(p: u64) -> u16 needs { std.Unsafe, Near } {
+    let b = std.ffi.Ptr.from_raw<One16>(p | HERE).read()
+    b.v.to_u16()
+}
+@inline(always)
+priv fn v_g32(p: u64) -> u32 needs { std.Unsafe, Near } {
+    let b = std.ffi.Ptr.from_raw<One32>(p | HERE).read()
+    b.v
+}
+@inline(always)
+priv fn v_g64(p: u64) -> u64 needs { std.Unsafe, Near } {
+    let b = std.ffi.Ptr.from_raw<One64>(p | HERE).read()
+    b.v
+}
+@inline(always)
+priv fn v_ga(p: u64) -> By16 needs { std.Unsafe, Near } {
+    let b = std.ffi.Ptr.from_raw<By16>(p | HERE).read()
+    b
+}
+@inline(always)
+priv fn v_p8(p: u64, v: u8) needs { std.Unsafe, Near } { std.ffi.MutPtr.from_raw<One8>(p | HERE).write(One8 { v }) }
+@inline(always)
+priv fn v_p16(p: u64, v: u16) needs { std.Unsafe, Near } { std.ffi.MutPtr.from_raw<One16>(p | HERE).write(One16 { v: v.to_i16() }) }
+@inline(always)
+priv fn v_p32(p: u64, v: u32) needs { std.Unsafe, Near } { std.ffi.MutPtr.from_raw<One32>(p | HERE).write(One32 { v }) }
+@inline(always)
+priv fn v_p64(p: u64, v: u64) needs { std.Unsafe, Near } { std.ffi.MutPtr.from_raw<One64>(p | HERE).write(One64 { v }) }
+@inline(always)
+priv fn v_pa(p: u64, v: By16) needs { std.Unsafe, Near } { std.ffi.MutPtr.from_raw<By16>(p | HERE).write(v) }
+/// The same movement four times.
+@inline(always)
+priv fn v_p4(p: u64, v: u32) needs { std.Unsafe, Near } {
+    let b = By16 {}
+    std.simd.u32x4.store(std.simd.u32x4.splat(v), mut b.v, 0)
+    v_pa(p, b)
+}
+
+/// Movements around and in the block at hand, and what they point at: rows of eight, the block
+/// itself from 9 on; for each list. -1 is nothing, -2 what isn't known.
+@inline(always)
+@overflow(wrap)
+priv fn Make4.mv(h: Make4, l: u64, k: u64) -> u64 { h.room + MOVES + l * 192 + k * 4 }
+@inline(always)
+@overflow(wrap)
+priv fn Make4.rf(h: Make4, l: u64, k: u64) -> u64 { h.room + REFS + l * 64 + k }
+@inline(always)
+fn Make4.move_at(h: Make4, l: u64, k: u64) -> u32 needs { std.Unsafe, Near } { v_g32(h.mv(l, k)) }
+@inline(always)
+fn Make4.ref_at(h: Make4, l: u64, k: u64) -> i8 needs { std.Unsafe, Near } { v_g8(h.rf(l, k)).to_i8() }
+
+/// What's asked of the slice's pictures all the time, where it's found at once: planes, counters,
+/// how far they're known to be, numbers of places (that of nothing is 255).
+@overflow(wrap)
+priv fn Make4.lay_out(mut h: Make4) needs { std.Unsafe, Near } {
+    for l in 0..2u64 {
+        let ids = h.room + IDS + l * 64
+        v_p8(ids, 255)
+        for i in 0..std.num.min(h.lists[l].len(), 32) {
+            let p = h.lists[l][i].pic
+            let at = h.room + PICS + l * 1024 + i * 32
+            v_p64(at, p.y)
+            v_p64(at + 8, p.u)
+            v_p64(at + 16, p.v)
+            v_p64(at + 24, p.done)
+            v_p8(ids + 1 + i, p.slot.to_u8())
+        }
+        for i in 0..32u64 { v_p32(h.room + KNOWN + l * 128 + i * 4, 0) }
+    }
+    if h.head.kind == B && h.lists[1].len() > 0 {
+        let c = h.lists[1][0]
+        h.col = c.pic
+        h.col_long = c.long
+        h.seen_col = 0
+    } else {
+        // Asked all the same, by something broken: nobody waits for it.
+        h.col = h.pic
+        h.seen_col = ALL_DONE
+    }
+}
+
 @inline(always)
 @overflow(wrap)
 fn mx_of(v: u32) -> i32 { v.to_i16().to_i32() }
@@ -17,10 +104,9 @@ fn median(a: i32, b: i32, c: i32) -> i32 { std.num.max(std.num.min(a, b), std.nu
 
 /// How distances in time weigh, for this slice.
 @overflow(wrap)
-fn Make4.distances(mut h: Make4) {
+fn Make4.distances(mut h: Make4) needs { std.Unsafe, Near } {
+    h.lay_out()
     let (n, m) = (h.lists[0].len(), h.lists[1].len())
-    h.seen = std.Vec.filled(64, 0u32)
-    h.seen_col = 0
     h.near = std.Vec.filled(1024, 32i32)
     h.scale = std.Vec.filled(32, 0i32)
     h.home = std.Vec.filled(128, 0i8)
@@ -44,44 +130,48 @@ fn Make4.distances(mut h: Make4) {
 
 /// Gathers the movements around a block for list `l`.
 @overflow(wrap)
-fn Make4.around(mut h: Make4, at: u64, mx: u64, my: u64, l: u64) needs { std.Unsafe, Near } {
-    let bw = h.mw * 4
-    let n = h.mw * h.mh
-    let mv = h.pic.mv + l * n * 64 + (my * 4 * bw + mx * 4) * 4
-    let rf = h.pic.refs + l * n * 4 + my * 4 * h.mw + mx * 2
-    let r: [i8; 40] = [-2; 40]
-    if h.above(at) {
-        let (p, q) = (mv - bw * 4, rf - h.mw * 2)
-        for x in 0..4u64 { h.mvs[l][1 + x] = g32(p + x * 4) }
-        r[1] = g8(q).to_i8()
-        r[2] = r[1]
-        r[3] = g8(q + 1).to_i8()
-        r[4] = r[3]
+fn Make4.around(mut h: Make4, l: u64) needs { std.Unsafe, Near } {
+    let row = h.mw * 16
+    let (mv, rf) = (h.at_mv + l * h.n64, h.at_rf + l * h.n4)
+    let (m, r) = (h.mv(l, 0), h.rf(l, 0))
+    let up = h.mw * 2
+    for y in 0..5u64 { v_p64(r + y * 8, 0xFEFEFEFEFEFEFEFE) }
+    if h.has_a {
+        v_pa(m + 4, v_ga(mv - row))
+        let a = v_g16(rf - up).to_u32()
+        v_p32(r + 1, (a & 255) * 0x101 | (a >> 8) * 0x1010000)
     }
-    if at >= h.mw {
-        if mx + 1 < h.mw && h.of[at - h.mw + 1] == h.now {
-            h.mvs[l][5] = g32(mv - bw * 4 + 16)
-            r[5] = g8(rf - h.mw * 2 + 2).to_i8()
-        }
-        if mx > 0 && h.of[at - h.mw - 1] == h.now {
-            h.mvs[l][0] = g32(mv - bw * 4 - 4)
-            r[0] = g8(rf - h.mw * 2 - 1).to_i8()
-        }
+    if h.has_d {
+        v_p32(m + 20, v_g32(mv - row + 16))
+        v_p8(r + 5, v_g8(rf - up + 2))
     }
-    if h.left(at) { for y in 0..4u64 {
-        h.mvs[l][8 + 8 * y] = g32(mv + y * bw * 4 - 4)
-        r[8 + 8 * y] = g8(rf + (y >> 1) * h.mw * 2 - 1).to_i8()
-    } }
-    h.refs[l] = r
+    if h.has_c {
+        v_p32(m, v_g32(mv - row - 4))
+        v_p8(r, v_g8(rf - up - 1))
+    }
+    if h.has_l {
+        for y in 0..4u64 { v_p32(m + 32 + 32 * y, v_g32(mv + y * row - 4)) }
+        let (a, b) = (v_g8(rf - 1), v_g8(rf + up - 1))
+        v_p8(r + 8, a)
+        v_p8(r + 16, a)
+        v_p8(r + 24, b)
+        v_p8(r + 32, b)
+    }
 }
 
 /// What a movement probably is, from those to the left, above and ahead.
 @overflow(wrap)
-fn Make4.guess(h: Make4, l: u64, x: u64, y: u64, w: u64, r: i8) -> u32 {
+fn Make4.guess(h: Make4, l: u64, x: u64, y: u64, w: u64, r: i8) -> u32 needs { std.Unsafe, Near } {
+    let (m, f) = (h.mv(l, 0), h.rf(l, 0))
     let (a, b) = (8 * (1 + y) + x, 8 * y + 1 + x)
-    let c = if h.refs[l][b + w] == -2 { b - 1 } else { b + w }
-    let (ra, rb, rc) = (h.refs[l][a], h.refs[l][b], h.refs[l][c])
-    let (va, vb, vc) = (if ra < 0 { 0 } else { h.mvs[l][a] }, if rb < 0 { 0 } else { h.mvs[l][b] }, if rc < 0 { 0 } else { h.mvs[l][c] })
+    let c = b + w
+    let rc = v_g8(f + c).to_i8()
+    if rc == -2 {
+        c = b - 1
+        rc = v_g8(f + c).to_i8()
+    }
+    let (ra, rb) = (v_g8(f + a).to_i8(), v_g8(f + b).to_i8())
+    let (va, vb, vc) = (if ra < 0 { 0 } else { v_g32(m + a * 4) }, if rb < 0 { 0 } else { v_g32(m + b * 4) }, if rc < 0 { 0 } else { v_g32(m + c * 4) })
     if rb == -2 && rc == -2 && ra != -2 { return va }
     let same = (if ra == r { 1u32 } else { 0 }) + (if rb == r { 1u32 } else { 0 }) + (if rc == r { 1u32 } else { 0 })
     if same == 1 { return if ra == r { va } else if rb == r { vb } else { vc } }
@@ -91,35 +181,56 @@ fn Make4.guess(h: Make4, l: u64, x: u64, y: u64, w: u64, r: i8) -> u32 {
 /// Puts a movement down for a part, in squares of four.
 @inline
 @overflow(wrap)
-fn Make4.lay(mut h: Make4, l: u64, x: u64, y: u64, w: u64, n: u64, r: i8, v: u32) {
-    for j in 0..n { for i in 0..w {
-        let k = 8 * (1 + y + j) + 1 + x + i
-        h.refs[l][k] = r
-        h.mvs[l][k] = v
+fn Make4.lay(h: Make4, l: u64, x: u64, y: u64, w: u64, n: u64, r: i8, v: u32) needs { std.Unsafe, Near } {
+    let k = 9 + 8 * y + x
+    let (m, f, c) = (h.mv(l, k), h.rf(l, k), r.to_u8())
+    if w == 4 { for j in 0..n {
+        v_p4(m + j * 32, v)
+        v_p32(f + j * 8, c.to_u32() * 0x1010101)
+    } } else if w == 2 { for j in 0..n {
+        v_p64(m + j * 32, v.to_u64() | v.to_u64() << 32)
+        v_p16(f + j * 8, c.to_u16() * 0x101)
+    } } else { for j in 0..n {
+        v_p32(m + j * 32, v)
+        v_p8(f + j * 8, c)
     } }
 }
 
 /// Keeps the block's movements for its neighbours, for smoothing and for later pictures.
 @overflow(wrap)
-fn Make4.stow(h: Make4, mx: u64, my: u64, two: bool) needs { std.Unsafe, Near } {
-    let bw = h.mw * 4
-    let n = h.mw * h.mh
+fn Make4.stow(h: Make4, two: bool) needs { std.Unsafe, Near } {
+    let row = h.mw * 16
+    let up = h.mw * 2
     for l in 0..2u64 {
-        let rf = l * n * 4 + my * 4 * h.mw + mx * 2
+        let rf = h.at_rf + l * h.n4
+        let id = rf + (h.pic.ids - h.pic.refs)
         if l == 1 && !two {
-            for j in 0..2u64 { for i in 0..2u64 {
-                p8(h.pic.refs + rf + j * h.mw * 2 + i, 255)
-                p8(h.pic.ids + rf + j * h.mw * 2 + i, 255)
-            } }
+            v_p16(rf, 0xFFFF)
+            v_p16(rf + up, 0xFFFF)
+            v_p16(id, 0xFFFF)
+            v_p16(id + up, 0xFFFF)
             return
         }
-        let mv = h.pic.mv + l * n * 64 + (my * 4 * bw + mx * 4) * 4
-        for y in 0..4u64 { for x in 0..4u64 { p32(mv + (y * bw + x) * 4, h.mvs[l][9 + 8 * y + x]) } }
-        for j in 0..2u64 { for i in 0..2u64 {
-            let r = h.refs[l][9 + 16 * j + 2 * i]
-            p8(h.pic.refs + rf + j * h.mw * 2 + i, r.to_u8())
-            p8(h.pic.ids + rf + j * h.mw * 2 + i, if r < 0 { 255 } else { h.lists[l][r.to_u64()].pic.slot.to_u8() })
-        } }
+        let (mv, m, f, ids) = (h.at_mv + l * h.n64, h.mv(l, 9), h.rf(l, 9), h.room + IDS + l * 64 + 1)
+        for y in 0..4u64 { v_pa(mv + y * row, v_ga(m + y * 32)) }
+        for j in 0..2u64 {
+            let c = v_g32(f + 16 * j)
+            let (a, b) = ((c & 255).to_u8(), (c >> 16 & 255).to_u8())
+            v_p16(rf + j * up, a.to_u16() | b.to_u16() << 8)
+            v_p16(id + j * up, v_g8(ids + a.to_i8().to_i64().to_u64()).to_u16() | v_g8(ids + b.to_i8().to_i64().to_u64()).to_u16() << 8)
+        }
+    }
+}
+
+/// Nothing at all is copied: for whole blocks.
+@overflow(wrap)
+fn Make4.stow_none(h: Make4) needs { std.Unsafe, Near } {
+    let (row, up) = (h.mw * 16, h.mw * 2)
+    for l in 0..2u64 {
+        let (rf, mv) = (h.at_rf + l * h.n4, h.at_mv + l * h.n64)
+        let id = rf + (h.pic.ids - h.pic.refs)
+        for y in 0..4u64 { v_p4(mv + y * row, 0) }
+        for at in [rf, rf + up, id, id + up] { v_p16(at, 0xFFFF) }
     }
 }
 
@@ -192,17 +303,17 @@ fn Make4.copied(mut h: Make4, at: u64, mx: u64, my: u64, v: u32) -> bool needs {
     let two = h.head.kind == B
     let many: u64 = if two { 2 } else { 1 }
     h.far[at] = 0
-    h.around(at, mx, my, 0)
-    if two { h.around(at, mx, my, 1) }
+    h.around(0)
+    if two { h.around(1) }
     if two && v == 0 {
         h.kind[at] = COPIED | DIRECT
         h.told[0][at] = [0; 8]
         h.told[1][at] = [0; 8]
-        h.direct(mx, my, 15)
-        h.gather(at, mx, my)
+        let same = h.direct(mx, my, 15)
+        h.gather(at, mx, my, same)
         return h.seq.large
     }
-    let (l, a) = (h.left(at), h.above(at))
+    let (l, a) = (h.has_l, h.has_a)
     let t = Told4 { d: [[0; 25]; 2] }
     if h.arith { for k in 0..many { for i in 0..4u64 {
         if a { t.d[k][1 + i] = h.told[k][at - h.mw][i] }
@@ -250,15 +361,16 @@ fn Make4.copied(mut h: Make4, at: u64, mx: u64, my: u64, v: u32) -> bool needs {
             if ways[q][0] != 0 { good = false }
             kinds[q] = k.to_u8()
         }
-        let (keep_refs, keep_mvs) = (h.refs, h.mvs)
-        let free = h.mvs
-        let given = h.refs
         if any != 0 {
-            h.direct(mx, my, any)
-            free = h.mvs
-            given = h.refs
-            h.refs = keep_refs
-            h.mvs = keep_mvs
+            // Kept aside: until it's their turn, nobody may ask for them.
+            let _ = h.direct(mx, my, any)
+            for l in 0..2u64 {
+                for y in 0..4u64 {
+                    v_pa(h.room + PUT_BY + l * 128 + y * 16, v_ga(h.mv(l, 9 + 8 * y)))
+                    v_p32(h.room + PUT_BY + 256 + l * 16 + y * 4, v_g32(h.rf(l, 9 + 8 * y)))
+                    v_p32(h.rf(l, 9 + 8 * y), 0xFEFEFEFE)
+                }
+            }
         }
         let pics: [[i8; 4]; 2] = [[-1; 4]; 2]
         for k in 0..many { for q in 0..4u64 { if ways[q][1] >> k.to_u8() & 1 == 1 {
@@ -269,11 +381,11 @@ fn Make4.copied(mut h: Make4, at: u64, mx: u64, my: u64, v: u32) -> bool needs {
         for k in 0..many { for q in 0..4u64 {
             let (x, y) = (q % 2 * 2, q / 2 * 2)
             if ways[q][1] == 0 {
-                for j in 0..2u64 { for i in 0..2u64 {
-                    let c = 9 + 8 * (y + j) + x + i
-                    h.refs[k][c] = given[k][c]
-                    h.mvs[k][c] = free[k][c]
-                } }
+                for j in 0..2u64 {
+                    let c = 9 + 8 * (y + j) + x
+                    v_p64(h.mv(k, c), v_g64(h.room + PUT_BY + k * 128 + (y + j) * 16 + x * 4))
+                    for i in 0..2u64 { v_p8(h.rf(k, c + i), v_g8(h.room + PUT_BY + 256 + k * 16 + (y + j) * 4 + x + i)) }
+                }
                 continue
             }
             let r = pics[k][q]
@@ -288,7 +400,7 @@ fn Make4.copied(mut h: Make4, at: u64, mx: u64, my: u64, v: u32) -> bool needs {
                 h.lay(k, x + i * w, y + j * n, w, n, r, m)
             } }
         } }
-        h.stow(mx, my, two)
+        h.stow(two)
         for q in 0..4u64 {
             let (x, y) = (q % 2 * 2, q / 2 * 2)
             if ways[q][1] == 0 { h.gather8(mx, my, x, y) } else { match ways[q][0] {
@@ -322,14 +434,14 @@ fn Make4.copied(mut h: Make4, at: u64, mx: u64, my: u64, v: u32) -> bool needs {
                 continue
             }
             let g: u32 = 0
-            if cut == 1 && i == 0 && h.refs[k][1] == r { g = h.mvs[k][1] } else if cut == 1 && i == 1 && h.refs[k][24] == r { g = h.mvs[k][24] } else if cut == 2 && i == 0 && h.refs[k][8] == r { g = h.mvs[k][8] } else if cut == 2 && i == 1 {
-                let c: u64 = if h.refs[k][5] == -2 { 2 } else { 5 }
-                g = if h.refs[k][c] == r { h.mvs[k][c] } else { h.guess(k, x, y, w, r) }
+            if cut == 1 && i == 0 && h.ref_at(k, 1) == r { g = h.move_at(k, 1) } else if cut == 1 && i == 1 && h.ref_at(k, 24) == r { g = h.move_at(k, 24) } else if cut == 2 && i == 0 && h.ref_at(k, 8) == r { g = h.move_at(k, 8) } else if cut == 2 && i == 1 {
+                let c: u64 = if h.ref_at(k, 5) == -2 { 2 } else { 5 }
+                g = if h.ref_at(k, c) == r { h.move_at(k, c) } else { h.guess(k, x, y, w, r) }
             } else { g = h.guess(k, x, y, w, r) }
             let m = h.shift(mut t, k, x, y, w, n, g)
             h.lay(k, x, y, w, n, r, m)
         } }
-        h.stow(mx, my, two)
+        h.stow(two)
         match cut {
             0 => {
                 h.kind[at] |= EVEN
@@ -364,67 +476,97 @@ priv fn big_near(own: u8, left: u8, up: u8, q: u64, k: u64, two: bool) -> u64 {
 }
 
 /// Movements that aren't told: from around, or from the picture ahead. `which`: a bit for each
-/// quarter that wants them.
+/// quarter that wants them. Whether they're the same for the whole block.
 @overflow(wrap)
-fn Make4.direct(mut h: Make4, mx: u64, my: u64, which: u32) needs { std.Unsafe, Near, Own } {
-    let col = h.lists[1][0]
-    if h.seen_col < my.to_u32() + 1 { h.seen_col = col.pic.wait(1, my.to_u32() + 1) }
-    let n = h.mw * h.mh
-    let bw = h.mw * 4
+fn Make4.direct(mut h: Make4, mx: u64, my: u64, which: u32) -> bool needs { std.Unsafe, Near, Own } {
+    if h.seen_col < my.to_u32() + 1 { h.seen_col = h.col.wait(1, my.to_u32() + 1) }
+    // The other picture's movements lie as ours do.
+    let rf = h.col.refs + (h.at_rf - h.pic.refs)
+    let mv = h.col.mv + (h.at_mv - h.pic.mv)
+    let (row, up) = (h.mw * 16, h.mw * 2)
+    let large = h.seq.large
+    if !h.head.spatial {
+        let id = h.col.ids + (h.at_rf - h.pic.refs)
+        let (same, one): (bool, (i8, u32, u32)) = (true, (0, 0, 0))
+        for q in 0..4u64 {
+            if which >> q.to_u32() & 1 == 0 { continue }
+            let (x, y) = (q % 2 * 2, q / 2 * 2)
+            let k = (q >> 1) * up + (q & 1)
+            let l: u64 = 0
+            let r = v_g8(rf + k).to_i8()
+            if r < 0 {
+                l = 1
+                r = v_g8(rf + h.n4 + k).to_i8()
+            }
+            let home: i8 = if r < 0 { 0 } else { h.home[v_g8(id + l * h.n4 + k).to_u64() & 127] }
+            let by = h.scale[home.to_u64() & 31]
+            for i in 0..(if large { 1u64 } else { 4 }) {
+                // Of squares of eight, only the outermost corner is asked.
+                let (cx, cy) = if large { (x / 2 * 3, y / 2 * 3) } else { (x + i % 2, y + i / 2) }
+                let (tx, ty, w) = if large { (x, y, 2u64) } else { (x + i % 2, y + i / 2, 1u64) }
+                let m = if r < 0 { 0 } else { v_g32(mv + l * h.n64 + cy * row + cx * 4) }
+                let a = if by == 1 << 20 { m } else { packed(by * mx_of(m) + 128 >> 8, by * my_of(m) + 128 >> 8) }
+                let b = packed(mx_of(a) - mx_of(m), my_of(a) - my_of(m))
+                if q + i == 0 { one = (home, a, b) } else if one.0 != home || one.1 != a || one.2 != b { same = false }
+                h.lay(0, tx, ty, w, w, home, a)
+                h.lay(1, tx, ty, w, w, 0, b)
+            }
+        }
+        return same && which == 15
+    }
     let pics: [i8; 2] = [-1; 2]
     let v: [u32; 2] = [0; 2]
-    if h.head.spatial {
-        for l in 0..2u64 {
-            let c = if h.refs[l][5] == -2 { h.refs[l][0] } else { h.refs[l][5] }
-            pics[l] = std.num.min(h.refs[l][8].to_u8(), std.num.min(h.refs[l][1].to_u8(), c.to_u8())).to_i8()
-            if pics[l] < 0 { pics[l] = -1 }
+    for l in 0..2u64 {
+        let f = h.rf(l, 0)
+        let c = v_g8(f + 5)
+        if c == 254 { c = v_g8(f) }
+        // As they're counted here, nothing is more than anything.
+        let r = std.num.min(v_g8(f + 8), std.num.min(v_g8(f + 1), c)).to_i8()
+        pics[l] = if r < 0 { -1 } else { r }
+    }
+    if pics[0] < 0 && pics[1] < 0 { pics = [0, 0] } else { for l in 0..2u64 { if pics[l] >= 0 { v[l] = h.guess(l, 0, 0, 4, pics[l]) } } }
+    // Which squares stay where they are, since they did in the picture ahead: a bit each, of 4 or 16.
+    let still: u32 = 0
+    if !h.col_long && ((pics[0] == 0 && v[0] != 0) || (pics[1] == 0 && v[1] != 0)) { for q in 0..4u64 {
+        let k = (q >> 1) * up + (q & 1)
+        let l: u64 = 0
+        let r = v_g8(rf + k)
+        if r >= 128 {
+            l = 1
+            r = v_g8(rf + h.n4 + k)
         }
-        if pics[0] < 0 && pics[1] < 0 { pics = [0, 0] } else { for l in 0..2u64 { if pics[l] >= 0 { v[l] = h.guess(l, 0, 0, 4, pics[l]) } } }
-        // Nothing depends on the picture ahead.
-        if (pics[0] != 0 || v[0] == 0) && (pics[1] != 0 || v[1] == 0) && which == 15 {
-            for l in 0..2u64 { h.lay(l, 0, 0, 4, 4, pics[l], v[l]) }
-            return
-        }
+        if r != 0 { continue }
+        let at = mv + l * h.n64 + (q >> 1) * 2 * row + (q & 1) * 8
+        if large { if tiny(v_g32(at + (q >> 1) * row + (q & 1) * 4)) { still |= 1u32 << q.to_u32() } } else { for i in 0..4u64 { if tiny(v_g32(at + (i >> 1) * row + (i & 1) * 4)) { still |= 1u32 << (4 * q + i).to_u32() } } }
+    } }
+    let w: [u32; 2] = [if pics[0] == 0 { 0 } else { v[0] }, if pics[1] == 0 { 0 } else { v[1] }]
+    let all: u32 = if large { 15 } else { 0xFFFF }
+    if which == 15 {
+        for l in 0..2u64 { h.lay(l, 0, 0, 4, 4, pics[l], if still == all { w[l] } else { v[l] }) }
+        if still == 0 || still == all { return true }
+        if large { for q in 0..4u64 { if still >> q.to_u32() & 1 == 1 { for l in 0..2u64 { h.lay(l, (q & 1) * 2, (q >> 1) * 2, 2, 2, pics[l], w[l]) } } } } else { for i in 0..16u64 { if still >> i.to_u32() & 1 == 1 {
+            let (x, y) = spot4(i)
+            for l in 0..2u64 { h.lay(l, x, y, 1, 1, pics[l], w[l]) }
+        } } }
+        return false
     }
     for q in 0..4u64 {
         if which >> q.to_u32() & 1 == 0 { continue }
-        let (x, y) = (q % 2 * 2, q / 2 * 2)
-        let rf = my * 4 * h.mw + mx * 2 + (y >> 1) * h.mw * 2 + (x >> 1)
-        let l: u64 = 0
-        let r = g8(col.pic.refs + rf).to_i8()
-        if r < 0 {
-            l = 1
-            r = g8(col.pic.refs + n * 4 + rf).to_i8()
-        }
-        let mv = col.pic.mv + l * n * 64 + (my * 4 * bw + mx * 4) * 4
-        for i in 0..(if h.seq.large { 1u64 } else { 4 }) {
-            // Of squares of eight, only the outermost corner is asked.
-            let (cx, cy) = if h.seq.large { (x / 2 * 3, y / 2 * 3) } else { (x + i % 2, y + i / 2) }
-            let (tx, ty, w) = if h.seq.large { (x, y, 2u64) } else { (x + i % 2, y + i / 2, 1u64) }
-            let m = if r < 0 { 0 } else { g32(mv + (cy * bw + cx) * 4) }
-            if h.head.spatial {
-                let still = r == 0 && !col.long && mx_of(m).abs() <= 1 && my_of(m).abs() <= 1
-                for k in 0..2u64 { h.lay(k, tx, ty, w, w, pics[k], if still && pics[k] == 0 { 0 } else { v[k] }) }
-            } else {
-                let home: i8 = if r < 0 { 0 } else { h.home[g8(col.pic.ids + l * n * 4 + rf).to_u64() & 127] }
-                let by = h.scale[home.to_u64() & 31]
-                let a = if by == 1 << 20 { m } else { packed(by * mx_of(m) + 128 >> 8, by * my_of(m) + 128 >> 8) }
-                h.lay(0, tx, ty, w, w, home, a)
-                h.lay(1, tx, ty, w, w, 0, packed(mx_of(a) - mx_of(m), my_of(a) - my_of(m)))
-            }
-        }
+        let (x, y) = ((q & 1) * 2, (q >> 1) * 2)
+        for l in 0..2u64 { if large { h.lay(l, x, y, 2, 2, pics[l], if still >> q.to_u32() & 1 == 1 { w[l] } else { v[l] }) } else { for i in 0..4u64 { h.lay(l, x + (i & 1), y + (i >> 1), 1, 1, pics[l], if still >> (4 * q + i).to_u32() & 1 == 1 { w[l] } else { v[l] }) } } }
     }
+    false
 }
 
-/// Copies a block whose movements weren't told, in pieces as large as they go.
+/// Whether both ways are at most a quarter of a point.
+@inline(always)
 @overflow(wrap)
-fn Make4.gather(mut h: Make4, at: u64, mx: u64, my: u64) needs { std.Unsafe, Near, Own } {
-    h.stow(mx, my, true)
-    let same = true
-    for l in 0..2u64 {
-        let (r, v) = (h.refs[l][9], h.mvs[l][9])
-        for y in 0..4u64 { for x in 0..4u64 { if h.refs[l][9 + 8 * y + x] != r || h.mvs[l][9 + 8 * y + x] != v { same = false } } }
-    }
+priv fn tiny(m: u32) -> bool { (m + 1 & 0xFFFF) <= 2 && ((m >> 16) + 1 & 0xFFFF) <= 2 }
+
+/// Copies a block whose movements weren't told, in pieces as large as they go. `same`: it's one.
+@overflow(wrap)
+fn Make4.gather(mut h: Make4, at: u64, mx: u64, my: u64, same: bool) needs { std.Unsafe, Near, Own } {
+    h.stow(true)
     if same {
         h.kind[at] |= EVEN
         h.fetch(mx, my, 0, 0, 4, 4)
@@ -435,30 +577,39 @@ fn Make4.gather(mut h: Make4, at: u64, mx: u64, my: u64) needs { std.Unsafe, Nea
 
 @overflow(wrap)
 fn Make4.gather8(mut h: Make4, mx: u64, my: u64, x: u64, y: u64) needs { std.Unsafe, Near, Own } {
-    let k = 9 + 8 * y + x
-    let same = true
-    for l in 0..2u64 { if h.mvs[l][k] != h.mvs[l][k + 1] || h.mvs[l][k] != h.mvs[l][k + 8] || h.mvs[l][k] != h.mvs[l][k + 9] { same = false } }
-    if same { h.fetch(mx, my, x, y, 2, 2) } else { for i in 0..4u64 { h.fetch(mx, my, x + i % 2, y + i / 2, 1, 1) } }
+    if !h.seq.large {
+        let k = 9 + 8 * y + x
+        let same = true
+        for l in 0..2u64 {
+            let v = h.move_at(l, k).to_u64()
+            if v_g64(h.mv(l, k)) != v | v << 32 || v_g64(h.mv(l, k + 8)) != v | v << 32 { same = false }
+        }
+        if !same {
+            for i in 0..4u64 { h.fetch(mx, my, x + i % 2, y + i / 2, 1, 1) }
+            return
+        }
+    }
+    h.fetch(mx, my, x, y, 2, 2)
 }
 
 /// Copies a part, all in squares of four, from one or two pictures.
 @overflow(wrap)
 fn Make4.fetch(mut h: Make4, mx: u64, my: u64, x: u64, y: u64, w: u64, n: u64) needs { std.Unsafe, Near, Own } {
     let k = 9 + 8 * y + x
-    let (r0, r1): (i8, i8) = (h.refs[0][k], if h.head.kind == B { h.refs[1][k] } else { -1 })
+    let (r0, r1): (i8, i8) = (h.ref_at(0, k), if h.head.kind == B { h.ref_at(1, k) } else { -1 })
     let (ys, cs, two, wide) = (h.ys, h.cs, h.two, h.pic.wide)
     let (bx, by) = (mx * 16 + x * 4, my * 16 + y * 4)
     let to = Spot4 { y: h.y + by * ys + bx * two, u: h.u + by / 2 * cs + bx / 2 * two, v: h.v + by / 2 * cs + bx / 2 * two, ys, cs }
     if r0 >= 0 && r1 >= 0 {
-        h.piece(0, r0, h.mvs[0][k], bx, by, w, n, to, false)
+        h.piece(0, r0, h.move_at(0, k), bx, by, w, n, to, false)
         let near = if h.head.weighted || h.set.both != 2 { 32 } else { h.near[r1.to_u64() * 32 + r0.to_u64()] }
         if !wide && !h.head.weighted && near == 32 {
-            h.piece(1, r1, h.mvs[1][k], bx, by, w, n, to, true)
+            h.piece(1, r1, h.move_at(1, k), bx, by, w, n, to, true)
             return
         }
         let o = h.room + OTHER
         let from = Spot4 { y: o, u: o + 1024, v: o + 1536, ys: 64, cs: 32 }
-        h.piece(1, r1, h.mvs[1][k], bx, by, w, n, from, false)
+        h.piece(1, r1, h.move_at(1, k), bx, by, w, n, from, false)
         if h.head.weighted {
             let (a, b) = (h.head.weights[0][r0.to_u64()], h.head.weights[1][r1.to_u64()])
             let (s, t) = (h.head.shift + 1, h.head.shift_c + 1)
@@ -477,7 +628,7 @@ fn Make4.fetch(mut h: Make4, mx: u64, my: u64, x: u64, y: u64, w: u64, n: u64) n
     }
     let (l, r) = if r0 >= 0 { (0u64, r0) } else { (1u64, r1) }
     if r < 0 { return }
-    h.piece(l, r, h.mvs[l][k], bx, by, w, n, to, false)
+    h.piece(l, r, h.move_at(l, k), bx, by, w, n, to, false)
     if h.head.weighted {
         let a = h.head.weights[l][r.to_u64()]
         let (s, t) = (h.head.shift, h.head.shift_c)
@@ -508,7 +659,7 @@ fn Make4.mixed(h: Make4, to: Spot4, o: Spot4, w: u64, n: u64, m: [Mix; 3]) needs
 /// One part from one picture, all three planes. `on`: averaged with what's there.
 @overflow(wrap)
 fn Make4.piece(mut h: Make4, l: u64, r: i8, v: u32, bx: u64, by: u64, w: u64, n: u64, to: Spot4, on: bool) needs { std.Unsafe, Near, Own } {
-    let p = h.lists[l][r.to_u64()].pic
+    let p = h.room + PICS + l * 1024 + (r.to_u64() & 31) * 32
     let (px, py) = ((bx * 4).to_i64() + mx_of(v).to_i64(), (by * 4).to_i64() + my_of(v).to_i64())
     let (iw, ih) = (h.mw.to_i64() * 16, h.mh.to_i64() * 16)
     // Beyond the edges everything's the same: no need to go far.
@@ -516,19 +667,21 @@ fn Make4.piece(mut h: Make4, l: u64, r: i8, v: u32, bx: u64, by: u64, w: u64, n:
     let iy = std.num.clamp(py >> 2, -24, ih + 7)
     let low = std.num.max(iy + (n * 4).to_i64() + 3, 1)
     let need: u32 = if low > ih - 4 { ALL_DONE } else { low.to_u32() }
-    let k = l * 32 + r.to_u64()
-    if h.seen[k] < need { h.seen[k] = p.wait(0, need) }
-    let two: i64 = if p.wide { 2 } else { 1 }
-    let from = p.y + (iy * p.ys.to_i64() + ix * two).to_u64()
-    if p.wide { quarter(to.y, to.ys, from, p.ys, w * 4, n * 4, (px & 3).to_u64(), (py & 3).to_u64(), h.top, h.room + TALL, true) } else { quarter8(to.y, to.ys, from, p.ys, w * 4, n * 4, (px & 3).to_u64(), (py & 3).to_u64(), on) }
+    let known = h.room + KNOWN + l * 128 + (r.to_u64() & 31) * 4
+    if v_g32(known) < need { v_p32(known, Pic { done: v_g64(p + 24) }.wait(0, need)) }
+    // Pictures of a series are all laid out alike.
+    let (ps, pc, wide) = (h.ys, h.cs, h.pic.wide)
+    let two: i64 = if wide { 2 } else { 1 }
+    let from = v_g64(p) + (iy * ps.to_i64() + ix * two).to_u64()
+    if wide { quarter(to.y, to.ys, from, ps, w * 4, n * 4, (px & 3).to_u64(), (py & 3).to_u64(), h.top, h.room + TALL, true) } else { quarter8(to.y, to.ys, from, ps, w * 4, n * 4, (px & 3).to_u64(), (py & 3).to_u64(), on) }
     if h.grey { return }
     let cx = std.num.clamp(px >> 3, -16, iw / 2 + 7)
     let cy = std.num.clamp(py >> 3, -16, ih / 2 + 7)
-    let from = (cy * p.cs.to_i64() + cx * two).to_u64()
-    if p.wide {
-        eighth(to.u, to.cs, p.u + from, p.cs, w * 2, n * 2, (px & 7).to_u64(), (py & 7).to_u64(), true)
-        eighth(to.v, to.cs, p.v + from, p.cs, w * 2, n * 2, (px & 7).to_u64(), (py & 7).to_u64(), true)
-    } else { eighth8(to.u, to.v, to.cs, p.u + from, p.v + from, p.cs, w * 2, n * 2, (px & 7).to_u64(), (py & 7).to_u64(), on) }
+    let from = (cy * pc.to_i64() + cx * two).to_u64()
+    if wide {
+        eighth(to.u, to.cs, v_g64(p + 8) + from, pc, w * 2, n * 2, (px & 7).to_u64(), (py & 7).to_u64(), true)
+        eighth(to.v, to.cs, v_g64(p + 16) + from, pc, w * 2, n * 2, (px & 7).to_u64(), (py & 7).to_u64(), true)
+    } else { eighth8(to.u, to.v, to.cs, v_g64(p + 8) + from, v_g64(p + 16) + from, pc, w * 2, n * 2, (px & 7).to_u64(), (py & 7).to_u64(), on) }
 }
 
 /// Has what blocks further on will want brought near while this one is made: of the pictures they
@@ -543,15 +696,15 @@ fn Make4.ahead(h: Make4, mx: u64, my: u64) needs { std.Unsafe, Near } {
     Near.soon(std.ffi.Ptr.from_raw<u8>(h.u + c | HERE), 1, 3, 1)
     Near.soon(std.ffi.Ptr.from_raw<u8>(h.v + c | HERE), 1, 3, 1)
     for l in 0..(if h.head.kind == B { 2u64 } else { 1 }) {
-        let r = h.refs[l][9]
+        let r = h.ref_at(l, 9)
         if r < 0 { continue }
-        let p = h.lists[l][r.to_u64()].pic
-        let v = h.mvs[l][9]
+        let p = h.room + PICS + l * 1024 + (r.to_u64() & 31) * 32
+        let v = h.move_at(l, 9)
         let x = std.num.clamp((mx * 16).to_i64() + (mx_of(v) >> 2).to_i64(), 0, (h.mw * 16 - 1).to_i64()).to_u64()
         let y = std.num.clamp((my * 16).to_i64() + (my_of(v) >> 2).to_i64(), 0, (h.mh * 16 - 16).to_i64()).to_u64()
-        for i in 0..4u64 { Near.soon(std.ffi.Ptr.from_raw<u8>(p.y + (y + q + i) * p.ys + x + 72 | HERE), 0, 3, 1) }
-        let c = (y / 2 + (mx & 7)) * p.cs + x / 2 + 68
-        Near.soon(std.ffi.Ptr.from_raw<u8>(p.u + c | HERE), 0, 3, 1)
-        Near.soon(std.ffi.Ptr.from_raw<u8>(p.v + c | HERE), 0, 3, 1)
+        for i in 0..4u64 { Near.soon(std.ffi.Ptr.from_raw<u8>(v_g64(p) + (y + q + i) * h.ys + x + 72 | HERE), 0, 3, 1) }
+        let c = (y / 2 + (mx & 7)) * h.cs + x / 2 + 68
+        Near.soon(std.ffi.Ptr.from_raw<u8>(v_g64(p + 8) + c | HERE), 0, 3, 1)
+        Near.soon(std.ffi.Ptr.from_raw<u8>(v_g64(p + 16) + c | HERE), 0, 3, 1)
     }
 }
