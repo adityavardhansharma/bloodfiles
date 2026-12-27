@@ -1,0 +1,216 @@
+/// Apple's lossless sound: each number told by how far it is from what was expected, and what's
+/// expected learns from every miss.
+namespace sound
+
+pub struct Alac { pub rate: u32, pub channels: u32, pub bits: u32, most: u64, known: u32, start: u32, limit: u32, miss: Vec<i32>, x: [Vec<i32>; 2], low: [Vec<u16>; 2] }
+
+/// Where each part's channels belong, for one to eight channels.
+priv const PLACES: [[u8; 8]; 8] = [[0, 0, 0, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0, 0, 0], [2, 0, 1, 0, 0, 0, 0, 0], [2, 0, 1, 3, 0, 0, 0, 0], [2, 0, 1, 3, 4, 0, 0, 0], [2, 0, 1, 4, 5, 3, 0, 0], [2, 0, 1, 4, 5, 6, 3, 0], [2, 6, 7, 0, 1, 4, 5, 3]]
+
+pub fn Alac.new(d: [u8]) -> Alac fails { Trouble } {
+    if d.len() < 24 { fail .Broken }
+    // Sometimes the whole box is there.
+    let at: u64 = if d.len() >= 36 && d[4] == 97 && d[5] == 108 && d[6] == 97 && d[7] == 99 { 12 } else { 0 }
+    let a = Alac { most: std.bytes.load_u32_be(d, at).to_u64(), bits: d[at + 5].to_u32(), known: d[at + 6].to_u32(), start: d[at + 7].to_u32(), limit: d[at + 8].to_u32(), channels: d[at + 9].to_u32(), rate: std.bytes.load_u32_be(d, at + 20), miss: [], x: [[], []], low: [[], []] }
+    if a.most == 0 || a.most > 1 << 20 || a.channels == 0 || a.channels > 8 || a.rate == 0 || a.limit == 0 || a.limit > 30 || !(a.bits == 16 || a.bits == 20 || a.bits == 24 || a.bits == 32) { fail .Unsupported }
+    a.miss = std.Vec.filled(a.most + 8, 0i32)
+    for c in 0..2u64 {
+        a.x[c] = std.Vec.filled(a.most + 8, 0i32)
+        a.low[c] = std.Vec.filled(a.most + 8, 0u16)
+    }
+    move a
+}
+
+/// One packet's sound is added to `out`, from -1 to 1.
+@overflow(wrap)
+pub fn Alac.packet(mut a: Alac, d: [u8], mut out: Vec<f32>) fails { Trouble } {
+    let t = Taps.new(d)
+    let (all, base, seen, long) = (a.channels.to_u64(), out.len(), 0u64, 0u64)
+    let by = 1.0 / (1u64 << (a.bits - 1).to_u64()).to_f32()
+    while !t.over() {
+        let kind = t.n(3)
+        if kind == 7 { break }
+        if kind == 2 || kind > 3 { fail .Unsupported }
+        let ch: u64 = if kind == 1 { 2 } else { 1 }
+        if seen + ch > all { fail .Broken }
+        let n = a.part(mut t, ch)?
+        if seen == 0 {
+            long = n
+            for _ in 0..(n * all + 16) { out.push(0.0) }
+        } else if n != long { fail .Broken }
+        let i: u64 = 0
+        if all == 2 && ch == 2 {
+            while i < n {
+                let (l, r) = (std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(a.x[0], i)) * all8(by), std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(a.x[1], i)) * all8(by))
+                to8(mut out, base + 2 * i, std.simd.f32x8.from_array([l.lane(0), r.lane(0), l.lane(1), r.lane(1), l.lane(2), r.lane(2), l.lane(3), r.lane(3)]))
+                to8(mut out, base + 2 * i + 8, std.simd.f32x8.from_array([l.lane(4), r.lane(4), l.lane(5), r.lane(5), l.lane(6), r.lane(6), l.lane(7), r.lane(7)]))
+                i += 8
+            }
+        } else { for c in 0..ch {
+            let to = base + PLACES[all - 1][seen + c].to_u64()
+            for i in 0..n { out[to + i * all] = a.x[c][i].to_f32() * by }
+        } }
+        seen += ch
+    }
+    if seen != all { fail .Broken }
+    out.truncate(base + long * all)
+}
+
+/// One or two channels that belong together. How many numbers each has.
+@overflow(wrap)
+priv fn Alac.part(mut a: Alac, mut t: Taps, ch: u64) -> u64 fails { Trouble } {
+    t.at += 16
+    let sized = t.bit()
+    let more = t.n(2).to_u64() * 8
+    let plain = t.bit()
+    let n = if sized { t.n(32).to_u64() } else { a.most }
+    let wide = a.bits.to_u64() - more + ch - 1
+    if n == 0 || n > a.most || a.bits.to_u64() <= more || wide > 32 { fail .Broken }
+    if plain {
+        for i in 0..n { for c in 0..ch { a.x[c][i] = signed(mut t, a.bits.to_u64()) } }
+        if t.over() { fail .Broken }
+        return n
+    }
+    let (down, weight) = (t.n(8), t.n(8).to_i32())
+    if down > 31 { fail .Broken }
+    let (kinds, fine, slow, orders, by): ([u32; 2], [u32; 2], [u32; 2], [u64; 2], [[i32; 32]; 2]) = ([0; 2], [0; 2], [0; 2], [0; 2], [[0; 32]; 2])
+    for c in 0..ch {
+        kinds[c] = t.n(4)
+        fine[c] = t.n(4)
+        slow[c] = t.n(3)
+        orders[c] = t.n(5).to_u64()
+        if fine[c] == 0 || orders[c] >= n { fail .Broken }
+        let i = orders[c]
+        while i > 0 {
+            i -= 1
+            by[c][i] = signed(mut t, 16)
+        }
+    }
+    if more > 0 { for i in 0..n { for c in 0..ch { a.low[c][i] = t.n(more).to_u16() } } }
+    for c in 0..ch {
+        misses(mut t, mut a.miss, n, wide, slow[c] * a.known / 4, a.start, a.limit)
+        if t.over() { fail .Broken }
+        let out = wide.to_i32()
+        if kinds[c] == 15 { summed(mut a.miss, n, out) }
+        let (o, f) = (orders[c], fine[c].to_i32())
+        match o {
+            0 => same(mut a.x[c], a.miss, n)
+            31 => {
+                same(mut a.x[c], a.miss, n)
+                summed(mut a.x[c], n, out)
+            }
+            4 => learned(a.miss, mut a.x[c], n, 4, by[c], f, out)
+            6 => learned(a.miss, mut a.x[c], n, 6, by[c], f, out)
+            8 => learned(a.miss, mut a.x[c], n, 8, by[c], f, out)
+            _ => learned(a.miss, mut a.x[c], n, o, by[c], f, out)
+        }
+    }
+    if ch == 2 && weight != 0 { for i in 0..n {
+        let (x, y) = (a.x[0][i], a.x[1][i])
+        let r = x - (y * weight >> down.to_i32())
+        a.x[0][i] = y + r
+        a.x[1][i] = r
+    } }
+    if more > 0 { for c in 0..ch { for i in 0..n { a.x[c][i] = a.x[c][i] << more.to_i32() | a.low[c][i].to_i32() } } }
+    n
+}
+priv fn same(mut x: [i32], m: [i32], n: u64) { for i in 0..n { x[i] = m[i] } }
+
+/// How far each is off: ones, then a few bits; how many adapts to how large the last ones were.
+@overflow(wrap)
+priv fn misses(mut t: Taps, mut x: [i32], n: u64, wide: u64, slow: u32, start: u32, limit: u32) {
+    let (past, odd, i) = (start, 0u32, 0u64)
+    while i < n {
+        if t.over() { return }
+        let v = told(mut t, std.num.min(31 - ((past >> 9) + 3).leading_zeros(), limit), wide) + odd
+        odd = 0
+        x[i] = (v >> 1).cast_signed() ^ -((v & 1).to_i32())
+        i += 1
+        past = if v > 0xFFFF { 0xFFFF } else { past + v * slow - (past * slow >> 9) }
+        if past < 128 && i < n {
+            // It's quiet: how many of nothing follow.
+            let k = 7 - (31 - (past | 1).leading_zeros()) + (past + 16 >> 6)
+            let many = told(mut t, std.num.min(k, limit), 16)
+            for _ in 0..std.num.min(many.to_u64(), n - i) {
+                x[i] = 0
+                i += 1
+            }
+            if many <= 0xFFFF { odd = 1 }
+            past = 0
+        }
+    }
+}
+@inline(always)
+@overflow(wrap)
+priv fn told(mut t: Taps, k: u32, wide: u64) -> u32 {
+    let w = t.look()
+    let ones = (~w).leading_zeros()
+    if ones > 8 {
+        t.at += 9
+        return t.n(wide)
+    }
+    t.at += ones + 1
+    let v = ones.to_u32()
+    if k == 1 { return v }
+    let more = (w << (ones + 1) >> (64 - k.to_u64())).to_u32()
+    t.at += if more > 1 { k.to_u64() } else { (k - 1).to_u64() }
+    (v << k) - v + (if more > 1 { more - 1 } else { 0 })
+}
+
+@overflow(wrap)
+priv fn summed(mut x: [i32], n: u64, wide: i32) {
+    let (last, cut) = (0i32, 32 - wide)
+    for i in 0..n {
+        last = last + x[i] << cut >> cut
+        x[i] = last
+    }
+}
+
+/// What's expected comes from the `order` before, compared with the one before those; each time
+/// it's off, those that pulled the wrong way count for a little less.
+@inline(always)
+@overflow(wrap)
+priv fn learned(m: [i32], mut x: [i32], n: u64, order: u64, by: [i32; 32], fine: i32, wide: i32) {
+    let cut = 32 - wide
+    let (by, last) = (by, m[0])
+    x[0] = last
+    for i in 1..std.num.min(order + 1, n) {
+        last = last + m[i] << cut >> cut
+        x[i] = last
+    }
+    let (half, i) = (1i32 << (fine - 1), order + 1)
+    // The newest is the last of them.
+    let past: [i32; 32] = [0; 32]
+    for j in 0..order { past[j] = x[j + 1] }
+    let first = x[0]
+    while i < n {
+        let sum = half
+        for j in 0..order { sum += (past[j] - first) * by[j] }
+        let off = m[i]
+        let v = (sum >> fine) + first + off << cut >> cut
+        x[i] = v
+        if off > 0 {
+            let j: u64 = 0
+            while j < order && off > 0 {
+                let d = first - past[j]
+                let s = std.num.clamp(d, -1, 1)
+                by[j] = (by[j] - s) << 16 >> 16
+                off -= (d * s >> fine) * (j.to_i32() + 1)
+                j += 1
+            }
+        } else if off < 0 {
+            let j: u64 = 0
+            while j < order && off < 0 {
+                let d = first - past[j]
+                let s = -std.num.clamp(d, -1, 1)
+                by[j] = (by[j] - s) << 16 >> 16
+                off -= (d * s >> fine) * (j.to_i32() + 1)
+                j += 1
+            }
+        }
+        first = past[0]
+        for j in 1..order { past[j - 1] = past[j] }
+        past[order - 1 & 31] = v
+        i += 1
+    }
+}
