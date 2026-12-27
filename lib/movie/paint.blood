@@ -2,6 +2,10 @@
 /// blue. Sizes change with a windowed sinc in both directions; colours that lie between the points
 /// of brightness are worked out where they really lie; and what falls between two steps of the
 /// screen is spread, so that skies have no bands.
+///
+/// Lines hold brightness and colours as whole numbers of 14 bits, sixteen to a step. Making a
+/// picture smaller begins with its lines, which are weighed whole; making it larger begins across,
+/// while there are fewer of them.
 namespace movie
 
 const PAINT: u64 = 5
@@ -18,67 +22,6 @@ pub struct Want {
     pub light: f32 = 0.0, pub contrast: f32 = 1.0, pub colour: f32 = 1.0, pub gamma: f32 = 1.0, pub hue: f32 = 0.0
     /// Where 64 bits go that say it's done, and what they are to be.
     pub bell: u64 = 0, pub ring: u64 = 0
-}
-
-/// Ours alone: only what's in the same file is sure to be compiled into the place it's used.
-@inline(always)
-priv fn p_g8(p: u64) -> u8 needs { std.Unsafe, Near } {
-    let b = std.ffi.Ptr.from_raw<One8>(p | HERE).read()
-    b.v
-}
-@inline(always)
-priv fn p_g16(p: u64) -> i16 needs { std.Unsafe, Near } {
-    let b = std.ffi.Ptr.from_raw<One16>(p | HERE).read()
-    b.v
-}
-@inline(always)
-priv fn p_g32(p: u64) -> u32 needs { std.Unsafe, Near } {
-    let b = std.ffi.Ptr.from_raw<One32>(p | HERE).read()
-    b.v
-}
-@inline(always)
-priv fn p_p8(p: u64, v: u8) needs { std.Unsafe, Near } { std.ffi.MutPtr.from_raw<One8>(p | HERE).write(One8 { v }) }
-@inline(always)
-priv fn p_p16(p: u64, v: i16) needs { std.Unsafe, Near } { std.ffi.MutPtr.from_raw<One16>(p | HERE).write(One16 { v }) }
-@inline(always)
-priv fn p_p32(p: u64, v: u32) needs { std.Unsafe, Near } { std.ffi.MutPtr.from_raw<One32>(p | HERE).write(One32 { v }) }
-@inline(always)
-priv fn p_gb(p: u64) -> simd<i16, 16> needs { std.Unsafe, Near } {
-    let b = std.ffi.Ptr.from_raw<By32>(p | HERE).read()
-    std.simd.i16x16.load(b.v, 0)
-}
-@inline(always)
-priv fn p_pb(p: u64, v: simd<i16, 16>) needs { std.Unsafe, Near } {
-    let b = By32 {}
-    std.simd.i16x16.store(v, mut b.v, 0)
-    std.ffi.MutPtr.from_raw<By32>(p | HERE).write(b)
-}
-@inline(always)
-priv fn p_gu(p: u64) -> simd<u16, 16> needs { std.Unsafe, Near } {
-    let b = std.ffi.Ptr.from_raw<By32>(p | HERE).read()
-    std.simd.u16x16.load(b.v, 0)
-}
-@inline(always)
-priv fn p_pq(p: u64, v: simd<u32, 8>) needs { std.Unsafe, Near } {
-    let b = By32 {}
-    std.simd.u32x8.store(v, mut b.v, 0)
-    std.ffi.MutPtr.from_raw<By32>(p | HERE).write(b)
-}
-@inline(always)
-priv fn p_gf(p: u64) -> simd<f32, 8> needs { std.Unsafe, Near } {
-    let b = std.ffi.Ptr.from_raw<By32>(p | HERE).read()
-    std.simd.f32x8.load(b.v, 0)
-}
-@inline(always)
-priv fn p_pf(p: u64, v: simd<f32, 8>) needs { std.Unsafe, Near } {
-    let b = By32 {}
-    std.simd.f32x8.store(v, mut b.v, 0)
-    std.ffi.MutPtr.from_raw<By32>(p | HERE).write(b)
-}
-@inline(always)
-priv fn p_g8x16(p: u64) -> simd<u8, 16> needs { std.Unsafe, Near } {
-    let b = std.ffi.Ptr.from_raw<By16>(p | HERE).read()
-    std.simd.u8x16.load(b.v, 0)
 }
 
 /// The job for it. The picture must be held until the bell rings.
@@ -99,9 +42,10 @@ pub fn Want.job(w: Want, s: Shown) -> Vec<u8> {
 @overflow(wrap)
 priv fn real(v: u64) -> f32 { std.f32.from_bits((v & 0xFFFFFFFF).to_u32()) }
 
-/// For each point across: where its first neighbour lies and what each is worth.
-priv struct Taps { key: (u64, u64, i64, f64), n: u64, wide: u64, first: Vec<i32>, by: Vec<f32>, same: bool }
-priv fn Taps.none() -> Taps { Taps { key: (0u64, 0u64, 0i64, 0.0f64), n: 0, wide: 0, first: [], by: [], same: false } }
+/// For each point: where its first neighbour lies and what each is worth, of 16384 across (`by`
+/// has them as `narrow` or `broad` want them) and of 32768 down.
+priv struct Taps { key: (u64, u64, i64, f64), n: u64, wide: u64, first: Vec<i32>, by: Vec<u8>, same: bool, down: bool, quick: Vec<u8> }
+priv fn Taps.none(down: bool) -> Taps { Taps { key: (0u64, 0u64, 0i64, 0.0f64), n: 0, wide: 0, first: [], by: [], same: false, down, quick: [] } }
 
 priv fn sinc(x: f64) -> f64 {
     if x.abs() < 0.0000001 { return 1.0 }
@@ -110,6 +54,7 @@ priv fn sinc(x: f64) -> f64 {
 }
 
 /// Points `from` to `to` of `out` that `from_n` become; `off`: how far their middles are moved.
+@overflow(wrap)
 priv fn Taps.lay(mut t: Taps, from_n: u64, out: u64, from: i64, count: u64, off: f64) {
     let key = (from_n * 65536 + count, out, from, off)
     if t.key == key { return }
@@ -118,173 +63,361 @@ priv fn Taps.lay(mut t: Taps, from_n: u64, out: u64, from: i64, count: u64, off:
     let reach = 3.0 * wide
     t.same = from_n == out && off == 0.0
     let n = if t.same { 1u64 } else { (reach * 2.0).ceil().to_u64() }
-    let room = n + 7 & ~7u64
+    // Across, eight or a multiple of sixteen are weighed at once.
+    let room = if t.down { n } else if n <= 8 { 8u64 } else { n + 15 & ~15u64 }
+    // Eight points at a time are read ahead.
+    let all_n = count + 7 & ~7u64
     t.key = key
     t.n = n
     t.wide = room
-    t.first = []
-    t.by = []
+    t.first = Vec.filled(all_n, 0i32)
+    t.by = Vec.filled(all_n * room * 2, 0u8)
+    let one: f64 = if t.down { 32768.0 } else { 16384.0 }
+    let most: i32 = if t.down { 32767 } else { 16384 }
+    let these: [f64; 64] = [0.0; 64]
     for i in 0..count {
         let c = ((from + i.to_i64()).to_f64() + 0.5) * k + off
-        if t.same {
-            t.first.push((from + i.to_i64()).to_i32())
-            t.by.push(1.0)
-            for _ in 1..room { t.by.push(0.0) }
-            continue
-        }
         let first = (c - reach - 0.5).ceil()
-        let all = 0.0
-        let these: Vec<f64> = []
-        for j in 0..n {
-            let x = (first + j.to_f64() + 0.5 - c) / wide
-            let v = if x.abs() >= 3.0 { 0.0 } else { sinc(x) * sinc(x / 3.0) }
-            these.push(v)
-            all += v
+        if t.same {
+            first = (from + i.to_i64()).to_f64()
+            these[0] = 1.0
         }
-        t.first.push(first.to_i32())
-        for v in these { t.by.push((v / all).to_f32()) }
-        for _ in n..room { t.by.push(0.0) }
+        let all = 0.0
+        if !t.same { for j in 0..n {
+            let x = (first + j.to_f64() + 0.5 - c) / wide
+            these[j] = if x.abs() >= 3.0 { 0.0 } else { sinc(x) * sinc(x / 3.0) }
+            all += these[j]
+        } } else { all = 1.0 }
+        t.first[i] = first.to_i32()
+        // Rounded so that together they're worth exactly one: what's missing goes to the largest.
+        let (sum, big): (i32, u64) = (0, 0)
+        let whole: [i32; 64] = [0; 64]
+        for j in 0..n {
+            whole[j] = (these[j] / all * one).round().to_i32()
+            sum += whole[j]
+            if whole[j] > whole[big] { big = j }
+        }
+        whole[big] = std.num.min(whole[big] + one.to_i32() - sum, most)
+        for j in 0..n {
+            let to = t.place(i, j) * 2
+            std.bytes.store_u16_le_slice(mut t.by, to, whole[j].to_u16())
+        }
+    }
+    t.quicken(count)
+}
+
+/// What `enlarge` needs for each eight points: from where sixteen bytes are read (four bytes, then
+/// twelve of nothing), which of them are the first, second and third two neighbours of each point,
+/// and what those are worth.
+const QUICK: u64 = 160
+
+/// Points no further apart than they were: eight need no more than fourteen that lie together.
+@overflow(wrap)
+priv fn Taps.quicken(mut t: Taps, count: u64) {
+    t.quick = []
+    if t.down || t.n != 6 { return }
+    t.quick = Vec.filled((count + 7) / 8 * QUICK, 0u8)
+    for i in 0..count {
+        let (g, q) = (i / 8 * QUICK, i % 8)
+        let base = t.first[i - q]
+        if q == 0 { std.bytes.store_u32_le_slice(mut t.quick, g, base.to_u32()) }
+        let off = t.first[i] - base
+        // Turned or not, points come in order; if ever they didn't, the other way is right.
+        if off < 0 || off > 10 {
+            t.quick = []
+            return
+        }
+        for j in 0..6u64 {
+            t.quick[g + 16 + j / 2 * 16 + q * 2 + (j & 1)] = off.to_u8() + j.to_u8()
+            let v = std.bytes.load_u16_le(t.by, t.place(i, j) * 2)
+            std.bytes.store_u16_le_slice(mut t.quick, g + 64 + j / 2 * 32 + q * 4 + (j & 1) * 2, v)
+        }
     }
 }
 
-/// Room beside a line for neighbours that aren't there.
+/// Where in `by` neighbour `j` of point `i` stands. Of eight, those of `i` and `i + 4` are side by
+/// side, as they're used.
+@inline
+priv fn Taps.place(t: Taps, i: u64, j: u64) -> u64 { if t.wide == 8 && !t.down { (i & ~7u64) * 8 + (i & 3) * 16 + (i >> 2 & 1) * 8 + j } else { i * t.wide + j } }
+
+/// The widest a picture is painted, and room beside a line for neighbours that aren't there.
+const LONG: u64 = 16384
 const ASIDE: u64 = 128
-/// The widest line, in numbers.
-const LONG: u64 = 16384 + 2 * ASIDE
+/// Places in lines, in bytes.
+const AT: u64 = 32767
+const AT2: u64 = 65535
+
+/// A line that's as wide as it has to be, one as it comes with its ends going on, and one of the
+/// screen.
+/// They're bytes to the compiler: reading sixteen numbers from those is always one instruction.
+priv struct Row { v: [u8; 32832] }
+priv struct Raw { v: [u8; 65600] }
+priv struct Dots { v: [u8; 65664] }
 
 /// Whoever paints: its tables and lines stay from picture to picture.
 struct Painter {
-    /// Memory of its own: one line as it comes, then lines of the right width.
-    room: u64 = 0, turned: u64 = 0, turned_n: u64 = 0
-    across: [Taps; 2] = [Taps.none(), Taps.none()], down: [Taps; 2] = [Taps.none(), Taps.none()]
+    across: [Taps; 2] = [Taps.none(false), Taps.none(false)], down: [Taps; 2] = [Taps.none(true), Taps.none(true)]
+    kept: Vec<Row> = [], raw: Vec<Raw> = [], done: Vec<Row> = [], dots: Vec<Dots> = []
+    /// Lines of a turned picture's planes, sixteen at a time.
+    turned: Vec<Raw> = []
     curve: Vec<u8> = [], bend: f32 = 1.0
 }
 
-/// How many lines of each plane are kept.
-const KEEP: u64 = 64
-
-priv fn mine(n: u64) -> u64 needs { Own } {
-    for k in 0..64u64 {
-        let want = HERE + (HERE >> 1) + (HERE >> 2) + k * (1 << 34)
-        let at = Own.mmap(want, n, 3, 0x100022, -1, 0)
-        if at == want { return at }
-        if at < 0xFFFF_FFFF_FFFF_0000 && at != 0 { let _ = Own.munmap(at, n) }
-    }
-    0
-}
-
-/// The bits of numbers with a point.
 @inline(always)
-priv fn bits(v: simd<f32, 8>) -> simd<u32, 8> {
-    let b: [u8; 32] = [0; 32]
-    std.simd.f32x8.store(v, mut b, 0)
-    std.simd.u32x8.load(b, 0)
-}
+priv fn a_g8x16(mem: World, p: u64) -> simd<u8, 16> { std.simd.u8x16.load(mem.v, p & SEA) }
+@inline(always)
+priv fn a_gb(mem: World, p: u64) -> simd<i16, 16> { std.simd.i16x16.load(mem.v, p & SEA) }
 
-/// A line of points as numbers, with its ends going on beyond it.
-@inline(never)
-@overflow(wrap)
-priv fn numbers(from: u64, to: u64, w: u64, wide: bool) needs { std.Unsafe, Near } {
-    let i: u64 = 0
-    while i < w {
-        let v = if wide { signed(p_gu(from + i * 2)) } else { std.simd.i16x16.widen_u8(p_g8x16(from + i)) }
-        let a = v.to_array()
-        p_pf(to + i * 4, std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]))))
-        p_pf(to + i * 4 + 32, std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]))))
-        i += 16
-    }
-    let a = std.simd.f32x8.splat(std.f32.from_bits(p_g32(to)))
-    let b = std.simd.f32x8.splat(std.f32.from_bits(p_g32(to + w * 4 - 4)))
-    let k: u64 = 0
-    while k < ASIDE * 4 {
-        p_pf(to - ASIDE * 4 + k, a)
-        p_pf(to + w * 4 + k, b)
-        k += 32
-    }
-}
-
+/// The upper halves of the products.
 @inline(always)
 @overflow(wrap)
-priv fn times(from: u64, first: u64, by: u64, i: u64) -> simd<f32, 8> needs { std.Unsafe, Near } { std.simd.f32x8.mul(p_gf(from + (p_g32(first + i * 4).to_i32().to_i64() * 4).to_u64()), p_gf(by + i * 32)) }
+priv fn upper(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.i16x16.from_array([((x[0].to_i32() * y[0].to_i32()) >> 16).to_i16(), ((x[1].to_i32() * y[1].to_i32()) >> 16).to_i16(), ((x[2].to_i32() * y[2].to_i32()) >> 16).to_i16(), ((x[3].to_i32() * y[3].to_i32()) >> 16).to_i16(), ((x[4].to_i32() * y[4].to_i32()) >> 16).to_i16(), ((x[5].to_i32() * y[5].to_i32()) >> 16).to_i16(), ((x[6].to_i32() * y[6].to_i32()) >> 16).to_i16(), ((x[7].to_i32() * y[7].to_i32()) >> 16).to_i16(), ((x[8].to_i32() * y[8].to_i32()) >> 16).to_i16(), ((x[9].to_i32() * y[9].to_i32()) >> 16).to_i16(), ((x[10].to_i32() * y[10].to_i32()) >> 16).to_i16(), ((x[11].to_i32() * y[11].to_i32()) >> 16).to_i16(), ((x[12].to_i32() * y[12].to_i32()) >> 16).to_i16(), ((x[13].to_i32() * y[13].to_i32()) >> 16).to_i16(), ((x[14].to_i32() * y[14].to_i32()) >> 16).to_i16(), ((x[15].to_i32() * y[15].to_i32()) >> 16).to_i16()])
+}
+@inline(always)
+@overflow(wrap)
+priv fn halves(v: simd<i32, 8>) -> simd<i16, 8> {
+    let a = v.to_array()
+    std.simd.i16x8.from_array([a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(), a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16()])
+}
+@inline(always)
+priv fn side_by(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.i16x16.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]])
+}
+/// First of one, first of the other, and so on: the lower four of each half, or the upper.
+@inline(always)
+priv fn mixed_low(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.i16x16.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11]])
+}
+@inline(always)
+priv fn mixed_high(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.i16x16.from_array([x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15]])
+}
+/// The lower halves of both, or the upper.
+@inline(always)
+priv fn lower_two(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.i32x8.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]])
+}
+@inline(always)
+priv fn upper_two(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.i32x8.from_array([x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7]])
+}
 /// Neighbours added, of both in turn, in each half.
 @inline(always)
-priv fn pairwise(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+@overflow(wrap)
+priv fn pairwise(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
     let (a, b) = (x.to_array(), y.to_array())
-    std.simd.f32x8.add(std.simd.f32x8.from_array([a[0], a[2], b[0], b[2], a[4], a[6], b[4], b[6]]), std.simd.f32x8.from_array([a[1], a[3], b[1], b[3], a[5], a[7], b[5], b[7]]))
+    std.simd.i32x8.from_array([a[0], a[2], b[0], b[2], a[4], a[6], b[4], b[6]]) + std.simd.i32x8.from_array([a[1], a[3], b[1], b[3], a[5], a[7], b[5], b[7]])
+}
+@inline(always)
+priv fn pair_of(a: i32, b: i32) -> simd<i16, 16> {
+    let (x, y) = (a.to_i16(), b.to_i16())
+    std.simd.i16x16.from_array([x, y, x, y, x, y, x, y, x, y, x, y, x, y, x, y])
 }
 
-/// One line made as wide as it has to be.
+/// A line of the picture as numbers of 14 bits.
 @inline(never)
 @overflow(wrap)
-priv fn stretch(first: u64, by: u64, wide: u64, from: u64, to: u64, n: u64) needs { std.Unsafe, Near } {
+priv fn numbers(mem: World, from: u64, mut to: Raw, n: u64, wide: bool, bits: u64) {
+    let up = std.simd.i16x16.splat((1i32 << (14 - bits).to_i32()).to_i16())
     let i: u64 = 0
-    if wide == 8 {
-        // Eight at once, their sums added up side by side.
-        while i + 8 <= n {
-            let a = pairwise(times(from, first, by, i), times(from, first, by, i + 1))
-            let b = pairwise(times(from, first, by, i + 2), times(from, first, by, i + 3))
-            let c = pairwise(times(from, first, by, i + 4), times(from, first, by, i + 5))
-            let d = pairwise(times(from, first, by, i + 6), times(from, first, by, i + 7))
-            let (a, c) = (pairwise(a, b).to_array(), pairwise(c, d).to_array())
-            p_pf(to + i * 4, std.simd.f32x8.add(std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], c[0], c[1], c[2], c[3]]), std.simd.f32x8.from_array([a[4], a[5], a[6], a[7], c[4], c[5], c[6], c[7]])))
-            i += 8
-        }
-    }
     while i < n {
-        let p = from + (p_g32(first + i * 4).to_i32().to_i64() * 4).to_u64()
-        let s = std.simd.f32x8.splat(0.0)
-        let k: u64 = 0
-        while k < wide {
-            s = std.simd.f32x8.fma(p_gf(p + k * 4), p_gf(by + (i * wide + k) * 4), s)
-            k += 8
-        }
-        p_p32(to + i * 4, std.f32.to_bits(std.simd.f32x8.reduce_add(s)))
-        i += 1
+        std.simd.i16x16.store(if wide { a_gb(mem, from + i * 2) * up } else { std.simd.i16x16.widen_u8(a_g8x16(mem, from + i)) << std.simd.i16x16.splat(6) }, mut to.v, ASIDE * 2 + i * 2 & AT2)
+        i += 16
     }
 }
 
-/// Several lines weighed together.
+@inline(always)
+priv fn one_of(r: Raw, i: u64) -> i16 { std.bytes.load_u16_le(r.v, i * 2 & AT2).to_i16() }
+
+/// The ends of a line go on beyond it.
+@overflow(wrap)
+priv fn onward(mut r: Raw, w: u64) {
+    let (a, b) = (std.simd.i16x16.splat(one_of(r, ASIDE)), std.simd.i16x16.splat(one_of(r, ASIDE + w - 1)))
+    let k: u64 = 0
+    while k < ASIDE {
+        std.simd.i16x16.store(a, mut r.v, k * 2 & AT2)
+        std.simd.i16x16.store(b, mut r.v, (ASIDE + w + k) * 2 & AT2)
+        k += 16
+    }
+}
+
+/// `n` numbers of a line, from the `skip`th on.
+@overflow(wrap)
+priv fn part_of(r: Raw, skip: u64, mut to: Row, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        std.simd.i16x16.store(std.simd.i16x16.load(r.v, (ASIDE + skip + i) * 2 & AT2), mut to.v, i * 2 & AT)
+        i += 16
+    }
+}
+
+/// Lines of the picture weighed together, before it's made less wide. `from`: where each begins.
 @inline(never)
 @overflow(wrap)
-priv fn weigh_lines(lines: [u64; 64], by: [f32], n: u64, to: u64, w: u64) needs { std.Unsafe, Near } {
-    let x: u64 = 0
-    let v: [simd<f32, 8>; 64] = [std.simd.f32x8.splat(0.0); 64]
-    for k in 0..n { v[k] = std.simd.f32x8.splat(by[k]) }
-    if n == 6 {
-        let (l0, l1, l2, l3, l4, l5) = (lines[0], lines[1], lines[2], lines[3], lines[4], lines[5])
-        let (v0, v1, v2, v3, v4, v5) = (v[0], v[1], v[2], v[3], v[4], v[5])
-        while x < w * 4 {
-            for z in 0..2u64 {
-                let o = x + z * 32
-                p_pf(to + o, std.simd.f32x8.fma(p_gf(l5 + o), v5, std.simd.f32x8.fma(p_gf(l4 + o), v4, std.simd.f32x8.fma(p_gf(l3 + o), v3, std.simd.f32x8.fma(p_gf(l2 + o), v2, std.simd.f32x8.fma(p_gf(l1 + o), v1, std.simd.f32x8.mul(p_gf(l0 + o), v0)))))))
+priv fn weigh_plane(mem: World, from: [u64; 64], by: [u8], lines: u64, mut to: Raw, n: u64, wide: bool, bits: u64) {
+    let w: [simd<i16, 16>; 64] = [std.simd.i16x16.splat(0); 64]
+    for k in 0..lines { w[k & 63] = std.simd.i16x16.splat(std.bytes.load_u16_le(by, k * 2).to_i16()) }
+    // Each product loses half a step on average.
+    let first = std.simd.i16x16.splat((lines / 2).to_i16())
+    let i: u64 = 0
+    if !wide {
+        let up = std.simd.i16x16.splat(7)
+        while i < n {
+            let (a, b) = (first, first)
+            let k: u64 = 0
+            while k < lines {
+                let l = from[k & 63] + i
+                let m = w[k & 63]
+                a = a + upper(std.simd.i16x16.widen_u8(a_g8x16(mem, l)) << up, m)
+                b = b + upper(std.simd.i16x16.widen_u8(a_g8x16(mem, l + 16)) << up, m)
+                k += 1
             }
-            x += 64
+            std.simd.i16x16.store(a, mut to.v, (ASIDE + i) * 2 & AT2)
+            std.simd.i16x16.store(b, mut to.v, (ASIDE + i + 16) * 2 & AT2)
+            i += 32
         }
         return
     }
-    while x < w * 4 {
-        let a = std.simd.f32x8.mul(p_gf(lines[0] + x), v[0])
-        let b = std.simd.f32x8.mul(p_gf(lines[0] + x + 32), v[0])
-        let c = std.simd.f32x8.mul(p_gf(lines[0] + x + 64), v[0])
-        let d = std.simd.f32x8.mul(p_gf(lines[0] + x + 96), v[0])
-        for k in 1..n {
-            let l = lines[k] + x
-            a = std.simd.f32x8.fma(p_gf(l), v[k], a)
-            b = std.simd.f32x8.fma(p_gf(l + 32), v[k], b)
-            c = std.simd.f32x8.fma(p_gf(l + 64), v[k], c)
-            d = std.simd.f32x8.fma(p_gf(l + 96), v[k], d)
+    let up = std.simd.i16x16.splat((1i32 << (15 - bits).to_i32()).to_i16())
+    while i < n {
+        let a = first
+        let k: u64 = 0
+        while k < lines {
+            a = a + upper(a_gb(mem, from[k & 63] + i * 2) * up, w[k & 63])
+            k += 1
         }
-        p_pf(to + x, a)
-        p_pf(to + x + 32, b)
-        p_pf(to + x + 64, c)
-        p_pf(to + x + 96, d)
-        x += 128
+        std.simd.i16x16.store(a, mut to.v, (ASIDE + i) * 2 & AT2)
+        i += 16
     }
 }
 
-/// What brightness and the two colours are worth in red, green and blue.
+/// Lines weighed together that are as wide already.
+@inline(never)
+@overflow(wrap)
+priv fn weigh_lines(kept: Vec<Row>, slots: [u64; 64], by: [u8], lines: u64, mut to: Row, n: u64) {
+    let first = std.simd.i16x16.splat((lines / 2).to_i16())
+    let i: u64 = 0
+    if by.len() < lines * 2 { return }
+    if lines == 6 {
+        let (l0, l1, l2, l3, l4, l5): (view Row, view Row, view Row, view Row, view Row, view Row) = (kept[slots[0]], kept[slots[1]], kept[slots[2]], kept[slots[3]], kept[slots[4]], kept[slots[5]])
+        let (w0, w1, w2, w3, w4, w5) = (std.simd.i16x16.splat(std.bytes.load_u16_le(by, 0 * 2).to_i16()), std.simd.i16x16.splat(std.bytes.load_u16_le(by, 1 * 2).to_i16()), std.simd.i16x16.splat(std.bytes.load_u16_le(by, 2 * 2).to_i16()), std.simd.i16x16.splat(std.bytes.load_u16_le(by, 3 * 2).to_i16()), std.simd.i16x16.splat(std.bytes.load_u16_le(by, 4 * 2).to_i16()), std.simd.i16x16.splat(std.bytes.load_u16_le(by, 5 * 2).to_i16()))
+        while i < n {
+            let p = i * 2 & AT
+            let a = first + upper(std.simd.i16x16.load(l0.v, p), w0) + upper(std.simd.i16x16.load(l1.v, p), w1) + upper(std.simd.i16x16.load(l2.v, p), w2) + upper(std.simd.i16x16.load(l3.v, p), w3) + upper(std.simd.i16x16.load(l4.v, p), w4) + upper(std.simd.i16x16.load(l5.v, p), w5)
+            std.simd.i16x16.store(a + a, mut to.v, p)
+            i += 16
+        }
+        return
+    }
+    for k in 0..lines {
+        let l: view Row = kept[slots[k & 63]]
+        let w = std.simd.i16x16.splat(std.bytes.load_u16_le(by, k * 2).to_i16())
+        let (none, last) = (k == 0, k + 1 == lines)
+        i = 0
+        while i < n {
+            let p = i * 2 & AT
+            let a = (if none { first } else { std.simd.i16x16.load(to.v, p) }) + upper(std.simd.i16x16.load(l.v, p), w)
+            std.simd.i16x16.store(if last { a + a } else { a }, mut to.v, p)
+            i += 16
+        }
+    }
+}
+
+/// One line made as wide as it has to be, eight points at a time.
+@inline(never)
+@overflow(wrap)
+priv fn narrow(t: Taps, from: Raw, mut to: Row, n: u64) {
+    let half = std.simd.i32x8.splat(8192)
+    let down = std.simd.i32x8.splat(14)
+    let i: u64 = 0
+    let (first, by) = (t.first.view_of(), t.by.view_of())
+    if t.wide == 8 {
+        while i < n {
+            if i + 8 > first.len() || i * 16 + 128 > by.len() { return }
+            let sum: [simd<i32, 8>; 4] = [half; 4]
+            for q in 0..4u64 {
+                let (a, b) = ((first[i + q] * 2 + 256).to_u64() & AT2, (first[i + q + 4] * 2 + 256).to_u64() & AT2)
+                sum[q] = std.simd.i16x16.madd(side_by(std.simd.i16x8.load(from.v, a), std.simd.i16x8.load(from.v, b)), std.simd.i16x16.load(by, i * 16 + q * 32))
+            }
+            let all = pairwise(pairwise(sum[0], sum[1]), pairwise(sum[2], sum[3]))
+            std.simd.i16x8.store(halves((all + half) >> down), mut to.v, i * 2 & AT)
+            i += 8
+        }
+        return
+    }
+    let wide = t.wide
+    while i < n {
+        if i + 8 > first.len() || (i + 8) * wide * 2 > by.len() { return }
+        let out: [i32; 8] = [0; 8]
+        for g in 0..2u64 {
+            let sum: [simd<i32, 8>; 4] = [std.simd.i32x8.splat(0); 4]
+            for q in 0..4u64 {
+                let at = (first[i + g * 4 + q] * 2 + 256).to_u64()
+                let b = (i + g * 4 + q) * wide * 2
+                let s = std.simd.i32x8.splat(0)
+                let k: u64 = 0
+                while k < wide * 2 {
+                    s = s + std.simd.i16x16.madd(std.simd.i16x16.load(from.v, at + k & AT2), std.simd.i16x16.load(by, b + k))
+                    k += 32
+                }
+                sum[q] = s
+            }
+            let all = pairwise(pairwise(sum[0], sum[1]), pairwise(sum[2], sum[3])).to_array()
+            for q in 0..4u64 { out[g * 4 + q] = all[q] + all[q + 4] }
+        }
+        std.simd.i16x8.store(halves((std.simd.i32x8.from_array(out) + half) >> down), mut to.v, i * 2 & AT)
+        i += 8
+    }
+}
+
+/// The points of a picture's line as they are, with its ends going on.
+@overflow(wrap)
+priv fn bytes_of(mem: World, from: u64, mut to: Raw, w: u64) {
+    let i: u64 = 0
+    while i < w {
+        std.simd.i16x16.store(a_gb(mem, from + i), mut to.v, ASIDE + i & AT2)
+        i += 32
+    }
+    let (a, b) = (std.simd.u8x16.splat(to.v[ASIDE]), std.simd.u8x16.splat(to.v[ASIDE + w - 1 & AT2]))
+    i = 0
+    while i < ASIDE {
+        std.simd.u8x16.store(a, mut to.v, i)
+        std.simd.u8x16.store(b, mut to.v, ASIDE + w + i & AT2)
+        i += 16
+    }
+}
+
+/// `narrow` for making larger, from bytes: six neighbours each, which for eight points lie within
+/// sixteen bytes and are put in place all at once.
+@inline(never)
+@overflow(wrap)
+priv fn enlarge(quick: [u8], from: Raw, mut to: Row, n: u64) {
+    let half = std.simd.i32x8.splat(128)
+    let i: u64 = 0
+    let g: u64 = 0
+    while i < n {
+        if g + QUICK > quick.len() { return }
+        let q: [u8] = quick[g..g + QUICK]
+        let b = std.simd.u8x16.load(from.v, (std.bytes.load_u32_le(q, 0) + 128).to_u64() & AT2)
+        let s = std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(b, std.simd.u8x16.load(q, 16))), std.simd.i16x16.load(q, 64))
+            + std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(b, std.simd.u8x16.load(q, 32))), std.simd.i16x16.load(q, 96))
+            + std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(b, std.simd.u8x16.load(q, 48))), std.simd.i16x16.load(q, 128))
+        std.simd.i16x8.store(halves((s + half) >> std.simd.i32x8.splat(8)), mut to.v, i * 2 & AT)
+        i += 8
+        g += QUICK
+    }
+}
+
+/// What brightness and the two colours are worth in red, green and blue, and what's added.
 @derive(Copy)
-priv struct Palette { y: f32, off: [f32; 3], rv: f32, ru: f32, gu: f32, gv: f32, bu: f32, bv: f32 }
+priv struct Palette { y: f64, off: [f64; 3], u: [f64; 3], v: [f64; 3], one: f64 }
 
 priv fn Palette.new(l: Look, w: Want) -> Palette {
     let hd = l.w >= 1280 || l.h > 576
@@ -304,76 +437,144 @@ priv fn Palette.new(l: Look, w: Want) -> Palette {
     let (gu, gv) = (g1 * cos + g2 * sin, g2 * cos - g1 * sin)
     let mid = 128.0 * one
     let base = -low * ys + 127.5 * (1.0 - c) + w.light.to_f64() * 255.0
-    let (ru, gu, bu, rv, gv, bv): (f64, f64, f64, f64, f64, f64) = if l.grey { (0.0, 0.0, 0.0, 0.0, 0.0, 0.0) } else { (ru, gu, bu, rv, gv, bv) }
-    Palette { y: ys.to_f32(), off: [(base - mid * (rv + ru)).to_f32(), (base - mid * (gv + gu)).to_f32(), (base - mid * (bv + bu)).to_f32()], rv: rv.to_f32(), ru: ru.to_f32(), gu: gu.to_f32(), gv: gv.to_f32(), bu: bu.to_f32(), bv: bv.to_f32() }
+    let (us, vs): ([f64; 3], [f64; 3]) = if l.grey { ([0.0; 3], [0.0; 3]) } else { ([ru, gu, bu], [rv, gv, bv]) }
+    Palette { y: ys, off: [base - mid * (us[0] + vs[0]), base - mid * (us[1] + vs[1]), base - mid * (us[2] + vs[2])], u: us, v: vs, one }
 }
 
-/// How what's left over is spread among 64 points.
-priv fn spread(y: u64) -> simd<f32, 8> {
-    let out: [f32; 8] = [0.0; 8]
+/// How what's left over is spread among 64 points, as parts of one.
+@overflow(wrap)
+priv fn spread(y: u64) -> [f64; 8] {
+    let out: [f64; 8] = [0.0; 8]
     for x in 0..8u64 {
         let v: u64 = 0
         let (a, b) = (x ^ (y & 7), y & 7)
         for i in 0..3u64 { v = v | (a >> i & 1) << (5 - 2 * i) | (b >> i & 1) << (4 - 2 * i) }
-        out[x] = (v.to_f32() + 0.5) / 64.0 - 0.5
+        out[x] = (v.to_f64() + 0.5) / 64.0
     }
-    std.simd.f32x8.from_array(out)
+    out
+}
+
+/// The same as whole numbers, for lines of 14 bits. `add`: for each of eight lines, what's added
+/// to red, green and blue, what's spread with it. `turned`: hues were.
+priv struct Inks { pairs: [u8; 256], turned: bool, down: i32, add: [[simd<i32, 8>; 3]; 8], upper: [[simd<i32, 8>; 3]; 8] }
+
+priv fn Palette.inks(p: Palette) -> Inks {
+    let most = p.y.abs()
+    for c in 0..3u64 { most = std.f64.max(most, std.f64.max(p.u[c].abs(), p.v[c].abs())) }
+    // As exact as sixteen bits allow.
+    let up: i32 = 13
+    while up > 4 && most * p.one * (1i64 << up.to_i64()).to_f64() > 32000.0 { up -= 1 }
+    let k = p.one * (1i64 << up.to_i64()).to_f64()
+    let down = up + 6
+    // Points 0 to 3 and 8 to 11 go together, and the others.
+    let add: [[simd<i32, 8>; 3]; 8] = [[std.simd.i32x8.splat(0); 3]; 8]
+    let high = add
+    for y in 0..8u64 {
+        let s = spread(y)
+        for c in 0..3u64 {
+            let v: [i32; 8] = [0; 8]
+            for x in 0..8u64 { v[x] = ((p.off[c] + s[x]) * (1i64 << down.to_i64()).to_f64()).round().to_i32() }
+            add[y][c] = std.simd.i32x8.from_array([v[0], v[1], v[2], v[3], v[0], v[1], v[2], v[3]])
+            high[y][c] = std.simd.i32x8.from_array([v[4], v[5], v[6], v[7], v[4], v[5], v[6], v[7]])
+        }
+    }
+    let pairs: [u8; 256] = [0; 256]
+    let all: [(f64, f64); 6] = [(p.y, p.v[0]), (p.y, p.v[1]), (0.0, p.u[1]), (p.y, p.u[2]), (0.0, p.u[0]), (0.0, p.v[2])]
+    for i in 0..6u64 { std.simd.i16x16.store(pair_of((all[i].0 * k).round().to_i32(), (all[i].1 * k).round().to_i32()), mut pairs, i * 32) }
+    Inks { pairs, turned: (p.u[0] * k).round() != 0.0 || (p.v[2] * k).round() != 0.0, down, add, upper: high }
+}
+
+/// Eight points of the screen, of four in each half. `z` is always nothing, but the compiler can't
+/// know: so it reads what's multiplied by where it's used, instead of keeping it in another form
+/// that it then has to undo each time.
+@inline(always)
+@overflow(wrap)
+priv fn eight(m: Inks, z: u64, yv: simd<i16, 16>, yu: simd<i16, 16>, add: [simd<i32, 8>; 3], turned: bool, down: simd<i32, 8>) -> simd<i32, 8> {
+    let r = std.simd.i16x16.madd(yv, std.simd.i16x16.load(m.pairs, z + 0)) + add[0]
+    let g = std.simd.i16x16.madd(yv, std.simd.i16x16.load(m.pairs, z + 32)) + std.simd.i16x16.madd(yu, std.simd.i16x16.load(m.pairs, z + 64)) + add[1]
+    let b = std.simd.i16x16.madd(yu, std.simd.i16x16.load(m.pairs, z + 96)) + add[2]
+    if turned {
+        r = r + std.simd.i16x16.madd(yu, std.simd.i16x16.load(m.pairs, z + 128))
+        b = b + std.simd.i16x16.madd(yv, std.simd.i16x16.load(m.pairs, z + 160))
+    }
+    let (low, high) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat(255))
+    let r = std.simd.i32x8.min(high, std.simd.i32x8.max(low, r >> down))
+    let g = std.simd.i32x8.min(high, std.simd.i32x8.max(low, g >> down))
+    let b = std.simd.i32x8.min(high, std.simd.i32x8.max(low, b >> down))
+    std.simd.i32x8.splat(-16777216) | r << std.simd.i32x8.splat(16) | g << std.simd.i32x8.splat(8) | b
 }
 
 /// A line of brightness and two of colour, as points for the screen.
 @inline(never)
 @overflow(wrap)
-priv fn screen(m: Palette, y: u64, u: u64, v: u64, to: u64, n: u64, dots: simd<f32, 8>) needs { std.Unsafe, Near } {
-    // Added to a number, this leaves it whole in the lowest bits.
-    let whole: f32 = 12582912.0
-    let (ys, rv, ru, gu, gv, bu, bv) = (std.simd.f32x8.splat(m.y), std.simd.f32x8.splat(m.rv), std.simd.f32x8.splat(m.ru), std.simd.f32x8.splat(m.gu), std.simd.f32x8.splat(m.gv), std.simd.f32x8.splat(m.bu), std.simd.f32x8.splat(m.bv))
-    let r0 = std.simd.f32x8.add(dots, std.simd.f32x8.splat(m.off[0]))
-    let g0 = std.simd.f32x8.add(dots, std.simd.f32x8.splat(m.off[1]))
-    let b0 = std.simd.f32x8.add(dots, std.simd.f32x8.splat(m.off[2]))
-    let (low, high, k) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(255.0), std.simd.f32x8.splat(whole))
-    let byte = std.simd.u32x8.splat(255)
-    let full = std.simd.u32x8.splat(0xFF000000)
+priv fn screen(m: Inks, line: u64, y: Row, u: Row, v: Row, mut to: Dots, n: u64) {
+    let down = std.simd.i32x8.splat(m.down)
+    let (low, high) = (m.add[line & 7], m.upper[line & 7])
+    let turned = m.turned
     let i: u64 = 0
-    while i < n * 4 {
-        let (a, c, d) = (std.simd.f32x8.mul(p_gf(y + i), ys), p_gf(u + i), p_gf(v + i))
-        let r = std.simd.f32x8.fma(c, ru, std.simd.f32x8.fma(d, rv, std.simd.f32x8.add(a, r0)))
-        let g = std.simd.f32x8.fma(c, gu, std.simd.f32x8.fma(d, gv, std.simd.f32x8.add(a, g0)))
-        let b = std.simd.f32x8.fma(c, bu, std.simd.f32x8.fma(d, bv, std.simd.f32x8.add(a, b0)))
-        let r = bits(std.simd.f32x8.add(std.simd.f32x8.min(high, std.simd.f32x8.max(low, r)), k)) & byte
-        let g = bits(std.simd.f32x8.add(std.simd.f32x8.min(high, std.simd.f32x8.max(low, g)), k)) & byte
-        let b = bits(std.simd.f32x8.add(std.simd.f32x8.min(high, std.simd.f32x8.max(low, b)), k)) & byte
-        let all = full | r << std.simd.u32x8.splat(16) | g << std.simd.u32x8.splat(8) | b
-        if i + 32 <= n * 4 { p_pq(to + i, all) } else {
-            let last = all.to_array()
-            for j in 0..(n - i / 4) { p_p32(to + i + j * 4, last[j]) }
-        }
-        i += 32
+    while i < n {
+        let p = i * 2 & AT
+        let (a, c, d) = (std.simd.i16x16.load(y.v, p), std.simd.i16x16.load(u.v, p), std.simd.i16x16.load(v.v, p))
+        let z = (i >> 20) * 32 & 32
+        let e = eight(m, z, mixed_low(a, d), mixed_low(a, c), low, turned, down)
+        let f = eight(m, z, mixed_high(a, d), mixed_high(a, c), high, turned, down)
+        std.simd.i32x8.store(lower_two(e, f), mut to.v, p * 2)
+        std.simd.i32x8.store(upper_two(e, f), mut to.v, p * 2 + 32)
+        i += 16
     }
 }
 
+/// One colour for a stretch of a line.
 @overflow(wrap)
-priv fn plain_line(to: u64, n: u64, c: u32) needs { std.Unsafe, Near } { for i in 0..n { p_p32(to + i * 4, c) } }
+priv fn plain_line(mut to: Dots, from: u64, n: u64, c: u32) { for i in from..from + n { std.bytes.store_u32_le_slice(mut to.v, i * 4 & 65535, c) } }
 
-/// A plane turned to the right by quarters, mirrored before that, point by point.
+/// Where a plane's points are, and which way it's turned: quarters to the right, mirrored before.
+@derive(Copy)
+priv struct Plane { at: u64, step: u64, w: u64, h: u64, turn: u64, flip: bool, wide: bool, bits: u64 }
+
+/// Where a point of the turned plane lies.
 @overflow(wrap)
-priv fn turn_plane(from: u64, step: u64, w: u64, h: u64, to: u64, ts: u64, turn: u64, flip: bool, two: bool) needs { std.Unsafe, Near } {
-    let (nw, nh) = if turn & 1 == 1 { (h, w) } else { (w, h) }
-    for y in 0..nh { for x in 0..nw {
-        let (sx, sy) = match turn { 1 => (y, h - 1 - x), 2 => (w - 1 - x, h - 1 - y), 3 => (w - 1 - y, x), _ => (x, y) }
-        let sx = if flip { w - 1 - sx } else { sx }
-        if two { p_p16(to + y * ts + x * 2, p_g16(from + sy * step + sx * 2)) } else { p_p8(to + y * ts + x, p_g8(from + sy * step + sx)) }
-    } }
+priv fn Plane.place(p: Plane, x: u64, y: u64) -> u64 {
+    let (sx, sy) = match p.turn { 1 => (y, p.h - 1 - x), 2 => (p.w - 1 - x, p.h - 1 - y), 3 => (p.w - 1 - y, x), _ => (x, y) }
+    let sx = if p.flip { p.w - 1 - sx } else { sx }
+    p.at + sy * p.step + sx * (if p.wide { 2u64 } else { 1 })
+}
+
+/// Sixteen lines of a turned plane, from line `y` on, as numbers of 14 bits.
+@inline(never)
+@overflow(wrap)
+priv fn turn_lines(mem: World, p: Plane, y: u64, mut to: Vec<Raw>, place: u64) {
+    let (nw, nh) = if p.turn & 1 == 1 { (p.h, p.w) } else { (p.w, p.h) }
+    let up = 14 - p.bits.to_u16()
+    let first = p.place(0, y)
+    // From one point to the next of a line, and from line to line.
+    let on = if nw > 1 { p.place(1, y) - first } else { 0 }
+    let below = if y + 1 < nh { p.place(0, y + 1) - first } else { 0 }
+    let rows = std.num.min(nh - y, 16)
+    let x: u64 = 0
+    while x < nw {
+        // Only as many as stay near.
+        let end = std.num.min(x + 64, nw)
+        for k in 0..rows {
+            let at = first + k * below + x * on
+            for i in x..end {
+                let v = if p.wide { std.bytes.load_u16_le(mem.v, at & SEA) } else { mem.v[at & SEA].to_u16() }
+                std.bytes.store_u16_le_slice(mut to[place + k].v, (ASIDE + i) * 2 & AT2, v << up)
+                at += on
+            }
+        }
+        x = end
+    }
 }
 
 /// Paints one picture. `d`: what `Want.job` made.
-fn Painter.paint(mut p: Painter, d: [u8], pool: Pool) needs { std.Unsafe, Near, Own } {
+fn Painter.paint(mut p: Painter, mem: World, d: [u8], pool: Pool) needs { std.Unsafe, Near, Own } {
     let r = Reader { at: 8 }
     let pic = r.pic(d)
     let l = Look { w: r.n(d), h: r.n(d), crop: [r.n(d), r.n(d), r.n(d), r.n(d)], bits: r.n(d).to_u32(), grey: r.n(d) == 1, sub: [r.n(d), r.n(d)], full: r.n(d) == 1, prim: r.n(d).to_u32(), trans: r.n(d).to_u32(), matrix: r.n(d).to_u32() }
     let w = Want { to: r.n(d), step: r.n(d), w: r.n(d), h: r.n(d), x: r.n(d).to_i64(), y: r.n(d).to_i64(), pw: r.n(d), ph: r.n(d), around: r.n(d).to_u32(), turn: r.n(d), flip: r.n(d) == 1, light: real(r.n(d)), contrast: real(r.n(d)), colour: real(r.n(d)), gamma: real(r.n(d)), hue: real(r.n(d)), bell: r.n(d), ring: r.n(d) }
     let _ = pic.wait(0, ALL_DONE)
-    if p.room == 0 { p.room = mine((KEEP * 3 + 6 + 130) * LONG * 4) }
-    if p.room != 0 && w.pw > 0 && w.ph > 0 && w.pw <= 65536 && w.ph <= 65536 { p.all(pic, l, w) }
+    if w.pw > 0 && w.ph > 0 && w.pw <= 65536 && w.ph <= 65536 && w.w <= LONG { p.all(mem, pic, l, w) }
     pool.drop(pic.slot)
     if w.bell != 0 {
         set_number(w.bell, w.ring)
@@ -383,38 +584,32 @@ fn Painter.paint(mut p: Painter, d: [u8], pool: Pool) needs { std.Unsafe, Near, 
 }
 
 @overflow(wrap)
-priv fn Painter.all(mut p: Painter, pic: Pic, l: Look, w: Want) needs { std.Unsafe, Near, Own } {
+priv fn Painter.all(mut p: Painter, mem: World, pic: Pic, l: Look, w: Want) needs { Own } {
     let two: u64 = if pic.wide { 2 } else { 1 }
     let (vw, vh) = (l.w - l.crop[0] - l.crop[1], l.h - l.crop[2] - l.crop[3])
-    if vw == 0 || vh == 0 || vw > 16384 { return }
+    if vw == 0 || vh == 0 || vw > LONG || vh > LONG && w.turn & 1 == 1 { return }
     let sub = l.sub
     // Where each plane's first point lies, and how far lines are apart.
     let at: [u64; 3] = [pic.y + l.crop[2] * pic.ys + l.crop[0] * two, pic.u + (l.crop[2] >> sub[1]) * pic.cs + (l.crop[0] >> sub[0]) * two, pic.v + (l.crop[2] >> sub[1]) * pic.cs + (l.crop[0] >> sub[0]) * two]
     let step: [u64; 2] = [pic.ys, pic.cs]
+    if p.done.len() == 0 {
+        for _ in 0..4u64 { p.done.push(Row { v: [0; 32832] }) }
+        p.raw.push(Raw { v: [0; 65600] })
+        for _ in 0..2u64 { p.dots.push(Dots { v: [0; 65664] }) }
+    }
     // Tiny ones, for studying: each point is the middle of what it stands for.
     if w.turn == 0 && !w.flip && !pic.wide && w.x == 0 && w.y == 0 && w.pw == w.w && w.ph == w.h && vw >= w.w * 5 && vh >= w.h * 5 && w.w <= 512 && w.gamma == 1.0 {
-        p.tiny(at, step, sub, (vw, vh), Palette.new(l, w), w, l.grey)
+        p.tiny(mem, at, step, sub, (vw, vh), Palette.new(l, w), w, l.grey)
         return
     }
     let (cw, ch) = (vw + sub[0] >> sub[0], vh + sub[1] >> sub[1])
     // Colours lie on the first of two points across and between two lines.
     let off: [f64; 2] = [if sub[0] == 1 { 0.25 } else { 0.0 }, 0.0]
-    if w.turn != 0 || w.flip {
-        let ts = (std.num.max(vw, vh) * two + 63 & ~63u64) + 64
-        let need = ts * std.num.max(vw, vh) * 3
-        if p.turned_n < need {
-            if p.turned != 0 { let _ = Own.munmap(p.turned, p.turned_n) }
-            p.turned = mine(need)
-            p.turned_n = need
-        }
-        if p.turned == 0 { return }
-        for c in 0..(if l.grey { 1u64 } else { 3 }) {
-            let (a, b) = if c == 0 { (vw, vh) } else { (cw, ch) }
-            let to = p.turned + ts * std.num.max(vw, vh) * c
-            turn_plane(at[c], step[if c == 0 { 0u64 } else { 1 }], a, b, to, ts, w.turn, w.flip, pic.wide)
-            at[c] = to
-        }
-        step = [ts, ts]
+    let bits = if pic.wide { l.bits.to_u64() } else { 8u64 }
+    let turned = w.turn != 0 || w.flip
+    let planes: [Plane; 3] = [Plane { at: at[0], step: step[0], w: vw, h: vh, turn: w.turn, flip: w.flip, wide: pic.wide, bits }, Plane { at: at[1], step: step[1], w: cw, h: ch, turn: w.turn, flip: w.flip, wide: pic.wide, bits }, Plane { at: at[2], step: step[1], w: cw, h: ch, turn: w.turn, flip: w.flip, wide: pic.wide, bits }]
+    if turned {
+        while p.turned.len() < 48 { p.turned.push(Raw { v: [0; 65600] }) }
         let x = if w.flip { -off[0] } else { off[0] }
         off = match w.turn { 1 => [0.0, x], 2 => [-x, 0.0], 3 => [0.0, -x], _ => [x, 0.0] }
         if w.turn & 1 == 1 {
@@ -427,7 +622,6 @@ priv fn Painter.all(mut p: Painter, pic: Pic, l: Look, w: Want) needs { std.Unsa
     let x0 = std.num.clamp(w.x, 0, w.w.to_i64())
     let x1 = std.num.clamp(w.x + w.pw.to_i64(), x0, w.w.to_i64())
     let (n, left) = ((x1 - x0).to_u64(), x0.to_u64())
-    if n > 16384 { return }
     let y0 = std.num.clamp(w.y, 0, w.h.to_i64()).to_u64()
     let y1 = std.num.clamp(w.y + w.ph.to_i64(), y0.to_i64(), w.h.to_i64()).to_u64()
     p.across[0].lay(vw, w.pw, x0 - w.x, n, 0.0)
@@ -437,60 +631,90 @@ priv fn Painter.all(mut p: Painter, pic: Pic, l: Look, w: Want) needs { std.Unsa
         p.across[1].lay_c(vw, cw, sub[0], w.pw, x0 - w.x, n, off[0])
         p.down[1].lay_c(vh, ch, sub[1], w.ph, y0.to_i64() - w.y, y1 - y0, off[1])
     }
-    let tables: [u64; 2] = [p.room + (KEEP * 3 + 6) * LONG * 4, p.room + (KEEP * 3 + 6) * LONG * 4 + 65 * LONG * 4]
-    for k in 0..2u64 { if k == 0 || !l.grey {
-        for i in 0..p.across[k].first.len() { p_p32(tables[k] + i * 4, p.across[k].first[i].to_u32()) }
-        for i in 0..p.across[k].by.len() { p_p32(tables[k] + LONG * 4 + i * 4, std.f32.to_bits(p.across[k].by[i])) }
-    } }
-    let m = Palette.new(l, w)
-    let one = LONG * 4
-    let raw = p.room + ASIDE * 4
-    let done: [u64; 3] = [p.room + one * 2, p.room + one * 3, p.room + one * 4]
-    let kept = p.room + one * 6
+    // Each apart from the rest: where one's read while another's written, nothing has to be
+    // copied to be sure that they aren't the same.
+    let (kept, raw, done, dots, turns) = (std.mem.take(mut p.kept), std.mem.take(mut p.raw), std.mem.take(mut p.done), std.mem.take(mut p.dots), std.mem.take(mut p.turned))
+    // How many lines of each plane are kept: a power of two that holds what's weighed at once.
+    let keep: u64 = 8
+    for k in 0..2u64 { while keep < p.down[k].n { keep *= 2 } }
+    while kept.len() < keep * 3 { kept.push(Row { v: [0; 32832] }) }
+    let m = Palette.new(l, w).inks()
     let have: [[i64; 64]; 3] = [[-1; 64]; 3]
-    if l.grey { for i in 0..(n + 8) {
-        p_p32(done[1] + i * 4, 0)
-        p_p32(done[2] + i * 4, 0)
-    } }
-    for y in 0..y0 { plain_line(w.to + y * w.step, w.w, w.around) }
+    let group: [u64; 3] = [std.u64.MAX; 3]
+    plain_line(mut dots[1], 0, w.w, w.around)
+    for y in 0..y0 { let _ = Own.put(w.to + y * w.step, dots[1].v[0..w.w * 4]) }
     for y in y0..y1 {
-        let lines: [u64; 3] = done
         for c in 0..(if l.grey { 1u64 } else { 3 }) {
             let k: u64 = if c == 0 { 0 } else { 1 }
             let (pw, ph) = if c == 0 { (vw, vh) } else { (cw, ch) }
-            let (first, taps) = (p.down[k].first[y - y0].to_i64(), std.num.min(p.down[k].n, KEEP))
-            let from: [u64; 64] = [0; 64]
+            let (first, taps) = (p.down[k].first[y - y0].to_i64(), p.down[k].n)
+            let skip = if p.across[k].same { (x0 - w.x).to_u64() } else { 0 }
+            let by = (y - y0) * p.down[k].wide * 2
+            if taps > 6 && !turned {
+                // Smaller: the lines first.
+                let from: [u64; 64] = [0; 64]
+                for j in 0..taps { from[j & 63] = at[c] + std.num.clamp(first + j.to_i64(), 0, ph.to_i64() - 1).to_u64() * step[k] }
+                weigh_plane(mem, from, p.down[k].by[by..by + taps * 2], taps, mut raw[0], pw, pic.wide, bits)
+                if p.across[k].same {
+                    part_of(raw[0], skip, mut done[c], n)
+                } else {
+                    onward(mut raw[0], pw)
+                    narrow(p.across[k], raw[0], mut done[c], n)
+                }
+                continue
+            }
+            let slots: [u64; 64] = [0; 64]
             for j in 0..taps {
                 let s = std.num.clamp(first + j.to_i64(), 0, ph.to_i64() - 1)
-                let slot = s.to_u64() % KEEP
-                let place = kept + (c * KEEP + slot) * one + ASIDE * 4
-                if have[c][slot] != s {
-                    have[c][slot] = s
-                    let src = at[c] + s.to_u64() * step[k]
-                    if p.across[k].same {
-                        numbers(src + (x0 - w.x).to_u64() * two, place, n, pic.wide)
-                    } else {
-                        numbers(src, raw, pw, pic.wide)
-                        stretch(tables[k], tables[k] + LONG * 4, p.across[k].wide, raw, place, n)
+                let slot = s.to_u64() & keep - 1
+                let place = c * keep + slot
+                slots[j & 63] = place
+                if have[c][slot & 63] == s { continue }
+                have[c][slot & 63] = s
+                let s = s.to_u64()
+                if turned {
+                    if group[c] != s / 16 {
+                        group[c] = s / 16
+                        turn_lines(mem, planes[c], s & ~15u64, mut turns, c * 16)
+                        for q in 0..16u64 { onward(mut turns[c * 16 + q], pw) }
                     }
+                    if p.across[k].same { part_of(turns[c * 16 + (s & 15)], skip, mut kept[place], n) } else { narrow(p.across[k], turns[c * 16 + (s & 15)], mut kept[place], n) }
+                    continue
                 }
-                from[j] = place
+                let src = at[c] + s * step[k]
+                if p.across[k].same {
+                    numbers(mem, src + skip * two, mut raw[0], n, pic.wide, bits)
+                    part_of(raw[0], 0, mut kept[place], n)
+                } else if !pic.wide && p.across[k].quick.len() > 0 {
+                    bytes_of(mem, src, mut raw[0], pw)
+                    enlarge(p.across[k].quick, raw[0], mut kept[place], n)
+                } else {
+                    numbers(mem, src, mut raw[0], pw, pic.wide, bits)
+                    onward(mut raw[0], pw)
+                    narrow(p.across[k], raw[0], mut kept[place], n)
+                }
             }
-            if taps == 1 { lines[c] = from[0] } else { weigh_lines(from, p.down[k].by[((y - y0) * p.down[k].wide)..((y - y0 + 1) * p.down[k].wide)], taps, done[c], n) }
+            weigh_lines(kept, slots, p.down[k].by[by..by + taps * 2], taps, mut done[c], n)
         }
         let to = w.to + y * w.step
-        plain_line(to, left, w.around)
-        screen(m, lines[0], lines[1], lines[2], to + left * 4, n, spread(y))
-        plain_line(to + (left + n) * 4, w.w - left - n, w.around)
-        if w.gamma != 1.0 { p.bent(to + left * 4, n, w.gamma) }
+        screen(m, y, done[0], done[1], done[2], mut dots[0], n)
+        if w.gamma != 1.0 { p.bent(mut dots[0], n, w.gamma) }
+        let _ = Own.put(to, dots[1].v[0..left * 4])
+        let _ = Own.put(to + left * 4, dots[0].v[0..n * 4])
+        let _ = Own.put(to + (left + n) * 4, dots[1].v[0..(w.w - left - n) * 4])
     }
-    for y in y1..w.h { plain_line(w.to + y * w.step, w.w, w.around) }
+    for y in y1..w.h { let _ = Own.put(w.to + y * w.step, dots[1].v[0..w.w * 4]) }
+    p.kept = move kept
+    p.raw = move raw
+    p.done = move done
+    p.dots = move dots
+    p.turned = move turns
 }
 
 /// Every second line of what each point stands for, all of its points across.
 @overflow(wrap)
-priv fn Painter.tiny(mut p: Painter, at: [u64; 3], step: [u64; 2], sub: [u64; 2], size: (u64, u64), m: Palette, w: Want, grey: bool) needs { std.Unsafe, Near } {
-    let sums = p.room
+priv fn Painter.tiny(mut p: Painter, mem: World, at: [u64; 3], step: [u64; 2], sub: [u64; 2], size: (u64, u64), m: Palette, w: Want, grey: bool) needs { Own } {
+    let sums: [u8; 32832] = [0; 32832]
     let out: [[f32; 512]; 3] = [[0.0; 512]; 3]
     for y in 0..w.h {
         for c in 0..(if grey { 1u64 } else { 3 }) {
@@ -499,8 +723,7 @@ priv fn Painter.tiny(mut p: Painter, at: [u64; 3], step: [u64; 2], sub: [u64; 2]
             let (a, b) = (y * ph / w.h, std.num.min(std.num.max((y + 1) * ph / w.h, y * ph / w.h + 1), ph))
             let x: u64 = 0
             while x < pw {
-                p_p32(sums + x * 2, 0)
-                p_pb(sums + x * 2, std.simd.i16x16.splat(0))
+                std.simd.i16x16.store(std.simd.i16x16.splat(0), mut sums, x * 2 & AT)
                 x += 16
             }
             let (row, rows): (u64, i32) = (a, 0)
@@ -508,7 +731,7 @@ priv fn Painter.tiny(mut p: Painter, at: [u64; 3], step: [u64; 2], sub: [u64; 2]
                 let from = at[c] + row * step[k]
                 x = 0
                 while x < pw {
-                    p_pb(sums + x * 2, std.simd.i16x16.wrapping_add(p_gb(sums + x * 2), std.simd.i16x16.widen_u8(p_g8x16(from + x))))
+                    std.simd.i16x16.store(std.simd.i16x16.load(sums, x * 2 & AT) + std.simd.i16x16.widen_u8(a_g8x16(mem, from + x)), mut sums, x * 2 & AT)
                     x += 16
                 }
                 rows += 1
@@ -517,17 +740,18 @@ priv fn Painter.tiny(mut p: Painter, at: [u64; 3], step: [u64; 2], sub: [u64; 2]
             for i in 0..w.w {
                 let (l, r) = (i * pw / w.w, std.num.max((i + 1) * pw / w.w, i * pw / w.w + 1))
                 let s: i32 = 0
-                for j in l..r { s += p_g16(sums + j * 2).to_i32() }
+                for j in l..r { s += std.bytes.load_u16_le(sums, j * 2 & AT).to_i16().to_i32() }
                 out[c][i] = s.to_f32() / (rows * (r - l).to_i32()).to_f32()
             }
         }
         for i in 0..w.w {
-            let (yy, u, v) = (out[0][i] * m.y, if grey { 128.0 } else { out[1][i] }, if grey { 128.0 } else { out[2][i] })
-            let r = std.num.clamp(yy + v * m.rv + u * m.ru + m.off[0], 0.0, 255.0).to_u32()
-            let g = std.num.clamp(yy + v * m.gv + u * m.gu + m.off[1], 0.0, 255.0).to_u32()
-            let b = std.num.clamp(yy + v * m.bv + u * m.bu + m.off[2], 0.0, 255.0).to_u32()
-            p_p32(w.to + y * w.step + i * 4, 0xFF000000 | r << 16 | g << 8 | b)
+            let (yy, u, v) = (out[0][i] * m.y.to_f32(), if grey { 128.0 } else { out[1][i] }, if grey { 128.0 } else { out[2][i] })
+            let r = std.num.clamp(yy + v * m.v[0].to_f32() + u * m.u[0].to_f32() + m.off[0].to_f32(), 0.0, 255.0).to_u32()
+            let g = std.num.clamp(yy + v * m.v[1].to_f32() + u * m.u[1].to_f32() + m.off[1].to_f32(), 0.0, 255.0).to_u32()
+            let b = std.num.clamp(yy + v * m.v[2].to_f32() + u * m.u[2].to_f32() + m.off[2].to_f32(), 0.0, 255.0).to_u32()
+            std.bytes.store_u32_le_slice(mut p.dots[0].v, i * 4, 0xFF000000 | r << 16 | g << 8 | b)
         }
+        let _ = Own.put(w.to + y * w.step, p.dots[0].v[0..w.w * 4])
     }
 }
 
@@ -547,14 +771,14 @@ priv fn Taps.lay_odd(mut t: Taps, all: u64, n: u64, out: u64, from: i64, count: 
 }
 
 @overflow(wrap)
-priv fn Painter.bent(mut p: Painter, at: u64, n: u64, by: f32) needs { std.Unsafe, Near } {
+priv fn Painter.bent(mut p: Painter, mut dots: Dots, n: u64, by: f32) {
     if p.curve.len() == 0 || p.bend != by {
         p.bend = by
         p.curve = []
         for i in 0..256u64 { p.curve.push(((i.to_f64() / 255.0).pow(1.0 / by.to_f64()) * 255.0 + 0.5).to_u8()) }
     }
     for i in 0..n {
-        let v = p_g32(at + i * 4)
-        p_p32(at + i * 4, 0xFF000000 | p.curve[(v >> 16 & 255).to_u64()].to_u32() << 16 | p.curve[(v >> 8 & 255).to_u64()].to_u32() << 8 | p.curve[(v & 255).to_u64()].to_u32())
+        let v = std.bytes.load_u32_le(dots.v, i * 4 & 65535)
+        std.bytes.store_u32_le_slice(mut dots.v, i * 4 & 65535, 0xFF000000 | p.curve[(v >> 16 & 255).to_u64()].to_u32() << 16 | p.curve[(v >> 8 & 255).to_u64()].to_u32() << 8 | p.curve[(v & 255).to_u64()].to_u32())
     }
 }
