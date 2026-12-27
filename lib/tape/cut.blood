@@ -1,0 +1,361 @@
+/// A stretch of a film as an MP4 of its own. Nothing is made anew: the packets are copied as they
+/// are, from the whole picture before the beginning on, and the file says which part of them to
+/// show. So it takes as long as copying, and loses nothing.
+namespace tape
+
+/// Where the pieces go: `at` from the beginning of the file.
+pub shareable service Sink {
+    fn write(at: u64, d: [u8]) -> bool;
+}
+
+/// What's known of one packet that went into the file.
+@derive(Copy)
+priv struct Kept { at: u64, size: u32, time: i64, long: i64, key: bool }
+
+priv struct Lane { from: u64, all: Vec<Kept>, over: bool, after: u64 }
+
+/// Whether a track can go into an MP4 as it is.
+pub fn Track.fits(t: Track) -> bool { match t.code { .H264 | .H265 | .Av1 | .Aac => t.setup.len() > 4 || t.code == .Aac && t.setup.len() >= 2, .Mp3 => true, _ => false } }
+
+/// Writes what lies between `from` and `to`. `which`: the tracks. What's wrong, if anything.
+pub fn Tape.cut(mut t: Tape, from: i64, to: i64, which: Vec<u64>) -> str needs { Source, Sink } {
+    let lanes: Vec<Lane> = []
+    let video: Option<u64> = .None
+    for k in which { if t.tracks[k].fits() {
+        if t.tracks[k].sort == .Video { if video is .Some(_) { continue } else { video = .Some(k) } }
+        lanes.push(Lane { from: k, all: [], over: false, after: 0 })
+    } }
+    if lanes.len() == 0 { return "nothing in it can go into an MP4 as it is" }
+    t.unmute()
+    let _ = t.seek(from)
+    let head = std.bytes.of_str("....ftypisom....isomiso2mp41....mdat........")
+    number(mut head, 0, 28, 4)
+    number(mut head, 12, 512, 4)
+    // The size of what follows is written over this at the end.
+    number(mut head, 28, 1, 4)
+    let at = head.len()
+    if !Sink.write(0, head) { return "it can't be written" }
+    let bag: Vec<u8> = []
+    loop {
+        let more = t.packet()
+        let Some(p) = move more else { break }
+        let l = lanes.len()
+        for i in 0..lanes.len() { if lanes[i].from == p.track { l = i } }
+        if l == lanes.len() || lanes[l].over { continue }
+        let seen = video is .Some(v) && v == p.track
+        if seen {
+            if lanes[l].all.len() == 0 && !p.key { continue }
+            // Pictures that are shown before the end may come after one that's shown behind it.
+            if p.time >= to {
+                lanes[l].after += 1
+                if p.key || lanes[l].after > 20 {
+                    lanes[l].over = true
+                    if done(lanes) { break }
+                    continue
+                }
+            }
+        } else {
+            // One more before the first: a decoder needs it to get going.
+            if p.time + p.long * 2 <= from { continue }
+            if p.time >= to {
+                lanes[l].over = true
+                if done(lanes) { break }
+                continue
+            }
+        }
+        lanes[l].all.push(Kept { at: at + bag.len(), size: p.d.len().to_u32(), time: p.time, long: p.long, key: p.key })
+        bag.push_bytes(p.d)
+        if bag.len() >= 4 << 20 {
+            if !Sink.write(at, bag) { return "there's no room for it" }
+            at += bag.len()
+            bag = []
+        }
+    }
+    if !Sink.write(at, bag) { return "there's no room for it" }
+    at += bag.len()
+    let size: Vec<u8> = Vec.filled(8, 0u8)
+    number(mut size, 0, at - 28, 8)
+    let _ = Sink.write(36, size)
+    if video is .Some(_) { if lanes[0].all.len() == 0 && lanes.len() == 1 { return "there's nothing at that time" } }
+    let index = std.bytes.of_str("")
+    let long = std.num.max(to - from, 1)
+    boxed(mut index, "moov", |mut b: Vec<u8>| {
+        boxed(mut b, "mvhd", |mut b: Vec<u8>| {
+            put(mut b, 1 << 24, 4)
+            put(mut b, 0, 16)
+            put(mut b, 1_000_000, 4)
+            put(mut b, long.to_u64(), 8)
+            put(mut b, 0x10000, 4)
+            put(mut b, 0x0100, 2)
+            put(mut b, 0, 10)
+            square(mut b, 0)
+            put(mut b, 0, 24)
+            put(mut b, lanes.len() + 1, 4)
+        })
+        for i in 0..lanes.len() { if lanes[i].all.len() > 0 { lane(mut b, t.tracks[lanes[i].from], lanes[i].all, i + 1, from, to) } }
+    })
+    if Sink.write(at, index) { "" } else { "there's no room for it" }
+}
+
+priv fn done(l: Vec<Lane>) -> bool {
+    for x in l { if !x.over { return false } }
+    true
+}
+
+priv fn number(mut d: [u8], at: u64, v: u64, n: u64) { for i in 0..n { d[at + i] = (v >> (8 * (n - 1 - i)) & 255).to_u8() } }
+priv fn put(mut b: Vec<u8>, v: u64, n: u64) { for i in 0..n { b.push(if n - 1 - i >= 8 { 0 } else { (v >> (8 * (n - 1 - i)) & 255).to_u8() }) } }
+
+/// A box with whatever `fill` puts into it.
+priv fn boxed(mut b: Vec<u8>, name: str, fill: |mut Vec<u8>| -> ()) {
+    let from = b.len()
+    put(mut b, 0, 4)
+    b.push_bytes(std.bytes.of_str(name))
+    fill(mut b)
+    let n = b.len() - from
+    number(mut b, from, n, 4)
+}
+
+/// How the picture is turned, in quarters.
+priv fn square(mut b: Vec<u8>, turn: u32) {
+    let (one, less): (u64, u64) = (0x10000, 0xFFFF0000)
+    let m: [u64; 4] = match turn { 90 => [0, one, less, 0], 180 => [less, 0, 0, less], 270 => [0, less, one, 0], _ => [one, 0, 0, one] }
+    put(mut b, m[0], 4)
+    put(mut b, m[1], 4)
+    put(mut b, 0, 4)
+    put(mut b, m[2], 4)
+    put(mut b, m[3], 4)
+    put(mut b, 0, 12)
+    put(mut b, 0x40000000, 4)
+}
+
+priv fn lane(mut b: Vec<u8>, t: Track, all: Vec<Kept>, id: u64, from: i64, to: i64) {
+    let seen = t.sort == .Video
+    let n = all.len()
+    let scale: u64 = if seen { 1_000_000 } else { std.num.max(t.rate, 8000).to_u64() }
+    // When each is due at the decoder: the times in their order, early enough that none is shown
+    // before it's there.
+    let due: Vec<i64> = []
+    let shown: Vec<i64> = []
+    if seen {
+        for x in all { due.push(x.time) }
+        due.sort_unstable()
+        let early: i64 = 0
+        for i in 0..n { early = std.num.max(early, due[i] - all[i].time) }
+        for i in 0..n {
+            due[i] -= early
+            shown.push(all[i].time)
+        }
+        due.push(due[n - 1] + (if n > 1 { due[n - 1] - due[n - 2] } else { std.num.max(all[0].long, 1) }))
+    } else {
+        // Packets of sound are all of a length, whatever the times in the file were rounded to.
+        let one: i64 = if t.code == .Mp3 { if t.rate >= 32000 { 1152 } else { 576 } } else { 1024 }
+        let even = true
+        if n > 1 {
+            let mean = (all[n - 1].time - all[0].time).to_f64() * scale.to_f64() / 1e6 / (n - 1).to_f64()
+            even = (mean - one.to_f64()).abs() < 2.0
+        }
+        for i in 0..n + 1 {
+            let x = if even { one * i.to_i64() } else if i < n { ((all[i].time - all[0].time).to_f64() * scale.to_f64() / 1e6 + 0.5).to_i64() } else { due[n - 1] + one }
+            due.push(x)
+        }
+    }
+    let base = due[0]
+    let long = to - from
+    boxed(mut b, "trak", |mut b: Vec<u8>| {
+        boxed(mut b, "tkhd", |mut b: Vec<u8>| {
+            put(mut b, 1 << 24 | 3, 4)
+            put(mut b, 0, 16)
+            put(mut b, id, 4)
+            put(mut b, 0, 4)
+            put(mut b, long.to_u64(), 8)
+            put(mut b, 0, 8)
+            put(mut b, 0, 2)
+            put(mut b, if seen { 0 } else { 1 }, 2)
+            put(mut b, if seen { 0 } else { 0x100 }, 2)
+            put(mut b, 0, 2)
+            square(mut b, if seen { t.turn } else { 0 })
+            put(mut b, (if !seen { 0 } else if t.show[0] > 0 { t.show[0] } else { t.w }).to_u64() << 16, 4)
+            put(mut b, (if !seen { 0 } else if t.show[1] > 0 { t.show[1] } else { t.h }).to_u64() << 16, 4)
+        })
+        // From when to when to show it.
+        boxed(mut b, "edts", |mut b: Vec<u8>| boxed(mut b, "elst", |mut b: Vec<u8>| {
+            let first = if seen { shown[0] } else { all[0].time }
+            for i in 0..shown.len() { first = std.num.min(first, shown[i]) }
+            // Sound may begin later than the stretch does.
+            let late = std.num.max(first - from, 0)
+            put(mut b, 1 << 24, 4)
+            put(mut b, if late > 1000 { 2 } else { 1 }, 4)
+            if late > 1000 {
+                put(mut b, late.to_u64(), 8)
+                put(mut b, 0xFFFF_FFFF_FFFF_FFFF, 8)
+                put(mut b, 0x10000, 4)
+            } else { late = 0 }
+            put(mut b, std.num.max(long - late, 1).to_u64(), 8)
+            let at = std.num.max(from, first)
+            put(mut b, std.num.max(if seen { at - base } else { ((at - all[0].time).to_f64() * scale.to_f64() / 1e6 + 0.5).to_i64() }, 0).to_u64(), 8)
+            put(mut b, 0x10000, 4)
+        }))
+        boxed(mut b, "mdia", |mut b: Vec<u8>| {
+            boxed(mut b, "mdhd", |mut b: Vec<u8>| {
+                put(mut b, 1 << 24, 4)
+                put(mut b, 0, 16)
+                put(mut b, scale, 4)
+                put(mut b, (due[n] - base).to_u64(), 8)
+                let l = std.bytes.of_str(t.lang)
+                let word: u64 = 0
+                for i in 0..3u64 { word = word << 5 | (if l.len() == 3 && l[i] > 96 && l[i] < 123 { l[i] - 96 } else { b"und"[i] - 96 }).to_u64() }
+                put(mut b, word, 2)
+                put(mut b, 0, 2)
+            })
+            boxed(mut b, "hdlr", |mut b: Vec<u8>| {
+                put(mut b, 0, 8)
+                b.push_bytes(if seen { b"vide" } else { b"soun" })
+                put(mut b, 0, 13)
+            })
+            boxed(mut b, "minf", |mut b: Vec<u8>| {
+                if seen { boxed(mut b, "vmhd", |mut b: Vec<u8>| {
+                    put(mut b, 1, 4)
+                    put(mut b, 0, 8)
+                }) } else { boxed(mut b, "smhd", |mut b: Vec<u8>| put(mut b, 0, 8)) }
+                boxed(mut b, "dinf", |mut b: Vec<u8>| boxed(mut b, "dref", |mut b: Vec<u8>| {
+                    put(mut b, 0, 4)
+                    put(mut b, 1, 4)
+                    boxed(mut b, "url ", |mut b: Vec<u8>| put(mut b, 1, 4))
+                }))
+                boxed(mut b, "stbl", |mut b: Vec<u8>| tables(mut b, t, all, due, shown, base))
+            })
+        })
+    })
+}
+
+priv fn tables(mut b: Vec<u8>, t: Track, all: Vec<Kept>, due: Vec<i64>, shown: Vec<i64>, base: i64) {
+    let n = all.len()
+    boxed(mut b, "stsd", |mut b: Vec<u8>| {
+        put(mut b, 0, 4)
+        put(mut b, 1, 4)
+        kind_box(mut b, t)
+    })
+    boxed(mut b, "stts", |mut b: Vec<u8>| {
+        let steps: Vec<i64> = []
+        for i in 0..n { steps.push(due[i + 1] - due[i]) }
+        runs(mut b, steps)
+    })
+    if t.sort == .Video {
+        boxed(mut b, "ctts", |mut b: Vec<u8>| {
+            let steps: Vec<i64> = []
+            for i in 0..n { steps.push(shown[i] - due[i]) }
+            runs(mut b, steps)
+        })
+        boxed(mut b, "stss", |mut b: Vec<u8>| {
+            let keys: u64 = 0
+            for x in all { if x.key { keys += 1 } }
+            put(mut b, 0, 4)
+            put(mut b, keys, 4)
+            for i in 0..n { if all[i].key { put(mut b, i + 1, 4) } }
+        })
+    }
+    // Packets that lie one behind the other are a chunk.
+    let chunks: Vec<(u64, u64)> = []
+    let end: u64 = 0
+    for x in all {
+        if x.at != end || chunks.len() == 0 { chunks.push((x.at, 0)) }
+        chunks[chunks.len() - 1].1 += 1
+        end = x.at + x.size.to_u64()
+    }
+    boxed(mut b, "stsc", |mut b: Vec<u8>| {
+        let rows: Vec<(u64, u64)> = []
+        for i in 0..chunks.len() { if i == 0 || chunks[i].1 != chunks[i - 1].1 { rows.push((i + 1, chunks[i].1)) } }
+        put(mut b, 0, 4)
+        put(mut b, rows.len(), 4)
+        for r in rows {
+            put(mut b, r.0, 4)
+            put(mut b, r.1, 4)
+            put(mut b, 1, 4)
+        }
+    })
+    boxed(mut b, "stsz", |mut b: Vec<u8>| {
+        put(mut b, 0, 8)
+        put(mut b, n, 4)
+        for x in all { put(mut b, x.size.to_u64(), 4) }
+    })
+    boxed(mut b, "co64", |mut b: Vec<u8>| {
+        put(mut b, 0, 4)
+        put(mut b, chunks.len(), 4)
+        for c in chunks { put(mut b, c.0, 8) }
+    })
+}
+
+/// Numbers with how often each comes in a row.
+priv fn runs(mut b: Vec<u8>, all: Vec<i64>) {
+    let rows: Vec<(u64, i64)> = []
+    for x in all {
+        let k = rows.len()
+        if k > 0 && rows[k - 1].1 == x { rows[k - 1].0 += 1 } else { rows.push((1, x)) }
+    }
+    put(mut b, 0, 4)
+    put(mut b, rows.len(), 4)
+    for r in rows {
+        put(mut b, r.0, 4)
+        put(mut b, std.num.max(r.1, 0).to_u64(), 4)
+    }
+}
+
+priv fn kind_box(mut b: Vec<u8>, t: Track) {
+    if t.sort == .Video {
+        let (name, inner) = match t.code { .H265 => ("hvc1", "hvcC"), .Av1 => ("av01", "av1C"), _ => ("avc1", "avcC") }
+        boxed(mut b, name, |mut b: Vec<u8>| {
+            put(mut b, 1, 8)
+            put(mut b, 0, 16)
+            put(mut b, t.w.to_u64(), 2)
+            put(mut b, t.h.to_u64(), 2)
+            put(mut b, 0x480000, 4)
+            put(mut b, 0x480000, 4)
+            put(mut b, 0, 4)
+            put(mut b, 1, 2)
+            put(mut b, 0, 32)
+            put(mut b, 24, 2)
+            put(mut b, 0xFFFF, 2)
+            boxed(mut b, inner, |mut b: Vec<u8>| b.push_bytes(t.setup))
+            if t.show[0] > 0 && t.show[1] > 0 && t.w > 0 && t.h > 0 {
+                let (x, y) = (t.show[0].to_u64() * t.h.to_u64(), t.show[1].to_u64() * t.w.to_u64())
+                if x != y { boxed(mut b, "pasp", |mut b: Vec<u8>| {
+                    put(mut b, x, 4)
+                    put(mut b, y, 4)
+                }) }
+            }
+        })
+        return
+    }
+    boxed(mut b, "mp4a", |mut b: Vec<u8>| {
+        put(mut b, 1, 8)
+        put(mut b, 0, 8)
+        put(mut b, t.channels.to_u64(), 2)
+        put(mut b, 16, 2)
+        put(mut b, 0, 4)
+        put(mut b, (if t.rate < 65536 { t.rate } else { 0 }).to_u64() << 16, 4)
+        boxed(mut b, "esds", |mut b: Vec<u8>| {
+            let s: [u8] = if t.code == .Mp3 { b"" } else { t.setup }
+            let own = if s.len() > 0 { s.len() + 2 } else { 0 }
+            put(mut b, 0, 4)
+            put(mut b, 3, 1)
+            put(mut b, 3 + 2 + 13 + own + 3, 1)
+            put(mut b, 1, 2)
+            put(mut b, 0, 1)
+            put(mut b, 4, 1)
+            put(mut b, 13 + own, 1)
+            put(mut b, if t.code == .Mp3 { 0x6B } else { 0x40 }, 1)
+            put(mut b, 0x15, 1)
+            put(mut b, 0, 3)
+            put(mut b, t.bits, 4)
+            put(mut b, t.bits, 4)
+            if own > 0 {
+                put(mut b, 5, 1)
+                put(mut b, s.len(), 1)
+                b.push_bytes(s)
+            }
+            put(mut b, 6, 1)
+            put(mut b, 1, 1)
+            put(mut b, 2, 1)
+        })
+    })
+}

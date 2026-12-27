@@ -17,3 +17,50 @@ pub layer Opened(fd: i32, size: u64): tape.Source needs { std.os.Libc } {
     }
     fn long() -> u64 { size }
 }
+
+/// A file that's written, a piece at a time.
+pub layer Saved(fd: i32): tape.Sink needs { kernel.Calls } {
+    fn write(at: u64, d: [u8]) -> bool {
+        let have: u64 = 0
+        while have < d.len() {
+            let got = try kernel.Calls.pwrite(fd, d[have..d.len()], (at + have).to_i64())
+            let Ok(k) = got else { return false }
+            if k <= 0 { return false }
+            have += k.to_u64()
+        }
+        true
+    }
+}
+
+/// Copies what lies between two times of a film into an MP4 of its own; `to` is -1 for the end.
+/// `sound`: which track of it, or -1 for all. What's wrong, if anything.
+pub fn cut(path: [u8], into: [u8], from: i64, to: i64, sound: i64) -> str needs { std.os.Libc, kernel.Calls } {
+    let Some(m) = disk.stat(path) else { return "it isn't there" }
+    let opened = try std.os.open_bytes(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)
+    let Ok(fd) = move opened else { return "it can't be read" }
+    let made = try std.os.open_bytes(into, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o644)
+    let Ok(out) = move made else {
+        std.os.close_quiet(move fd)
+        return "it can't be written there"
+    }
+    let (a, b) = (fd.borrow().raw_fd(), out.borrow().raw_fd())
+    let wrong = provide { Opened(a, m.size), Saved(b) } { cut_open(from, to, sound) }
+    std.os.close_quiet(move fd)
+    std.os.close_quiet(move out)
+    if wrong != "" { let _ = try std.os.unlink_bytes(into) }
+    wrong
+}
+
+priv fn cut_open(from: i64, to: i64, sound: i64) -> str needs { tape.Source, tape.Sink } {
+    let got = try tape.open()
+    let Ok(x) = move got else { return "this isn't a film or sound we know" }
+    let t = move x
+    let which: Vec<u64> = []
+    if t.pictures() is .Some(v) {
+        if !t.tracks[v].fits() { return "${t.tracks[v].name} can't be cut yet" }
+        which.push(v)
+    }
+    for i in 0..t.tracks.len() { if t.tracks[i].sort == .Sound && (sound < 0 || sound == i.to_i64()) { which.push(i) } }
+    if from >= t.long { return "it's shorter than that" }
+    t.cut(std.num.max(from, 0), if to < 0 { t.long } else { std.num.min(to, t.long) }, which)
+}
