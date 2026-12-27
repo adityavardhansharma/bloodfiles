@@ -21,6 +21,7 @@ fn Job4.for_eye(j: Job4, h: Head) -> Vec<u8> {
     for n in j.holds { w.n(n.to_u64()) }
     w.n(j.pic.slot.to_u64())
     w.n(j.poc.to_u64())
+    w.n(OLD)
     w.bytes(j.seq.raw)
     if j.parts.len() > 0 { w.bytes(j.parts[0].set) } else { w.n(0) }
     let whole = true
@@ -39,6 +40,54 @@ fn Job4.for_eye(j: Job4, h: Head) -> Vec<u8> {
     move d
 }
 
+/// The kinds of film the card may know: a bit for each. H.265 has one for ten bits.
+const OLD: u64 = 1
+const NEW: u64 = 2
+const DEEP: u64 = 4
+
+/// The same for H.265. `olds`: all that are kept; `sets`: those it copies from.
+fn Job5.for_eye(j: Job5, h: Head5, kind: u8, olds: Vec<Kept5>, sets: [Vec<From>; 3]) -> Vec<u8> {
+    let n: u64 = 4096
+    for p in j.parts { n += p.d.len() + 8 }
+    let w = Words { d: Vec.with_capacity(n) }
+    w.n(FOR_EYE)
+    w.pic(j.pic)
+    w.n(j.holds.len() + 1)
+    for n in j.holds { w.n(n.to_u64()) }
+    w.n(j.pic.slot.to_u64())
+    w.n(j.poc.to_u64())
+    w.n(NEW)
+    w.bytes(j.seq)
+    if j.parts.len() > 0 { w.bytes(j.parts[0].set) } else { w.n(0) }
+    w.n(kind.to_u64())
+    w.n(if h.own { 1 } else { 0 })
+    w.n(h.past_of)
+    w.n(h.past_bits)
+    for l in 0..3u64 {
+        w.n(std.num.min(sets[l].len(), 8))
+        for i in 0..std.num.min(sets[l].len(), 8) { w.n(sets[l][i].pic.slot.to_u64()) }
+    }
+    w.n(olds.len())
+    for k in olds {
+        w.n(k.pic.slot.to_u64())
+        w.n(0)
+        w.n(if k.long { 1 } else { 0 })
+        w.n(k.poc.to_u64())
+    }
+    w.n(j.parts.len())
+    for p in j.parts { w.bytes(p.d) }
+    let Words { d } = move w
+    move d
+}
+
+/// Which of the kinds a film is that the card's reader could do; 0 when it's none.
+fn Seq5.for_eye(s: Seq5) -> u64 {
+    if s.grey || s.bd != s.bdc || (s.bd != 8 && s.bd != 10) || s.w < 128 || s.h < 128 || s.w > 8192 || s.h > 4352 || s.raw.len() < 4 { return 0 }
+    let profile = s.raw[3] & 31
+    if profile != 1 && profile != 2 { return 0 }
+    if s.bd == 8 { NEW } else { DEEP }
+}
+
 /// Whether the card's reader is there for films like this one.
 fn Seq.for_eye(s: Seq) -> bool { !s.grey && s.bd == 8 && s.bdc == 8 && s.whole && s.mw <= 256 && s.raw.len() > 4 && (s.raw[1] == 100 || s.raw[1] == 77 || (s.raw[1] == 66 && s.raw[2] & 0x40 != 0)) }
 
@@ -46,7 +95,9 @@ fn Seq.for_eye(s: Seq) -> bool { !s.grey && s.bd == 8 && s.bdc == 8 && s.whole &
 @derive(Copy)
 pub struct Sharp { pub jobs: Queue, mine: u64 }
 pub fn Crew.sharp(c: Crew) -> Sharp { Sharp { jobs: Queue.eye(c.ground.at), mine: c.ground.at + HANDS_AT + EYE * 1024 } }
-pub fn Sharp.ready(s: Sharp) -> bool needs { Own } { number(s.mine + 40) == 1 }
+pub fn Sharp.ready(s: Sharp) -> bool needs { Own } { number(s.mine + 40) != 0 }
+/// Which kinds of film it can read, to be told to a `Front`.
+pub fn Sharp.can(s: Sharp) -> u64 needs { Own } { number(s.mine + 40) }
 
 /// Hands a job of `Front4` to whom it's for.
 pub fn Sharp.give(s: Sharp, d: [u8], makers: Queue) needs { Own } { if d.len() > 8 && std.bytes.load_u64_le(d, 0) == FOR_EYE { s.jobs.push(d) } else { makers.push(d) } }
@@ -105,10 +156,10 @@ fn with_eye(ground: u64) needs { std.Unsafe, Near, Own, gpu.Far } {
     let mine = ground + HANDS_AT + EYE * 1024
     let file = number(mine + 32).to_i32()
     if gpu.Far.fcntl(file, 1033, 2) != 0 { return }
-    let got = gpu.Eye.open(100)
+    let got = gpu.Eye.open()
     let Some(e) = move got else { return }
     let l = Look4 { eye: move e, file, known: [], ground, way: std.VecDeque.new<Way>(), pool: Pool { at: ground + POOL_AT } }
-    set_number(mine + 40, 1)
+    set_number(mine + 40, l.eye.can())
     let jobs = Queue.eye(ground)
     let (d, turn): (Vec<u8>, u64) = ([], 0)
     loop {
@@ -143,17 +194,13 @@ priv fn Look4.begin(mut l: Look4, d: [u8], note: u64) -> bool needs { std.Unsafe
     for k in 0..many { set_number(at + 16 + k * 8, r.n(d)) }
     set_number(at, pic.done)
     let poc = r.n(d).to_i32()
+    let new = r.n(d) == NEW
     let (a, b) = r.span(d)
     let (x, y) = r.span(d)
     let (raw, set) = (d[a..b], d[x..y])
+    if new { return l.begin5(d, mut r, pic, note, poc, raw, set) }
     let now = gpu.Now { mark: pic.slot, num: r.n(d).to_u32(), fresh: r.n(d) == 1, idr: r.n(d).to_u32(), kept: r.n(d) == 1, whole: r.n(d) == 1, poc }
-    let before: Vec<gpu.Before> = []
-    for _ in 0..std.num.min(r.n(d), 40) { before.push(gpu.Before { mark: r.n(d).to_u32(), num: r.n(d).to_u32(), long: r.n(d) == 1, poc: r.n(d).to_i32() }) }
-    let parts: Vec<Vec<u8>> = []
-    for _ in 0..r.n(d) {
-        let (a, b) = r.span(d)
-        parts.push(d[a..b].to_vec())
-    }
+    let (before, parts) = rest_of(d, mut r)
     let got = try Seq.read(raw)
     let Ok(s) = move got else { return false }
     let (id, seq) = move s
@@ -172,14 +219,112 @@ priv fn Look4.begin(mut l: Look4, d: [u8], note: u64) -> bool needs { std.Unsafe
         arith: p.arith, bottom: p.bottom, many: [p.many[0].to_u32(), p.many[1].to_u32()], weighted: p.weighted, both: p.both, qp: p.qp, cb: p.cb, cr: p.cr, told: p.told, alone: p.alone, again: p.again, eight: p.eight
         lists: if lists.len() == 8 { move lists } else { [] }
     }
+    l.goes(pic, note, raw, set, gpu.Film.Old { seq: move q, set: move t }, now, gpu.NewNow {}, before, parts)
+}
+
+/// The pictures that stay, and the pieces of this one.
+priv fn rest_of(d: [u8], mut r: Reader) -> (Vec<gpu.Before>, Vec<Vec<u8>>) {
+    let before: Vec<gpu.Before> = []
+    for _ in 0..std.num.min(r.n(d), 40) { before.push(gpu.Before { mark: r.n(d).to_u32(), num: r.n(d).to_u32(), long: r.n(d) == 1, poc: r.n(d).to_i32() }) }
+    let parts: Vec<Vec<u8>> = []
+    for _ in 0..r.n(d) {
+        let (a, b) = r.span(d)
+        parts.push(d[a..b].to_vec())
+    }
+    (move before, move parts)
+}
+
+/// Tells the card.
+priv fn Look4.goes(mut l: Look4, pic: Pic, note: u64, raw: [u8], set: [u8], film: gpu.Film, now: gpu.Now, new: gpu.NewNow, before: Vec<gpu.Before>, parts: Vec<Vec<u8>>) -> bool needs { std.Unsafe, Near, Own, gpu.Far } {
     let Some(piece) = l.sees(pic) else { return false }
     let key = raw.to_vec()
     key.push_bytes(set)
     let to = gpu.Goes { to: piece, y: pic.y - pic.base, u: pic.u - pic.base, v: pic.v - pic.base, ys: pic.ys, cs: pic.cs }
-    let Some(n) = l.eye.see(key, q, t, now, before, parts, to) else { return false }
+    let Some(n) = l.eye.see(key, film, now, new, before, parts, to) else { return false }
     l.way.push_back(Way { n, pic, note })
     true
 }
+
+priv fn flag(on: bool, n: u32) -> u32 { if on { 1u32 << n } else { 0 } }
+
+/// Two of the largest kind, as the card wants them.
+priv fn Scales5.told(s: Scales5) -> gpu.NewLists {
+    let (eight, first): (Vec<Vec<u8>>, Vec<u8>) = ([], [])
+    for i in [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15] {
+        eight.push(s.rest[i].clone())
+        if i > 5 { first.push(s.dc[i]) }
+    }
+    gpu.NewLists { four: s.four.clone(), eight, first }
+}
+
+/// How large each of `n` rows or columns of `all` blocks is.
+priv fn shares(told: Vec<u64>, n: u64, all: u64) -> Vec<u32> {
+    let (out, left): (Vec<u32>, u64) = ([], all)
+    for i in 0..n {
+        let k = if i + 1 == n { left } else if told.len() > 0 { told[i] } else { (i + 1) * all / n - i * all / n }
+        out.push(std.num.clamp(k, 1, 65535).to_u32())
+        left -= std.num.min(k, left)
+    }
+    move out
+}
+
+priv fn Look4.begin5(mut l: Look4, d: [u8], mut r: Reader, pic: Pic, note: u64, poc: i32, raw: [u8], set: [u8]) -> bool needs { std.Unsafe, Near, Own, gpu.Far } {
+    let kind = r.n(d)
+    let new = gpu.NewNow { key: kind >= 16, idr: kind == 19 || kind == 20, own: r.n(d) == 1, past_of: r.n(d).to_u32(), past_bits: r.n(d).to_u32() }
+    for l in 0..3u64 { for i in 0..std.num.min(r.n(d), 8) { new.past[l][i] = r.n(d).to_u32() } }
+    let (before, parts) = rest_of(d, mut r)
+    let got = try Seq5.read(raw)
+    let Ok(got) = move got else { return false }
+    let (id, s) = move got
+    let got = try Set5.read(set)
+    let Ok(got) = move got else { return false }
+    let (mine, p) = move got
+    let bare = film.plain(raw)
+    new.ids = [(bare[2] >> 4).to_u32(), id, mine]
+    let q = gpu.NewSeq {
+        marks: flag(s.scaled, 4) | flag(s.scaled, 5) | flag(s.amp, 6) | flag(s.sao, 7) | flag(s.pcm, 8) | flag(s.pcm_off, 9) | flag(s.long, 10) | flag(s.motion, 11) | flag(s.strong, 12)
+        w: s.w.to_u32(), h: s.h.to_u32(), deep: s.bd == 10, level: bare[14].to_u32(), profile: (bare[3] & 31).to_u32(), room: s.room.to_u32(), reorder: s.reorder.to_u32(), late: s.late.to_u32()
+    }
+    q.sizes[1] = bare[2] >> 1 & 7
+    let more = [s.bd - 8, s.bdc - 8, s.poc_bits.to_u32() - 4, s.min_cb - 3, s.ctb - s.min_cb, s.min_tb - 2, s.max_tb - s.min_tb, s.deep_inter, s.deep]
+    for i in 0..more.len() { q.sizes[3 + i] = more[i].to_u8() }
+    if s.pcm {
+        let more = [s.pcm_bits - 1, s.pcm_bits_c - 1, s.pcm_min - 3, s.pcm_max - s.pcm_min]
+        for i in 0..more.len() { q.sizes[14 + i] = more[i].to_u8() }
+    }
+    if s.lists is .Some(x) { q.lists = .Some(x.told()) }
+    for x in s.sets {
+        let o = gpu.NewPast { before: x.before.to_u32(), after: x.after.to_u32() }
+        for l in 0..2u64 {
+            let last: i32 = 0
+            for k in 0..(if l == 0 { x.before } else { x.after }) {
+                let at = if l == 0 { k } else { x.before + k }
+                o.far[l][k] = (((x.far[at] - last).abs() - 1).to_u32() & 0xFFFF).to_u16()
+                last = x.far[at]
+                if x.used[at] { o.used[l] |= 1u32 << k.to_u32() }
+            }
+        }
+        q.sets.push(o)
+    }
+    for i in 0..s.long_lsb.len() { q.longs.push((s.long_lsb[i], s.long_used[i])) }
+    let t = gpu.NewSet {
+        marks: flag(p.dependent, 0) | flag(p.output, 1) | flag(p.hide, 2) | flag(p.init, 3) | flag(p.alone, 4) | flag(p.skip, 5) | flag(p.delta, 6) | flag(p.slice_c, 7) | flag(p.weighted, 8) | flag(p.both, 9)
+            | flag(p.bypass, 10) | flag(p.tiles, 11) | flag(p.rows, 12) | flag(p.even, 13) | flag(p.over_tiles, 14) | flag(p.over_slices, 15) | flag(p.told, 16) | flag(p.can_override, 17) | flag(p.off, 18)
+            | flag(p.lists is .Some(_), 19) | flag(p.moves, 20) | flag(p.more, 21)
+    }
+    let more = [p.extra.to_i32(), p.many[0].to_i32() - 1, p.many[1].to_i32() - 1, p.qp - 26, p.delta_deep.to_i32(), p.cb, p.cr, p.beta / 2, p.tc / 2, p.merge.to_i32() - 2]
+    for i in 0..more.len() { t.sizes[3 + i] = low8(more[i]) }
+    if p.lists is .Some(x) { t.lists = .Some(x.told()) }
+    if p.tiles {
+        let side = 1u64 << s.ctb.to_u64()
+        t.cols = shares(p.widths, p.ncols, (s.w + side - 1) / side)
+        t.rows = shares(p.heights, p.nrows, (s.h + side - 1) / side)
+    }
+    let now = gpu.Now { mark: pic.slot, num: 0, fresh: new.idr, idr: 0, kept: true, whole: false, poc }
+    l.goes(pic, note, raw, set, gpu.Film.New { seq: move q, set: move t }, now, new, before, parts)
+}
+@overflow(wrap)
+priv fn low8(v: i32) -> u8 { (v & 255).to_u8() }
 
 /// The first of these bits is the first told.
 priv fn limits(v: u8) -> u32 {
