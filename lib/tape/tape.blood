@@ -1,0 +1,187 @@
+namespace tape
+
+/// Whatever is looked into: a file, or bytes at hand.
+pub shareable service Source {
+    /// `n` bytes from `at`; fewer at the end.
+    fn read(at: u64, n: u64) -> Vec<u8>;
+    /// How many there are.
+    fn long() -> u64;
+}
+
+@derive(std.Show)
+pub enum Trouble { Broken, Unknown }
+
+@derive(Copy, Eq)
+pub enum Sort { Video, Sound, Words, Other }
+
+@derive(Copy, Eq)
+pub enum Code { H264, H265, Vp8, Vp9, Av1, Mpeg2, Mpeg4, Jpeg, Aac, Mp3, Opus, Vorbis, Flac, Alac, Ac3, Eac3, Pcm, Srt, Ass, Vtt, Tx3g, Pgs, Other }
+
+/// Plain numbers of sound: how wide each is and what kind.
+@derive(Copy)
+pub struct Plain { pub bytes: u64 = 2, pub real: bool = false, pub big: bool = false, pub positive: bool = false }
+
+pub struct Track {
+    pub sort: Sort = .Other, pub code: Code = .Other, pub name: str = "", pub setup: Vec<u8> = []
+    /// How the container calls it.
+    pub id: u64 = 0
+    pub lang: str = "", pub title: str = "", pub usual: bool = true, pub forced: bool = false
+    pub w: u32 = 0, pub h: u32 = 0, pub turn: u32 = 0, pub fps: f64 = 0.0
+    /// How a picture is to be shown when its points aren't square.
+    pub show: [u32; 2] = [0; 2]
+    pub rate: u32 = 0, pub channels: u32 = 0, pub plain: Plain = Plain {}
+    /// Millionths of a second to leave out at the beginning, and bits a second when told.
+    pub skip: i64 = 0, pub bits: u64 = 0
+    priv strip: Vec<u8> = [], priv packed: bool = false, priv each: i64 = 0
+}
+
+@derive(Copy)
+struct Sample { at: u64, size: u32, shift: i32, time: i64, key: bool }
+
+/// Times are in millionths of a second.
+pub struct Packet { pub track: u64 = 0, pub time: i64 = 0, pub long: i64 = 0, pub key: bool = false, pub d: Vec<u8> = [] }
+
+pub struct Chapter { pub time: i64, pub name: str }
+
+@derive(Copy, Eq)
+enum Shape { Boxes, Clusters, Pages, Stream, Riff, Frames }
+
+/// An open file.
+pub struct Tape {
+    pub tracks: Vec<Track> = [], pub long: i64 = 0, pub chapters: Vec<Chapter> = [], pub title: str = "", pub artist: str = "", pub album: str = "", pub shape: str = ""
+    kind: Shape = .Boxes, size: u64 = 0
+    /// Bytes at hand, and where they begin.
+    win: Vec<u8> = [], win_at: u64 = 0
+    /// For each track every packet, when the file has a list of them; and which is next.
+    lists: Vec<Vec<Sample>> = [], next: Vec<u64> = []
+    /// Where reading goes on, when it doesn't; packets found and not given out yet.
+    at: u64 = 0, first: u64 = 0, scale: u64 = 1_000_000, cluster: i64 = 0, found: std.VecDeque<Packet> = std.VecDeque.new()
+    cues: Vec<(i64, u64)> = [], pages: Vec<Vec<u8>> = [], grain: Vec<i64> = [], count: u64 = 0, each: u64 = 0
+}
+
+/// How much is read at once.
+const WINDOW: u64 = 1 << 20
+
+/// Bytes from anywhere; what's read once stays at hand for a while.
+fn Tape.bytes(mut t: Tape, at: u64, n: u64) -> Vec<u8> needs { Source } {
+    if n >= WINDOW / 2 { return Source.read(at, n) }
+    if at < t.win_at || at + n > t.win_at + t.win.len() {
+        if at >= t.win_at && at + n <= t.win_at + t.win.len() { return [] }
+        t.win = Source.read(at, WINDOW)
+        t.win_at = at
+    }
+    let from = std.num.min(at - t.win_at, t.win.len())
+    t.win[from..std.num.min(from + n, t.win.len())].to_vec()
+}
+
+/// A number of `n` bytes, the largest first; zeros beyond the end.
+fn be(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v << 8 | (if at + i < d.len() { d[at + i].to_u64() } else { 0 }) }
+    v
+}
+/// The same with the smallest first.
+fn le(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v |= (if at + i < d.len() { d[at + i].to_u64() } else { 0 }) << (8 * i) }
+    v
+}
+
+/// Words as they stand, without what's around them.
+fn text(d: [u8]) -> str {
+    let n = d.len()
+    while n > 0 && d[n - 1] == 0 { n -= 1 }
+    "${std.text.from_utf8_lossy(d[0..n]).trim()}"
+}
+
+/// `n` steps, `by` of which are a second, in millionths; without going over.
+fn millionths(n: i64, by: u64) -> i64 {
+    if by == 0 { return 0 }
+    let b = by.to_i64()
+    std.num.clamp(n / b, -9_000_000_000, 9_000_000_000) * 1_000_000 + n % b * 1_000_000 / b
+}
+
+/// Opens whatever it is.
+pub fn open() -> Tape needs { Source } fails { Trouble } {
+    let t = Tape { size: Source.long() }
+    let d = t.bytes(0, 4096)
+    if d.len() < 12 { fail Trouble.Unknown }
+    if be(d, 0, 4) == 0x1A45DFA3 { t.clusters()? } else if boxy(d) { t.boxes()? } else { fail Trouble.Unknown }
+    if t.tracks.len() == 0 { fail Trouble.Unknown }
+    move t
+}
+
+priv fn boxy(d: [u8]) -> bool {
+    let k = d[4..8]
+    k == b"ftyp" || k == b"moov" || k == b"mdat" || k == b"free" || k == b"wide" || k == b"skip" || k == b"styp" || k == b"pnot"
+}
+
+/// The next packet in the order of the file; nothing at the end.
+pub fn Tape.packet(mut t: Tape) -> Option<Packet> needs { Source } { match t.kind {
+    .Boxes => t.listed()
+    _ => t.block()
+} }
+
+/// Goes to the last whole picture at or before `time`, or without pictures to the packet there.
+/// Where it really went.
+pub fn Tape.seek(mut t: Tape, time: i64) -> i64 needs { Source } { match t.kind {
+    .Boxes => t.list_seek(time)
+    _ => t.cluster_seek(time)
+} }
+
+/// The track pictures come from, if any.
+pub fn Tape.pictures(t: Tape) -> Option<u64> {
+    for i in 0..t.tracks.len() { if t.tracks[i].sort == .Video { return .Some(i) } }
+    .None
+}
+
+/// The next one of those the file has a list of: whichever is earliest.
+priv fn Tape.listed(mut t: Tape) -> Option<Packet> needs { Source } {
+    let (best, when): (Option<u64>, i64) = (.None, 0)
+    for i in 0..t.lists.len() { if t.next[i] < t.lists[i].len() && t.tracks[i].sort != .Other {
+        let s = t.lists[i][t.next[i]].time
+        if best is .None || s < when {
+            best = .Some(i)
+            when = s
+        }
+    } }
+    let Some(i) = best else { return .None }
+    let k = t.next[i]
+    let s = t.lists[i][k]
+    t.next[i] = k + 1
+    let long = if k + 1 < t.lists[i].len() { t.lists[i][k + 1].time - s.time } else if k > 0 { s.time - t.lists[i][k - 1].time } else { 0 }
+    let d = t.bytes(s.at, s.size.to_u64())
+    .Some(Packet { track: i, time: s.time + s.shift.to_i64(), long, key: s.key, d: move d })
+}
+
+priv fn Tape.list_seek(mut t: Tape, time: i64) -> i64 {
+    let to = std.num.max(time, 0)
+    if t.pictures() is .Some(v) {
+        let k: u64 = 0
+        for i in 0..t.lists[v].len() {
+            let s = t.lists[v][i]
+            if s.time > to && i > 0 { break }
+            if s.key && s.time + s.shift.to_i64() <= to { k = i }
+        }
+        t.next[v] = k
+        if k < t.lists[v].len() { to = std.num.min(to, t.lists[v][k].time + t.lists[v][k].shift.to_i64()) }
+    }
+    for i in 0..t.lists.len() {
+        if t.pictures() == .Some(i) { continue }
+        // The first that isn't over by then.
+        let (a, b): (u64, u64) = (0, t.lists[i].len())
+        while a < b {
+            let m = (a + b) / 2
+            if t.lists[i][m].time <= to { a = m + 1 } else { b = m }
+        }
+        t.next[i] = if a > 0 { a - 1 } else { 0 }
+    }
+    to
+}
+
+/// Where the whole pictures are, as far as the file tells: for the scrubber.
+pub fn Tape.wholes(t: Tape) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if t.kind == .Boxes { if t.pictures() is .Some(v) { for s in t.lists[v] { if s.key { out.push(s.time + s.shift.to_i64()) } } } } else { for c in t.cues { out.push(c.0) } }
+    move out
+}

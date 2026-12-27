@@ -1,0 +1,305 @@
+/// Matroska and WebM: elements in elements, packets in clusters.
+namespace tape
+
+@derive(Copy)
+priv struct Element { id: u64, from: u64, to: u64 }
+
+priv const OPEN: u64 = 0xFFFF_FFFF_FFFF
+
+/// The element at `at`, where `end` is; a length that isn't known goes to `OPEN`.
+priv fn element(d: [u8], at: u64, end: u64) -> Option<Element> {
+    if at >= end || end > d.len() || d[at] < 16 { return .None }
+    let n: u64 = 1
+    while d[at].to_u64() >> (8 - n) == 0 { n += 1 }
+    if at + n >= end { return .None }
+    let id = be(d, at, n)
+    let o = at + n
+    let m: u64 = 1
+    while m <= 8 && d[o].to_u64() >> (8 - m) == 0 { m += 1 }
+    if m > 8 || o + m > end { return .None }
+    let raw = be(d, o, m) & (1u64 << (7 * m)) - 1
+    .Some(Element { id, from: o + m, to: if raw == (1u64 << (7 * m)) - 1 { OPEN } else { o + m + raw } })
+}
+
+priv fn find(d: [u8], e: Element, id: u64) -> Option<Element> {
+    let at = e.from
+    while element(d, at, std.num.min(e.to, d.len())) is .Some(x) {
+        if x.to > d.len() { return .None }
+        if x.id == id { return .Some(x) }
+        at = x.to
+    }
+    .None
+}
+
+priv fn value(d: [u8], e: Element, id: u64, none: u64) -> u64 { if find(d, e, id) is .Some(x) { be(d, x.from, std.num.min(x.to - x.from, 8)) } else { none } }
+priv fn words(d: [u8], e: Element, id: u64) -> str { if find(d, e, id) is .Some(x) { text(d[x.from..x.to]) } else { "" } }
+priv fn real(d: [u8], e: Element, id: u64) -> f64 {
+    let Some(x) = find(d, e, id) else { return 0.0 }
+    if x.to - x.from == 4 { std.f32.from_bits(be(d, x.from, 4).to_u32()).to_f64() } else if x.to - x.from == 8 { std.f64.from_bits(be(d, x.from, 8)) } else { 0.0 }
+}
+
+/// An element of the file itself.
+priv fn Tape.at(mut t: Tape, at: u64) -> Option<Element> needs { Source } {
+    let h = t.bytes(at, 16)
+    let Some(e) = element(h, 0, h.len()) else { return .None }
+    .Some(Element { id: e.id, from: at + e.from, to: if e.to == OPEN { OPEN } else { at + e.to } })
+}
+
+fn Tape.clusters(mut t: Tape) needs { Source } fails { Trouble } {
+    t.kind = .Clusters
+    let Some(head) = t.at(0) else { fail Trouble.Broken }
+    let h = t.bytes(head.from, std.num.min(head.to - head.from, 4096))
+    t.shape = if words(h, Element { id: 0, from: 0, to: h.len() }, 0x4282) == "webm" { "WebM" } else { "Matroska" }
+    let Some(seg) = t.at(head.to) else { fail Trouble.Broken }
+    if seg.id != 0x18538067 { fail Trouble.Broken }
+    let at = seg.from
+    let later: Vec<u64> = []
+    let done: Vec<u64> = []
+    let length: f64 = 0.0
+    // What's in front of the first cluster, then what's told to be elsewhere.
+    let going = true
+    while going || later.len() > 0 {
+        let here = at
+        if !going { here = later.pop() ?? 0 }
+        let Some(e) = t.at(here) else {
+            going = false
+            continue
+        }
+        if e.id == 0x1F43B675 {
+            if going {
+                t.first = here
+                going = false
+            }
+            continue
+        }
+        if going { at = e.to }
+        if e.to > t.size + 16 { going = false }
+        if done.contains(here) || e.to == OPEN || e.to - e.from > 64 << 20 { continue }
+        done.push(here)
+        if e.id != 0x114D9B74 && e.id != 0x1549A966 && e.id != 0x1654AE6B && e.id != 0x1C53BB6B && e.id != 0x1043A770 { continue }
+        let d = t.bytes(e.from, e.to - e.from)
+        let all = Element { id: 0, from: 0, to: d.len() }
+        let p: u64 = 0
+        match e.id {
+            0x114D9B74 => while element(d, p, d.len()) is .Some(s) {
+                p = s.to
+                if s.id == 0x4DBB { if value(d, s, 0x53AB, 0) != 0x1F43B675 { later.push(seg.from + value(d, s, 0x53AC, 0)) } }
+            }
+            0x1549A966 => {
+                t.scale = std.num.max(value(d, all, 0x2AD7B1, 1_000_000), 1)
+                length = real(d, all, 0x4489)
+                t.title = words(d, all, 0x7BA9)
+            }
+            0x1654AE6B => while element(d, p, d.len()) is .Some(s) {
+                p = s.to
+                if s.id == 0xAE && s.to <= d.len() { t.tracks.push(entry(d, s)) }
+            }
+            0x1C53BB6B => while element(d, p, d.len()) is .Some(s) {
+                p = s.to
+                if s.id != 0xBB { continue }
+                if find(d, s, 0xB7) is .Some(x) { t.cues.push((value(d, s, 0xB3, 0).to_i64(), seg.from + value(d, x, 0xF1, 0))) }
+            }
+            _ => if find(d, all, 0x45B9) is .Some(x) {
+                let p = x.from
+                while element(d, p, x.to) is .Some(s) {
+                    p = s.to
+                    if s.id != 0xB6 || value(d, s, 0x98, 0) == 1 { continue }
+                    let name = if find(d, s, 0x80) is .Some(y) { words(d, y, 0x85) } else { "" }
+                    t.chapters.push(Chapter { time: value(d, s, 0x91, 0).to_i64() / 1000, name })
+                }
+            }
+        }
+        if e.id == 0x1549A966 { at = if going { at } else { e.to } }
+    }
+    if t.first == 0 { fail Trouble.Broken }
+    t.long = (length * t.scale.to_f64() / 1000.0).to_i64()
+    for i in 0..t.cues.len() { t.cues[i] = (t.time_of(t.cues[i].0), t.cues[i].1) }
+    t.at = t.first
+}
+
+@overflow(wrap)
+priv fn Tape.time_of(t: Tape, n: i64) -> i64 { if t.scale % 1000 == 0 { n * (t.scale / 1000).to_i64() } else { (n.to_f64() * t.scale.to_f64() / 1000.0).to_i64() } }
+
+priv fn entry(d: [u8], e: Element) -> Track {
+    let k = value(d, e, 0x83, 0)
+    let c = Track { id: value(d, e, 0xD7, 0), usual: value(d, e, 0x88, 1) == 1, forced: value(d, e, 0x55AA, 0) == 1, title: words(d, e, 0x536E), lang: words(d, e, 0x22B59D) }
+    if c.lang.is_empty() { c.lang = words(d, e, 0x22B59C) }
+    if c.lang.is_empty() { c.lang = "eng" }
+    if c.lang == "und" { c.lang = "" }
+    c.sort = match k { 1 => .Video, 2 => .Sound, 17 => .Words, _ => .Other }
+    c.each = value(d, e, 0x23E383, 0).to_i64() / 1000
+    c.skip = value(d, e, 0x56AA, 0).to_i64() / 1000
+    if find(d, e, 0x63A2) is .Some(x) { c.setup = d[x.from..x.to].to_vec() }
+    if find(d, e, 0xE0) is .Some(v) {
+        c.w = value(d, v, 0xB0, 0).to_u32()
+        c.h = value(d, v, 0xBA, 0).to_u32()
+        c.show = [value(d, v, 0x54B0, 0).to_u32(), value(d, v, 0x54BA, 0).to_u32()]
+        if value(d, v, 0x54B2, 0) != 0 { c.show = [0; 2] }
+        if c.each > 0 { c.fps = 1000000.0 / c.each.to_f64() }
+    }
+    let deep: u64 = 0
+    if find(d, e, 0xE1) is .Some(a) {
+        c.rate = real(d, a, 0xB5).to_u32()
+        c.channels = value(d, a, 0x9F, 1).to_u32()
+        deep = value(d, a, 0x6264, 0)
+    }
+    if find(d, e, 0x6D80) is .Some(x) { if find(d, x, 0x6240) is .Some(y) { if find(d, y, 0x5034) is .Some(z) {
+        // Three: the same bytes in front of every packet, told once. Nothing: packed.
+        if value(d, z, 0x4254, 0) == 3 { if find(d, z, 0x4255) is .Some(s) { c.strip = d[s.from..s.to].to_vec() } } else { c.packed = true }
+    } } }
+    let id = words(d, e, 0x86)
+    let named: (Code, str) = match id {
+        "V_MPEG4/ISO/AVC" => (.H264, "H.264"), "V_MPEGH/ISO/HEVC" => (.H265, "H.265"), "V_VP8" => (.Vp8, "VP8"), "V_VP9" => (.Vp9, "VP9"), "V_AV1" => (.Av1, "AV1"), "V_MPEG2" => (.Mpeg2, "MPEG-2"), "V_MJPEG" => (.Jpeg, "Motion JPEG")
+        "A_MPEG/L3" => (.Mp3, "MP3"), "A_OPUS" => (.Opus, "Opus"), "A_VORBIS" => (.Vorbis, "Vorbis"), "A_FLAC" => (.Flac, "FLAC"), "A_ALAC" => (.Alac, "ALAC"), "A_AC3" => (.Ac3, "Dolby Digital"), "A_EAC3" => (.Eac3, "Dolby Digital Plus")
+        "A_PCM/INT/LIT" => (.Pcm, "PCM"), "A_PCM/INT/BIG" => (.Pcm, "PCM"), "A_PCM/FLOAT/IEEE" => (.Pcm, "PCM")
+        "S_TEXT/UTF8" => (.Srt, "SRT"), "S_TEXT/ASS" => (.Ass, "ASS"), "S_TEXT/SSA" => (.Ass, "SSA"), "S_TEXT/WEBVTT" => (.Vtt, "WebVTT"), "S_HDMV/PGS" => (.Pgs, "PGS")
+        _ => (.Other, id.clone())
+    }
+    c.code = named.0
+    c.name = named.1
+    if id.starts_with("A_AAC") {
+        c.code = .Aac
+        c.name = "AAC"
+    }
+    if c.code == .Pcm { c.plain = Plain { bytes: std.num.max(deep / 8, 1), real: id.ends_with("IEEE"), big: id.ends_with("BIG"), positive: deep == 8 } }
+    move c
+}
+
+/// The next packet; elements that hold others are walked into.
+fn Tape.block(mut t: Tape) -> Option<Packet> needs { Source } {
+    loop {
+        if t.found.pop_front() is .Some(p) { return .Some(move p) }
+        if t.at >= t.size { return .None }
+        let Some(e) = t.at(t.at) else {
+            // Broken here: on at the next cluster.
+            if !t.resync() { return .None }
+            continue
+        }
+        match e.id {
+            0x1F43B675 => {
+                t.at = e.from
+                continue
+            }
+            0xE7 => {
+                let d = t.bytes(e.from, 8)
+                t.cluster = be(d, 0, std.num.min(e.to - e.from, 8)).to_i64()
+            }
+            0xA3 => {
+                let d = t.bytes(e.from, e.to - e.from)
+                t.laced(d, 0, false)
+            }
+            0xA0 => {
+                let d = t.bytes(e.from, std.num.min(e.to - e.from, 1 << 28))
+                let all = Element { id: 0, from: 0, to: d.len() }
+                if find(d, all, 0xA1) is .Some(b) {
+                    let long = t.time_of(value(d, all, 0x9B, 0).to_i64())
+                    t.laced(d[b.from..b.to], long, find(d, all, 0xFB) is .None)
+                }
+            }
+            _ => if e.to == OPEN {
+                t.at = e.from
+                continue
+            }
+        }
+        if e.to <= t.at { return .None }
+        t.at = e.to
+    }
+}
+
+priv fn Tape.resync(mut t: Tape) -> bool needs { Source } {
+    let at = t.at + 1
+    while at < t.size {
+        let d = Source.read(at, WINDOW)
+        for i in 0..d.len() { if d[i] == 0x1F && be(d, i, 4) == 0x1F43B675 {
+            t.at = at + i
+            return true
+        } }
+        if d.len() < 8 { return false }
+        at += d.len() - 3
+    }
+    false
+}
+
+/// A block: one packet or several of the same track laced together.
+priv fn Tape.laced(mut t: Tape, d: [u8], long: i64, whole: bool) {
+    if d.len() < 5 { return }
+    let n: u64 = 1
+    while n <= 8 && d[0].to_u64() >> (8 - n) == 0 { n += 1 }
+    if n > 8 { return }
+    let id = be(d, 0, n) & (1u64 << (7 * n)) - 1
+    let who = t.tracks.len()
+    for i in 0..t.tracks.len() { if t.tracks[i].id == id { who = i } }
+    if who == t.tracks.len() { return }
+    if t.tracks[who].sort == .Other { return }
+    let time = t.time_of(t.cluster + be(d, n, 2).to_u16().to_i16().to_i64())
+    let flags = be(d, n + 2, 1)
+    let key = whole || flags & 0x80 != 0
+    let at = n + 3
+    let sizes: Vec<u64> = []
+    let kind = flags >> 1 & 3
+    if kind != 0 {
+        let many = be(d, at, 1)
+        at += 1
+        if kind == 1 { for _ in 0..many {
+            let s: u64 = 0
+            loop {
+                let b = be(d, at, 1)
+                at += 1
+                s += b
+                if b != 255 || at >= d.len() { break }
+            }
+            sizes.push(s)
+        } } else if kind == 3 {
+            let last: i64 = 0
+            for i in 0..many {
+                let m: u64 = 1
+                while m <= 8 && be(d, at, 1) >> (8 - m) == 0 { m += 1 }
+                if m > 8 { return }
+                let v = (be(d, at, m) & (1u64 << (7 * m)) - 1).to_i64()
+                at += m
+                last = if i == 0 { v } else { last + v - ((1i64 << (7 * m - 1).to_i64()) - 1) }
+                if last < 0 { return }
+                sizes.push(last.to_u64())
+            }
+        } else if at < d.len() { for _ in 0..many { sizes.push((d.len() - at) / (many + 1)) } }
+    }
+    let c = t.tracks[who].each
+    let k: i64 = 0
+    let packets = sizes.len() + 1
+    for i in 0..packets {
+        if at > d.len() { return }
+        let size = if i < sizes.len() { std.num.min(sizes[i], d.len() - at) } else { d.len() - at }
+        let b = t.tracks[who].strip.clone()
+        if t.tracks[who].packed { b = (try std.compress.deflate.inflate_zlib(d[at..(at + size)], std.compress.deflate.Options.default())).ok() ?? [] } else { b.push_bytes(d[at..(at + size)]) }
+        t.found.push_back(Packet { track: who, time: time + k * c, long: if long > 0 { long / packets.to_i64() } else { c }, key, d: move b })
+        at += size
+        k += 1
+    }
+}
+
+fn Tape.cluster_seek(mut t: Tape, time: i64) -> i64 needs { Source } {
+    t.found.clear()
+    t.at = t.first
+    let to: i64 = 0
+    if t.cues.len() > 0 {
+        for c in t.cues { if c.0 <= time {
+            t.at = c.1
+            to = c.0
+        } }
+        return to
+    }
+    // No list: from cluster to cluster, without reading what's in them.
+    let at = t.first
+    while t.at(at) is .Some(e) {
+        if e.id == 0x1F43B675 { if t.at(e.from) is .Some(x) { if x.id == 0xE7 {
+            let d = t.bytes(x.from, 8)
+            let when = t.time_of(be(d, 0, std.num.min(x.to - x.from, 8)).to_i64())
+            if when > time { break }
+            t.at = at
+            to = when
+        } } }
+        if e.to == OPEN || e.to <= at { break }
+        at = e.to
+    }
+    to
+}

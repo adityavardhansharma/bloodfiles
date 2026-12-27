@@ -1,0 +1,486 @@
+/// MP4, MOV and their relatives: boxes in boxes, with a list of every packet, or in pieces that
+/// each have their own.
+namespace tape
+
+@derive(Copy)
+priv struct Piece { kind: [u8; 4], from: u64, to: u64 }
+
+priv fn piece(d: [u8], at: u64, end: u64) -> Option<Piece> {
+    if at + 8 > end || end > d.len() { return .None }
+    let (size, head) = (be(d, at, 4), 8u64)
+    if size == 1 {
+        size = be(d, at + 8, 8)
+        head = 16
+    }
+    if size == 0 { size = end - at }
+    if size < head || size > end - at { return .None }
+    .Some(Piece { kind: [d[at + 4], d[at + 5], d[at + 6], d[at + 7]], from: at + head, to: at + size })
+}
+
+priv fn inside(d: [u8], from: u64, to: u64, kind: [u8]) -> Option<Piece> {
+    let at = from
+    while piece(d, at, to) is .Some(p) {
+        if p.kind[0..4] == kind { return .Some(p) }
+        at = p.to
+    }
+    .None
+}
+
+priv fn deeper(d: [u8], p: Piece, way: [u8]) -> Option<Piece> {
+    let p = p
+    for i in 0..(way.len() / 4) {
+        let Some(q) = inside(d, p.from, p.to, way[(i * 4)..(i * 4 + 4)]) else { return .None }
+        p = q
+    }
+    .Some(p)
+}
+
+/// How a track in pieces goes on.
+@derive(Copy)
+priv struct Usual { id: u64, by: u64, begin: i64, long: u64, size: u64, flags: u64, time: i64 }
+
+fn Tape.boxes(mut t: Tape) needs { Source } fails { Trouble } {
+    t.kind = .Boxes
+    t.shape = "MP4"
+    let at: u64 = 0
+    let moov: Vec<u8> = []
+    let usual: Vec<Usual> = []
+    let refs: Vec<(u64, u64)> = []
+    while at + 8 <= t.size {
+        let h = t.bytes(at, 16)
+        if h.len() < 8 { break }
+        let (size, head) = (be(h, 0, 4), 8u64)
+        if size == 1 {
+            size = be(h, 8, 8)
+            head = 16
+        }
+        if size == 0 { size = t.size - at }
+        if size < head { break }
+        let kind = h[4..8]
+        if kind == b"ftyp" && be(t.bytes(at + 8, 4), 0, 4) == 0x71742020 { t.shape = "MOV" }
+        if kind == b"moov" && moov.len() == 0 && size < 1 << 30 {
+            moov = Source.read(at, size)
+            t.moov(moov, mut usual, mut refs)
+            if usual.len() == 0 { break }
+        } else if kind == b"moof" && size < 1 << 26 {
+            let d = t.bytes(at, size)
+            t.moof(d, at, mut usual)
+        }
+        at += size
+        if at <= size - head { break }
+    }
+    if moov.len() == 0 { fail Trouble.Broken }
+    // Chapters told as a track of words.
+    for r in refs {
+        let (list, who): (Vec<Sample>, u64) = ([], 0)
+        for i in 0..t.tracks.len() { if t.tracks[i].id == r.1 {
+            who = i
+            list = t.lists[i].clone()
+        } }
+        if list.len() == 0 || t.chapters.len() > 0 { continue }
+        if t.tracks[who].sort == .Video { continue }
+        t.tracks[who].sort = .Other
+        for s in list {
+            let d = t.bytes(s.at, std.num.min(s.size.to_u64(), 1024))
+            let n = std.num.min(be(d, 0, 2), if d.len() > 2 { d.len() - 2 } else { 0 })
+            t.chapters.push(Chapter { time: s.time, name: text(d[2..(2 + n)]) })
+        }
+    }
+    for i in 0..t.tracks.len() {
+        t.next.push(0)
+        let n = t.lists[i].len()
+        if n == 0 { continue }
+        let over = t.lists[i][n - 1].time - t.lists[i][0].time
+        if t.long == 0 || t.long < over && usual.len() > 0 { t.long = over }
+        if t.tracks[i].sort == .Video && over > 0 { t.tracks[i].fps = (n - 1).to_f64() * 1000000.0 / over.to_f64() }
+        let sum: u64 = 0
+        for s in t.lists[i] { sum += s.size.to_u64() }
+        if over > 0 { t.tracks[i].bits = (sum.to_f64() * 8000000.0 / over.to_f64()).to_u64() }
+    }
+}
+
+priv fn Tape.moov(mut t: Tape, d: [u8], mut usual: Vec<Usual>, mut refs: Vec<(u64, u64)>) {
+    let Some(m) = piece(d, 0, d.len()) else { return }
+    let whole: u64 = 0
+    if inside(d, m.from, m.to, b"mvhd") is .Some(h) {
+        let long = be(d, h.from, 1) == 1
+        whole = be(d, h.from + (if long { 20u64 } else { 12 }), 4)
+        t.long = millionths(be(d, h.from + (if long { 24u64 } else { 16 }), if long { 8 } else { 4 }).to_i64(), whole)
+    }
+    let at = m.from
+    while piece(d, at, m.to) is .Some(p) {
+        at = p.to
+        if p.kind[0..4] == b"trak" { t.trak(d, p, whole, mut usual, mut refs) }
+    }
+    if inside(d, m.from, m.to, b"mvex") is .Some(x) {
+        let at = x.from
+        while piece(d, at, x.to) is .Some(p) {
+            at = p.to
+            if p.kind[0..4] != b"trex" { continue }
+            for i in 0..usual.len() { if usual[i].id == be(d, p.from + 4, 4) {
+                let u = usual[i]
+                u.long = be(d, p.from + 12, 4)
+                u.size = be(d, p.from + 16, 4)
+                u.flags = be(d, p.from + 20, 4)
+                usual[i] = u
+            } }
+        }
+    } else { usual = [] }
+    if inside(d, m.from, m.to, b"udta") is .Some(u) {
+        if inside(d, u.from, u.to, b"chpl") is .Some(c) {
+            let at = c.from + 9
+            for _ in 0..be(d, c.from + 8, 1) {
+                let n = be(d, at + 8, 1)
+                if at + 9 + n > c.to { break }
+                t.chapters.push(Chapter { time: be(d, at, 8).to_i64() / 10, name: text(d[(at + 9)..(at + 9 + n)]) })
+                at += 9 + n
+            }
+        }
+        if inside(d, u.from, u.to, b"meta") is .Some(e) { if inside(d, e.from + 4, e.to, b"ilst") is .Some(l) {
+            let at = l.from
+            while piece(d, at, l.to) is .Some(p) {
+                at = p.to
+                let Some(v) = inside(d, p.from, p.to, b"data") else { continue }
+                if v.from + 8 > v.to { continue }
+                let k = be(p.kind, 0, 4)
+                if k != 0xA96E616D && k != 0xA9415254 && k != 0xA9616C62 { continue }
+                let s = text(d[(v.from + 8)..v.to])
+                if k == 0xA96E616D { t.title = s } else if k == 0xA9415254 { t.artist = s } else { t.album = s }
+            }
+        } }
+    }
+}
+
+/// The rows of a table: where they start and how many there really are.
+priv fn table(d: [u8], p: Piece, kind: [u8], head: u64, each: u64) -> (u64, u64) {
+    let Some(t) = inside(d, p.from, p.to, kind) else { return (0, 0) }
+    let at = t.from + head
+    if at > t.to { return (0, 0) }
+    (at, std.num.min(be(d, at - 4, 4), (t.to - at) / each))
+}
+
+priv fn Tape.trak(mut t: Tape, d: [u8], p: Piece, whole: u64, mut usual: Vec<Usual>, mut refs: Vec<(u64, u64)>) {
+    let Some(st) = deeper(d, p, b"mdiaminfstbl") else { return }
+    let Some(hd) = deeper(d, p, b"mdiahdlr") else { return }
+    if hd.from + 12 > hd.to { return }
+    let c = Track {}
+    let who = d[(hd.from + 8)..(hd.from + 12)]
+    c.sort = if who == b"vide" { .Video } else if who == b"soun" { .Sound } else if who == b"sbtl" || who == b"text" || who == b"subt" || who == b"clcp" { .Words } else { .Other }
+    let by: u64 = 0
+    if deeper(d, p, b"mdiamdhd") is .Some(m) {
+        let long = be(d, m.from, 1) == 1
+        by = be(d, m.from + (if long { 20u64 } else { 12 }), 4)
+        let l = be(d, m.from + (if long { 32u64 } else { 20 }), 2)
+        if l >= 0x400 && l != 0x55C4 && l != 0x7FFF { c.lang = std.text.from_utf8_lossy([(l >> 10 & 31).to_u8() + 96, (l >> 5 & 31).to_u8() + 96, (l & 31).to_u8() + 96]) }
+    }
+    if inside(d, p.from, p.to, b"tkhd") is .Some(h) {
+        let long = be(d, h.from, 1) == 1
+        c.usual = be(d, h.from + 3, 1) & 1 == 1
+        c.id = be(d, h.from + (if long { 20u64 } else { 12 }), 4)
+        let at = h.from + (if long { 52u64 } else { 40 })
+        let (a, b) = (be(d, at, 4).to_u32().to_i32(), be(d, at + 4, 4).to_u32().to_i32())
+        c.turn = if a > 0 && b == 0 { 0 } else if a == 0 && b > 0 { 1 } else if a < 0 && b == 0 { 2 } else if a == 0 && b < 0 { 3 } else { 0 }
+        c.show = [be(d, at + 36, 2).to_u32(), be(d, at + 40, 2).to_u32()]
+    }
+    if deeper(d, p, b"trefchap") is .Some(r) { refs.push((c.id, be(d, r.from, 4))) }
+    let Some(sd) = inside(d, st.from, st.to, b"stsd") else { return }
+    let Some(e) = piece(d, sd.from + 8, sd.to) else { return }
+    if c.sort == .Video { picture(d, e, mut c) } else if c.sort == .Sound { sound(d, e, mut c) } else if c.sort == .Words {
+        let k = e.kind[0..4]
+        c.code = if k == b"tx3g" || k == b"text" { .Tx3g } else if k == b"wvtt" { .Vtt } else { .Other }
+        c.name = if c.code == .Vtt { "WebVTT" } else { "Text" }
+        if c.code == .Other { c.sort = .Other }
+    }
+    // Where it begins: an empty piece in front, and what's left out.
+    let begin: i64 = 0
+    if deeper(d, p, b"edtselst") is .Some(l) {
+        let long = be(d, l.from, 1) == 1
+        let each: u64 = if long { 20 } else { 12 }
+        for i in 0..std.num.min(be(d, l.from + 4, 4), 8) {
+            let at = l.from + 8 + i * each
+            let (n, from) = if long { (be(d, at, 8), be(d, at + 8, 8).to_i64()) } else { (be(d, at, 4), be(d, at + 4, 4).to_u32().to_i32().to_i64()) }
+            if from == -1 { begin += millionths(n.to_i64(), whole) } else {
+                begin -= millionths(from, by)
+                break
+            }
+        }
+    }
+    usual.push(Usual { id: c.id, by, begin, long: 0, size: 0, flags: 0, time: 0 })
+    // The list.
+    let list: Vec<Sample> = []
+    let sizes = if inside(d, st.from, st.to, b"stsz") is .Some(z) { (z.from + 12, be(d, z.from + 4, 4), be(d, z.from + 8, 4), z.to) } else { (0u64, 0u64, 0u64, 0u64) }
+    let n = if sizes.1 > 0 { std.num.min(sizes.2, 1 << 28) } else { std.num.min(sizes.2, (sizes.3 - sizes.0) / 4) }
+    let (runs, places, wides) = (table(d, st, b"stsc", 8, 12), table(d, st, b"stco", 8, 4), table(d, st, b"co64", 8, 8))
+    let (places, wide) = if wides.1 > 0 { (wides, 8u64) } else { (places, 4u64) }
+    let keys = table(d, st, b"stss", 8, 4)
+    let (times, shifts) = (table(d, st, b"stts", 8, 8), table(d, st, b"ctts", 8, 8))
+    // Plain sound is told number by number: taken together, a part of the file at once.
+    let lump = c.code == .Pcm || sizes.1 > 0 && sizes.1 < 32 && c.sort == .Sound
+    let unit = if c.code == .Pcm { c.plain.bytes * c.channels.to_u64() } else { sizes.1 }
+    let (i, run, tk, ck, kk): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let (tleft, cleft) = (be(d, times.0, 4), be(d, shifts.0, 4))
+    let when: i64 = 0
+    for ch in 0..places.1 {
+        while run + 1 < runs.1 && be(d, runs.0 + run * 12 + 12, 4) <= ch + 1 { run += 1 }
+        if runs.1 == 0 || i >= n { break }
+        let per = be(d, runs.0 + run * 12 + 4, 4)
+        let at = be(d, places.0 + ch * wide, wide)
+        if lump {
+            let many = std.num.min(per, n - i)
+            let k: u64 = 0
+            while k < many {
+                let m = std.num.min(many - k, 2048)
+                list.push(Sample { at: at + k * unit, size: (m * unit).to_u32(), shift: 0, time: begin + millionths((i + k).to_i64(), c.rate.to_u64()), key: true })
+                k += m
+            }
+            i += many
+            continue
+        }
+        for _ in 0..per {
+            if i >= n { break }
+            let size = if sizes.1 > 0 { sizes.1 } else { be(d, sizes.0 + i * 4, 4) }
+            while tleft == 0 && tk + 1 < times.1 {
+                tk += 1
+                tleft = be(d, times.0 + tk * 8, 4)
+            }
+            while cleft == 0 && ck + 1 < shifts.1 {
+                ck += 1
+                cleft = be(d, shifts.0 + ck * 8, 4)
+            }
+            let shift = if shifts.1 > 0 { be(d, shifts.0 + ck * 8 + 4, 4).to_u32().to_i32().to_i64() } else { 0 }
+            while kk < keys.1 && be(d, keys.0 + kk * 4, 4) < i + 1 { kk += 1 }
+            let key = keys.1 == 0 || kk < keys.1 && be(d, keys.0 + kk * 4, 4) == i + 1
+            let from = begin + millionths(when, by)
+            list.push(Sample { at, size: size.to_u32(), shift: (begin + millionths(when + shift, by) - from).to_i32(), time: from, key })
+            when += be(d, times.0 + tk * 8 + 4, 4).to_i64()
+            if tleft > 0 { tleft -= 1 }
+            if cleft > 0 { cleft -= 1 }
+            at += size
+            i += 1
+        }
+    }
+    t.tracks.push(move c)
+    t.lists.push(move list)
+}
+
+/// What kind of pictures.
+priv fn picture(d: [u8], e: Piece, mut c: Track) {
+    c.w = be(d, e.from + 24, 2).to_u32()
+    c.h = be(d, e.from + 26, 2).to_u32()
+    let k = e.kind[0..4]
+    let want: [u8] = b""
+    if k == b"avc1" || k == b"avc3" || k == b"dvav" || k == b"dva1" {
+        c.code = .H264
+        c.name = "H.264"
+        want = b"avcC"
+    } else if k == b"hvc1" || k == b"hev1" || k == b"dvh1" || k == b"dvhe" {
+        c.code = .H265
+        c.name = "H.265"
+        want = b"hvcC"
+    } else if k == b"vp08" {
+        c.code = .Vp8
+        c.name = "VP8"
+    } else if k == b"vp09" {
+        c.code = .Vp9
+        c.name = "VP9"
+        want = b"vpcC"
+    } else if k == b"av01" {
+        c.code = .Av1
+        c.name = "AV1"
+        want = b"av1C"
+    } else if k == b"jpeg" || k == b"mjpa" {
+        c.code = .Jpeg
+        c.name = "Motion JPEG"
+    } else if k == b"mp4v" {
+        c.code = .Mpeg4
+        c.name = "MPEG-4"
+    } else { c.name = text(k) }
+    if e.from + 78 > e.to { return }
+    if want.len() > 0 { if inside(d, e.from + 78, e.to, want) is .Some(x) { c.setup = d[x.from..x.to].to_vec() } }
+    if inside(d, e.from + 78, e.to, b"pasp") is .Some(x) {
+        let (a, b) = (be(d, x.from, 4), be(d, x.from + 4, 4))
+        if a > 0 && b > 0 && a < 1 << 20 && b < 1 << 20 { c.show = [(c.w.to_u64() * a / b).to_u32(), c.h] }
+    }
+}
+
+priv fn flat(bytes: u64, real: bool, big: bool, positive: bool) -> Plain { Plain { bytes, real, big, positive } }
+
+priv fn named(mut c: Track, code: Code, name: str) {
+    c.code = code
+    c.name = name.clone()
+}
+
+/// What kind of sound.
+priv fn sound(d: [u8], e: Piece, mut c: Track) {
+    let k = e.kind[0..4]
+    let new = be(d, e.from + 8, 2)
+    c.channels = be(d, e.from + 16, 2).to_u32()
+    let deep = be(d, e.from + 18, 2)
+    c.rate = be(d, e.from + 24, 2).to_u32()
+    let more = e.from + 28 + (match new { 1 => 16u64, 2 => 36, _ => 0 })
+    let flags: u64 = 0
+    if new == 2 {
+        c.rate = std.f64.from_bits(be(d, e.from + 32, 8)).to_u32()
+        c.channels = be(d, e.from + 40, 4).to_u32()
+        deep = be(d, e.from + 48, 4)
+        flags = be(d, e.from + 52, 4)
+    }
+    let pcm: Option<Plain> = .None
+    if k == b"sowt" { pcm = .Some(flat(2, false, false, false)) } else if k == b"twos" { pcm = .Some(flat(if deep == 8 { 1 } else { 2 }, false, true, false)) } else if k == b"raw " { pcm = .Some(flat(1, false, false, true)) } else if k == b"in24" { pcm = .Some(flat(3, false, true, false)) } else if k == b"in32" { pcm = .Some(flat(4, false, true, false)) } else if k == b"fl32" { pcm = .Some(flat(4, true, true, false)) } else if k == b"fl64" { pcm = .Some(flat(8, true, true, false)) } else if k == b"lpcm" { pcm = .Some(flat(std.num.max(deep / 8, 1), flags & 1 != 0, flags & 2 != 0, false)) } else if k == b"ipcm" || k == b"fpcm" {
+        let x = if inside(d, more, e.to, b"pcmC") is .Some(x) { (be(d, x.from + 4, 1) & 1 == 0, be(d, x.from + 5, 1)) } else { (true, deep) }
+        pcm = .Some(flat(std.num.max(x.1 / 8, 1), k == b"fpcm", x.0, false))
+    }
+    let holds = if inside(d, more, e.to, b"wave") is .Some(w) { w } else { Piece { kind: [0; 4], from: more, to: e.to } }
+    // What little there is after the words `enda` in old MOVs: the smallest byte first.
+    if pcm is .Some(p) {
+        let p = p
+        if inside(d, holds.from, holds.to, b"enda") is .Some(x) { if be(d, x.from, 2) == 1 { p.big = false } }
+        c.plain = p
+        c.code = .Pcm
+        c.name = "PCM"
+        return
+    }
+    if k == b"mp4a" || k == b".mp3" {
+        named(mut c, .Aac, "AAC")
+        if k == b".mp3" { named(mut c, .Mp3, "MP3") }
+        if inside(d, holds.from, holds.to, b"esds") is .Some(x) { told(d[(x.from + 4)..x.to], mut c) }
+    } else if k == b"Opus" {
+        named(mut c, .Opus, "Opus")
+        if inside(d, more, e.to, b"dOps") is .Some(x) {
+            // As it would be in Ogg, where numbers have the smallest byte first.
+            let s = b"OpusHead\x01".to_vec()
+            let y = d[x.from..x.to]
+            if y.len() >= 11 {
+                s.push_bytes([y[1], y[3], y[2], y[7], y[6], y[5], y[4], y[9], y[8], y[10]])
+                s.push_bytes(y[11..y.len()])
+            }
+            c.setup = move s
+        }
+        c.rate = 48000
+    } else if k == b"fLaC" {
+        named(mut c, .Flac, "FLAC")
+        if inside(d, more, e.to, b"dfLa") is .Some(x) { c.setup = d[std.num.min(x.from + 8, x.to)..x.to].to_vec() }
+    } else if k == b"alac" {
+        named(mut c, .Alac, "ALAC")
+        if inside(d, holds.from, holds.to, b"alac") is .Some(x) { c.setup = d[std.num.min(x.from + 4, x.to)..x.to].to_vec() }
+    } else if k == b"ac-3" { named(mut c, .Ac3, "Dolby Digital") } else if k == b"ec-3" { named(mut c, .Eac3, "Dolby Digital Plus") } else { c.name = text(k) }
+}
+
+/// What an `esds` says: things in things, each with a length of seven bits a byte.
+priv fn told(d: [u8], mut c: Track) {
+    let at: u64 = 0
+    while at + 2 <= d.len() {
+        let kind = d[at]
+        at += 1
+        let n: u64 = 0
+        for _ in 0..4u64 {
+            let b = be(d, at, 1)
+            at += 1
+            n = n << 7 | b & 127
+            if b & 128 == 0 { break }
+        }
+        if kind == 3 {
+            let f = be(d, at + 2, 1)
+            at += 3 + (if f & 128 != 0 { 2u64 } else { 0 }) + (if f & 32 != 0 { 2u64 } else { 0 }) + (if f & 64 != 0 { 1 + be(d, at + 3, 1) } else { 0 })
+        } else if kind == 4 {
+            let o = be(d, at, 1)
+            if o == 0x69 || o == 0x6B {
+                c.code = .Mp3
+                c.name = "MP3"
+            } else if o == 0xA5 {
+                c.code = .Ac3
+                c.name = "Dolby Digital"
+            } else if o == 0xA6 {
+                c.code = .Eac3
+                c.name = "Dolby Digital Plus"
+            } else if o == 0xDD {
+                c.code = .Vorbis
+                c.name = "Vorbis"
+            }
+            at += 13
+        } else if kind == 5 {
+            c.setup = d[at..std.num.min(at + n, d.len())].to_vec()
+            return
+        } else { at += n }
+    }
+}
+
+/// A piece of a film that comes in pieces: its packets are added to the lists.
+priv fn Tape.moof(mut t: Tape, d: [u8], at: u64, mut usual: Vec<Usual>) {
+    let Some(m) = piece(d, 0, d.len()) else { return }
+    let p = m.from
+    while piece(d, p, m.to) is .Some(f) {
+        p = f.to
+        if f.kind[0..4] != b"traf" { continue }
+        let Some(h) = inside(d, f.from, f.to, b"tfhd") else { continue }
+        let (flags, id) = (be(d, h.from, 4) & 0xFFFFFF, be(d, h.from + 4, 4))
+        let who = usual.len()
+        for i in 0..usual.len() { if usual[i].id == id { who = i } }
+        if who == usual.len() { continue }
+        let u = usual[who]
+        let o = h.from + 8
+        let base = at
+        if flags & 1 != 0 {
+            base = be(d, o, 8)
+            o += 8
+        }
+        if flags & 2 != 0 { o += 4 }
+        let (long, size, how) = (u.long, u.size, u.flags)
+        if flags & 8 != 0 {
+            long = be(d, o, 4)
+            o += 4
+        }
+        if flags & 16 != 0 {
+            size = be(d, o, 4)
+            o += 4
+        }
+        if flags & 32 != 0 { how = be(d, o, 4) }
+        if inside(d, f.from, f.to, b"tfdt") is .Some(x) { u.time = (if be(d, x.from, 1) == 1 { be(d, x.from + 4, 8) } else { be(d, x.from + 4, 4) }).to_i64() }
+        let track = t.tracks.len()
+        for i in 0..t.tracks.len() { if t.tracks[i].id == id { track = i } }
+        if track == t.tracks.len() { continue }
+        let (q, from) = (f.from, base)
+        while piece(d, q, f.to) is .Some(r) {
+            q = r.to
+            if r.kind[0..4] != b"trun" { continue }
+            let flags = be(d, r.from, 4) & 0xFFFFFF
+            let new = be(d, r.from, 1)
+            let n = be(d, r.from + 4, 4)
+            let o = r.from + 8
+            if flags & 1 != 0 {
+                from = (base.to_i64() + be(d, o, 4).to_u32().to_i32().to_i64()).to_u64()
+                o += 4
+            }
+            let first = how
+            if flags & 4 != 0 {
+                first = be(d, o, 4)
+                o += 4
+            }
+            for i in 0..n {
+                if o > r.to { break }
+                let (dur, len, fl, shift) = (long, size, if i == 0 { first } else { how }, 0i64)
+                if flags & 0x100 != 0 {
+                    dur = be(d, o, 4)
+                    o += 4
+                }
+                if flags & 0x200 != 0 {
+                    len = be(d, o, 4)
+                    o += 4
+                }
+                if flags & 0x400 != 0 {
+                    fl = be(d, o, 4)
+                    o += 4
+                }
+                if flags & 0x800 != 0 {
+                    shift = if new == 0 { be(d, o, 4).to_i64() } else { be(d, o, 4).to_u32().to_i32().to_i64() }
+                    o += 4
+                }
+                let time = u.begin + millionths(u.time, u.by)
+                t.lists[track].push(Sample { at: from, size: len.to_u32(), shift: (u.begin + millionths(u.time + shift, u.by) - time).to_i32(), time, key: fl & 0x10000 == 0 })
+                u.time += dur.to_i64()
+                from += len
+            }
+        }
+        usual[who] = u
+    }
+}
