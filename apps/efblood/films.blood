@@ -1,0 +1,270 @@
+/// Films, for whoever can't see them move: `watch` tells what happens in one and shows the moments
+/// that matter, each with its time; `watch --mcp` answers programs the same way.
+namespace efblood
+
+const WATCH_VALUES: [str; 14] = ["--from", "--to", "--at", "--strip", "--gap", "--compare", "--find", "--frames", "--budget", "--crop", "--captions", "--out", "--quality", "--next"]
+
+pub fn is_watch(first: str, rest: [Vec<u8>], at: Place) -> bool needs { std.os.Libc } {
+    if first != "watch" { return false }
+    if flag(rest, "--mcp") || flag(rest, "--help") { return true }
+    let p = plain(rest, WATCH_VALUES)
+    p.len() == 1 && disk.stat(at.path(p[0])) is .Some(_) && !disk.is_dir(at.path(p[0]))
+}
+
+const WATCH_HELP: str = "efblood watch FILM: what happens in a film, for people and programs that can only look at pictures.
+
+It says where the film cuts, how the camera and what's in front of it move, how loud it is and what's
+said, and makes sheets of pictures of the moments that matter, each with its number and its time.
+
+  --from T --to T     only this stretch; times are 75, 1:15, 1:15.5 or 40%
+  --at T[,T...]       these moments, large and sharp
+  --strip T           nine pictures around T, --gap S seconds apart (0.1): how something moves
+  --compare A,B       two moments side by side; what's different is marked
+  --crop X,Y,W,H      only this part of the picture, in percent: 50,0,50,50 is the top right quarter
+  --words             everything that's said; --find TEXT only the lines with it
+  --captions LANG     which captions to use: en, hindi, ...
+  --frames N          how many pictures; --budget N as many as cost a model about N tokens
+  --each              every picture a file of its own; --out FOLDER where they go
+  --quick             only pictures and captions, without studying what moves
+  --json              the same for programs
+  --mcp               serves it over the Model Context Protocol: add `efblood watch --mcp` to an agent
+"
+
+pub fn watch_main(rest: [Vec<u8>], at: Place) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ipc.Messages, movie.Own } {
+    if flag(rest, "--help") {
+        let _ = try std.sys.Stdio.write_out(WATCH_HELP)
+        return 0
+    }
+    if flag(rest, "--mcp") { return serve_films(at) }
+    let path = at.path(plain(rest, WATCH_VALUES)[0])
+    let words: Vec<(str, str)> = []
+    for v in WATCH_VALUES { if value(rest, v) is .Some(x) { words.push((v.clone(), std.text.from_utf8_lossy(x))) } }
+    for v in ["--words", "--each", "--quick"] { if flag(rest, v) { words.push((v.clone(), "")) } }
+    let Some(eye) = watch.Eye.open("/proc/self/exe") else { return failed("there's no room to make pictures") }
+    let eye = move eye
+    let a = ask_film(path, words, mut eye, at.cache)
+    eye.close()
+    if a.wrong != "" { return failed("${shown(path)}: ${a.wrong}") }
+    let dir = if value(rest, "--out") is .Some(d) { at.path(d) } else {
+        let h: u64 = 0xcbf29ce484222325
+        for w in rest { for b in w { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) } }
+        for b in path { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+        disk.join(at.cache, "blood_file/watch/${h % 0xFFFFFFFF}")
+    }
+    let files: Vec<str> = []
+    if a.pages.len() > 0 {
+        if (try std.os.mkdir_all(std.text.from_utf8_lossy(dir))) is .Err(_) { return failed("${shown(dir)}: it can't be made") }
+        for p in a.pages {
+            let to = std.text.from_utf8_lossy(disk.join(dir, p.name))
+            if (try std.fs_ops.write_atomic(to, p.d)) is .Err(_) { return failed("$to: it can't be written") }
+            files.push(to)
+        }
+    }
+    if flag(rest, "--json") {
+        // Names become the places they were written to.
+        let out = a.data.clone()
+        for i in 0..files.len() { out = out.replace("\"${a.pages[i].name}\"", quote(files[i])) }
+        print(out)
+        return 0
+    }
+    print(a.text)
+    if files.len() > 0 {
+        print(if files.len() == 1 { "Pictures (each has its number and time above it, left to right, then down):" } else { "Pictures, ${files.len()} files (each has its number and time above it, left to right, then down):" })
+        for i in 0..files.len() { print("  ${files[i]}  ${a.pages[i].w}×${a.pages[i].h}") }
+        print("They cost a model about ${a.cost} tokens.\n")
+    }
+    print(closer(shown(path), words))
+    0
+}
+
+priv fn quote(s: str) -> str {
+    let o: Vec<u8> = []
+    push_json(mut o, std.bytes.of_str(s))
+    std.text.from_utf8_lossy(o)
+}
+
+/// What to ask next.
+priv fn closer(path: str, words: Vec<(str, str)>) -> str {
+    let p = if path.contains(" ") { "\"$path\"" } else { path.clone() }
+    let out = "Closer:\n"
+    if !has(words, "--from") && !has(words, "--at") { out = "$out  efblood watch $p --from 0:10 --to 0:20     a stretch, with more pictures\n" }
+    if !has(words, "--at") { out = "$out  efblood watch $p --at 0:12.5              one moment, large\n" }
+    if !has(words, "--crop") { out = "$out  efblood watch $p --at 0:12.5 --crop 50,0,50,50   a part of it, sharper\n" }
+    if !has(words, "--strip") { out = "$out  efblood watch $p --strip 0:12.5           how it moves there\n" }
+    if !has(words, "--compare") { out = "$out  efblood watch $p --compare 0:10,0:14      what's different\n" }
+    if !has(words, "--find") { out = "$out  efblood watch $p --find WORD              when something is said\n" }
+    move out
+}
+priv fn has(words: Vec<(str, str)>, k: str) -> bool {
+    for w in words { if w.0 == k { return true } }
+    false
+}
+priv fn said_of(words: Vec<(str, str)>, k: str) -> str {
+    for w in words { if w.0 == k { return w.1.clone() } }
+    ""
+}
+
+/// The answer to a question put in the words of the command line.
+fn ask_film(path: [u8], words: Vec<(str, str)>, mut eye: watch.Eye, cache: [u8]) -> watch.Answer needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, movie.Own } {
+    let Some(m) = disk.stat(path) else { return watch.Answer { wrong: "it isn't there" } }
+    let opened = try std.os.open_bytes(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)
+    let Ok(fd) = move opened else { return watch.Answer { wrong: "it can't be read" } }
+    let raw = fd.borrow().raw_fd()
+    let a = provide { play.Opened(raw, m.size) } { put(path, words, mut eye, cache) }
+    std.os.close_quiet(move fd)
+    move a
+}
+
+priv fn put(path: [u8], words: Vec<(str, str)>, mut eye: watch.Eye, cache: [u8]) -> watch.Answer needs { tape.Source, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, movie.Own } {
+    let long: i64 = 0
+    if (try tape.open()) is .Ok(t) { long = t.long }
+    let q = watch.Question { wish: watch.Wish { voice: said_of(words, "--captions"), study: !has(words, "--quick"), listen: !has(words, "--quick") }, apart: has(words, "--each"), find: said_of(words, "--find") }
+    for (k, v) in words { match k.clone() {
+        "--from" | "--to" => {
+            let Some(t) = watch.when(v, long) else { return watch.Answer { wrong: "$k: $v isn't a time" } }
+            if k == "--from" { q.wish.from = t } else { q.wish.to = t }
+        }
+        "--at" | "--strip" | "--compare" => {
+            for w in v.split(",") { if w.trim().len() > 0 {
+                let Some(t) = watch.when(w.trim(), long) else { return watch.Answer { wrong: "$k: ${w.trim()} isn't a time" } }
+                if t > long { return watch.Answer { wrong: "${w.trim()} is after the end: it's ${watch.clock(long)} long" } }
+                q.times.push(t)
+            } }
+            q.ask = if k == "--at" { .Moments } else if k == "--strip" { .Strip } else { .Pair }
+        }
+        "--gap" => q.gap = (((try std.num.parse_f64(v)).ok() ?? 0.1) * 1000000.0).to_i64()
+        "--frames" => q.frames = (try std.num.parse_u64(v)).ok() ?? 0
+        "--budget" => q.budget = (try std.num.parse_u64(v)).ok() ?? 0
+        "--quality" => q.quality = std.num.clamp(((try std.num.parse_u64(v)).ok() ?? 88), 1, 100).to_u32()
+        "--words" | "--find" => q.ask = .Words
+        "--crop" => {
+            let n: u64 = 0
+            for w in v.split(",") {
+                let x = (try std.num.parse_f64(w.trim().replace("%", ""))).ok() ?? -1.0
+                if x < 0.0 || x > 100.0 || n > 3 { return watch.Answer { wrong: "--crop takes four parts in percent: left, top, width, height" } }
+                q.part[n] = x / 100.0
+                n += 1
+            }
+            if n != 4 || q.part[2] < 0.01 || q.part[3] < 0.01 { return watch.Answer { wrong: "--crop takes four parts in percent: left, top, width, height" } }
+            q.part[0] = std.num.min(q.part[0], 1.0 - q.part[2])
+            q.part[1] = std.num.min(q.part[1], 1.0 - q.part[3])
+        }
+        _ => {}
+    } }
+    if q.wish.to >= 0 && q.wish.to <= q.wish.from { return watch.Answer { wrong: "--to must come after --from" } }
+    watch.answer(path, q, mut eye, cache)
+}
+
+/// The tools there are for programs: name, what for, and what each takes.
+const TOOLS: [(str, str, str); 6] = [
+    ("video_overview", "Watch a video file: what happens in it as a timeline (shots, cuts, camera and object movement, loudness, captions with times) and sheets of frames at the moments that matter, each labelled with its number and timestamp. Start here; narrow with from/to for more detail.", "\"from\":{\"type\":\"string\",\"description\":\"Start, like 75, 1:15.5 or 40%\"},\"to\":{\"type\":\"string\"},\"frames\":{\"type\":\"integer\"},\"token_budget\":{\"type\":\"integer\",\"description\":\"Choose as many frames as cost about this many tokens\"},\"captions\":{\"type\":\"string\",\"description\":\"Caption language\"}")
+    ("video_frames", "Look at exact moments of a video, large and sharp. crop shows only a part, at more detail.", "\"at\":{\"type\":\"string\",\"description\":\"Times separated by commas, like 0:12.5,1:03\"},\"crop\":{\"type\":\"string\",\"description\":\"left,top,width,height in percent\"}")
+    ("video_motion", "See how something moves: frames close together around one moment, with arrows and words for what moved between each.", "\"at\":{\"type\":\"string\"},\"gap\":{\"type\":\"number\",\"description\":\"Seconds between frames, 0.1 by default\"},\"frames\":{\"type\":\"integer\"},\"crop\":{\"type\":\"string\"}")
+    ("video_compare", "Two moments of a video side by side, with what's different in red boxes.", "\"before\":{\"type\":\"string\"},\"after\":{\"type\":\"string\"},\"crop\":{\"type\":\"string\"}")
+    ("video_captions", "What is said in a video, with times. find lists only the lines with that text.", "\"find\":{\"type\":\"string\"},\"captions\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}")
+    ("video_continue", "Keep watching a video from where the last call for it ended: the next stretch, 15 seconds unless told.", "\"seconds\":{\"type\":\"number\"},\"frames\":{\"type\":\"integer\"},\"restart\":{\"type\":\"boolean\"}")
+]
+
+priv fn text_of(c: std.json.Cursor, key: str) -> str {
+    let got = try c.opt_field(key)
+    let Ok(f) = got else { return "" }
+    let Some(v) = f else { return "" }
+    if (try v.as_str()) is .Ok(s) { return s }
+    if (try v.raw()) is .Ok(r) { let t = std.text.from_utf8_lossy(r)
+        if t == "null" { "" } else { t } } else { "" }
+}
+
+/// Answers over the Model Context Protocol, a line at a time, until whoever asks is gone.
+priv fn serve_films(at: Place) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ipc.Messages, movie.Own } {
+    let held: Vec<u8> = []
+    let kept: Vec<(Vec<u8>, i64)> = []
+    let block = std.Vec.zeroed_u8(65536)
+    // The makers are here before the first question, and stay.
+    let Some(eye) = watch.Eye.open("/proc/self/exe") else { return failed("there's no room to make pictures") }
+    let eye = move eye
+    loop {
+        let n = (try std.os.Libc.read(0, mut block[0..block.len()])).ok() ?? 0
+        if n <= 0 { break }
+        held.push_bytes(block[0..n.to_u64()])
+        loop {
+            let end = held.view_of().find_byte(0, held.len(), 10)
+            if end >= held.len() { break }
+            let l = held[0..end].to_vec()
+            held = held[(end + 1)..held.len()].to_vec()
+            if l.len() < 2 { continue }
+            let c = std.json.Cursor.new(l)
+            let id = if (try c.opt_field("id")) is .Ok(x) { if x is .Some(v) { if (try v.raw()) is .Ok(r) { std.text.from_utf8_lossy(r) } else { "" } } else { "" } } else { "" }
+            let method = text_of(c, "method")
+            // News need no answer.
+            if id == "" { continue }
+            let out: Vec<u8> = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":$id,")
+            match method.clone() {
+                "initialize" => {
+                    let version = "2025-06-18"
+                    if (try c.opt_field("params")) is .Ok(x) { if x is .Some(p) { if text_of(p, "protocolVersion") != "" { version = text_of(p, "protocolVersion") } } }
+                    out.push_bytes(std.bytes.of_str("\"result\":{\"protocolVersion\":${quote(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"efblood-watch\",\"version\":\"1\"},\"instructions\":\"Watches video files on this computer. Call video_overview first: it returns a timeline and frames labelled with timestamps. Then go closer with from/to, video_frames, video_motion or video_compare. Frames are samples: what lies between them is told in the timeline.\"}"))
+                }
+                "ping" => out.push_bytes(b"\"result\":{}")
+                "tools/list" => {
+                    out.push_bytes(b"\"result\":{\"tools\":[")
+                    for i in 0..TOOLS.len() {
+                        let need = match i { 1 | 2 => ",\"at\"", 3 => ",\"before\",\"after\"", _ => "" }
+                        out.push_bytes(std.bytes.of_str("${if i > 0 { "," } else { "" }}{\"name\":\"${TOOLS[i].0}\",\"description\":${quote(TOOLS[i].1)},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"The video file\"},${TOOLS[i].2}},\"required\":[\"path\"${need.replace("\\\"", "\"")}]},\"annotations\":{\"readOnlyHint\":true}}"))
+                    }
+                    out.push_bytes(b"]}")
+                }
+                "tools/call" => {
+                    let (name, a) = called(c, at, mut kept, mut eye)
+                    let _ = name
+                    out.push_bytes(std.bytes.of_str("\"result\":{${if a.wrong != "" { "\"isError\":true," } else { "" }}\"content\":[{\"type\":\"text\",\"text\":${quote(if a.wrong != "" { a.wrong.clone() } else { a.text.clone() })}}"))
+                    for p in a.pages { out.push_bytes(std.bytes.of_str(",{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":\"${std.enc.base64_str(p.d, .Standard)}\"}")) }
+                    out.push_bytes(b"]}")
+                }
+                _ => out.push_bytes(b"\"error\":{\"code\":-32601,\"message\":\"no such method\"}")
+            }
+            out.push_bytes(b"}\n")
+            if (try std.sys.Stdio.write_out(out)) is .Err(_) { break }
+        }
+    }
+    eye.close()
+    0
+}
+
+priv fn called(c: std.json.Cursor, at: Place, mut kept: Vec<(Vec<u8>, i64)>, mut eye: watch.Eye) -> (str, watch.Answer) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, movie.Own } {
+    let Ok(got) = try c.opt_field("params") else { return ("", watch.Answer { wrong: "no params" }) }
+    let Some(p) = got else { return ("", watch.Answer { wrong: "no params" }) }
+    let name = text_of(p, "name")
+    let Ok(some) = try p.opt_field("arguments") else { return (name, watch.Answer { wrong: "no arguments" }) }
+    let Some(x) = some else { return (name, watch.Answer { wrong: "no arguments" }) }
+    if text_of(x, "path") == "" { return (name, watch.Answer { wrong: "which video? path is missing" }) }
+    let path = at.path(std.bytes.of_str(text_of(x, "path")))
+    let words: Vec<(str, str)> = []
+    for (k, v) in [("from", "--from"), ("to", "--to"), ("frames", "--frames"), ("token_budget", "--budget"), ("captions", "--captions"), ("crop", "--crop"), ("gap", "--gap"), ("find", "--find")] { if text_of(x, k) != "" { words.push((v.clone(), text_of(x, k))) } }
+    let end: i64 = -1
+    match name.clone() {
+        "video_overview" => {}
+        "video_frames" => words.push(("--at", text_of(x, "at")))
+        "video_motion" => words.push(("--strip", text_of(x, "at")))
+        "video_compare" => words.push(("--compare", "${text_of(x, "before")},${text_of(x, "after")}"))
+        "video_captions" => if !has(words, "--find") { words.push(("--words", "")) }
+        "video_continue" => {
+            let from: i64 = 0
+            for k in kept { if k.0 == path { from = k.1 } }
+            if text_of(x, "restart") == "true" { from = 0 }
+            let s = (try std.num.parse_f64(text_of(x, "seconds"))).ok() ?? 15.0
+            end = from + (std.num.clamp(s, 0.5, 3600.0) * 1000000.0).to_i64()
+            words.push(("--from", "${from.to_f64() / 1000000.0}"))
+            words.push(("--to", "${end.to_f64() / 1000000.0}"))
+        }
+        _ => return (name, watch.Answer { wrong: "no such tool" })
+    }
+    let a = ask_film(path, words, mut eye, at.cache)
+    if end >= 0 && a.wrong == "" {
+        let all: Vec<(Vec<u8>, i64)> = []
+        for k in kept { if k.0 != path { all.push((k.0.clone(), k.1)) } }
+        all.push((path, end))
+        kept = move all
+        a.text = "${a.text}\nvideo_continue goes on from ${watch.clock(end)}.\n"
+    }
+    (name, move a)
+}
