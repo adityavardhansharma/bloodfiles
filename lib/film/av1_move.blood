@@ -1,0 +1,427 @@
+/// Fetching AV1's blocks from other frames, and putting them together (7.11.3).
+namespace film
+
+/// Lines of what was fetched are so far apart: room for the largest block and a little more.
+const LINE1: u64 = 160
+
+/// What's fetched before it's put together.
+struct Fetched {
+    a: Vec<i16>
+    b: Vec<i16>
+    mid: Vec<i16>
+    pad: Vec<u16>
+    mask: Vec<u8>
+}
+
+fn Fetched.new() -> Fetched { Fetched { a: std.Vec.filled(LINE1 * 130, 0i16), b: std.Vec.filled(LINE1 * 130, 0i16), mid: std.Vec.filled(LINE1 * 280, 0i16), pad: std.Vec.filled(LINE1 * 280, 0u16), mask: std.Vec.zeroed_u8(128 * 128) } }
+
+/// How far numbers are shifted after the first filter and after the second, and what's left.
+@derive(Copy)
+struct Steps1 { first: u32, second: u32, last: i32 }
+
+@inline
+fn steps1(bits: u32, two: bool) -> Steps1 {
+    let first: u32 = if bits == 12 { 5 } else { 3 }
+    let second: u32 = if two { 7 } else if bits == 12 { 9 } else { 11 }
+    Steps1 { first, second, last: (14 - first - second).to_i32() }
+}
+
+/// A plane of an earlier frame and the last points that count.
+@derive(Copy)
+struct Side1 { wide: u64, x: i64, y: i64 }
+
+fn Frame.side1(f: Frame, p: u64) -> Side1 {
+    let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (f.sub[0], f.sub[1]) }
+    let (w, h) = f.size()
+    Side1 { wide: f.w >> sx, x: (w + sx >> sx).to_i64() - 1, y: (h + sy >> sy).to_i64() - 1 }
+}
+
+@inline
+fn Frame.plane1(f: Frame, p: u64) -> [u16] { if p == 0 { f.y[0..f.y.len()] } else if p == 1 { f.u[0..f.u.len()] } else { f.v[0..f.v.len()] } }
+
+@inline(always)
+priv fn m_small(v: simd<u32, 8>) -> simd<i16, 16> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+@inline(always)
+priv fn m_bits(v: simd<i32, 8>) -> simd<u32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(v, mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+@inline(always)
+priv fn m_pairs(v: simd<i16, 16>) -> simd<u32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+@inline(always)
+priv fn m_signed(v: simd<u16, 16>) -> simd<i16, 16> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u16x16.store(v, mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+@inline(always)
+priv fn m_zip(e: simd<i32, 8>, o: simd<i32, 8>) -> simd<i16, 16> { m_small((m_bits(e) & std.simd.u32x8.splat(0xFFFF)) | (m_bits(o) << std.simd.u32x8.splat(16))) }
+@inline(always)
+priv fn m_even(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { m_small((m_pairs(a) & std.simd.u32x8.splat(0xFFFF)) | (m_pairs(b) << std.simd.u32x8.splat(16))) }
+@inline(always)
+priv fn m_odd(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { m_small((m_pairs(a) >> std.simd.u32x8.splat(16)) | (m_pairs(b) & std.simd.u32x8.splat(0xFFFF0000))) }
+/// A filter's eight numbers, in pairs.
+@inline(always)
+priv fn m_taps(at: u64) -> [simd<i16, 16>; 4] {
+    let t: [simd<i16, 16>; 4] = [std.simd.i16x16.splat(0); 4]
+    for i in 0..4u64 { t[i] = m_small(std.simd.u32x8.splat(MOVES1[at + 2 * i].to_u16().to_u32() | MOVES1[at + 2 * i + 1].to_u16().to_u32() << 16)) }
+    t
+}
+
+/// Which filter: short blocks have their own.
+@inline(always)
+priv fn taps_at(filter: u8, n: u64, part: u64) -> u64 { (if n <= 4 { if filter == 1 { 5u64 } else if filter == 3 { 3 } else { 4 } } else { filter.to_u64() }) * 128 + part * 8 }
+
+/// Across: `h` lines of `w` points, from `at` on, each from three before it to four behind.
+@overflow(wrap)
+priv fn over1(from: [u16], at: u64, wide: u64, w: u64, h: u64, taps: u64, by: u32, mut to: Vec<i16>) {
+    let k = m_taps(taps)
+    let (half, by) = (std.simd.i32x8.splat(1i32 << (by - 1).to_i32()), std.simd.i32x8.splat(by.to_i32()))
+    for y in 0..h {
+        let (row, x) = (from[(at + y * wide - 3)..(at + y * wide + w + 21)], 0u64)
+        while x < w {
+            let (e, o) = (half, half)
+            for i in 0..4u64 {
+                e = e + std.simd.i16x16.madd(m_signed(std.simd.u16x16.load_slice(row, x + 2 * i)), k[i])
+                o = o + std.simd.i16x16.madd(m_signed(std.simd.u16x16.load_slice(row, x + 2 * i + 1)), k[i])
+            }
+            std.simd.i16x16.store_slice(m_zip(e >> by, o >> by), mut to, y * LINE1 + x)
+            x += 16
+        }
+    }
+}
+
+/// Points as they are, only larger.
+@overflow(wrap)
+priv fn plain1(from: [u16], at: u64, wide: u64, w: u64, h: u64, by: u32, mut to: Vec<i16>) {
+    let by = std.simd.u16x16.splat(by.to_u16())
+    for y in 0..h {
+        let (row, x) = (from[(at + y * wide)..(at + y * wide + w + 16)], 0u64)
+        while x < w {
+            std.simd.i16x16.store_slice(m_signed(std.simd.u16x16.load_slice(row, x) << by), mut to, y * LINE1 + x)
+            x += 16
+        }
+    }
+}
+
+/// Down: seven lines more are there.
+@overflow(wrap)
+priv fn down1(from: Vec<i16>, w: u64, h: u64, taps: u64, by: u32, mut to: Vec<i16>) {
+    let k = m_taps(taps)
+    let (half, by) = (std.simd.i32x8.splat(1i32 << (by - 1).to_i32()), std.simd.i32x8.splat(by.to_i32()))
+    let x: u64 = 0
+    while x < w {
+        let r: [simd<i16, 16>; 8] = [std.simd.i16x16.splat(0); 8]
+        for i in 0..7u64 { r[i] = std.simd.i16x16.load_slice(from, i * LINE1 + x) }
+        for y in 0..h {
+            r[7] = std.simd.i16x16.load_slice(from, (y + 7) * LINE1 + x)
+            let e = half + std.simd.i16x16.madd(m_even(r[0], r[1]), k[0]) + std.simd.i16x16.madd(m_even(r[2], r[3]), k[1]) + std.simd.i16x16.madd(m_even(r[4], r[5]), k[2]) + std.simd.i16x16.madd(m_even(r[6], r[7]), k[3])
+            let o = half + std.simd.i16x16.madd(m_odd(r[0], r[1]), k[0]) + std.simd.i16x16.madd(m_odd(r[2], r[3]), k[1]) + std.simd.i16x16.madd(m_odd(r[4], r[5]), k[2]) + std.simd.i16x16.madd(m_odd(r[6], r[7]), k[3])
+            std.simd.i16x16.store_slice(m_zip(e >> by, o >> by), mut to, y * LINE1 + x)
+            r = [r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[7]]
+        }
+        x += 16
+    }
+}
+
+/// Points around the picture's edges are those at the edge.
+@overflow(wrap)
+priv fn padded1(from: [u16], q: Side1, x: i64, y: i64, w: u64, h: u64, mut pad: Vec<u16>) {
+    for j in 0..h {
+        let row = clamp64(y + j.to_i64(), q.y) * q.wide
+        for i in 0..w { pad[j * LINE1 + i] = from[row + clamp64(x + i.to_i64(), q.x)] }
+    }
+}
+
+@inline(always)
+priv fn clamp64(v: i64, most: i64) -> u64 { std.num.max(0i64, std.num.min(v, most)).to_u64() }
+
+/// Fetches a piece of a plane that lies at `x`, `y` in this frame, moved by `mv`.
+@overflow(wrap)
+fn Refs1.fetch(old: Refs1, from: u64, p: u64, x: u64, y: u64, mv: u32, filter: [u8; 2], w: u64, h: u64, st: Steps1, mut to: Vec<i16>, mut mid: Vec<i16>, mut pad: Vec<u16>) {
+    let f: view Frame = old.kept[old.at[from]].px
+    let q = f.side1(p)
+    let px = f.plane1(p)
+    let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (f.sub[0], f.sub[1]) }
+    let (ax, ay) = (x.to_i64() * 16 + (right2(mv).to_i64() * 2 >> sx.to_i64()), y.to_i64() * 16 + (down2(mv).to_i64() * 2 >> sy.to_i64()))
+    let size = old.size[from]
+    if size[0] != 16384 || size[1] != 16384 { return resized1(px, q, ax, ay, size, filter, w, h, st, mut to, mut mid) }
+    let (ix, iy, fx, fy) = (ax >> 4, ay >> 4, (ax & 15).to_u64(), (ay & 15).to_u64())
+    // Rows are read sixteen at a time, so a little more has to be there than what counts.
+    let inside = ix >= 3 && iy >= 3 && ix + w.to_i64() + 21 <= q.x && iy + h.to_i64() + 5 <= q.y
+    if inside { return smoothed1(px, iy.to_u64() * q.wide + ix.to_u64(), q.wide, fx, fy, filter, w, h, st, mut to, mut mid) }
+    padded1(px, q, ix - 3, iy - 3, w + 8, h + 7, mut pad)
+    smoothed1(pad[0..pad.len()], 3 * LINE1 + 3, LINE1, fx, fy, filter, w, h, st, mut to, mut mid)
+}
+
+@overflow(wrap)
+priv fn smoothed1(px: [u16], at: u64, wide: u64, fx: u64, fy: u64, filter: [u8; 2], w: u64, h: u64, st: Steps1, mut to: Vec<i16>, mut mid: Vec<i16>) {
+    let (tx, ty) = (taps_at(filter[1], w, fx), taps_at(filter[0], h, fy))
+    if fy == 0 {
+        // Down there's nothing but a last step.
+        if fx == 0 { return plain1(px, at, wide, w, h, st.last.to_u32(), mut to) }
+        over1(px, at, wide, w, h, tx, st.first, mut to)
+        if st.second > 7 { rounded1(mut to, w, h, st.second - 7) }
+        return
+    }
+    let at = at - 3 * wide
+    if fx == 0 { plain1(px, at, wide, w, h + 7, 7 - st.first, mut mid) } else { over1(px, at, wide, w, h + 7, tx, st.first, mut mid) }
+    down1(mid, w, h, ty, st.second, mut to)
+}
+
+@overflow(wrap)
+priv fn rounded1(mut to: Vec<i16>, w: u64, h: u64, by: u32) {
+    let (half, by) = (std.simd.i16x16.splat(1i16 << (by - 1).to_i16()), std.simd.i16x16.splat(by.to_i16()))
+    for y in 0..h {
+        let x: u64 = 0
+        while x < w {
+            std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(to, y * LINE1 + x) + half >> by, mut to, y * LINE1 + x)
+            x += 16
+        }
+    }
+}
+
+/// From a frame of another size: every point has its own place between others.
+@overflow(wrap)
+priv fn resized1(px: [u16], q: Side1, ax: i64, ay: i64, size: [i32; 2], filter: [u8; 2], w: u64, h: u64, st: Steps1, mut to: Vec<i16>, mut mid: Vec<i16>) {
+    let x = rounded((ax + 8) * size[0].to_i64() - (8i64 << 14), 8) + 32
+    let y = rounded((ay + 8) * size[1].to_i64() - (8i64 << 14), 8) + 32
+    let (dx, dy) = (rounded(size[0].to_i64(), 4), rounded(size[1].to_i64(), 4))
+    let rows = (((h.to_i64() - 1) * dy + 1023 >> 10) + 8).to_u64()
+    for r in 0..rows {
+        let row = clamp64((y >> 10) + r.to_i64() - 3, q.y) * q.wide
+        for c in 0..w {
+            let p = x + dx * c.to_i64()
+            let (t, sum) = (taps_at(filter[1], w, (p >> 6 & 15).to_u64()), 0i32)
+            for i in 0..8u64 { sum += MOVES1[t + i].to_i32() * px[row + clamp64((p >> 10) + i.to_i64() - 3, q.x)].to_i32() }
+            mid[r * LINE1 + c] = (sum + (1i32 << (st.first - 1).to_i32()) >> st.first.to_i32()).to_i16()
+        }
+    }
+    for r in 0..h {
+        let p = (y & 1023) + dy * r.to_i64()
+        let (t, first) = (taps_at(filter[0], h, (p >> 6 & 15).to_u64()), (p >> 10).to_u64())
+        for c in 0..w {
+            let sum: i32 = 0
+            for i in 0..8u64 { sum += MOVES1[t + i].to_i32() * mid[(first + i) * LINE1 + c].to_i32() }
+            to[r * LINE1 + c] = (sum + (1i32 << (st.second - 1).to_i32()) >> st.second.to_i32()).to_i16()
+        }
+    }
+}
+
+/// A piece that bends: every eight by eight have a slant of their own.
+@overflow(wrap)
+fn Refs1.bent(old: Refs1, from: u64, p: u64, x: u64, y: u64, m: [i32; 6], w: u64, h: u64, st: Steps1, mut to: Vec<i16>) {
+    let f: view Frame = old.kept[old.at[from]].px
+    let q = f.side1(p)
+    let px = f.plane1(p)
+    let (sx, sy): (i64, i64) = if p == 0 { (0, 0) } else { (f.sub[0].to_i64(), f.sub[1].to_i64()) }
+    let Some(s) = leans(m) else { return }
+    let mid: [i32; 120] = [0; 120]
+    for i8 in 0..(h >> 3) { for j8 in 0..(w >> 3) {
+        let (cx, cy) = ((x + j8 * 8 + 4).to_i64() << sx, (y + i8 * 8 + 4).to_i64() << sy)
+        let x4 = m[2].to_i64() * cx + m[3].to_i64() * cy + m[0].to_i64() >> sx
+        let y4 = m[4].to_i64() * cx + m[5].to_i64() * cy + m[1].to_i64() >> sy
+        let (ix, iy, fx, fy) = (x4 >> 16, y4 >> 16, (x4 & 65535).to_i32(), (y4 & 65535).to_i32())
+        for a in 0..15u64 {
+            let row = clamp64(iy + a.to_i64() - 7, q.y) * q.wide
+            for b in 0..8u64 {
+                let k = fx + s[0] * (b.to_i32() - 4) + s[1] * (a.to_i32() - 7)
+                let (t, sum) = (((k + 512 >> 10) + 64).to_u64() * 8, 0i32)
+                for i in 0..8u64 { sum += BENT1[t + i].to_i32() * px[row + clamp64(ix + b.to_i64() + i.to_i64() - 7, q.x)].to_i32() }
+                mid[a * 8 + b] = sum + (1i32 << (st.first - 1).to_i32()) >> st.first.to_i32()
+            }
+        }
+        for a in 0..8u64 { for b in 0..8u64 {
+            let k = fy + s[2] * (b.to_i32() - 4) + s[3] * (a.to_i32() - 4)
+            let (t, sum) = (((k + 512 >> 10) + 64).to_u64() * 8, 0i32)
+            for i in 0..8u64 { sum += BENT1[t + i].to_i32() * mid[(a + i) * 8 + b] }
+            to[(i8 * 8 + a) * LINE1 + j8 * 8 + b] = (sum + (1i32 << (st.second - 1).to_i32()) >> st.second.to_i32()).to_i16()
+        } }
+    } }
+}
+
+// Rows of one length each, so that many points can be done at a time.
+
+@inline
+@overflow(wrap)
+priv fn put1(mut o: [u16], a: [i16], top: i16) { for i in 0..std.num.min(o.len(), a.len()) { o[i] = std.num.max(0i16, std.num.min(a[i], top)).to_u16() } }
+
+@inline
+@overflow(wrap)
+priv fn mean1(mut o: [u16], a: [i16], b: [i16], fa: i32, fb: i32, by: i32, top: i32) {
+    let n = o.len()
+    if a.len() < n || b.len() < n { return }
+    let half = 1i32 << by - 1
+    for i in 0..n { o[i] = std.num.max(0i32, std.num.min(a[i].to_i32() * fa + b[i].to_i32() * fb + half >> by, top)).to_u16() }
+}
+
+@inline
+@overflow(wrap)
+priv fn masked1(mut o: [u16], a: [i16], b: [i16], m: [u8], by: i32, top: i32) {
+    let n = o.len()
+    if a.len() < n || b.len() < n || m.len() < n { return }
+    let half = 1i32 << by - 1
+    for i in 0..n {
+        let k = m[i].to_i32()
+        o[i] = std.num.max(0i32, std.num.min(a[i].to_i32() * k + b[i].to_i32() * (64 - k) + half >> by, top)).to_u16()
+    }
+}
+
+/// What's there counts `k` of 64.
+@inline(always)
+@overflow(wrap)
+priv fn mixed1(there: u16, v: i16, k: i32, top: i16) -> u16 { (there.to_i32() * k + std.num.max(0i16, std.num.min(v, top)).to_i32() * (64 - k) + 32 >> 6).to_u16() }
+
+/// Builds a block in all of its planes. `at`: the first of its pieces.
+@overflow(wrap)
+fn Refs1.move1(old: Refs1, m: Move1, pieces: [Piece1], g: Ground, mut px: Vec<u16>, mut t: Tools) {
+    let (wl, hl) = (m.wl.to_u64(), m.hl.to_u64())
+    let two = m.blend >= 1 && m.blend <= 4
+    let st = steps1(g.bits, two)
+    let top = (1i32 << g.bits.to_i32()) - 1
+    for p in 0..(if m.colour { 3u64 } else { 1 }) {
+        let (sx, sy): (u64, u64) = if p == 0 { (0, 0) } else { (g.sub[0], g.sub[1]) }
+        let (lw, lh) = (std.num.max(wl - sx, 2), std.num.max(hl - sy, 2))
+        let (w, h) = (1u64 << lw, 1u64 << lh)
+        // Its place in the plane, and where that is.
+        let (x, y) = ((m.x.to_u64() >> sx) * 4, (m.y.to_u64() >> sy) * 4)
+        let wide = g.wide[p]
+        let at = g.base[p] + (y - (g.y * 4 >> sy)) * wide + x - (g.x * 4 >> sx)
+        if p > 0 && pieces.len() > 0 && pieces[0].how == 2 {
+            let (pw, ph) = (1u64 << wl - sx, 1u64 << hl - sy)
+            for q in pieces {
+                let (dx, dy) = (if wl == 2 && sx == 1 { (q.x & 1).to_u64() * 2 } else { 0 }, if hl == 2 && sy == 1 { (q.y & 1).to_u64() * 2 } else { 0 })
+                old.fetch(q.from.to_u64(), p, x + dx, y + dy, q.mv, q.filter, pw, ph, st, mut t.got.a, mut t.got.mid, mut t.got.pad)
+                for j in 0..ph { put1(mut px[(at + (dy + j) * wide + dx)..(at + (dy + j) * wide + dx + pw)], t.got.a[(j * LINE1)..(j * LINE1 + pw)], top.to_i16()) }
+            }
+            continue
+        }
+        for i in 0..(if two { 2u64 } else { 1 }) {
+            let from = m.from[i].to_u64()
+            if w >= 8 && h >= 8 && m.bends[i] > 0 {
+                let way = if m.bends[i] == 1 { m.own } else { old.moved[from].by }
+                if i == 0 { old.bent(from, p, x, y, way, w, h, st, mut t.got.a) } else { old.bent(from, p, x, y, way, w, h, st, mut t.got.b) }
+            } else if i == 0 { old.fetch(from, p, x, y, m.mv[i], m.filter, w, h, st, mut t.got.a, mut t.got.mid, mut t.got.pad) } else { old.fetch(from, p, x, y, m.mv[i], m.filter, w, h, st, mut t.got.b, mut t.got.mid, mut t.got.pad) }
+        }
+        if m.blend == 0 {
+            for j in 0..h { put1(mut px[(at + j * wide)..(at + j * wide + w)], t.got.a[(j * LINE1)..(j * LINE1 + w)], top.to_i16()) }
+        } else if m.blend <= 2 {
+            let (fa, fb, by) = if m.blend == 1 { (1i32, 1i32, 1 + st.last) } else { (m.share.to_i32(), 16 - m.share.to_i32(), 4 + st.last) }
+            for j in 0..h { mean1(mut px[(at + j * wide)..(at + j * wide + w)], t.got.a[(j * LINE1)..(j * LINE1 + w)], t.got.b[(j * LINE1)..(j * LINE1 + w)], fa, fb, by, top) }
+        } else if m.blend <= 4 {
+            if p == 0 && m.blend == 4 {
+                let by = (g.bits - 8).to_i32() + st.last
+                for j in 0..h { for i in 0..w {
+                    let d = (t.got.a[j * LINE1 + i].to_i32() - t.got.b[j * LINE1 + i].to_i32()).abs()
+                    let v = std.num.min(38 + ((d + (1i32 << by - 1) >> by) >> 4), 64)
+                    t.got.mask[j * w + i] = (if m.turned { 64 - v } else { v }).to_u8()
+                } }
+            }
+            let mask: [u8] = if m.blend == 4 { t.got.mask[0..(1u64 << wl + hl)] } else { old.wedge(m) }
+            let row: [u8; 128] = [0; 128]
+            for j in 0..h {
+                thinned1(mask, 1 << wl, j, w, sx, sy, mut row)
+                masked1(mut px[(at + j * wide)..(at + j * wide + w)], t.got.a[(j * LINE1)..(j * LINE1 + w)], t.got.b[(j * LINE1)..(j * LINE1 + w)], row, 6 + st.last, top)
+            }
+        } else {
+            let c: u64 = if p == 0 { 0 } else { 1 }
+            let way = m.way.to_u64()
+            let room = (m.room[0].to_u64() >> sx, m.room[1].to_u64() >> sy)
+            guess1(mut px, at, wide, Guess { wl: lw, hl: lh, way, angle: ANGLES[std.num.min(way, 8)], left: m.left[c], up: m.up[c], ups: std.num.min(w, room.0), lefts: std.num.min(h, room.1), room, bits: g.bits }, mut t.edge_a, mut t.edge_b, mut t.mid)
+            let row: [u8; 128] = [0; 128]
+            let step = 128 >> std.num.max(lw, lh)
+            for j in 0..h {
+                if m.blend == 6 { thinned1(old.wedge(m), 1 << wl, j, w, sx, sy, mut row) } else {
+                    for i in 0..w { row[i] = (if way == 0 { 32 } else { FADES1[(if way == 1 { j } else if way == 2 { i } else { std.num.min(i, j) }) * step] }).to_u8() }
+                }
+                for i in 0..w { px[at + j * wide + i] = mixed1(px[at + j * wide + i], t.got.a[j * LINE1 + i], row[i].to_i32(), top.to_i16()) }
+            }
+        }
+        // What's beside it fades into it.
+        for q in pieces {
+            let (dx, dy) = (((q.x - m.x).to_u64() * 4) >> sx, ((q.y - m.y).to_u64() * 4) >> sy)
+            let long = q.long.to_u64() * 4
+            let (pw, ph) = if q.how == 0 { (std.num.min(w, long >> sx), std.num.min(h >> 1, 32 >> sy)) } else { (std.num.min(w >> 1, 32 >> sx), std.num.min(h, long >> sy)) }
+            if q.how == 0 && (w < 8 || h < 8) && !(lw == 2 && lh == 4) && !(lw == 4 && lh == 2) { continue }
+            old.fetch(q.from.to_u64(), p, x + dx, y + dy, q.mv, q.filter, pw, ph, st, mut t.got.a, mut t.got.mid, mut t.got.pad)
+            for j in 0..ph { for i in 0..pw {
+                let to = at + (dy + j) * wide + dx + i
+                px[to] = mixed1(px[to], t.got.a[j * LINE1 + i], LAPS1[if q.how == 0 { ph + j } else { pw + i }], top.to_i16())
+            } }
+        }
+    }
+}
+
+/// Line `j` of a mask that's made for brightness.
+@overflow(wrap)
+priv fn thinned1(mask: [u8], wide: u64, j: u64, w: u64, sx: u64, sy: u64, mut to: [u8; 128]) {
+    let a = (j << sy) * wide
+    if sx == 0 { for i in 0..w { to[i] = mask[a + i] } } else if sy == 0 { for i in 0..w { to[i] = mask[a + 2 * i] + mask[a + 2 * i + 1] + 1 >> 1 } } else {
+        let b = a + wide
+        for i in 0..w { to[i] = (mask[a + 2 * i].to_u32() + mask[a + 2 * i + 1].to_u32() + mask[b + 2 * i].to_u32() + mask[b + 2 * i + 1].to_u32() + 2 >> 2).to_u8() }
+    }
+}
+
+/// Where the wedges of a size begin, by its sides from eight on.
+priv const WEDGE_AT: [[u64; 3]; 3] = [[0, 64, 2752], [192, 448, 704], [3008, 1216, 1728]]
+/// How many bytes each of the 32 of all sizes would have.
+priv const WEDGE_ALL: u64 = 3264
+
+priv fn Refs1.wedge(old: Refs1, m: Move1) -> [u8] {
+    let at = (WEDGE_AT[m.wl.to_u64() - 3][m.hl.to_u64() - 3] * 32) + (((if m.turned { 16u64 } else { 0 }) + m.wedge.to_u64()) << (m.wl + m.hl).to_u64())
+    old.wedges[at..(at + (1u64 << (m.wl + m.hl).to_u64()))]
+}
+
+/// All wedges.
+fn wedges1() -> Vec<u8> {
+    // Edges that go all ways through 64 by 64 points.
+    let all: [Vec<u8>; 6] = [[], [], [], [], [], []]
+    for i in 0..6u64 { all[i] = std.Vec.zeroed_u8(4096) }
+    for j in 0..64u64 {
+        for i in 0..32u64 {
+            let (a, b) = (clamp(0, 63, j.to_i32() - 16 + i.to_i32()).to_u64(), clamp(0, 63, j.to_i32() - 15 + i.to_i32()).to_u64())
+            all[3][i * 128 + j] = WEDGE_EVEN[a]
+            all[3][i * 128 + 64 + j] = WEDGE_ODD[b]
+            all[1][i * 128 + j] = WEDGE_UP[j]
+            all[1][i * 128 + 64 + j] = WEDGE_UP[j]
+        }
+    }
+    for i in 0..64u64 { for j in 0..64u64 {
+        let v = all[3][i * 64 + j]
+        all[2][j * 64 + i] = v
+        all[4][i * 64 + 63 - j] = 64 - v
+        all[5][(63 - j) * 64 + i] = 64 - v
+        all[0][j * 64 + i] = all[1][i * 64 + j]
+    } }
+    let out = std.Vec.zeroed_u8(WEDGE_ALL * 32)
+    for wl in 3..6u64 { for hl in 3..6u64 {
+        let (w, h) = (1u64 << wl, 1u64 << hl)
+        let shape: u64 = if h > w { 0 } else if h < w { 1 } else { 2 }
+        for k in 0..16u64 {
+            let c = (shape * 16 + k) * 3
+            let way = WEDGES1[c].to_u64()
+            let (x, y) = (32 - (WEDGES1[c + 1].to_u64() * w >> 3), 32 - (WEDGES1[c + 2].to_u64() * h >> 3))
+            let sum: u64 = 0
+            for i in 0..w { sum += all[way][y * 64 + x + i].to_u64() }
+            for i in 1..h { sum += all[way][(y + i) * 64 + x].to_u64() }
+            let turned: u64 = if (sum + (w + h - 1) / 2) / (w + h - 1) < 32 { 1 } else { 0 }
+            for s in 0..2u64 {
+                let at = WEDGE_AT[wl - 3][hl - 3] * 32 + (s * 16 + k) * w * h
+                for i in 0..h { for j in 0..w {
+                    let v = all[way][(y + i) * 64 + x + j]
+                    out[at + i * w + j] = if s == turned { v } else { 64 - v }
+                } }
+            }
+        }
+    } }
+    move out
+}
