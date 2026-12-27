@@ -1,0 +1,420 @@
+/// Films whose pictures are JPEGs, as older cameras and capture cards make them: each stands for
+/// itself, or there are two in a packet, each every other line. The points are the ones the decoder
+/// everybody compares with makes, bit for bit.
+namespace movie
+
+const JPEG: u64 = 13
+/// Where one goes on looking at the stream rather than at what's at hand.
+priv const LOW6: u64 = 28
+
+/// Where a plane's blocks lie in a unit, and which tables it has.
+@derive(Copy)
+priv struct Plane6 { id: u8 = 0, h: u64 = 1, v: u64 = 1, q: u64 = 0, dc: u64 = 0, ac: u64 = 0 }
+
+/// What a JPEG says before its points begin.
+priv struct Head6 {
+    w: u64 = 0, h: u64 = 0, many: u64 = 0, planes: [Plane6; 4] = [Plane6 {}; 4], every: u64 = 0
+    /// How coarse, in the order the waves come in.
+    coarse: [[i16; 64]; 4] = [[0; 64]; 4]
+    /// The lower lines come first.
+    low_first: bool = false
+    /// It said that it's only every other line.
+    halved: bool = false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn two6(d: [u8], i: u64) -> u64 { if i + 2 <= d.len() { d[i].to_u64() << 8 | d[i + 1].to_u64() } else { 0 } }
+
+/// The part that a picture's size and shape are told in.
+@overflow(wrap)
+priv fn Head6.frame(mut h: Head6, d: [u8], i: u64, end: u64) -> bool {
+    if i + 6 > end || d[i] != 8 { return false }
+    h.h = two6(d, i + 1)
+    h.w = two6(d, i + 3)
+    h.many = d[i + 5].to_u64()
+    if h.w == 0 || h.h == 0 || h.many != 1 && h.many != 3 || i + 6 + h.many * 3 > end { return false }
+    for k in 0..h.many {
+        let p = i + 6 + k * 3
+        h.planes[k] = Plane6 { id: d[p], h: (d[p + 1] >> 4).to_u64(), v: (d[p + 1] & 15).to_u64(), q: (d[p + 2] & 3).to_u64() }
+        if h.planes[k].h == 0 || h.planes[k].h > 4 || h.planes[k].v == 0 || h.planes[k].v > 4 { return false }
+    }
+    // Alone, a plane is told block by block whatever it says.
+    if h.many == 1 {
+        h.planes[0].h = 1
+        h.planes[0].v = 1
+        return true
+    }
+    let (y, u, v) = (h.planes[0], h.planes[1], h.planes[2])
+    u.h == v.h && u.v == v.v && (y.h == u.h || y.h == 2 * u.h) && (y.v == u.v || y.v == 2 * u.v)
+}
+@overflow(wrap)
+priv fn Head6.sub(h: Head6) -> [u64; 2] { if h.many == 1 { [1, 1] } else { [if h.planes[0].h > h.planes[1].h { 1 } else { 0 }, if h.planes[0].v > h.planes[1].v { 1 } else { 0 }] } }
+
+/// The next mark from `i` on: where it lies.
+@overflow(wrap)
+priv fn mark6(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 1 < d.len() {
+        if d[i] == 255 && d[i + 1] != 0 && d[i + 1] != 255 { return i }
+        i += 1
+    }
+    d.len()
+}
+
+/// Only what a picture looks like, for whoever hands them out.
+@overflow(wrap)
+priv fn seen6(d: [u8]) -> Option<Head6> {
+    let h = Head6 {}
+    let i = mark6(d, 0)
+    while i + 4 <= d.len() {
+        let c = d[i + 1]
+        if c == 0xD8 || c == 1 || c >= 0xD0 && c < 0xD8 {
+            i = mark6(d, i + 2)
+            continue
+        }
+        let end = std.num.min(i + 2 + two6(d, i + 2), d.len())
+        if c == 0xE0 && end > i + 8 && d[(i + 4)..(i + 8)] == b"AVI1" {
+            h.low_first = d[i + 8] == 1
+            h.halved = d[i + 8] == 1 || d[i + 8] == 2
+        }
+        if c == 0xC0 || c == 0xC1 { return if h.frame(d, i + 4, end) { .Some(h) } else { .None } }
+        if c == 0xD9 || c == 0xDA { return .None }
+        i = mark6(d, std.num.max(end, i + 2))
+    }
+    .None
+}
+
+fn halved6(d: [u8]) -> bool { if seen6(d) is .Some(h) { h.halved } else { false } }
+
+/// Where a second picture begins, if there are two.
+@overflow(wrap)
+fn second6(d: [u8]) -> u64 {
+    let i = mark6(d, 2)
+    while i + 4 <= d.len() {
+        let c = d[i + 1]
+        if c == 0xD8 { return i }
+        i = mark6(d, if c == 0xD9 || c >= 0xD0 && c < 0xD9 || c == 0xDA { i + 2 } else { std.num.max(i + 2 + two6(d, i + 2), i + 2) })
+    }
+    d.len()
+}
+
+/// The front for these: every packet is a picture of its own.
+pub struct Front6 { priv rooms: Rooms, pub ahead: u64, pub out: Vec<Shown> = [], pub setup: Vec<u8> = [] }
+
+pub fn Front6.lane(ahead: u64, lane: u64, lanes: u64) -> Front6 { Front6 { rooms: Rooms { lane, lanes }, ahead } }
+pub fn Front6.end(mut f: Front6, pool: Pool) needs { Own } { f.rooms.end(pool) }
+
+@overflow(wrap)
+pub fn Front6.unit(mut f: Front6, d: [u8], time: i64, pool: Pool) -> Option<Vec<u8>> needs { Own } fails { film.Trouble } {
+    let Some(h) = seen6(d) else { fail film.Trouble.Broken }
+    let cut = second6(d)
+    let both = false
+    if cut < d.len() { if seen6(d[cut..]) is .Some(o) { both = o.w == h.w && o.h == h.h } }
+    let sub = h.sub()
+    let tall = if both { h.h * 2 } else { h.h }
+    let (uw, uh) = (8 << sub[0], (8 << sub[1]) * (if both { 2 } else { 1 }))
+    let (w, down) = ((h.w + uw - 1) / uw * uw, (tall + uh - 1) / uh * uh)
+    if w > 16384 || down > 16384 { fail film.Trouble.Unsupported }
+    let pic = f.rooms.place(Pic.new(w, down, sub, h.many == 1, 0, 0, 0, 0, 0, false), f.ahead, pool)?
+    let look = Look { w, h: down, crop: [0, w - h.w, 0, down - tall], sub, grey: h.many == 1, full: true, matrix: 5, laced: if !both { 0 } else if h.low_first { 2 } else { 1 } }
+    let j = Words { d: Vec.with_capacity(d.len() + 1024) }
+    j.n(JPEG)
+    j.pic(pic)
+    j.n(1)
+    j.n(pic.slot.to_u64())
+    j.n(if both { cut } else { 0 })
+    j.n(if h.low_first { 1 } else { 0 })
+    j.bytes(d)
+    pool.hold(pic.slot)
+    f.out.push(Shown { pic, time, look })
+    let Words { d } = move j
+    .Some(move d)
+}
+
+/// `quick`: by the next twelve bits, how many are used up, what's skipped before it (from bit 8), and
+/// what it's worth (from 16) where that's all in there; 64: more has to be read for that; 128: that
+/// was all. 0: longer. `most`, `less`, `what`: the long ones.
+struct Make6 {
+    room: u64, d: Vec<u8> = [], at: u64 = 0, starts: Vec<u64> = [], head: Head6 = Head6 {}
+    quick: Vec<u32> = [], most: [[u32; 17]; 8] = [[0; 17]; 8], less: [[i32; 17]; 8] = [[0; 17]; 8], what: [[u8; 256]; 8] = [[0; 256]; 8], usual: bool = false
+}
+
+/// A table told by how many there are of each length. `t`: 0 to 3 for means, 4 to 7 for waves.
+@overflow(wrap)
+priv fn Make6.table(mut h: Make6, t: u64, many: [u8], what: [u8]) {
+    for i in 0..256u64 { h.what[t][i] = if i < what.len() { what[i] } else { 0 } }
+    for i in 0..4096u64 { h.quick[t * 4096 + i] = 0 }
+    let (code, at): (u32, u64) = (0, 0)
+    for n in 1..17u64 {
+        let c = many[n - 1].to_u32()
+        h.less[t][n] = at.to_i32() - code.to_i32()
+        if n <= 12 { for i in 0..c.to_u64() {
+            let first = code.to_u64() + i << (12 - n)
+            let v = h.what[t][at + i & 255]
+            let (size, skips) = ((v & 15).to_u64(), if t < 4 { 0 } else { (v >> 4).to_u32() })
+            let size = if t < 4 { std.num.min(v, 15).to_u64() } else { size }
+            for k in 0..(1u64 << (12 - n)) {
+                let e: u32 = if size == 0 {
+                    if t < 4 { n.to_u32() | 64 } else if skips == 15 { n.to_u32() | 15 << 8 | 64 } else { n.to_u32() | 128 }
+                } else if n + size <= 12 {
+                    let bits = (k >> (12 - n - size)).to_i32() & (1i32 << size.to_i32()) - 1
+                    let worth = if bits < 1i32 << (size - 1).to_i32() { bits - (1i32 << size.to_i32()) + 1 } else { bits }
+                    (n + size).to_u32() | skips << 8 | worth.to_u32() << 16
+                } else { n.to_u32() | 64 | skips << 8 | size.to_u32() << 16 }
+                h.quick[t * 4096 + (first + k & 4095)] = e
+            }
+        } }
+        code += c
+        at += c.to_u64()
+        h.most[t][n] = code << (16 - n).to_u32()
+        code <<= 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bits6(d: [u8], at: u64) -> u64 { std.bytes.load_u64_be(d, std.num.min(at >> 3, d.len() - 8)) << (at & 7) }
+
+/// One that's longer than twelve bits: how long, and what it stands for.
+@inline(never)
+@overflow(wrap)
+priv fn Make6.long(h: Make6, t: u64, w: u64) -> (u64, u8) {
+    let c = (w >> 48).to_u32()
+    for n in 13..17u64 { if c < h.most[t][n] { return (n, h.what[t][((c >> (16 - n).to_u32()).to_i32() + h.less[t][n]).to_u64() & 255]) } }
+    (16, 0)
+}
+
+/// `size` bits at the top of `w` as a number: the lower half of them stands for negative ones.
+@inline(always)
+@overflow(wrap)
+priv fn worth6(w: u64, size: u64) -> i32 {
+    if size == 0 { return 0 }
+    let v = (w >> (64 - size)).to_i32()
+    if w >> 63 == 0 { v - (1i32 << size.to_i32()) + 1 } else { v }
+}
+
+/// The waves of a block go to `to`; the new mean, and whether there's more than that.
+@overflow(wrap)
+priv fn Make6.waves(mut h: Make6, mut mem: World, to: u64, dc: u64, ac: u64, coarse: [i16; 64], mean: i32) -> (i32, bool) {
+    let (at, d) = (h.at, h.d.view_of())
+    let w = bits6(d, at)
+    let e = h.quick[dc * 4096 + (w >> 52)]
+    let v = (e >> 16).to_i32()
+    let used = (e & 63).to_u64()
+    if e & 64 != 0 || e == 0 {
+        let size = v.to_u64()
+        if e == 0 {
+            let (n, s) = h.long(dc, w)
+            used = n
+            size = std.num.min(s, 15).to_u64()
+        }
+        v = worth6(w << used, size)
+        used += size
+    } else { v = e.to_i32() >> 16 }
+    let mean = v * coarse[0].to_i32() + mean
+    std.bytes.store_u16_le_slice(mut mem.v, to & SEA, std.num.clamp(mean, -32768, 32767).to_u16())
+    w <<= used
+    at += used
+    let left: u64 = 57 - used
+    let i: u64 = 0
+    let t = (ac + 4) * 4096
+    loop {
+        if left < LOW6 {
+            w = bits6(d, at)
+            left = 57
+        }
+        let e = h.quick[t + (w >> 52)]
+        let v = e.to_i32() >> 16
+        let used = (e & 63).to_u64()
+        i += (e >> 8 & 255).to_u64() + 1
+        if e & 0xC0 != 0 || e == 0 {
+            if e & 128 != 0 {
+                at += used
+                i -= 1
+                break
+            }
+            let size = v.to_u64()
+            if e == 0 {
+                let (n, s) = h.long(ac + 4, w)
+                if s == 0 {
+                    at += n
+                    i -= 1
+                    break
+                }
+                used = n
+                size = (s & 15).to_u64()
+                i += (s >> 4).to_u64()
+            }
+            v = worth6(w << used, size)
+            used += size
+        }
+        w <<= used
+        left -= used
+        at += used
+        if i > 63 { break }
+        std.bytes.store_u16_le_slice(mut mem.v, to + film.LIES2[i].to_u64() * 2 & SEA, (v * coarse[i].to_i32()).to_u16())
+        if i == 63 { break }
+    }
+    h.at = at
+    (mean, i > 0)
+}
+
+/// Points without what was put between them: a zero after each 255. Where each stretch begins is
+/// written down.
+@overflow(wrap)
+priv fn Make6.unpack(mut h: Make6, d: [u8], from: u64) -> u64 {
+    h.d.clear()
+    h.starts.clear()
+    h.starts.push(0)
+    let i = from
+    loop {
+        let k = d.find_byte(i, d.len(), 255)
+        h.d.push_bytes(d[i..k])
+        if k + 1 >= d.len() {
+            i = d.len()
+            break
+        }
+        let c = d[k + 1]
+        if c == 0 { h.d.push(255) } else if c >= 0xD0 && c < 0xD8 {
+            // A new stretch: nothing of the last one counts for it.
+            for _ in 0..8 { h.d.push(0) }
+            h.starts.push(h.d.len())
+        } else if c != 255 {
+            i = k
+            break
+        }
+        i = if c == 255 { k + 1 } else { k + 2 }
+    }
+    for _ in 0..32 { h.d.push(0) }
+    i
+}
+
+/// One JPEG; `half`: 0 for all lines, else the upper (1) or the lower ones (2).
+@overflow(wrap)
+priv fn Make6.picture(mut h: Make6, mut mem: World, d: [u8], pic: Pic, half: u64) {
+    if h.quick.len() == 0 { for _ in 0..32768u64 { h.quick.push(0) } }
+    if !h.usual {
+        // Many leave the usual tables out.
+        for k in 0..2u64 {
+            h.table(k, (if k == 0 { image.jpeg.DEFAULT_DC_LUMA_COUNTS } else { image.jpeg.DEFAULT_DC_CHROMA_COUNTS })[1..17], image.jpeg.DEFAULT_DC_SYMBOLS)
+            if k == 0 { h.table(4, image.jpeg.DEFAULT_AC_LUMA_COUNTS[1..17], image.jpeg.DEFAULT_AC_LUMA_SYMBOLS) } else { h.table(5, image.jpeg.DEFAULT_AC_CHROMA_COUNTS[1..17], image.jpeg.DEFAULT_AC_CHROMA_SYMBOLS) }
+        }
+        h.usual = true
+    }
+    h.head = Head6 {}
+    let i = mark6(d, 0)
+    while i + 4 <= d.len() {
+        let c = d[i + 1]
+        if c == 0xD8 || c == 1 || c >= 0xD0 && c < 0xD8 {
+            i = mark6(d, i + 2)
+            continue
+        }
+        if c == 0xD9 { return }
+        let end = std.num.min(i + 2 + two6(d, i + 2), d.len())
+        let p = i + 4
+        match c {
+            0xDB => { while p < end {
+                let (wide, t) = (d[p] >> 4 != 0, (d[p] & 3).to_u64())
+                p += 1
+                if p + (if wide { 128u64 } else { 64 }) > end { break }
+                for k in 0..64u64 { h.head.coarse[t][k] = (if wide { two6(d, p + 2 * k) } else { d[p + k].to_u64() }).to_i16() }
+                p += if wide { 128 } else { 64 }
+            } }
+            0xC4 => { while p + 17 <= end {
+                let t = (d[p] & 3).to_u64() + (if d[p] >> 4 != 0 { 4 } else { 0 })
+                let n: u64 = 0
+                for k in 1..17u64 { n += d[p + k].to_u64() }
+                if n > 256 || p + 17 + n > end { break }
+                h.usual = false
+                h.table(t, d[(p + 1)..(p + 17)], d[(p + 17)..(p + 17 + n)])
+                p += 17 + n
+            } }
+            0xDD => { h.head.every = two6(d, p) }
+            0xC0 | 0xC1 => { if !h.head.frame(d, p, end) { return } }
+            0xDA => {
+                if h.head.many == 0 || p >= end { return }
+                let n = d[p].to_u64()
+                let which: Vec<u64> = []
+                for k in 0..n { if p + 2 + k * 2 < end { for j in 0..h.head.many { if h.head.planes[j].id == d[p + 1 + k * 2] {
+                    h.head.planes[j].dc = (d[p + 2 + k * 2] >> 4 & 3).to_u64()
+                    h.head.planes[j].ac = (d[p + 2 + k * 2] & 3).to_u64()
+                    which.push(j)
+                    break
+                } } } }
+                let next = h.unpack(d, end)
+                h.scan(mut mem, pic, half, which)
+                i = mark6(d, next)
+                continue
+            }
+            // Told in several passes, or without loss: nobody films that.
+            0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB => return
+            _ => {}
+        }
+        i = mark6(d, std.num.max(end, i + 2))
+    }
+}
+
+/// All blocks of the planes in `which`.
+@overflow(wrap)
+priv fn Make6.scan(mut h: Make6, mut mem: World, pic: Pic, half: u64, which: [u64]) {
+    if which.len() == 0 { return }
+    let by: u64 = if half > 0 { 1 } else { 0 }
+    let low: u64 = if half == 2 { 1 } else { 0 }
+    let sub = h.head.sub()
+    let alone = which.len() == 1
+    // How many units there are, and how many blocks of each plane are in one.
+    let top = h.head.planes[0]
+    let (uw, uh) = if !alone { (8 * top.h, 8 * top.v) } else if which[0] > 0 { (8 << sub[0], 8 << sub[1]) } else { (8u64, 8u64) }
+    let (across, down) = ((h.head.w + uw - 1) / uw, (h.head.h + uh - 1) / uh)
+    let means: [i32; 4] = [1024; 4]
+    let co = h.room + R2_CO
+    let (n, part) = (0u64, 0u64)
+    h.at = 0
+    for my in 0..down { for mx in 0..across {
+        if h.head.every > 0 && n == h.head.every {
+            n = 0
+            part += 1
+            if part >= h.starts.len() { return }
+            h.at = h.starts[part] * 8
+            means = [1024; 4]
+        }
+        n += 1
+        if h.at >> 3 >= h.d.len() - 16 { return }
+        for k in which {
+            let p = h.head.planes[k]
+            let (step, base, wide, tall) = match k { 0 => (pic.ys, pic.y, pic.w, pic.h), 1 => (pic.cs, pic.u, pic.cw, pic.ch), _ => (pic.cs, pic.v, pic.cw, pic.ch) }
+            let (bh, bv) = if alone { (1u64, 1u64) } else { (p.h, p.v) }
+            for b in 0..(bh * bv) {
+                let (x, y) = (mx * bh + b % bh, my * bv + b / bh)
+                let (m, waves) = h.waves(mut mem, co, p.dc, p.ac, h.head.coarse[p.q], means[k])
+                means[k] = m
+                let at = if x * 8 + 8 <= wide && (y * 8 + 8 << by) <= tall { base + (y * 8 * step << by) + low * step + x * 8 } else { h.room + 4096 }
+                let on = if at == h.room + 4096 { 8 } else { step << by }
+                if waves { movie.waves2.whole8(mut mem, at, on, co) } else { movie.waves2.flat8(mut mem, at, on, co, true) }
+            }
+        }
+    } }
+}
+
+@overflow(wrap)
+fn Make6.make(mut h: Make6, mut mem: World, d: [u8], pool: Pool, mine: u64) needs { std.Unsafe, Near, Own } {
+    let r = Reader { at: 8 }
+    let pic = r.pic(d)
+    let many = std.num.min(r.n(d), 100)
+    set_number(mine + 8, many)
+    for k in 0..many { set_number(mine + 16 + k * 8, r.n(d)) }
+    set_number(mine, pic.done)
+    let (cut, low) = (r.n(d), r.n(d))
+    let (a, b) = r.span(d)
+    let d2 = d[a..b]
+    for i in 0..128u64 { p8(mut mem, h.room + R2_CO + i, 0) }
+    if cut > 0 && cut < d2.len() {
+        h.picture(mut mem, d2[0..cut], pic, 1 + low)
+        h.picture(mut mem, d2[cut..], pic, 2 - low)
+    } else { h.picture(mut mem, d2, pic, 0) }
+    pic.tell(1, ALL_DONE)
+    pic.tell(0, ALL_DONE)
+    set_number(mine, 0)
+    for k in 0..many { pool.drop(number(mine + 16 + k * 8).to_u32()) }
+}
