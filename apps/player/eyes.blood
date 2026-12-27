@@ -1,0 +1,202 @@
+/// The eyes of the player: finished pictures are painted a little ahead, and each goes to the
+/// screen at its moment.
+namespace player
+
+/// How the picture is to be seen.
+@derive(Copy, Eq)
+pub struct Sight { pub turn: u64 = 0, pub flip: bool = false, pub fill: bool = false, pub zoom: f32 = 1.0, pub x: f32 = 0.0, pub y: f32 = 0.0, pub light: f32 = 0.0, pub contrast: f32 = 1.0, pub colour: f32 = 1.0, pub gamma: f32 = 1.0, pub hue: f32 = 0.0, pub shape: f64 = 0.0 }
+
+@derive(Copy, Eq)
+priv enum At { Free, Painting, Ready }
+
+/// One canvas: which picture is on it, and whether that's ready.
+@derive(Copy)
+priv struct Cell { at: At, ring: u64, pic: movie.Shown, waits: u64 }
+
+/// At most so many pictures are painted ahead.
+const CELLS: u64 = 8
+
+/// Where a picture of `w` by `h` lies on a canvas.
+fn Sight.place(s: Sight, l: movie.Look, w: u64, h: u64) -> (i64, i64, u64, u64) {
+    let (a, b) = ((l.w - l.crop[0] - l.crop[1]).to_f64() * l.sar[0].to_f64() / std.num.max(l.sar[1], 1).to_f64(), (l.h - l.crop[2] - l.crop[3]).to_f64())
+    if s.shape > 0.0 { a = b * s.shape }
+    if s.turn & 1 == 1 { std.mem.swap(mut a, mut b) }
+    let (kw, kh) = (w.to_f64() / a, h.to_f64() / b)
+    let k = (if s.fill { std.num.max(kw, kh) } else { std.num.min(kw, kh) }) * s.zoom.to_f64()
+    let (pw, ph) = (std.num.max((a * k + 0.5).to_u64(), 1), std.num.max((b * k + 0.5).to_u64(), 1))
+    // A point more or less isn't worth another size.
+    if !s.fill && s.zoom == 1.0 {
+        if pw + 2 >= w && pw <= w + 2 { pw = w }
+        if ph + 2 >= h && ph <= h + 2 { ph = h }
+    }
+    let (x, y) = ((w.to_i64() - pw.to_i64()) / 2 + (s.x.to_f64() * pw.to_f64()).to_i64(), (h.to_i64() - ph.to_i64()) / 2 + (s.y.to_f64() * ph.to_f64()).to_i64())
+    (x, y, pw, ph)
+}
+
+/// Shows what comes in on `fed` until the deck says stop. `each`: how long a picture stays, when
+/// known.
+fn eyes(w: Wings, state: std.sync.Shared<std.sync.Mutex<host.Host>>, mut crew: movie.Crew, fed: std.sync.Channel<play.Fed>, each: i64) needs { movie.Own, std.sys.Process, ipc.Messages, std.os.Libc, std.sys.Clock, kernel.Calls } {
+    let each = if each > 0 { each } else { 40000 }
+    let (jobs, pool, sheets, mended) = (crew.jobs, crew.pool, crew.canvases(), std.sys.Clock.now())
+    let cells: Vec<Cell> = []
+    let queue = std.VecDeque.new<movie.Shown>()
+    // What's on the screen now; it's kept, in case it has to be painted anew.
+    let (now_on, on): (Option<movie.Shown>, u64) = (.None, 99)
+    let (jump, met, ended, ring): (u64, bool, bool, u64) = (0, false, false, 0)
+    let (size, sight): ((u32, u32), Sight) = ((0u32, 0u32), Sight {})
+    let steps: u64 = 0
+    let hidden = host.reel_hidden(state)
+    loop {
+        let now = std.sys.Clock.now()
+        let s = std.sync.Shared.with_mutex<play.Deck, play.Stand>(w.deck, |mut d: play.Deck| {
+            d.turn(now)
+            d.stand(now)
+        })
+        if s.quit { break }
+        if s.jumps != jump {
+            jump = s.jumps
+            met = false
+            ended = false
+            while queue.pop_front() is .Some(p) { pool.drop(p.pic.slot) }
+            for i in 0..cells.len() { if cells[i].at != .Free && i != on {
+                pool.drop(cells[i].pic.pic.slot)
+                // One that's still being painted is waited for before it's used again.
+                cells[i].at = .Free
+            } }
+        }
+        // What the feeder has for us.
+        loop {
+            let got = fed.try_recv()
+            let Ok(f) = move got else { break }
+            let p = f.pic
+            match p {
+                .None => { if f.jump == jump { ended = true } }
+                .Some(p) => if f.jump != jump || p.time + each / 2 <= s.to && !met && queue.len() == 0 && p.time + each < std.sync.Shared.with_mutex<play.Deck, i64>(w.deck, |mut d: play.Deck| d.long) { pool.drop(p.pic.slot) } else { queue.push_back(p) }
+            }
+        }
+        // The window has another size, or the picture is to look different: all that's painted is
+        // painted again.
+        let (sz, si) = (host.reel_size(state), std.sync.Shared.with_mutex<News, Sight>(w.news, |mut n: News| n.sight))
+        if sz.0 > 0 && (sz != size || si != sight) {
+            let cut = sz != size
+            size = sz
+            sight = si
+            let again: Vec<movie.Shown> = []
+            for i in 0..cells.len() { if cells[i].at != .Free && i != on { again.push(cells[i].pic) } }
+            if cut {
+                for i in 0..cells.len() { let _ = sheets.rang(i, cells[i].ring, 300) }
+                let step = (size.0 * 4 + 255) & ~255u32
+                let one = (step.to_u64() * size.1.to_u64() + 4095) & ~4095u64
+                let n = std.num.clamp(sheets.room / one, 1, CELLS)
+                let places: Vec<u32> = []
+                cells = []
+                for i in 0..n {
+                    places.push((sheets.from + i * one).to_u32())
+                    cells.push(Cell { at: .Free, ring: 0, pic: movie.Shown { pic: movie.Pic {}, time: 0, look: movie.Look {} }, waits: 0 })
+                }
+                host.reel_cut(state, sheets.fd, (sheets.from + sheets.room).to_u32(), places, size.0, size.1, step)
+            } else { for i in 0..cells.len() { if i != on { cells[i].at = .Free } } }
+            // In their order, before what comes later; and the one on the screen first of all.
+            for i in 0..again.len() { for k in (i + 1)..again.len() { if again[k].time < again[i].time { again.swap(i, k) } } }
+            for i in 0..again.len() { queue.push_front(again[again.len() - 1 - i]) }
+            if now_on is .Some(p) && met {
+                queue.push_front(p)
+                now_on = .None
+                met = false
+            }
+            on = 99
+        }
+        if size.0 == 0 {
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        let busy = host.reel_busy(state)
+        // Late ones aren't painted at all, as long as there are others.
+        if s.runs && met { while queue.len() > 1 && (queue.front() ?? movie.Shown { pic: movie.Pic {}, time: 0, look: movie.Look {} }).time + (each.to_f64() * s.speed).to_i64() * 2 < s.now {
+            if queue.pop_front() is .Some(p) { pool.drop(p.pic.slot) }
+            std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| d.late += 1)
+        } }
+        let step = (size.0.to_u64() * 4 + 255) & ~255u64
+        let one = (step * size.1.to_u64() + 4095) & ~4095u64
+        for i in 0..cells.len() {
+            if queue.len() == 0 { break }
+            if cells[i].at != .Free || i == on || busy >> i & 1 == 1 || !sheets.rang(i, cells[i].ring, 0) { continue }
+            let Some(p) = queue.pop_front() else { break }
+            ring += 1
+            let (x, y, pw, ph) = sight.place(p.look, size.0.to_u64(), size.1.to_u64())
+            // Once for the painter, once for us.
+            pool.hold(p.pic.slot)
+            jobs.push(movie.Want { to: sheets.at + i * one, step, w: size.0.to_u64(), h: size.1.to_u64(), x, y, pw, ph, turn: sight.turn, flip: sight.flip, light: sight.light, contrast: sight.contrast, colour: sight.colour, gamma: sight.gamma, hue: sight.hue, bell: sheets.bell(i), ring }.job(p))
+            cells[i] = Cell { at: .Painting, ring, pic: p, waits: now }
+        }
+        // Which one is next, and whether it's ready.
+        let (next, due): (Option<u64>, i64) = (.None, 0)
+        for i in 0..cells.len() { if cells[i].at != .Free && i != on && (next is .None || cells[i].pic.time < due) {
+            next = .Some(i)
+            due = cells[i].pic.time
+        } }
+        let want = std.sync.Shared.with_mutex<News, u64>(w.news, |mut n: News| n.steps)
+        let stepped = want != steps
+        let wait: u64 = 4_000_000
+        if next is .Some(i) {
+            // Half a turn of the screen early: it changes at the turn.
+            let lead = (8000.0 * s.speed).to_i64()
+            let when = if s.runs && s.speed > 0.0 { ((due - lead - s.now).to_f64() / s.speed * 1000.0).to_i64() } else { 0 }
+            if !met || stepped || s.runs && when <= 0 {
+                if sheets.rang(i, cells[i].ring, if met { 30 } else { 300 }) {
+                    // The words go straight to the desktop, past whatever the window is busy with.
+                    let (sock, words) = host.reel_words(state, i)
+                    if sock >= 0 { let _ = try ipc.send(sock, words, [], 0) }
+                    if hidden { host.reel_seen(state, tight(sheets.look(i * one, one), step, size.0.to_u64() * 4, size.1.to_u64())) }
+                    if on < cells.len() { cells[on].at = .Free }
+                    if now_on is .Some(p) { pool.drop(p.pic.slot) }
+                    on = i
+                    now_on = .Some(cells[i].pic)
+                    let first = !met
+                    met = true
+                    steps = want
+                    std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| {
+                        d.shown += 1
+                        d.at_time = due
+                        if d.jumps == jump {
+                            if first { d.seen = jump } else if stepped { d.rest_at(due) }
+                            d.go(now)
+                        }
+                    })
+                    if first || stepped { w.bell.ring() }
+                    continue
+                }
+                if now - cells[i].waits > 2_000_000_000 {
+                    // Whoever painted it is gone.
+                    pool.drop(cells[i].pic.pic.slot)
+                    cells[i].at = .Free
+                }
+                if now - cells[i].waits > 150_000_000 && now - mended > 150_000_000 {
+                    crew.mend()
+                    mended = now
+                }
+                wait = 500_000
+            } else if s.runs { wait = std.num.clamp(when, 200_000, 30_000_000).to_u64() } else { wait = 8_000_000 }
+        } else if ended && queue.len() == 0 {
+            if met || true { std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| if d.jumps == jump {
+                if !met {
+                    d.seen = jump
+                    d.go(now)
+                }
+                if d.now(now) >= d.at_time + each || !met { d.seen_all = jump }
+            }) }
+            steps = want
+            wait = 8_000_000
+        }
+        std.sys.Clock.sleep(std.time.nanos(wait))
+    }
+    while queue.pop_front() is .Some(p) { pool.drop(p.pic.slot) }
+}
+
+/// Lines without what's between them.
+priv fn tight(d: [u8], step: u64, wide: u64, h: u64) -> Vec<u8> {
+    if step == wide { return d[0..(wide * h)].to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(wide * h)
+    for y in 0..h { out.push_bytes(d[(y * step)..(y * step + wide)]) }
+    move out
+}

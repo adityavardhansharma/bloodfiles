@@ -701,3 +701,19 @@ Tests that write or delete still run in temporary folders, because they need kno
 - [ ] Measure the Rust column in section 10
 
 **Order of work:** `efblood` first, then the Linux app, then echoblood, because the Android app builds on the other two. The Android spikes in phase 0 move to the start of phase 8.
+
+---
+
+## Films for agents: `efblood watch`
+
+A player without a window, for whoever can only look at single pictures. (Asked for on 27 December 2026.)
+
+- **Time.** Every picture carries its moment and how long it is until the next, written into it and in the text beside it.
+- **What matters.** Pictures are taken where something changes: cuts, fades, movement that begins or ends. What stands still is said in a line.
+- **Movement.** Told in words from the movements the video itself is stored as: pans, zooms, what crosses which way and how fast; on request drawn as arrows, or shown as a strip of pictures close together.
+- **Story.** A timeline: each shot with its beginning, end, how it changes to the next, movement, loudness, and the subtitles in it.
+- **Closer.** From the whole to a stretch, to one moment, to one part of a picture at full sharpness. Every answer names the commands that go deeper.
+- **Differences.** Two moments side by side with what changed marked.
+- **Budget.** `--budget N` chooses how many pictures and how large, so that they cost about N tokens.
+- **Films as they are.** For models that take video: a stretch cut out without encoding it anew.
+- **Forms.** Sheets or single files; Markdown or JSON; and a server that speaks MCP, with a place in the film that's kept between calls.

@@ -1,0 +1,594 @@
+/// The player's window: what it knows, what can happen to it, and what it does then.
+namespace player
+
+@derive(Copy, Eq, Show)
+enum Menu { Nothing, Speed, Sound, Words, Look, More }
+
+/// Things that keys and buttons do.
+@derive(Copy, Eq, Show)
+enum Act {
+    Play, Back { s: i64 }, Ahead { s: i64 }, Louder, Quieter, Mute, Full, Frame, FrameBack, Faster, Slower, Usual
+    LoopA, LoopB, LoopOff, Again, Next, Previous, Shot, Turn, Flip, Fill, Night, Facts, Leave, Shut, Shape { n: u64 }
+    Speed { milli: u64 }, Open { menu: Menu }, Track { n: i64 }, Bands { n: u64 }, Later { ms: i64 }, Tune { what: u64, by: i64 }, Plain, Part { n: i64 }
+}
+
+enum Msg {
+    Size { info: ui.WindowInfo }, News, Tick, Wait { n: u64 }
+    Move { x: f32, y: f32 }, Gone, Down { clicks: u32 }, Wheel { dy: f32, ctrl: bool }
+    Press { key: ui.KeyIn, mods: ui.Mods }, Letters { text: str }
+    Do { act: Act }
+    /// The scrubber: where on it, from 0 to 1, how far above it, and which part of a drag.
+    Scrub { at: f32, up: f32, part: Part }, Off
+    Loud { at: f32, held: bool }
+}
+
+@derive(Copy, Eq, Show)
+enum Part { Over, Begin, Go, End }
+
+const SPEEDS: [u64; 8] = [250, 500, 750, 1000, 1250, 1500, 2000, 3000]
+const BANDS: [(str, [f32; 10]); 6] = [
+    ("As it is", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), ("Voices", [-6.0, -5.0, -3.0, 0.0, 3.0, 4.0, 4.0, 2.0, 0.0, -2.0])
+    ("Deep", [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), ("Bright", [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 4.0, 5.0, 6.0])
+    ("Small speakers", [-8.0, -4.0, 3.0, 4.0, 2.0, 1.0, 2.0, 3.0, 2.0, 0.0]), ("Quiet room", [3.0, 2.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, 2.0, 2.0])
+]
+const SHAPES: [(str, f64); 5] = [("Its own", 0.0), ("16:9", 1.7777778), ("4:3", 1.3333333), ("21:9", 2.3333333), ("1:1", 1.0)]
+
+struct Film {
+    path: Vec<u8>, name: str, list: Vec<Vec<u8>>, at: u64
+    w: f32, h: f32, full: bool
+    facts: Option<Facts>, trouble: str, opens: u64
+    /// Where it stands, as far as the window knows.
+    now: i64, playing: bool, over: bool, speed: f64, volume: f32, mute: bool, night: bool, again: bool, bands: u64, sound: i64, later: i64, loop_a: i64, loop_b: i64
+    sight: Sight
+    /// The controls are there; and which of the waits for them to go is the last.
+    there: bool, waits: u64, still: bool, inside: bool, x: f32, y: f32
+    menu: Menu, info: bool
+    /// The pointer on the scrubber; and while it's held where that is, for finer steps.
+    over_bar: Option<f32>, held: Option<f64>, held_x: f32, held_up: f32, asked: u64, resume: bool
+    hint: str, hint_icon: str, hints: u64
+    /// Which small picture the window has.
+    small: u64, small_at: i64, small_w: f32, small_h: f32
+    wave: Vec<u8>
+    quit: bool, bare: bool, pulls: bool
+}
+
+/// The film's time in words.
+fn clock(us: i64) -> str {
+    let s = std.num.max(us, 0) / 1_000_000
+    if s >= 3600 { "${s / 3600}:${pair(s / 60 % 60)}:${pair(s % 60)}" } else { "${s / 60}:${pair(s % 60)}" }
+}
+priv fn pair(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn Film.long(f: Film) -> i64 { if f.facts is .Some(x) { std.num.max(x.long, 1) } else { 1 } }
+
+/// Whether there's anything to look at.
+fn Film.sees(f: Film) -> bool { if f.facts is .Some(x) { x.picture is .Some(_) } else { false } }
+
+/// Films and music in the same folder, in the order of their names.
+priv fn beside(path: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let out: Vec<Vec<u8>> = []
+    let dir = disk.parent(path)
+    let l = (try disk.list_path(dir, false)).ok() ?? disk.Listing.new()
+    for e in l.entries {
+        let n = l.name(e)
+        if n.len() > 0 && n[0] != '.' && plays(n) { out.push(disk.join(dir, n)) }
+    }
+    // Few enough to be put in order one by one.
+    for i in 1..out.len() {
+        let k = i
+        while k > 0 && first_of(out[k], out[k - 1]) {
+            out.swap(k, k - 1)
+            k -= 1
+        }
+    }
+    move out
+}
+
+/// Whether `a` comes before `b`: large letters like small ones, and 9 before 10.
+priv fn first_of(a: [u8], b: [u8]) -> bool {
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len() && j < b.len() {
+        if a[i] >= '0' && a[i] <= '9' && b[j] >= '0' && b[j] <= '9' {
+            let (x, y): (u64, u64) = (0, 0)
+            while i < a.len() && a[i] >= '0' && a[i] <= '9' && x < 1 << 50 {
+                x = x * 10 + (a[i] - '0').to_u64()
+                i += 1
+            }
+            while j < b.len() && b[j] >= '0' && b[j] <= '9' && y < 1 << 50 {
+                y = y * 10 + (b[j] - '0').to_u64()
+                j += 1
+            }
+            if x != y { return x < y }
+            continue
+        }
+        let (p, q) = (if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32 } else { a[i] }, if b[j] >= 'A' && b[j] <= 'Z' { b[j] + 32 } else { b[j] })
+        if p != q { return p < q }
+        i += 1
+        j += 1
+    }
+    a.len() - i < b.len() - j
+}
+
+/// Whether a file is one for the player, by its name.
+pub fn plays(name: [u8]) -> bool {
+    let e = kinds.ending(name)
+    for x in ["mp4", "m4v", "mov", "mkv", "webm", "m4a", "m4b", "3gp", "mka"] { if std.bytes.of_str(x) == e { return true } }
+    false
+}
+
+fn Film.say(mut f: Film, icon: str, text: str, mut cmds: ui.Cmds<Msg>) {
+    f.hint = text.clone()
+    f.hint_icon = icon.clone()
+    f.hints += 1
+    f.wake(mut cmds)
+}
+
+/// The controls come, and go again when nothing happens for a while.
+fn Film.wake(mut f: Film, mut cmds: ui.Cmds<Msg>) {
+    f.waits += 1
+    cmds.after(std.time.millis(if f.hint != "" { 900 } else { 2400 }), .Wait { n: f.waits })
+}
+
+fn Film.show_all(mut f: Film, mut cmds: ui.Cmds<Msg>) {
+    f.there = true
+    f.still = false
+    f.wake(mut cmds)
+}
+
+fn Film.go(mut f: Film, w: Wings, to: i64) {
+    std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| d.jump(to))
+    f.now = std.num.clamp(to, 0, f.long())
+}
+
+fn Film.deck(mut f: Film, w: Wings) needs { std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| {
+        if f.held is .None { f.now = d.now(t) }
+        f.playing = d.playing
+        f.over = d.over
+        f.speed = d.speed
+        f.volume = d.volume
+        f.mute = d.mute
+        f.night = d.night
+        f.again = d.again
+        f.sound = d.sound
+        f.later = d.shift
+        f.loop_a = d.loop_a
+        f.loop_b = d.loop_b
+    })
+}
+
+fn Film.open(mut f: Film, w: Wings, path: [u8]) needs { std.os.Libc } {
+    f.path = path.to_vec()
+    f.name = std.text.from_utf8_lossy(disk.name_of(path))
+    f.opens += 1
+    f.facts = .None
+    f.trouble = ""
+    f.sight = Sight { light: f.sight.light, contrast: f.sight.contrast, colour: f.sight.colour, gamma: f.sight.gamma }
+    f.small_at = -1
+    let n = f.opens
+    std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| {
+        d.quit = true
+        d.to = 0
+        d.playing = true
+    })
+    let to = path.to_vec()
+    let s = f.sight
+    w.tell(|mut x: News| {
+        x.path = to.clone()
+        x.opens = n
+        x.sight = s
+    })
+}
+
+fn Film.hear(mut f: Film, w: Wings, state: std.sync.Shared<std.sync.Mutex<host.Host>>, mut cmds: ui.Cmds<Msg>) needs { kernel.Calls, std.sys.Clock } {
+    w.bell.hush()
+    let had = f.facts is .Some(_)
+    let mine = f.opens
+    let (trouble, facts, sight, wave) = std.sync.Shared.with_mutex<News, (str, Option<Facts>, Sight, Vec<u8>)>(w.news, |mut n: News| if n.ready == mine { (n.trouble.clone(), n.facts.clone(), n.sight, n.wave.clone()) } else { ("", Option<Facts>.None, n.sight, []) })
+    f.trouble = move trouble
+    f.sight = sight
+    f.wave = move wave
+    if facts is .Some(_) && !had { f.show_all(mut cmds) }
+    f.facts = move facts
+    let have = f.small
+    let new = std.sync.Shared.with_mutex<News, Option<(u64, i64, Vec<u8>, u32, u32)>>(w.news, |mut n: News| if n.smalls != have { .Some((n.smalls, n.peeked, n.small.clone(), n.small_w, n.small_h)) } else { .None })
+    if move new is .Some(x) {
+        host.picture(state, 1, x.2, x.3, x.4)
+        f.small = x.0
+        f.small_at = x.1
+        f.small_w = x.3.to_f32()
+        f.small_h = x.4.to_f32()
+    }
+    f.deck(w)
+}
+
+fn Film.look(mut f: Film, w: Wings) needs { std.os.Libc } {
+    let s = f.sight
+    w.tell(|mut n: News| n.sight = s)
+}
+
+fn Film.do(mut f: Film, act: Act, w: Wings, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.os.Libc, kernel.Calls } {
+    let t = std.sys.Clock.now()
+    let deck: view std.sync.Shared<std.sync.Mutex<play.Deck>> = w.deck
+    match act {
+        .Play => {
+            let on = !f.playing
+            std.sync.Shared.with_mutex<play.Deck, ()>(deck, |mut d: play.Deck| d.play(on, t))
+            f.show_all(mut cmds)
+        }
+        .Back { s } | .Ahead { s } => {
+            let by = if act is .Back { .. } { -s } else { s }
+            f.deck(w)
+            f.go(w, f.now + by * 1_000_000)
+            f.say(if by < 0 { "skip.back" } else { "skip.ahead" }, "${clock(f.now)}", mut cmds)
+        }
+        .Louder | .Quieter => {
+            let v = std.num.clamp(((f.volume * 20.0 + 0.5).to_i32() + (if act == .Louder { 1 } else { -1 })).to_f32() / 20.0, 0.0, 2.0)
+            std.sync.Shared.with_mutex<play.Deck, ()>(deck, |mut d: play.Deck| {
+                d.volume = v
+                d.mute = false
+            })
+            f.say(if v == 0.0 { "volume.off" } else if v < 0.5 { "volume.low" } else { "volume.high" }, "${(v * 100.0 + 0.5).to_u32()}%", mut cmds)
+        }
+        .Mute => {
+            let m = !f.mute
+            std.sync.Shared.with_mutex<play.Deck, ()>(deck, |mut d: play.Deck| d.mute = m)
+            f.say(if m { "volume.off" } else { "volume.high" }, if m { "Silent" } else { "${(f.volume * 100.0 + 0.5).to_u32()}%" }, mut cmds)
+        }
+        .Full => {
+            cmds.fullscreen()
+            f.full = !f.full
+        }
+        .Frame => {
+            std.sync.Shared.with_mutex<play.Deck, ()>(deck, |mut d: play.Deck| if d.playing { d.play(false, t) })
+            std.sync.Shared.with_mutex<News, ()>(w.news, |mut n: News| n.steps += 1)
+        }
+        .FrameBack => {
+            let each = if f.facts is .Some(x) && x.fps > 0.0 { (1000000.0 / x.fps).to_i64() } else { 40000 }
+            std.sync.Shared.with_mutex<play.Deck, ()>(deck, |mut d: play.Deck| {
+                if d.playing { d.play(false, t) }
+                let to = d.at_time - each
+                d.jump(to)
+            })
+        }
+        .Faster | .Slower => {
+            let now = (f.speed * 1000.0 + 0.5).to_u64()
+            let to = now
+            if act == .Faster { for s in SPEEDS { if s > now && to == now { to = s } } } else { for s in SPEEDS { if s < now { to = s } } }
+            f.do(.Speed { milli: to }, w, mut cmds)
+        }
+        .Usual => f.do(.Speed { milli: 1000 }, w, mut cmds)
+        .Speed { milli } => {
+            std.sync.Shared.with_mutex<play.Deck, ()>(deck, |mut d: play.Deck| d.pace(milli.to_f64() / 1000.0, t))
+            f.speed = milli.to_f64() / 1000.0
+            f.say("speed", "${speed_name(f.speed)}×", mut cmds)
+        }
+        .LoopA => {
+            f.deck(w)
+            let a = f.now
+            std.sync.Shared.with_mutex<play.Deck, ()>(deck, |mut d: play.Deck| {
+                d.loop_a = a
+                if d.loop_b <= a { d.loop_b = 0 }
+            })
+            f.say("repeat", "From ${clock(a)}", mut cmds)
+        }
+        .LoopB => {
+            f.deck(w)
+            let b = f.now
+            let good = std.sync.Shared.with_mutex<play.Deck, bool>(deck, |mut d: play.Deck| {
+                if b > d.loop_a + 100000 { d.loop_b = b }
+                d.loop_b > d.loop_a
+            })
+            if good { f.say("repeat", "${clock(f.loop_a)} to ${clock(b)}, over and over", mut cmds) }
+        }
+        .LoopOff => {
+            std.sync.Shared.with_mutex<play.Deck, ()>(deck, |mut d: play.Deck| {
+                d.loop_a = 0
+                d.loop_b = 0
+            })
+            f.say("repeat", "No more repeating", mut cmds)
+        }
+        .Again => {
+            let on = !f.again
+            std.sync.Shared.with_mutex<play.Deck, ()>(deck, |mut d: play.Deck| d.again = on)
+            f.say("repeat", if on { "Over and over" } else { "Once" }, mut cmds)
+        }
+        .Next | .Previous => {
+            let n = f.list.len()
+            if n > 1 {
+                f.at = if act == .Next { (f.at + 1) % n } else { (f.at + n - 1) % n }
+                let p = f.list[f.at].clone()
+                f.open(w, p)
+                f.show_all(mut cmds)
+            }
+        }
+        .Turn => {
+            f.sight.turn = (f.sight.turn + 1) % 4
+            f.look(w)
+        }
+        .Flip => {
+            f.sight.flip = !f.sight.flip
+            f.look(w)
+        }
+        .Fill => {
+            f.sight.fill = !f.sight.fill
+            f.look(w)
+            f.say("expand", if f.sight.fill { "Fills the window" } else { "All of it" }, mut cmds)
+        }
+        .Shape { n } => {
+            f.sight.shape = SHAPES[n].1
+            f.look(w)
+        }
+        .Tune { what, by } => {
+            let k = by.to_f32() * 0.05
+            match what {
+                0 => f.sight.light = std.num.clamp(f.sight.light + k * 0.5, -0.5, 0.5)
+                1 => f.sight.contrast = std.num.clamp(f.sight.contrast + k, 0.25, 2.0)
+                2 => f.sight.colour = std.num.clamp(f.sight.colour + k, 0.0, 3.0)
+                3 => f.sight.gamma = std.num.clamp(f.sight.gamma + k, 0.4, 2.5)
+                4 => f.sight.hue = std.num.clamp(f.sight.hue + k, -3.1, 3.1)
+                _ => f.sight.zoom = std.num.clamp(f.sight.zoom * (if by > 0 { 1.1 } else { 0.9091 }), 0.25, 8.0)
+            }
+            if f.sight.zoom > 0.96 && f.sight.zoom < 1.04 {
+                f.sight.zoom = 1.0
+                f.sight.x = 0.0
+                f.sight.y = 0.0
+            }
+            f.look(w)
+        }
+        .Plain => {
+            f.sight = Sight { turn: f.sight.turn }
+            f.look(w)
+        }
+        .Night => {
+            let on = !f.night
+            std.sync.Shared.with_mutex<play.Deck, ()>(deck, |mut d: play.Deck| d.night = on)
+        }
+        .Track { n } => {
+            std.sync.Shared.with_mutex<play.Deck, ()>(deck, |mut d: play.Deck| {
+                d.sound = n
+                d.renew()
+            })
+        }
+        .Bands { n } => {
+            f.bands = n
+            std.sync.Shared.with_mutex<play.Deck, ()>(deck, |mut d: play.Deck| d.bands = BANDS[n].1)
+        }
+        .Later { ms } => {
+            std.sync.Shared.with_mutex<play.Deck, ()>(deck, |mut d: play.Deck| {
+                d.shift = if ms == 0 { 0 } else { d.shift + ms * 1000 }
+                d.renew()
+            })
+        }
+        .Part { n } => {
+            f.deck(w)
+            if f.facts is .Some(x) {
+                let to: Option<i64> = .None
+                if n > 0 { for c in x.chapters { if to is .None && c.time > f.now + 200000 { to = .Some(c.time) } } } else { for c in x.chapters { if c.time < f.now - 2_000_000 { to = .Some(c.time) } } }
+                if to is .Some(at) {
+                    f.go(w, at)
+                    f.say(if n > 0 { "next" } else { "previous" }, chapter_at(f, at), mut cmds)
+                }
+            }
+        }
+        .Open { menu } => {
+            f.menu = if f.menu == menu { .Nothing } else { menu }
+            f.show_all(mut cmds)
+        }
+        .Facts => f.info = !f.info
+        .Shot => {}
+        .Leave => {
+            if f.menu != .Nothing || f.info {
+                f.menu = .Nothing
+                f.info = false
+            } else if f.full {
+                cmds.fullscreen()
+                f.full = false
+            } else { f.do(.Shut, w, mut cmds) }
+        }
+        .Shut => {
+            f.quit = true
+            cmds.quit()
+        }
+    }
+    f.deck(w)
+}
+
+fn speed_name(s: f64) -> str {
+    let n = (s * 100.0 + 0.5).to_u64()
+    if n % 100 == 0 { "${n / 100}" } else if n % 10 == 0 { "${n / 100}.${n / 10 % 10}" } else { "${n / 100}.${pair((n % 100).to_i64())}" }
+}
+
+/// What the part of the film at `t` is called.
+fn chapter_at(f: Film, t: i64) -> str {
+    let name = ""
+    if f.facts is .Some(x) { for c in x.chapters { if c.time <= t { name = c.name.clone() } } }
+    move name
+}
+
+priv fn act_of(key: ui.KeyIn, m: ui.Mods) -> Option<Act> {
+    match key {
+        .Space => .Some(.Play)
+        .Enter => .Some(.Full)
+        .Escape => .Some(.Leave)
+        .Left => .Some(.Back { s: if m.ctrl { 60 } else if m.shift { 1 } else { 5 } })
+        .Right => .Some(.Ahead { s: if m.ctrl { 60 } else if m.shift { 1 } else { 5 } })
+        .Up => .Some(.Louder)
+        .Down => .Some(.Quieter)
+        .PageUp => .Some(.Part { n: -1 })
+        .PageDown => .Some(.Part { n: 1 })
+        .F { n } => if n == 11 { .Some(.Full) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn letter(c: u8) -> Option<Act> {
+    match c {
+        'k' => .Some(.Play), 'j' => .Some(.Back { s: 10 }), 'l' => .Some(.Ahead { s: 10 }), 'f' => .Some(.Full), 'm' => .Some(.Mute)
+        '.' => .Some(.Frame), ',' => .Some(.FrameBack), ']' | '>' | '+' => .Some(.Faster), '[' | '<' | '-' => .Some(.Slower), '=' | '\\' => .Some(.Usual)
+        'a' => .Some(.LoopA), 'b' => .Some(.LoopB), 'x' => .Some(.LoopOff), 'o' => .Some(.Again), 'n' => .Some(.Next), 'p' => .Some(.Previous)
+        'r' => .Some(.Turn), 'h' => .Some(.Flip), 'z' => .Some(.Fill), 'i' => .Some(.Facts), 's' => .Some(.Shot), 'q' => .Some(.Shut)
+        _ => .None
+    }
+}
+
+fn Film.on(mut f: Film, move m: Msg, w: Wings, state: std.sync.Shared<std.sync.Mutex<host.Host>>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.os.Libc, kernel.Calls } {
+    match move m {
+        .Size { info } => {
+            f.w = info.w
+            f.h = info.h
+        }
+        .News => f.hear(w, state, mut cmds)
+        .Tick => f.deck(w)
+        .Wait { n } => if n == f.waits {
+            f.deck(w)
+            f.hint = ""
+            if f.there && f.playing && f.menu == .Nothing && f.held is .None && f.over_bar is .None && !f.inside {
+                f.there = false
+                f.still = true
+            } else if f.there { f.wake(mut cmds) }
+        }
+        .Move { x, y } => {
+            // It jumps a little when the window changes under it.
+            if (x - f.x).abs() + (y - f.y).abs() > 2.0 {
+                f.inside = y > f.h - 120.0 && (x - f.w * 0.5).abs() < pill_w(f.w) * 0.5
+                f.show_all(mut cmds)
+            }
+            f.x = x
+            f.y = y
+        }
+        .Gone => {
+            f.inside = false
+            f.over_bar = .None
+        }
+        .Down { clicks } => {
+            if f.menu != .Nothing { f.menu = .Nothing } else {
+                f.do(.Play, w, mut cmds)
+                if clicks == 2 { f.do(.Full, w, mut cmds) }
+            }
+        }
+        .Wheel { dy, ctrl } => { if ctrl { f.do(.Tune { what: 5, by: if dy < 0.0 { 1 } else { -1 } }, w, mut cmds) } else { f.do(if dy < 0.0 { .Louder } else { .Quieter }, w, mut cmds) } }
+        .Press { key, mods } => if act_of(key, mods) is .Some(a) { f.do(a, w, mut cmds) }
+        .Letters { text } => {
+            let b = std.bytes.of_str(text)
+            if b.len() == 1 {
+                if b[0] >= '0' && b[0] <= '9' {
+                    f.go(w, f.long() / 10 * (b[0] - '0').to_i64())
+                    f.say("clock", clock(f.now), mut cmds)
+                } else if letter(b[0]) is .Some(a) { f.do(a, w, mut cmds) }
+            }
+        }
+        .Do { act } => f.do(act, w, mut cmds)
+        .Off => f.over_bar = .None
+        .Scrub { at, up, part } => f.scrub(at, up, part, w, mut cmds)
+        .Loud { at, held } => {
+            f.pulls = held
+            let v = std.num.clamp((at * 40.0 + 0.5).to_i32().to_f32() / 20.0, 0.0, 2.0)
+            std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| {
+                d.volume = v
+                d.mute = false
+            })
+            f.deck(w)
+        }
+    }
+}
+
+/// The scrubber. Held and pulled up, away from it, it goes finer and finer.
+priv fn Film.scrub(mut f: Film, at: f32, up: f32, part: Part, w: Wings, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.os.Libc } {
+    let long = f.long().to_f64()
+    f.over_bar = .Some(std.num.clamp(at, 0.0, 1.0))
+    f.show_all(mut cmds)
+    let t = std.sys.Clock.now()
+    match part {
+        .Over => {}
+        .Begin => {
+            f.held = .Some(std.num.clamp(at, 0.0, 1.0).to_f64() * long)
+            f.held_x = at
+            f.resume = f.playing
+            std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| if d.playing { d.play(false, t) })
+        }
+        .Go => if f.held is .Some(h) {
+            let fine = 1.0 / (1.0 + std.num.max(up - 50.0, 0.0).to_f64() / 40.0)
+            // On the line itself it's always right under the pointer.
+            let to = if up < 50.0 { std.num.clamp(at, 0.0, 1.0).to_f64() * long } else { std.num.clamp(h + (at - f.held_x).to_f64() * long * fine, 0.0, long) }
+            f.held = .Some(to)
+            f.held_x = at
+            f.held_up = up
+        }
+        .End => {}
+    }
+    if f.held is .Some(h) {
+        let to = h.to_i64()
+        f.now = to
+        // The next one only when the last is on the screen.
+        let last = part == .End
+        std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| if last || d.seen == d.jumps { d.jump(to) })
+    }
+    let want = if part == .End { -1i64 } else { (std.num.clamp(at, 0.0, 1.0).to_f64() * long).to_i64() }
+    std.sync.Shared.with_mutex<News, ()>(w.news, |mut n: News| n.peek = want)
+    if part == .End {
+        f.held = .None
+        f.held_up = 0.0
+        let on = f.resume
+        std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| if on { d.play(true, t) })
+        f.deck(w)
+    }
+}
+
+/// Opens the window and plays `path`; `start`: at which moment.
+pub fn run(state: std.sync.Shared<std.sync.Mutex<host.Host>>, path: [u8], start: i64, out: play.Outlet, me: [u8]) -> u8 needs { movie.Own, ipc.Messages, std.os.Libc, std.sys.Clock, std.sys.Process, kernel.Calls, host.Raw, std.tasks.Tasks } {
+    host.filming(state)
+    let bell = kernel.Bell.new() ?? kernel.Bell { hears: -1, rings: -1 }
+    let w = Wings { deck: std.sync.Shared.new_mutex<play.Deck>(play.Deck { playing: true, to: start }), news: std.sync.Shared.new_mutex<News>(News {}), bell }
+    let list = beside(path)
+    let at: u64 = 0
+    for i in 0..list.len() { if list[i].view_of() == path { at = i } }
+    let f = Film {
+        path: path.to_vec(), name: std.text.from_utf8_lossy(disk.name_of(path)), list: move list, at, w: 1100.0, h: 640.0, full: false, facts: .None, trouble: "", opens: 1
+        now: start, playing: true, over: false, speed: 1.0, volume: 1.0, mute: false, night: false, again: false, bands: 0, sound: -1, later: 0, loop_a: 0, loop_b: 0, sight: Sight {}
+        there: true, waits: 0, still: false, inside: false, x: 0.0, y: 0.0, menu: .Nothing, info: false, over_bar: .None, held: .None, held_x: 0.0, held_up: 0.0, asked: 0, resume: false
+        hint: "", hint_icon: "", hints: 0, small: 0, small_at: -1, small_w: 0.0, small_h: 0.0, wave: [], quit: false, bare: false, pulls: false
+    }
+    let to = path.to_vec()
+    w.tell(|mut n: News| {
+        n.path = to.clone()
+        n.opens = 1
+    })
+    scope {
+        let show = fork { direct(w, state, out, me) }
+        provide { host.Desk(state) } {
+            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            defer r.close()
+            let begun = false
+            while r.next(mut f,
+                |f: Film, mut sh: ui.app.Shell<ui.app.Main, Msg>| {
+                    sh.window(ui.app.MAIN, f.name, 1100.0, 640.0)
+                    sh.on_change { x => .Size { info: x } }
+                    sh.fd(bell.hears, .News)
+                    if f.there && f.playing { sh.every("clock", std.time.millis(if f.long() < 120_000_000 { 60 } else { 200 }), .Tick) }
+                },
+                |_w: ui.app.Main, f: Film, mut v: ui.View<Msg>| draw(f, mut v),
+                |mut f: Film, move m: Msg, mut cmds: ui.Cmds<Msg>| {
+                    if !begun {
+                        begun = true
+                        cmds.focus(ui.key("root"))
+                        f.show_all(mut cmds)
+                    }
+                    let pressed = m is .Do { .. } || m is .Loud { .. } || m is .Scrub { part, .. } && part == .End
+                    f.on(move m, w, state, mut cmds)
+                    // The keys belong to all of it, not to what was pressed.
+                    if pressed { cmds.focus(ui.key("root")) }
+                    host.pointer(state, if f.still && !f.there { 9 } else if f.over_bar is .Some(_) { 1 } else { 0 })
+                    host.reel_awake(state, f.playing && f.sees())
+                }) {}
+        }
+        std.sync.Shared.with_mutex<News, ()>(w.news, |mut n: News| n.quit = true)
+        std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| d.quit = true)
+        std.tasks.Task.join_ok(move show)
+    }
+    let Wings { deck, news, .. } = move w
+    std.sync.Shared.release_mutex<play.Deck>(move deck)
+    std.sync.Shared.release_mutex<News>(move news)
+    0
+}

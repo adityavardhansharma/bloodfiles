@@ -1,0 +1,152 @@
+/// Whoever runs the show: opens a film, sets everyone to work on it, and clears up after them.
+namespace player
+
+/// What's known about the film that's open.
+pub struct Facts {
+    pub tracks: Vec<tape.Track>, pub chapters: Vec<tape.Chapter>, pub long: i64, pub title: str, pub artist: str, pub album: str
+    pub picture: Option<u64>, pub sound: i64, pub w: u32, pub h: u32, pub fps: f64
+    /// How large the file is, and which of its tracks can't be played.
+    pub size: u64, pub missing: str
+}
+
+/// What the window and the others tell each other, beside what the deck has.
+pub struct News {
+    /// The film that's wanted, and how often that changed.
+    path: Vec<u8> = [], opens: u64 = 0, quit: bool = false
+    /// What came of it, and for which wish.
+    facts: Option<Facts> = .None, trouble: str = "", ready: u64 = 0
+    sight: Sight = Sight {}
+    /// How often a single step was asked for.
+    steps: u64 = 0
+    /// The moment a small picture is wanted of, -1 for none; and the one there is.
+    peek: i64 = -1, peeked: i64 = -1, small: Vec<u8> = [], small_w: u32 = 0, small_h: u32 = 0, smalls: u64 = 0
+    /// How loud it is all along, from 0 to 255, as far as is known.
+    wave: Vec<u8> = []
+}
+
+/// What all of them hold in common.
+pub struct Wings { deck: std.sync.Shared<std.sync.Mutex<play.Deck>>, news: std.sync.Shared<std.sync.Mutex<News>>, bell: kernel.Bell }
+
+fn Wings.tell(w: Wings, change: |mut News| -> ()) needs { std.os.Libc } {
+    std.sync.Shared.with_mutex<News, ()>(w.news, |mut n: News| change(mut n))
+    w.bell.ring()
+}
+
+/// Opens what's wanted, over and over, until nobody wants anything any more.
+fn direct(w: Wings, state: std.sync.Shared<std.sync.Mutex<host.Host>>, out: play.Outlet, me: [u8]) needs { movie.Own, ipc.Messages, std.os.Libc, std.sys.Clock, std.sys.Process, kernel.Calls, std.tasks.Tasks } {
+    let mine: u64 = 0
+    loop {
+        let (path, opens, quit) = std.sync.Shared.with_mutex<News, (Vec<u8>, u64, bool)>(w.news, |mut n: News| (n.path.clone(), n.opens, n.quit))
+        if quit { break }
+        if opens == mine {
+            std.sys.Clock.sleep(std.time.millis(4))
+            continue
+        }
+        mine = opens
+        let wrong = show(path, opens, w, state, out, me)
+        if wrong != "" { w.tell(|mut n: News| {
+            n.trouble = wrong.clone()
+            n.ready = opens
+        }) }
+    }
+}
+
+/// One film, from its beginning until another is wanted. What went wrong, if it couldn't be shown.
+priv fn show(path: [u8], opens: u64, w: Wings, state: std.sync.Shared<std.sync.Mutex<host.Host>>, out: play.Outlet, me: [u8]) -> str needs { movie.Own, ipc.Messages, std.os.Libc, std.sys.Clock, std.sys.Process, kernel.Calls, std.tasks.Tasks } {
+    let Some(m) = disk.stat(path) else { return "It isn't there any more" }
+    let opened = try std.os.open_bytes(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)
+    let Ok(fd) = move opened else { return "It can't be read" }
+    let raw = fd.borrow().raw_fd()
+    let wrong = provide { play.Opened(raw, m.size) } { shown(opens, m.size, w, state, out, me) }
+    std.os.close_quiet(move fd)
+    wrong
+}
+
+priv fn shown(opens: u64, size: u64, w: Wings, state: std.sync.Shared<std.sync.Mutex<host.Host>>, out: play.Outlet, me: [u8]) -> str needs { tape.Source, movie.Own, ipc.Messages, std.os.Libc, std.sys.Clock, std.sys.Process, kernel.Calls, std.tasks.Tasks } {
+    let got = try tape.open()
+    let Ok(t) = move got else { return "This isn't a film or sound we know" }
+    let t = move t
+    let missing = ""
+    let picture = t.pictures()
+    if picture is .Some(n) { if !play.can_show(t.tracks[n]) {
+        missing = t.tracks[n].name.clone()
+        picture = .None
+    } }
+    // The sound that's meant to be heard, or the first there is.
+    let sound: i64 = -1
+    for i in 0..t.tracks.len() { if t.tracks[i].sort == .Sound && play.Ear.new(t.tracks[i]) is .Some(_) && (sound < 0 || t.tracks[i].usual && !t.tracks[sound.to_u64()].usual) { sound = i.to_i64() } }
+    if sound < 0 && missing == "" { for x in t.tracks { if x.sort == .Sound { missing = x.name.clone() } } }
+    if picture is .None && sound < 0 { return if missing != "" { "We can't play $missing yet" } else { "There's nothing to see or hear in it" } }
+    let long = t.long
+    let facts = Facts { tracks: t.tracks.clone(), chapters: [], long, title: t.title.clone(), artist: t.artist.clone(), album: t.album.clone(), picture, sound, w: 0, h: 0, fps: 0.0, size, missing: missing.clone() }
+    for c in t.chapters { facts.chapters.push(tape.Chapter { time: c.time, name: c.name.clone() }) }
+    if picture is .Some(n) {
+        facts.w = t.tracks[n].w
+        facts.h = t.tracks[n].h
+        facts.fps = t.tracks[n].fps
+    }
+    let each = if facts.fps > 0.0 { (1000000.0 / facts.fps).to_i64() } else { 40000 }
+    let turn = if picture is .Some(n) { t.tracks[n].turn.to_u64() / 90 % 4 } else { 0 }
+    std.sync.Shared.with_mutex<play.Deck, ()>(w.deck, |mut d: play.Deck| {
+        let (jumps, playing, volume, mute, speed, night, bands, again) = (d.jumps, d.playing, d.volume, d.mute, d.speed, d.night, d.bands, d.again)
+        d = play.Deck { playing, volume, mute, speed, night, bands, again, long, sound, to: std.num.clamp(d.to, 0, std.num.max(long - 1, 0)), jumps: jumps + 1 }
+        if picture is .None {
+            d.seen = d.jumps
+            d.seen_all = d.jumps
+        }
+    })
+    w.tell(|mut n: News| {
+        n.facts = .Some(facts.clone())
+        n.trouble = ""
+        n.ready = opens
+        n.sight.turn = turn
+        n.peeked = -1
+        n.wave = []
+    })
+    let Some(p) = picture else {
+        // Nothing to see: only the ears work, and someone who watches where it is.
+        scope {
+            let a = fork { play.listen(w.deck, out) }
+            let b = fork { deaf(w, sound >= 0) }
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+        }
+        return ""
+    }
+    let hands = std.num.clamp(std.os.cpu_count(), 2, 16)
+    // Large pictures take much room each.
+    if facts.w.to_u64() * facts.h.to_u64() > 6_000_000 { hands = std.num.min(hands, 12) }
+    let Some(crew) = movie.Crew.new(hands, me, (try ipc.memory_file()).ok() ?? -1) else { return "There's no room to show it" }
+    let crew = move crew
+    let fed = std.sync.Channel.unbounded<play.Fed>()
+    let (jobs, pool) = (crew.jobs, crew.pool)
+    scope {
+        let a = fork { play.feed(w.deck, p, jobs, pool, hands + 12, fed) }
+        let b = fork { play.listen(w.deck, out) }
+        eyes(w, state, mut crew, fed, each)
+        // Whoever still waits for room or work gets neither.
+        pool.end()
+        jobs.end()
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+    }
+    std.sync.Channel.release(move fed)
+    crew.end()
+    ""
+}
+
+/// Watches the end when there's nothing to see.
+priv fn deaf(w: Wings, hears: bool) needs { std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        let quit = std.sync.Shared.with_mutex<play.Deck, bool>(w.deck, |mut d: play.Deck| {
+            d.seen = d.jumps
+            d.seen_all = d.jumps
+            d.go(now)
+            d.turn(now)
+            d.quit
+        })
+        if quit { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
