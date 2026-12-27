@@ -1,0 +1,349 @@
+/// Guessing a square of an H.265 picture from the points beside it (section 8.4.4.2).
+namespace movie
+
+priv const TURN5: [i32; 35] = [0, 0, 32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32]
+priv const BACK5: [i32; 15] = [-4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482, -630, -910, -1638, -4096]
+
+@inline(always)
+priv fn g_gb(mem: World, p: u64) -> simd<i16, 16> { std.simd.i16x16.load(mem.v, p & SEA) }
+@inline(always)
+priv fn g_pb(mut mem: World, p: u64, v: simd<i16, 16>) { std.simd.i16x16.store(v, mut mem.v, p & SEA) }
+@inline(always)
+priv fn g_g16(mem: World, p: u64) -> i32 { std.bytes.load_u16_le(mem.v, p & SEA).to_i16().to_i32() }
+@inline(always)
+priv fn g_p16(mut mem: World, p: u64, v: i32) { std.bytes.store_u16_le_slice(mut mem.v, p & SEA, v.to_u16()) }
+@inline(always)
+priv fn g_point(mem: World, p: u64, wide: bool) -> i32 { if wide { std.bytes.load_u16_le(mem.v, p & SEA).to_i32() } else { mem.v[p & SEA].to_i32() } }
+@inline(always)
+priv fn g_line(mem: World, p: u64, wide: bool) -> simd<i16, 16> { if wide { std.simd.i16x16.load(mem.v, p & SEA) } else { std.simd.i16x16.widen_u8(std.simd.u8x16.load(mem.v, p & SEA)) } }
+
+/// Puts `n` of sixteen points down: 4, 8 or 16.
+@inline(always)
+priv fn g_put(mut mem: World, p: u64, v: simd<i16, 16>, n: u64, wide: bool) {
+    let c: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut c, 0)
+    if wide {
+        if n == 16 { std.simd.i16x16.store(v, mut mem.v, p & SEA) } else if n == 8 { std.simd.u8x16.store(std.simd.u8x16.load(c, 0), mut mem.v, p & SEA) } else { std.bytes.store_u64_le_slice(mut mem.v, p & SEA, std.bytes.load_u64_le(c, 0)) }
+        return
+    }
+    let (a, b) = (std.simd.u8x16.load(c, 0), std.simd.u8x16.load(c, 16))
+    let r = std.simd.u8x16.from_array([a.lane(0), a.lane(2), a.lane(4), a.lane(6), a.lane(8), a.lane(10), a.lane(12), a.lane(14), b.lane(0), b.lane(2), b.lane(4), b.lane(6), b.lane(8), b.lane(10), b.lane(12), b.lane(14)])
+    if n == 16 { std.simd.u8x16.store(r, mut mem.v, p & SEA) } else {
+        std.simd.u8x16.store(r, mut c, 0)
+        if n == 8 { std.bytes.store_u64_le_slice(mut mem.v, p & SEA, std.bytes.load_u64_le(c, 0)) } else { std.bytes.store_u32_le_slice(mut mem.v, p & SEA, std.bytes.load_u32_le(c, 0)) }
+    }
+}
+
+/// Guesses a square: of plane `c`, at `x`, `y` in points of brightness, `lg` for its size in its
+/// own plane.
+@overflow(wrap)
+fn Make5.guess(mut h: Make5, mut mem: World, c: u64, x: u64, y: u64, lg: u64, mode: u32) {
+    let sub: u64 = if c == 0 { 0 } else { 1 }
+    let n = 1u64 << lg
+    let all = n << sub
+    let m = h.side - 1
+    let (p, s) = h.spot(c, x, y)
+    // Which points beside it there are, in points of its plane.
+    let left: u64 = if x & m != 0 || h.has_l { n } else { 0 }
+    let over: u64 = if y & m != 0 || h.has_a { n } else { 0 }
+    let corner = if x & m != 0 { over != 0 } else if y & m != 0 { left != 0 } else { h.has_c }
+    if left != 0 && h.there(x - 1, y + all, x, y) { left += std.num.min(all, h.h - y - all) >> sub }
+    if over != 0 && h.there(x + all, y - 1, x, y) { over += std.num.min(all, h.w - x - all) >> sub }
+    // The row above, before it was smoothed.
+    let up = if y == h.fresh_y { h.line[c] + (x >> sub) * h.two } else { p - s }
+    let (l, t) = (h.room + R5_LEFT + 32, h.room + R5_TOP + 32)
+    if h.set.alone && h.head.kind != I { h.beside_alone(mut mem, p, s, up, x, y, n, sub, left, over, corner, c) } else if h.wide { gather5(mut mem, p, s, up, l, t, n, left, over, corner, 1i32 << (if c == 0 { h.seq.bd } else { h.seq.bdc } - 1).to_i32(), true) } else { gather5(mut mem, p, s, up, l, t, n, left, over, corner, 128, false) }
+    let (l, t) = (l, t)
+    if c == 0 && lg > 2 && mode != 1 {
+        let far = std.num.min((mode.to_i32() - 26).abs(), (mode.to_i32() - 10).abs())
+        if mode == 0 || far > (match lg { 3 => 7i32, 4 => 1, _ => 0 }) {
+            soften5(mut mem, l, t, h.room + R5_SOFT + 32, n, h.seq.strong && lg == 5, h.seq.bd)
+            l = h.room + R5_SOFT + 32
+            t = l + 256
+        }
+    }
+    let edge = c == 0 && n < 32
+    let top = if c == 0 { h.top } else { h.top_c }
+    if top > 1023 && mode != 1 { fill5_far(mut mem, p, s, l, t, n, lg, mode, edge, top) } else if h.wide { fill5(mut mem, p, s, l, t, n, lg, mode, edge, top, h.room + R5_SECOND, true) } else if n == 4 { fill5(mut mem, p, s, l, t, 4, 2, mode, edge, 255, h.room + R5_SECOND, false) } else if n == 8 { fill5(mut mem, p, s, l, t, 8, 3, mode, edge, 255, h.room + R5_SECOND, false) } else { fill5(mut mem, p, s, l, t, n, lg, mode, edge, 255, h.room + R5_SECOND, false) }
+}
+
+/// The points beside a square, two bytes each: down from the corner at `l`, and to the right at
+/// `t`; the corner itself is right before both. What isn't there is like the last that is.
+@inline(always)
+@overflow(wrap)
+priv fn gather5(mut mem: World, p: u64, s: u64, up: u64, l: u64, t: u64, n: u64, left: u64, over: u64, corner: bool, half: i32, wide: bool) {
+    let two: u64 = if wide { 2 } else { 1 }
+    for k in 0..left { g_p16(mut mem, l + k * 2, g_point(mem, p + k * s - two, wide)) }
+    let k: u64 = 0
+    while k < over {
+        g_pb(mut mem, t + k * 2, g_line(mem, up + k * two, wide))
+        k += 16
+    }
+    let c = if corner { g_point(mem, up - two, wide) } else if left > 0 { g_g16(mem, l) } else if over > 0 { g_g16(mem, t) } else { half }
+    if left == 0 { same5(mut mem, l, 2 * n, if corner || over == 0 { c } else { g_g16(mem, t) }) } else if left < 2 * n { same5(mut mem, l + left * 2, 2 * n - left, g_g16(mem, l + left * 2 - 2)) }
+    if over == 0 { same5(mut mem, t, 2 * n, c) } else if over < 2 * n { same5(mut mem, t + over * 2, 2 * n - over, g_g16(mem, t + over * 2 - 2)) }
+    g_p16(mut mem, l - 2, c)
+    g_p16(mut mem, t - 2, c)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn same5(mut mem: World, p: u64, n: u64, v: i32) {
+    let all = std.simd.i16x16.splat(v.to_i16())
+    let k: u64 = 0
+    while k < n {
+        g_pb(mut mem, p + k * 2, all)
+        k += 16
+    }
+}
+
+/// The same where only what was guessed itself may be used: it's asked square by square, from the
+/// lowest on the left over the corner to the last on the right.
+@overflow(wrap)
+priv fn Make5.beside_alone(h: Make5, mut mem: World, p: u64, s: u64, up: u64, x: u64, y: u64, n: u64, sub: u64, left: u64, over: u64, corner: bool, c: u64) {
+    let (l, t) = (h.room + R5_LEFT + 32, h.room + R5_TOP + 32)
+    let two = h.two
+    let v: [i32; 129] = [0; 129]
+    let ok: [bool; 129] = [false; 129]
+    let mid = 2 * n
+    for k in 0..left { if mem.v[(h.sort + ((y + (k << sub)) >> 2) * h.mw + (x - 1 >> 2)) & SEA] & N_INTRA != 0 {
+        v[mid - 1 - k] = g_point(mem, p + k * s - two, h.wide)
+        ok[mid - 1 - k] = true
+    } }
+    if corner && mem.v[(h.sort + (y - 1 >> 2) * h.mw + (x - 1 >> 2)) & SEA] & N_INTRA != 0 {
+        v[mid] = g_point(mem, up - two, h.wide)
+        ok[mid] = true
+    }
+    for k in 0..over { if mem.v[(h.sort + (y - 1 >> 2) * h.mw + (x + (k << sub) >> 2)) & SEA] & N_INTRA != 0 {
+        v[mid + 1 + k] = g_point(mem, up + k * two, h.wide)
+        ok[mid + 1 + k] = true
+    } }
+    let first: u64 = 0
+    while first < 4 * n + 1 && !ok[first] { first += 1 }
+    let last = if first > 4 * n { 1i32 << (if c == 0 { h.seq.bd } else { h.seq.bdc } - 1).to_i32() } else { v[first] }
+    for k in 0..(4 * n + 1) { if ok[k] { last = v[k] } else { v[k] = last } }
+    for k in 0..mid {
+        g_p16(mut mem, l + k * 2, v[mid - 1 - k])
+        g_p16(mut mem, t + k * 2, v[mid + 1 + k])
+    }
+    g_p16(mut mem, l - 2, v[mid])
+    g_p16(mut mem, t - 2, v[mid])
+}
+
+/// Each of those points becomes the middle of itself and its neighbours; or, where the picture is
+/// even anyway, all lie on two straight lines.
+@overflow(wrap)
+priv fn soften5(mut mem: World, l: u64, t: u64, o: u64, n: u64, strong: bool, bd: u32) {
+    let q = o + 256
+    let c = g_g16(mem, l - 2)
+    if strong {
+        let most = 1i32 << (bd - 5).to_i32()
+        let (a, b, far, low) = (g_g16(mem, t + 62), g_g16(mem, l + 62), g_g16(mem, t + 126), g_g16(mem, l + 126))
+        if (c + far - 2 * a).abs() < most && (c + low - 2 * b).abs() < most {
+            for i in 0..63u64 {
+                let k = i.to_i32() + 1
+                g_p16(mut mem, o + i * 2, (64 - k) * c + k * low + 32 >> 6)
+                g_p16(mut mem, q + i * 2, (64 - k) * c + k * far + 32 >> 6)
+            }
+            g_p16(mut mem, o + 126, low)
+            g_p16(mut mem, q + 126, far)
+            g_p16(mut mem, o - 2, c)
+            g_p16(mut mem, q - 2, c)
+            return
+        }
+    }
+    let two = std.simd.i16x16.splat(2)
+    for (from, to) in [(l, o), (t, q)] {
+        let end = g_g16(mem, from + 4 * n - 2)
+        let k: u64 = 0
+        while k < 2 * n {
+            let v = g_gb(mem, from + k * 2)
+            g_pb(mut mem, to + k * 2, (g_gb(mem, from + k * 2 - 2) + v + v + g_gb(mem, from + k * 2 + 2) + two) >> two)
+            k += 16
+        }
+        g_p16(mut mem, to + 4 * n - 2, end)
+    }
+    let v = g_g16(mem, l) + 2 * c + g_g16(mem, t) + 2 >> 2
+    g_p16(mut mem, o - 2, v)
+    g_p16(mut mem, q - 2, v)
+}
+
+/// Shifted down as numbers without a sign.
+@inline(always)
+priv fn shifted5(v: simd<i16, 16>, by: u16) -> simd<i16, 16> {
+    let c: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut c, 0)
+    std.simd.u16x16.store(std.simd.u16x16.load(c, 0) >> std.simd.u16x16.splat(by), mut c, 0)
+    std.simd.i16x16.load(c, 0)
+}
+
+/// One after another, for points too fine for sums of sixteen bits.
+@inline(never)
+@overflow(wrap)
+priv fn fill5_far(mut mem: World, p: u64, s: u64, l: u64, t: u64, n: u64, lg: u64, mode: u32, edge: bool, top: i32) {
+    if mode == 0 {
+        let (right, low, size) = (g_g16(mem, t + n * 2), g_g16(mem, l + n * 2), n.to_i32())
+        for y in 0..n { for x in 0..n {
+            let (i, k) = (x.to_i32(), y.to_i32())
+            point5(mut mem, p + y * s + x * 2, (size - 1 - i) * g_g16(mem, l + y * 2) + (i + 1) * right + (size - 1 - k) * g_g16(mem, t + x * 2) + (k + 1) * low + size >> lg.to_i32() + 1, true)
+        } }
+        return
+    }
+    let turn = TURN5[mode.to_u64()]
+    let upright = mode >= 18
+    let (from, other) = if upright { (t, l) } else { (l, t) }
+    let far = n.to_i32() * turn >> 5
+    if turn < 0 && far < -1 {
+        let back = BACK5[(mode - 11).to_u64()]
+        for i in 1..=(0 - far).to_u64() { g_p16(mut mem, from - 2 - i * 2, g_g16(mem, other + ((0 - i.to_i32()) * back + 128 >> 8).to_u64() * 2 - 2)) }
+    }
+    for y in 0..n {
+        let d = (y.to_i32() + 1) * turn
+        let (a, part) = (from + ((d >> 5).to_i64() * 2).to_u64(), d & 31)
+        for x in 0..n {
+            let v = (32 - part) * g_g16(mem, a + x * 2) + part * g_g16(mem, a + x * 2 + 2) + 16 >> 5
+            if turn == 0 && edge && x == 0 { v = film.clamp(0, top, g_g16(mem, from) + (g_g16(mem, other + y * 2) - g_g16(mem, l - 2) >> 1)) }
+            point5(mut mem, if upright { p + y * s + x * 2 } else { p + x * s + y * 2 }, v, true)
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fill5(mut mem: World, p: u64, s: u64, l: u64, t: u64, n: u64, lg: u64, mode: u32, edge: bool, top: i32, tmp: u64, wide: bool) {
+    let two: u64 = if wide { 2 } else { 1 }
+    let each = std.num.min(n, 16)
+    if mode == 0 {
+        // Between left and right, and between above and below: (n-1-x) l + (x+1) r + ...
+        let (right, low) = (std.simd.i16x16.splat(g_g16(mem, t + n * 2).to_i16()), g_g16(mem, l + n * 2))
+        let count = std.simd.i16x16.from_array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        let size = std.simd.i16x16.splat(n.to_i16())
+        let x: u64 = 0
+        while x < n {
+            let a = g_gb(mem, t + x * 2)
+            let r = count * right + size
+            // What's above counts less from row to row, and what's below more.
+            let down = a * std.simd.i16x16.splat(n.to_i16()) + r
+            let step = std.simd.i16x16.splat(low.to_i16()) - a
+            let back = size - count
+            for y in 0..n {
+                down = down + step
+                g_put(mut mem, p + y * s + x * two, shifted5(down + back * std.simd.i16x16.splat(g_g16(mem, l + y * 2).to_i16()), lg.to_u16() + 1), each, wide)
+            }
+            count = count + std.simd.i16x16.splat(16)
+            x += 16
+        }
+        return
+    }
+    if mode == 1 {
+        let sum = n.to_i32()
+        for i in 0..n { sum += g_g16(mem, l + i * 2) + g_g16(mem, t + i * 2) }
+        let dc = sum >> lg.to_i32() + 1
+        let v = std.simd.i16x16.splat(dc.to_i16())
+        for y in 0..n {
+            g_put(mut mem, p + y * s, v, each, wide)
+            if n == 32 { g_put(mut mem, p + y * s + 16 * two, v, 16, wide) }
+        }
+        if edge {
+            let first = g_g16(mem, l) + 2 * dc + g_g16(mem, t) + 2 >> 2
+            g_put(mut mem, p, (g_gb(mem, t) + std.simd.i16x16.splat((3 * dc + 2).to_i16())) >> std.simd.i16x16.splat(2), each, wide)
+            for i in 1..n { point5(mut mem, p + i * s, g_g16(mem, l + i * 2) + 3 * dc + 2 >> 2, wide) }
+            point5(mut mem, p, first, wide)
+        }
+        return
+    }
+    let turn = TURN5[mode.to_u64()]
+    let upright = mode >= 18
+    // The line the points are taken from; its corner is at -1.
+    let (from, other) = if upright { (t, l) } else { (l, t) }
+    let far = n.to_i32() * turn >> 5
+    if turn < 0 && far < -1 {
+        let back = BACK5[(mode - 11).to_u64()]
+        for i in 1..=(0 - far).to_u64() {
+            let k = (0 - i.to_i32()) * back + 128 >> 8
+            g_p16(mut mem, from - 2 - i * 2, g_g16(mem, other + (k - 1).to_u64() * 2))
+        }
+    }
+    // The lying ones are made standing, and turned over.
+    let (to, step, out) = if upright { (p, s, wide) } else { (tmp, 64u64, true) }
+    let wide2: u64 = if out { 2 } else { 1 }
+    for y in 0..n {
+        let d = (y.to_i32() + 1) * turn
+        let (whole, part) = (d >> 5, d & 31)
+        let a = from + (whole.to_i64() * 2).to_u64()
+        let x: u64 = 0
+        while x < n {
+            let v = g_gb(mem, a + x * 2)
+            if part != 0 { v = (v * std.simd.i16x16.splat((32 - part).to_i16()) + g_gb(mem, a + x * 2 + 2) * std.simd.i16x16.splat(part.to_i16()) + std.simd.i16x16.splat(16)) >> std.simd.i16x16.splat(5) }
+            if out != wide { g_pb(mut mem, to + y * step + x * 2, v) } else { g_put(mut mem, to + y * step + x * wide2, v, each, out) }
+            x += 16
+        }
+    }
+    if !upright { over5(mut mem, tmp, p, s, n, wide) }
+    if turn == 0 && edge {
+        let (c, a) = (g_g16(mem, l - 2), g_g16(mem, from))
+        for i in 0..n {
+            let v = film.clamp(0, top, a + (g_g16(mem, other + i * 2) - c >> 1))
+            point5(mut mem, if upright { p + i * s } else { p + i * two }, v, wide)
+        }
+    }
+}
+
+@inline(always)
+priv fn point5(mut mem: World, p: u64, v: i32, wide: bool) { if wide { std.bytes.store_u16_le_slice(mut mem.v, p & SEA, v.to_u16()) } else { mem.v[p & SEA] = v.to_u8() } }
+
+@inline(always)
+priv fn g_ga(mem: World, p: u64) -> simd<i16, 8> { std.simd.i16x8.load(mem.v, p & SEA) }
+@inline(always)
+priv fn g_l16(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.from_array([a.lane(0), b.lane(0), a.lane(1), b.lane(1), a.lane(2), b.lane(2), a.lane(3), b.lane(3)]) }
+@inline(always)
+priv fn g_h16(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.from_array([a.lane(4), b.lane(4), a.lane(5), b.lane(5), a.lane(6), b.lane(6), a.lane(7), b.lane(7)]) }
+@inline(always)
+priv fn g_l32(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.from_array([a.lane(0), a.lane(1), b.lane(0), b.lane(1), a.lane(2), a.lane(3), b.lane(2), b.lane(3)]) }
+@inline(always)
+priv fn g_h32(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.from_array([a.lane(4), a.lane(5), b.lane(4), b.lane(5), a.lane(6), a.lane(7), b.lane(6), b.lane(7)]) }
+@inline(always)
+priv fn g_l64(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)]) }
+@inline(always)
+priv fn g_h64(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.from_array([a.lane(4), a.lane(5), a.lane(6), a.lane(7), b.lane(4), b.lane(5), b.lane(6), b.lane(7)]) }
+@inline(always)
+priv fn both5(a: simd<i16, 8>) -> simd<i16, 16> {
+    let c: [u8; 32] = [0; 32]
+    std.simd.i16x8.store(a, mut c, 0)
+    std.simd.i16x16.load(c, 0)
+}
+
+/// Turns a square over: rows become columns, right into the picture.
+@inline(always)
+@overflow(wrap)
+priv fn over5(mut mem: World, from: u64, p: u64, s: u64, n: u64, wide: bool) {
+    let two: u64 = if wide { 2 } else { 1 }
+    let each = std.num.min(n, 8)
+    let y: u64 = 0
+    while y < n {
+        let x: u64 = 0
+        while x < n {
+            let a = from + y * 64 + x * 2
+            let (r0, r1, r2, r3) = (g_ga(mem, a), g_ga(mem, a + 64), g_ga(mem, a + 128), g_ga(mem, a + 192))
+            let none = std.simd.i16x8.splat(0)
+            let (r4, r5, r6, r7) = if n == 4 { (none, none, none, none) } else { (g_ga(mem, a + 256), g_ga(mem, a + 320), g_ga(mem, a + 384), g_ga(mem, a + 448)) }
+            let (a0, a1, a2, a3) = (g_l16(r0, r1), g_h16(r0, r1), g_l16(r2, r3), g_h16(r2, r3))
+            let (a4, a5, a6, a7) = (g_l16(r4, r5), g_h16(r4, r5), g_l16(r6, r7), g_h16(r6, r7))
+            let (b0, b1, b2, b3) = (g_l32(a0, a2), g_h32(a0, a2), g_l32(a4, a6), g_h32(a4, a6))
+            let to = p + x * s + y * two
+            g_put(mut mem, to, both5(g_l64(b0, b2)), each, wide)
+            g_put(mut mem, to + s, both5(g_h64(b0, b2)), each, wide)
+            g_put(mut mem, to + 2 * s, both5(g_l64(b1, b3)), each, wide)
+            g_put(mut mem, to + 3 * s, both5(g_h64(b1, b3)), each, wide)
+            if n > 4 {
+                let (b4, b5, b6, b7) = (g_l32(a1, a3), g_h32(a1, a3), g_l32(a5, a7), g_h32(a5, a7))
+                g_put(mut mem, to + 4 * s, both5(g_l64(b4, b6)), each, wide)
+                g_put(mut mem, to + 5 * s, both5(g_h64(b4, b6)), each, wide)
+                g_put(mut mem, to + 6 * s, both5(g_l64(b5, b7)), each, wide)
+                g_put(mut mem, to + 7 * s, both5(g_h64(b5, b7)), each, wide)
+            }
+            x += 8
+        }
+        y += 8
+    }
+}

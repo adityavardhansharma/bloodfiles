@@ -1,0 +1,352 @@
+/// The waves of H.265 turned into points and added to a picture (section 8.6.4): columns first,
+/// sixteen at a time, then rows, whose numbers are each spread over all points at once.
+namespace movie.waves5
+
+/// How high a wave is at each of 64 steps from its top to where it's nothing.
+priv const HIGH: [i16; 33] = [64, 90, 90, 90, 89, 88, 87, 85, 83, 82, 80, 78, 75, 73, 70, 67, 64, 61, 57, 54, 50, 46, 43, 38, 36, 31, 25, 22, 18, 13, 9, 4, 0]
+priv const SINE: [[i16; 4]; 4] = [[29, 55, 74, 84], [74, 74, 0, -74], [84, -29, -74, 55], [55, -84, 74, -29]]
+
+/// Wave `k` of `n` at the point `x`.
+@overflow(wrap)
+priv fn wave(n: u64, k: u64, x: u64) -> i16 {
+    if k == 0 { return 64 }
+    let m = k * (32 / n) * (2 * x + 1) % 128
+    if m > 64 { m = 128 - m }
+    if m > 32 { 0 - HIGH[64 - m] } else { HIGH[m] }
+}
+
+/// Where the tables for blocks of `n` begin.
+@inline(always)
+@overflow(wrap)
+priv fn columns_of(n: u64) -> u64 { match n { 4 => 0, 8 => 32, 16 => 96, _ => 352 } }
+@inline(always)
+@overflow(wrap)
+priv fn rows_of(n: u64) -> u64 { match n { 4 => 1376, 8 => 1408, 16 => 1536, _ => 2048 } }
+const TABLES: u64 = 4224
+
+/// Writes the tables down at `at`. For columns: for each point of the upper half, the waves in
+/// pairs, first the even ones, then the odd. For rows: for each pair of neighbouring waves, their
+/// heights at the even points and at the odd ones, of sixteen points at a time.
+@overflow(wrap)
+fn tables(mut mem: movie.World, at: u64) {
+    for n in [4u64, 8, 16, 32] {
+        let p = at + columns_of(n)
+        let pairs = n / 4
+        for j in 0..(n / 2) { for i in 0..pairs { for o in 0..2u64 {
+            let k = p + (j * pairs * 2 + i * 2 + o) * 4
+            movie.p16(mut mem, k, wave(n, 4 * i + o, j))
+            movie.p16(mut mem, k + 2, wave(n, 4 * i + 2 + o, j))
+        } } }
+        let p = at + rows_of(n)
+        for i in 0..(n / 2) { for x in 0..n {
+            // Fours and eights lie as they are.
+            let k = if n < 16 { p + i * n * 4 + x * 4 } else { p + i * n * 4 + (x / 16) * 64 + (x & 1) * 32 + (x % 16 / 2) * 4 }
+            movie.p16(mut mem, k, wave(n, 2 * i, x))
+            movie.p16(mut mem, k + 2, wave(n, 2 * i + 1, x))
+        } }
+    }
+    // The other wave for the smallest squares: columns in pairs of neighbours, and rows.
+    let p = at + TABLES - 128
+    for j in 0..4u64 { for i in 0..4u64 {
+        movie.p16(mut mem, p + (j * 2 + i / 2) * 4 + (i & 1) * 2, SINE[i][j])
+        movie.p16(mut mem, p + 32 + (i / 2 * 4 + j) * 4 + (i & 1) * 2, SINE[i][j])
+        movie.p16(mut mem, p + 64 + (j * 2 + i / 2) * 4 + (i & 1) * 2, wave(4, i, j))
+        movie.p16(mut mem, p + 96 + (i / 2 * 4 + j) * 4 + (i & 1) * 2, wave(4, i, j))
+    } }
+}
+
+@inline(always)
+priv fn w_gb(mem: movie.World, p: u64) -> simd<i16, 16> { std.simd.i16x16.load(mem.v, p & movie.SEA) }
+@inline(always)
+priv fn w_pb(mut mem: movie.World, p: u64, v: simd<i16, 16>) { std.simd.i16x16.store(v, mut mem.v, p & movie.SEA) }
+@inline(always)
+priv fn w_ga(mem: movie.World, p: u64) -> simd<i16, 8> { std.simd.i16x8.load(mem.v, p & movie.SEA) }
+@inline(always)
+priv fn w_pa(mut mem: movie.World, p: u64, v: simd<i16, 8>) { std.simd.i16x8.store(v, mut mem.v, p & movie.SEA) }
+@inline(always)
+priv fn w_g32(mem: movie.World, p: u64) -> u32 { std.bytes.load_u32_le(mem.v, p & movie.SEA) }
+@inline(always)
+priv fn w_g64(mem: movie.World, p: u64) -> u64 { std.bytes.load_u64_le(mem.v, p & movie.SEA) }
+
+@inline(always)
+priv fn w_pairs(v: simd<i16, 16>) -> simd<u32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+@inline(always)
+priv fn w_small(v: simd<u32, 8>) -> simd<i16, 16> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+@inline(always)
+priv fn w_bits(v: simd<i32, 8>) -> simd<u32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(v, mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+/// Sixteen small numbers out of eight at the even places and eight at the odd: what's too large
+/// stays at the end.
+@inline(always)
+priv fn w_zip(e: simd<i32, 8>, o: simd<i32, 8>) -> simd<i16, 16> {
+    let (low, high) = (std.simd.i32x8.splat(-32768), std.simd.i32x8.splat(32767))
+    let e = std.simd.i32x8.min(high, std.simd.i32x8.max(low, e))
+    let o = std.simd.i32x8.min(high, std.simd.i32x8.max(low, o))
+    w_small((w_bits(e) & std.simd.u32x8.splat(0xFFFF)) | (w_bits(o) << std.simd.u32x8.splat(16)))
+}
+@inline(always)
+priv fn w_both(mem: movie.World, p: u64) -> simd<i16, 16> { w_small(std.simd.u32x8.splat(w_g32(mem, p))) }
+
+/// Sixteen columns of a block of `n`, of which the first `low` rows hold something. Rows are 64
+/// bytes apart.
+@inline(always)
+@overflow(wrap)
+priv fn columns(mut mem: movie.World, from: u64, to: u64, n: u64, low: u64, tables: u64) {
+    let pairs = std.num.min(low + 3 >> 2, n / 4)
+    let none = std.simd.i16x16.splat(0)
+    // Even waves in pairs and odd ones; of each, the even columns and the odd.
+    let v: [simd<i16, 16>; 32] = [none; 32]
+    let (mask, high, s16) = (std.simd.u32x8.splat(0xFFFF), std.simd.u32x8.splat(0xFFFF0000), std.simd.u32x8.splat(16))
+    for i in 0..pairs { for o in 0..2u64 {
+        let a = w_pairs(w_gb(mem, from + (4 * i + o) * 64))
+        let b = w_pairs(w_gb(mem, from + (4 * i + 2 + o) * 64))
+        v[i * 4 + o * 2 & 31] = w_small((a & mask) | (b << s16))
+        v[i * 4 + o * 2 + 1 & 31] = w_small((a >> s16) | (b & high))
+    } }
+    let round = std.simd.i32x8.splat(64)
+    let by = std.simd.i32x8.splat(7)
+    for j in 0..(n / 2) {
+        let t = tables + j * (n / 4) * 8
+        let (ee, eo, oe, oo) = (round, round, std.simd.i32x8.splat(0), std.simd.i32x8.splat(0))
+        for i in 0..pairs {
+            let (a, b) = (w_both(mem, t + i * 8), w_both(mem, t + i * 8 + 4))
+            ee = ee + std.simd.i16x16.madd(v[i * 4 & 31], a)
+            eo = eo + std.simd.i16x16.madd(v[i * 4 + 1 & 31], a)
+            oe = oe + std.simd.i16x16.madd(v[i * 4 + 2 & 31], b)
+            oo = oo + std.simd.i16x16.madd(v[i * 4 + 3 & 31], b)
+        }
+        w_pb(mut mem, to + j * 64, w_zip((ee + oe) >> by, (eo + oo) >> by))
+        w_pb(mut mem, to + (n - 1 - j) * 64, w_zip((ee - oe) >> by, (eo - oo) >> by))
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn thin16(v: simd<i16, 16>) -> simd<u8, 16> {
+    let c: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut c, 0)
+    let (a, b) = (std.simd.u8x16.load(c, 0), std.simd.u8x16.load(c, 16))
+    std.simd.u8x16.from_array([a.lane(0), a.lane(2), a.lane(4), a.lane(6), a.lane(8), a.lane(10), a.lane(12), a.lane(14), b.lane(0), b.lane(2), b.lane(4), b.lane(6), b.lane(8), b.lane(10), b.lane(12), b.lane(14)])
+}
+@inline(always)
+priv fn thin8(v: simd<i16, 8>) -> u64 {
+    let c: [u8; 16] = [0; 16]
+    std.simd.i16x8.store(v, mut c, 0)
+    let a = std.simd.u8x16.load(c, 0)
+    std.simd.u8x16.store(std.simd.u8x16.from_array([a.lane(0), a.lane(2), a.lane(4), a.lane(6), a.lane(8), a.lane(10), a.lane(12), a.lane(14), a.lane(0), a.lane(2), a.lane(4), a.lane(6), a.lane(8), a.lane(10), a.lane(12), a.lane(14)]), mut c, 0)
+    std.bytes.load_u64_le(c, 0)
+}
+@inline(always)
+priv fn wide8(b: u64) -> simd<i16, 8> {
+    let c: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut c, 0, b)
+    let a = std.simd.i16x16.widen_u8(std.simd.u8x16.load(c, 0))
+    let d: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(a, mut d, 0)
+    std.simd.i16x8.load(d, 0)
+}
+
+/// Adds to sixteen points, to eight, and to four.
+@inline(always)
+priv fn plus16(mut mem: movie.World, p: u64, v: simd<i16, 16>, top: i32, wide: bool) {
+    let (low, high) = (std.simd.i16x16.splat(0), std.simd.i16x16.splat(top.to_i16()))
+    if wide {
+        w_pb(mut mem, p, std.simd.i16x16.min(high, std.simd.i16x16.max(low, std.simd.i16x16.sat_add(w_gb(mem, p), v))))
+    } else {
+        let a = std.simd.i16x16.widen_u8(std.simd.u8x16.load(mem.v, p & movie.SEA))
+        std.simd.u8x16.store(thin16(std.simd.i16x16.min(high, std.simd.i16x16.max(low, std.simd.i16x16.sat_add(a, v)))), mut mem.v, p & movie.SEA)
+    }
+}
+@inline(always)
+priv fn plus8(mut mem: movie.World, p: u64, v: simd<i16, 8>, top: i32, wide: bool) {
+    let (low, high) = (std.simd.i16x8.splat(0), std.simd.i16x8.splat(top.to_i16()))
+    if wide {
+        w_pa(mut mem, p, std.simd.i16x8.min(high, std.simd.i16x8.max(low, std.simd.i16x8.sat_add(w_ga(mem, p), v))))
+    } else {
+        let r = thin8(std.simd.i16x8.min(high, std.simd.i16x8.max(low, std.simd.i16x8.sat_add(wide8(w_g64(mem, p)), v))))
+        std.bytes.store_u64_le_slice(mut mem.v, p & movie.SEA, r)
+    }
+}
+@inline(always)
+priv fn plus4(mut mem: movie.World, p: u64, v: simd<i16, 8>, top: i32, wide: bool) {
+    let (low, high) = (std.simd.i16x8.splat(0), std.simd.i16x8.splat(top.to_i16()))
+    if wide {
+        let c: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut c, 0, w_g64(mem, p))
+        std.simd.i16x8.store(std.simd.i16x8.min(high, std.simd.i16x8.max(low, std.simd.i16x8.sat_add(std.simd.i16x8.load(c, 0), v))), mut c, 0)
+        std.bytes.store_u64_le_slice(mut mem.v, p & movie.SEA, std.bytes.load_u64_le(c, 0))
+    } else {
+        let r = thin8(std.simd.i16x8.min(high, std.simd.i16x8.max(low, std.simd.i16x8.sat_add(wide8(w_g32(mem, p).to_u64()), v))))
+        std.bytes.store_u32_le_slice(mut mem.v, p & movie.SEA, (r & 0xFFFFFFFF).to_u32())
+    }
+}
+
+/// Eight small numbers out of eight large ones.
+@inline(always)
+priv fn small8(v: simd<i32, 8>) -> simd<i16, 8> {
+    let v = std.simd.i32x8.min(std.simd.i32x8.splat(32767), std.simd.i32x8.max(std.simd.i32x8.splat(-32768), v))
+    let c: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(v, mut c, 0)
+    let (a, b) = (std.simd.i16x8.load(c, 0), std.simd.i16x8.load(c, 16))
+    std.simd.i16x8.from_array([a.lane(0), a.lane(2), a.lane(4), a.lane(6), b.lane(0), b.lane(2), b.lane(4), b.lane(6)])
+}
+
+/// The rows, right into the picture: the first `right` numbers of each count.
+@inline(always)
+@overflow(wrap)
+priv fn rows(mut mem: movie.World, from: u64, p: u64, s: u64, n: u64, right: u64, tables: u64, bd: i32, wide: bool) {
+    let pairs = std.num.min(right + 1 >> 1, n / 2)
+    let round = std.simd.i32x8.splat(1i32 << 19 - bd)
+    let by = std.simd.i32x8.splat(20 - bd)
+    let top = (1i32 << bd) - 1
+    let two: u64 = if wide { 2 } else { 1 }
+    for y in 0..n {
+        let r = from + y * 64
+        let to = p + y * s
+        if n == 8 {
+            let sum = round
+            for i in 0..pairs { sum = sum + std.simd.i16x16.madd(w_both(mem, r + i * 4), w_gb(mem, tables + i * 32)) }
+            plus8(mut mem, to, small8(sum >> by), top, wide)
+        } else if n == 16 {
+            let (e, o) = (round, round)
+            for i in 0..pairs {
+                let v = w_both(mem, r + i * 4)
+                e = e + std.simd.i16x16.madd(v, w_gb(mem, tables + i * 64))
+                o = o + std.simd.i16x16.madd(v, w_gb(mem, tables + i * 64 + 32))
+            }
+            plus16(mut mem, to, w_zip(e >> by, o >> by), top, wide)
+        } else {
+            let (e, o, f, g) = (round, round, round, round)
+            for i in 0..pairs {
+                let v = w_both(mem, r + i * 4)
+                let t = tables + i * 128
+                e = e + std.simd.i16x16.madd(v, w_gb(mem, t))
+                o = o + std.simd.i16x16.madd(v, w_gb(mem, t + 32))
+                f = f + std.simd.i16x16.madd(v, w_gb(mem, t + 64))
+                g = g + std.simd.i16x16.madd(v, w_gb(mem, t + 96))
+            }
+            plus16(mut mem, to, w_zip(e >> by, o >> by), top, wide)
+            plus16(mut mem, to + 16 * two, w_zip(f >> by, g >> by), top, wide)
+        }
+    }
+}
+
+@inline(always)
+priv fn lo(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.from_array([a.lane(0), b.lane(0), a.lane(1), b.lane(1), a.lane(2), b.lane(2), a.lane(3), b.lane(3)]) }
+@inline(always)
+priv fn pair4(mem: movie.World, p: u64) -> simd<i16, 8> {
+    let c: [u8; 16] = [0; 16]
+    std.simd.u32x4.store(std.simd.u32x4.splat(w_g32(mem, p)), mut c, 0)
+    std.simd.i16x8.load(c, 0)
+}
+@inline(always)
+priv fn small4(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i16, 8> {
+    let (low, high) = (std.simd.i32x4.splat(-32768), std.simd.i32x4.splat(32767))
+    let c: [u8; 32] = [0; 32]
+    std.simd.i32x4.store(std.simd.i32x4.min(high, std.simd.i32x4.max(low, a)), mut c, 0)
+    std.simd.i32x4.store(std.simd.i32x4.min(high, std.simd.i32x4.max(low, b)), mut c, 16)
+    let (a, b) = (std.simd.i16x8.load(c, 0), std.simd.i16x8.load(c, 16))
+    std.simd.i16x8.from_array([a.lane(0), a.lane(2), a.lane(4), a.lane(6), b.lane(0), b.lane(2), b.lane(4), b.lane(6)])
+}
+
+/// Four by four, with either kind of wave: `t` is where its numbers are.
+@inline(always)
+@overflow(wrap)
+priv fn four(mut mem: movie.World, from: u64, p: u64, s: u64, t: u64, bd: i32, wide: bool) {
+    let (a, b) = (lo(w_ga(mem, from), w_ga(mem, from + 64)), lo(w_ga(mem, from + 128), w_ga(mem, from + 192)))
+    let (r, by) = (std.simd.i32x4.splat(64), std.simd.i32x4.splat(7))
+    let v: [simd<i32, 4>; 4] = [r; 4]
+    for j in 0..4u64 { v[j] = (std.simd.i16x8.madd(a, pair4(mem, t + j * 8)) + std.simd.i16x8.madd(b, pair4(mem, t + j * 8 + 4)) + r) >> by }
+    let c: [u8; 32] = [0; 32]
+    std.simd.i16x8.store(small4(v[0], v[1]), mut c, 0)
+    std.simd.i16x8.store(small4(v[2], v[3]), mut c, 16)
+    let (x, y) = (w_ga(mem, t + 32), w_ga(mem, t + 48))
+    let (r, by) = (std.simd.i32x4.splat(1i32 << 19 - bd), std.simd.i32x4.splat(20 - bd))
+    let top = (1i32 << bd) - 1
+    for j in 0..4u64 {
+        let q = std.bytes.load_u64_le(c, j * 8)
+        let e: [u8; 32] = [0; 32]
+        std.simd.u32x4.store(std.simd.u32x4.splat((q & 0xFFFFFFFF).to_u32()), mut e, 0)
+        std.simd.u32x4.store(std.simd.u32x4.splat((q >> 32).to_u32()), mut e, 16)
+        let sum = (std.simd.i16x8.madd(std.simd.i16x8.load(e, 0), x) + std.simd.i16x8.madd(std.simd.i16x8.load(e, 16), y) + r) >> by
+        plus4(mut mem, p + j * s, small4(sum, sum), top, wide)
+    }
+}
+
+/// The same added everywhere.
+@inline(always)
+@overflow(wrap)
+priv fn even(mut mem: movie.World, p: u64, s: u64, n: u64, v: i32, top: i32, wide: bool) {
+    let two: u64 = if wide { 2 } else { 1 }
+    let v = v.to_i16()
+    for y in 0..n {
+        let to = p + y * s
+        if n == 4 { plus4(mut mem, to, std.simd.i16x8.splat(v), top, wide) } else if n == 8 { plus8(mut mem, to, std.simd.i16x8.splat(v), top, wide) } else {
+            plus16(mut mem, to, std.simd.i16x16.splat(v), top, wide)
+            if n == 32 { plus16(mut mem, to + 16 * two, std.simd.i16x16.splat(v), top, wide) }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn added(mut mem: movie.World, c: u64, tmp: u64, p: u64, s: u64, n: u64, right: u64, low: u64, kind: u32, bd: i32, wide: bool, one: bool) {
+    let top = (1i32 << bd) - 1
+    let round = 1i32 << 19 - bd
+    if kind == 3 && one {
+        let v = std.bytes.load_u16_le(mem.v, c & movie.SEA).to_i16().to_i32()
+        even(mut mem, p, s, n, ((v * 64 + 64 >> 7) * 64 + round) >> 20 - bd, top, wide)
+        std.bytes.store_u16_le_slice(mut mem.v, c & movie.SEA, 0)
+        return
+    }
+    let t = c + movie.R5_TABLES
+    if kind == 2 { four(mut mem, c, p, s, t + TABLES - 128, bd, wide) } else if kind == 3 {
+        if n == 4 { four(mut mem, c, p, s, t + TABLES - 64, bd, wide) } else {
+            columns(mut mem, c, tmp, n, low + 1, t + columns_of(n))
+            if n == 32 && right > 15 { columns(mut mem, c + 32, tmp + 32, n, low + 1, t + columns_of(n)) }
+            rows(mut mem, tmp, p, s, n, right + 1, t + rows_of(n), bd, wide)
+        }
+    } else {
+        // As they are, or only a little finer.
+        let two: u64 = if wide { 2 } else { 1 }
+        for y in 0..n {
+            let x: u64 = 0
+            while x < n {
+                let v = w_ga(mem, c + y * 64 + x * 2)
+                if kind == 1 {
+                    let a = std.simd.i16x8.to_array(v)
+                    let b: [i16; 8] = [0; 8]
+                    for i in 0..8u64 { b[i] = film.clamp(-32768, 32767, (a[i].to_i32() << 7) + round >> 20 - bd).to_i16() }
+                    v = std.simd.i16x8.from_array(b)
+                }
+                if n == 4 { plus4(mut mem, p + y * s, v, top, wide) } else { plus8(mut mem, p + y * s + x * two, v, top, wide) }
+                x += 8
+            }
+        }
+    }
+    let none = std.simd.i16x16.splat(0)
+    for y in 0..=low {
+        w_pb(mut mem, c + y * 64, none)
+        if right > 15 { w_pb(mut mem, c + y * 64 + 32, none) }
+    }
+}
+
+/// Adds what the numbers at `c` stand for to a square of `n` at `p`, and clears them. `right` and
+/// `low`: the last column and row that hold something. `kind`: 0 points as they are, 1 finer ones,
+/// 2 the small sine, 3 waves. `one`: only the first is there.
+fn add(mut mem: movie.World, c: u64, tmp: u64, p: u64, s: u64, n: u64, right: u64, low: u64, kind: u32, bd: i32, wide: bool, one: bool) {
+    if wide { add_wide(mut mem, c, tmp, p, s, n, right, low, kind, bd, one) } else if n == 4 { added(mut mem, c, tmp, p, s, 4, right, low, kind, 8, false, one) } else if n == 8 { added(mut mem, c, tmp, p, s, 8, right, low, kind, 8, false, one) } else if n == 16 { added(mut mem, c, tmp, p, s, 16, right, low, kind, 8, false, one) } else { added(mut mem, c, tmp, p, s, 32, right, low, kind, 8, false, one) }
+}
+@inline(never)
+priv fn add_wide(mut mem: movie.World, c: u64, tmp: u64, p: u64, s: u64, n: u64, right: u64, low: u64, kind: u32, bd: i32, one: bool) { if n == 4 { added(mut mem, c, tmp, p, s, 4, right, low, kind, bd, true, one) } else if n == 8 { added(mut mem, c, tmp, p, s, 8, right, low, kind, bd, true, one) } else if n == 16 { added(mut mem, c, tmp, p, s, 16, right, low, kind, bd, true, one) } else { added(mut mem, c, tmp, p, s, 32, right, low, kind, bd, true, one) } }
