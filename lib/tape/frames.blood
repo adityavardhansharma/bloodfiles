@@ -1,0 +1,465 @@
+/// Files that are nothing but sound: MP3, MP2, AAC, Dolby Digital and FLAC, one frame after another,
+/// and plain numbers in WAV and AIFF.
+namespace tape
+
+@derive(Copy, Eq)
+enum Bare { Mpeg, Adts, Dolby, Flac, Plain }
+
+/// What a frame says about itself.
+@derive(Copy)
+priv struct Head { size: u64 = 0, points: u64 = 0, rate: u32 = 0, channels: u32 = 0, code: Code = .Other, number: u64 = 0, part: bool = false }
+
+priv const KBITS: [[u16; 16]; 3] = [[0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0], [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0], [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]]
+priv const ADTS_RATES: [u32; 16] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350, 0, 0, 0]
+priv const DOLBY_KBITS: [u16; 19] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
+
+/// Layer II and III.
+priv fn mpeg(d: [u8], at: u64) -> Option<Head> {
+    if at + 4 > d.len() || d[at] != 0xFF || d[at + 1] & 0xE0 != 0xE0 { return .None }
+    let (version, layer) = (d[at + 1] >> 3 & 3, 4 - (d[at + 1] >> 1 & 3).to_u32())
+    let (bits, rate) = ((d[at + 2] >> 4).to_u64(), (d[at + 2] >> 2 & 3).to_u64())
+    if version == 1 || layer != 2 && layer != 3 || bits == 0 || bits == 15 || rate == 3 { return .None }
+    let kbits = KBITS[if version != 3 { 2u64 } else if layer == 2 { 0 } else { 1 }][bits].to_u64()
+    let hz = [44100u32, 48000, 32000][rate] >> (match version { 3 => 0u32, 2 => 1, _ => 2 })
+    let points: u64 = if version != 3 && layer == 3 { 576 } else { 1152 }
+    .Some(Head { size: points / 8 * kbits * 1000 / hz.to_u64() + (d[at + 2] >> 1 & 1).to_u64(), points, rate: hz, channels: if d[at + 3] >> 6 == 3 { 1 } else { 2 }, code: .Mp3 })
+}
+
+priv fn adts(d: [u8], at: u64) -> Option<Head> {
+    if at + 7 > d.len() || d[at] != 0xFF || d[at + 1] & 0xF6 != 0xF0 { return .None }
+    let rate = ADTS_RATES[(d[at + 2] >> 2 & 15).to_u64()]
+    let size = be(d, at + 3, 3) >> 5 & 0x1FFF
+    let ch = (be(d, at + 2, 2) >> 6 & 7).to_u32()
+    if rate == 0 || size < 8 { return .None }
+    .Some(Head { size, points: 1024 * ((d[at + 6] & 3).to_u64() + 1), rate, channels: if ch == 7 { 8 } else { ch }, code: .Aac })
+}
+
+priv fn dolby(d: [u8], at: u64) -> Option<Head> {
+    if at + 8 > d.len() || d[at] != 0x0B || d[at + 1] != 0x77 { return .None }
+    let id = d[at + 5] >> 3
+    let r = (d[at + 4] >> 6).to_u64()
+    if id > 16 { return .None }
+    if id > 10 {
+        if r == 3 { return .None }
+        let kind = d[at + 2] >> 6
+        let mode = (d[at + 4] >> 1 & 7).to_u64()
+        return .Some(Head { size: (be(d, at + 2, 2) & 0x7FF) * 2 + 2, points: [256u64, 512, 768, 1536][(d[at + 4] >> 4 & 3).to_u64()], rate: [48000u32, 44100, 32000][r], channels: [2u32, 1, 2, 3, 3, 4, 4, 5][mode] + (d[at + 4] & 1).to_u32(), code: .Eac3, part: kind == 1 || d[at + 2] >> 3 & 7 != 0 })
+    }
+    let c = (d[at + 4] & 63).to_u64()
+    if r == 3 || c > 37 { return .None }
+    let k = DOLBY_KBITS[c / 2].to_u64()
+    let mode = d[at + 6] >> 5
+    // Whether there's a deep one stands behind up to two mixing levels.
+    let skip = if mode == 2 { 2u8 } else { (if mode & 1 == 1 && mode != 1 { 2u8 } else { 0u8 }) + (if mode & 4 == 4 { 2u8 } else { 0u8 }) }
+    let low = be(d, at + 6, 2) >> (12 - skip).to_u64() & 1
+    .Some(Head { size: match r { 0 => k * 4, 1 => (k * 96000 / 44100 + c % 2) * 2, _ => k * 6 }, points: 1536, rate: [48000u32, 44100, 32000][r], channels: [2u32, 1, 2, 3, 3, 4, 4, 5][mode.to_u64()] + low.to_u32(), code: .Ac3 })
+}
+
+/// A FLAC frame doesn't say how long it is, but its head has a sum of its own.
+priv fn flac(d: [u8], at: u64, each: u64) -> Option<Head> {
+    if at + 16 > d.len() || d[at] != 0xFF || d[at + 1] & 0xFE != 0xF8 || d[at + 3] & 1 != 0 { return .None }
+    let (size, rate) = ((d[at + 2] >> 4).to_u64(), d[at + 2] & 15)
+    if size == 0 || rate == 15 || d[at + 3] >> 4 > 10 { return .None }
+    let i = at + 4
+    let (number, more) = (d[i].to_u64(), 0u64)
+    if number >= 0x80 {
+        if number < 0xC0 || number == 0xFF { return .None }
+        while number << more & 0x80 != 0 { more += 1 }
+        more -= 1
+        number = number & (0x3Fu64 >> more)
+    }
+    i += 1
+    for _ in 0..more {
+        if d[i] & 0xC0 != 0x80 { return .None }
+        number = number << 6 | (d[i] & 63).to_u64()
+        i += 1
+    }
+    let points = match size {
+        1 => 192u64
+        2 | 3 | 4 | 5 => 576u64 << (size - 2)
+        6 => {
+            i += 1
+            be(d, i - 1, 1) + 1
+        }
+        7 => {
+            i += 2
+            be(d, i - 2, 2) + 1
+        }
+        _ => 256u64 << (size - 8)
+    }
+    i += match rate { 12 => 1u64, 13 | 14 => 2, _ => 0 }
+    if i >= d.len() { return .None }
+    let sum: u8 = 0
+    for k in at..i {
+        sum = sum ^ d[k]
+        for _ in 0..8 { sum = if sum & 0x80 != 0 { sum << 1 ^ 7 } else { sum << 1 } }
+    }
+    if sum != d[i] { return .None }
+    // Frames of one size are counted, others tell where they begin.
+    .Some(Head { points, code: .Flac, number: if d[at + 1] & 1 == 1 { number } else { number * each } })
+}
+
+priv fn head(b: Bare, d: [u8], at: u64, each: u64) -> Option<Head> { match b { .Mpeg => mpeg(d, at), .Adts => adts(d, at), .Dolby => dolby(d, at), .Flac => flac(d, at, each), .Plain => .None } }
+
+/// Whether it's one of these: then it's opened.
+fn Tape.frames(mut t: Tape, d: [u8]) -> bool needs { Source } {
+    if d[0..4] == b"RIFF" && d[8..12] == b"WAVE" || d[0..4] == b"RF64" { return t.waves(false) }
+    if d[0..4] == b"FORM" && (d[8..12] == b"AIFF" || d[8..12] == b"AIFC") { return t.waves(true) }
+    let at: u64 = 0
+    // Tags in front.
+    while t.bytes(at, 10).len() == 10 {
+        let h = t.bytes(at, 10)
+        if h[0..3] != b"ID3" { break }
+        let n: u64 = 0
+        for i in 6..10u64 { n = n << 7 | (h[i] & 127).to_u64() }
+        at += n + 10
+    }
+    let w = t.bytes(at, 65536)
+    if w.len() < 16 { return false }
+    if w[0..4] == b"fLaC" { return t.flac_file(at) }
+    // The first kind of which three follow each other, not too far from the start.
+    for from in 0..std.num.min(w.len() - 16, 16384) {
+        if w[from] != 0xFF && w[from] != 0x0B { continue }
+        for b in [Bare.Dolby, Bare.Adts, Bare.Mpeg] {
+            let (k, seen) = (from, 0u64)
+            while seen < 3 {
+                let Some(h) = head(b, w, k, 0) else { break }
+                k += h.size
+                seen += 1
+            }
+            if seen == 3 || seen > 0 && at + k >= t.size {
+                t.bare = b
+                t.first = at + from
+                t.begin()
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// What the first frames say about all.
+priv fn Tape.begin(mut t: Tape) needs { Source } {
+    t.kind = .Frames
+    let d = t.bytes(t.first, 8192)
+    let Some(h) = head(t.bare, d, 0, 0) else { return }
+    let c = Track { sort: .Sound, code: h.code, rate: h.rate, channels: h.channels }
+    c.name = match h.code { .Aac => "AAC", .Ac3 => "Dolby Digital", .Eac3 => "Dolby Digital Plus", _ => if 4 - (d[1] >> 1 & 3) == 2 { "MP2" } else { "MP3" } }
+    t.shape = c.name.clone()
+    // Tags at the end aren't sound.
+    let end = t.size
+    if end > 128 && t.bytes(end - 128, 3) == b"TAG" { end -= 128 }
+    t.stop = end
+    let (many, bytes) = (0u64, end - t.first)
+    if t.bare == .Mpeg {
+        // One frame of silence may tell how many there are, and where each hundredth lies.
+        let half = h.points == 576
+        let x: u64 = 4 + (if half { if h.channels == 1 { 9 } else { 17 } } else if h.channels == 1 { 17 } else { 32 })
+        let name = d[x..x + 4]
+        if name == b"Xing" || name == b"Info" {
+            let (flags, k) = (be(d, x + 4, 4), x + 8)
+            if flags & 1 != 0 {
+                many = be(d, k, 4)
+                k += 4
+            }
+            if flags & 2 != 0 { k += 4 }
+            let table = k
+            if flags & 4 != 0 { k += 100 }
+            if flags & 8 != 0 { k += 4 }
+            let long = millionths((many * h.points).to_i64(), h.rate.to_u64())
+            if flags & 4 != 0 && many > 0 { for i in 0..100u64 { t.cues.push((long * i.to_i64() / 100, t.first + bytes * d[table + i].to_u64() / 256)) } }
+            // The maker's delay and the reader's own.
+            let v = be(d, k + 21, 3)
+            if v >> 12 > 0 { c.skip = millionths((v >> 12).to_i64() + 529, h.rate.to_u64()) }
+            t.first += h.size
+        } else if d[36..40] == b"VBRI" {
+            many = be(d, 50, 4)
+            t.first += h.size
+        }
+    }
+    if many == 0 {
+        // As the first thirty-two are, so will the others be.
+        let (at, seen, size, least, most) = (t.first, 0u64, 0u64, ~0u64, 0u64)
+        while seen < 32 {
+            let w = t.bytes(at, 16)
+            let Some(x) = head(t.bare, w, 0, 0) else { break }
+            at += x.size
+            size += x.size
+            least = std.num.min(least, x.size)
+            most = std.num.max(most, x.size)
+            if !x.part { seen += 1 }
+        }
+        if most > least + 1 && t.bare != .Dolby && bytes < 1 << 27 {
+            // They differ: all are counted, and every 128th is remembered for jumps.
+            let at = t.first
+            while at + 16 <= end {
+                let w = t.bytes(at, 16)
+                let Some(x) = head(t.bare, w, 0, 0) else { break }
+                if many % 128 == 0 { t.cues.push((millionths((many * h.points).to_i64(), h.rate.to_u64()), at)) }
+                at += x.size
+                many += 1
+            }
+        } else if size > 0 { many = std.num.max((end - t.first) * seen / size, 1) }
+    }
+    if t.cues.len() == 0 { t.cues.push((0, t.first)) }
+    t.each = h.points
+    t.long = millionths((many * h.points).to_i64(), h.rate.to_u64())
+    if t.long > 0 { c.bits = (bytes.to_f64() * 8000000.0 / t.long.to_f64()).to_u64() }
+    t.tracks.push(move c)
+    t.at = t.first
+}
+
+priv fn Tape.flac_file(mut t: Tape, from: u64) -> bool needs { Source } {
+    let (at, last) = (from + 4, false)
+    let c = Track { sort: .Sound, code: .Flac, name: "FLAC" }
+    let (all, points): (u64, Vec<(u64, u64)>) = (0, [])
+    while !last {
+        let h = t.bytes(at, 4)
+        if h.len() < 4 { return false }
+        let n = be(h, 1, 3)
+        last = h[0] & 0x80 != 0
+        match h[0] & 127 {
+            0 => {
+                c.setup = t.bytes(at + 4, 34)
+                if c.setup.len() < 34 { return false }
+                let v = be(c.setup, 10, 8)
+                c.rate = (v >> 44).to_u32()
+                c.channels = (v >> 41 & 7).to_u32() + 1
+                all = v & 0xF_FFFF_FFFF
+                t.each = be(c.setup, 0, 2)
+                t.even = be(c.setup, 7, 3)
+            }
+            3 => {
+                let d = t.bytes(at + 4, n)
+                for i in 0..(n / 18) { if be(d, i * 18, 8) != 0xFFFF_FFFF_FFFF_FFFF { points.push((be(d, i * 18, 8), be(d, i * 18 + 8, 8))) } }
+            }
+            _ => {}
+        }
+        at += n + 4
+    }
+    if c.rate == 0 { return false }
+    for p in points { t.cues.push((millionths(p.0.to_i64(), c.rate.to_u64()), at + p.1)) }
+    t.kind = .Frames
+    t.bare = .Flac
+    t.shape = "FLAC"
+    t.first = at
+    t.at = at
+    t.stop = t.size
+    t.long = millionths(all.to_i64(), c.rate.to_u64())
+    if t.long > 0 { c.bits = ((t.size - at).to_f64() * 8000000.0 / t.long.to_f64()).to_u64() }
+    t.tracks.push(move c)
+    true
+}
+
+/// WAV, or with the larger digits first AIFF.
+priv fn Tape.waves(mut t: Tape, aiff: bool) -> bool needs { Source } {
+    let at: u64 = 12
+    let c = Track { sort: .Sound, code: .Pcm }
+    let (from, size, deep) = (0u64, 0u64, 0u64)
+    loop {
+        let h = t.bytes(at, 8)
+        if h.len() < 8 { break }
+        let n = if aiff { be(h, 4, 4) } else { le(h, 4, 4) }
+        let k = h[0..4]
+        if k == b"fmt " {
+            let d = t.bytes(at + 8, std.num.min(n, 64))
+            let kind = le(d, 0, 2)
+            if kind == 0xFFFE { kind = le(d, 24, 2) }
+            c.channels = le(d, 2, 2).to_u32()
+            c.rate = le(d, 4, 4).to_u32()
+            deep = le(d, 14, 2)
+            c.plain = Plain { bytes: (deep + 7) / 8, real: kind == 3, positive: deep <= 8 }
+            match kind {
+                1 | 3 => {}
+                0x50 | 0x55 => c.code = .Mp3
+                0x2000 => c.code = .Ac3
+                _ => c.code = .Other
+            }
+        } else if k == b"COMM" {
+            let d = t.bytes(at + 8, std.num.min(n, 64))
+            c.channels = be(d, 0, 2).to_u32()
+            deep = be(d, 6, 2)
+            // A number of ten bytes.
+            let e = be(d, 8, 2) & 0x7FFF
+            let m = be(d, 10, 8)
+            if e < 16383 || e > 16446 { return false }
+            c.rate = (m >> (16446 - e)).to_u32()
+            c.plain = Plain { bytes: (deep + 7) / 8, big: true }
+            if n > 18 { match std.text.from_utf8_lossy(d[18..22]) {
+                "NONE" | "twos" => {}
+                "sowt" => c.plain.big = false
+                "fl32" | "FL32" | "fl64" | "FL64" => c.plain.real = true
+                _ => c.code = .Other
+            } }
+        } else if k == b"data" || k == b"SSND" {
+            from = at + 8 + (if aiff { 8 } else { 0 })
+            size = std.num.min(n, t.size - std.num.min(from, t.size))
+            if !aiff { break }
+        }
+        at += 8 + n + n % 2
+    }
+    if from == 0 || c.rate == 0 || c.channels == 0 { return false }
+    // Some call Dolby's frames plain numbers.
+    if c.code == .Pcm && !aiff && c.channels == 2 && deep == 16 {
+        let w = t.bytes(from, 16384)
+        for i in 0..std.num.min(w.len(), 8192) { if head(.Dolby, w, i, 0) is .Some(h) { if head(.Dolby, w, i + h.size, 0) is .Some(_) { c.code = .Ac3 } } }
+    }
+    if c.code == .Mp3 || c.code == .Ac3 {
+        // Frames in a WAV: only its beginning is another.
+        let w = t.bytes(from, 16384)
+        for i in 0..w.len() { for b in [Bare.Dolby, Bare.Mpeg] { if head(b, w, i, 0) is .Some(h) { if head(b, w, i + h.size, 0) is .Some(_) {
+            t.bare = b
+            t.first = from + i
+            t.begin()
+            return true
+        } } } }
+        return false
+    }
+    let row = c.plain.bytes * c.channels.to_u64()
+    if row == 0 || c.code == .Other { return false }
+    t.kind = .Frames
+    t.bare = .Plain
+    t.shape = if aiff { "AIFF" } else { "WAV" }
+    c.name = if c.plain.real { "Plain, ${deep} bits, real" } else { "Plain, ${deep} bits" }
+    c.bits = c.rate.to_u64() * row * 8
+    t.first = from
+    t.at = from
+    t.stop = from + size / row * row
+    t.even = row
+    t.long = millionths((size / row).to_i64(), c.rate.to_u64())
+    t.tracks.push(move c)
+    true
+}
+
+/// The next frame, or a good handful of plain numbers.
+fn Tape.framed(mut t: Tape) -> Option<Packet> needs { Source } {
+    let rate = t.tracks[0].rate.to_u64()
+    if t.bare == .Plain {
+        let n = std.num.min(2048 * t.even, t.stop - std.num.min(t.at, t.stop))
+        if n < t.even { return .None }
+        let time = millionths(((t.at - t.first) / t.even).to_i64(), rate)
+        let d = t.bytes(t.at, n)
+        t.at += n
+        return .Some(Packet { time, long: millionths((n / t.even).to_i64(), rate), key: true, d: move d })
+    }
+    if t.bare == .Flac { return t.next_flac(rate) }
+    let lost: u64 = 0
+    loop {
+        if t.at + 8 > t.stop { return .None }
+        let w = t.bytes(t.at, 16)
+        if head(t.bare, w, 0, 0) is .Some(h) { if h.rate.to_u64() == rate || lost == 0 {
+            let size = h.size
+            // What belongs to it: more channels of the same moment.
+            if t.bare == .Dolby { loop {
+                let more = t.bytes(t.at + size, 16)
+                let Some(x) = dolby(more, 0) else { break }
+                if !x.part { break }
+                size += x.size
+            } }
+            if size > t.stop - t.at { return .None }
+            let d = t.bytes(t.at, size)
+            let time = millionths(t.count.to_i64(), rate)
+            t.at += size
+            t.count += h.points
+            return .Some(Packet { time, long: millionths(h.points.to_i64(), rate), key: true, d: move d })
+        } }
+        t.at += 1
+        lost += 1
+        if lost > WINDOW { return .None }
+    }
+}
+
+priv fn Tape.next_flac(mut t: Tape, rate: u64) -> Option<Packet> needs { Source } {
+    let room: u64 = std.num.max(t.even + 64, 32768)
+    loop {
+        let w = t.bytes(t.at, std.num.min(room, t.stop - std.num.min(t.at, t.stop)))
+        let Some(h) = flac(w, 0, t.each) else {
+            // On at the next one.
+            let to = flac_after(w, 1, 0, t.each)
+            if to == 0 { return .None }
+            t.at += to
+            continue
+        }
+        let to = flac_after(w, 16, h.number + h.points, t.each)
+        if to == 0 {
+            if t.at + w.len() < t.stop && room < 1 << 24 {
+                room *= 4
+                continue
+            }
+            to = w.len()
+        }
+        let d = w[0..to].to_vec()
+        t.at += to
+        return .Some(Packet { time: millionths(h.number.to_i64(), rate), long: millionths(h.points.to_i64(), rate), key: true, d: move d })
+    }
+}
+
+/// Where the next frame begins; `number`: it has to be this one. Zero for nowhere.
+priv fn flac_after(w: Vec<u8>, from: u64, number: u64, each: u64) -> u64 {
+    let i = from
+    while i + 16 <= w.len() {
+        if w[i] == 0xFF && w[i + 1] & 0xFE == 0xF8 { if flac(w, i, each) is .Some(h) { if number == 0 || h.number == number { return i } } }
+        i += 1
+    }
+    0
+}
+
+/// Goes to the frame that plays at `time`; where it really went.
+fn Tape.frame_seek(mut t: Tape, time: i64) -> i64 needs { Source } {
+    let rate = t.tracks[0].rate.to_u64()
+    let to = std.num.clamp(time, 0, std.num.max(t.long, 0))
+    let point = (to.to_f64() * rate.to_f64() / 1000000.0).to_u64()
+    if t.bare == .Plain {
+        t.at = std.num.min(t.first + point * t.even, t.stop)
+        return to
+    }
+    if t.bare == .Flac {
+        // Halved until it's near, then on frame by frame.
+        let (a, b) = (t.first, t.stop)
+        for c in t.cues { if c.0 <= to { a = std.num.max(a, c.1) } else { b = std.num.min(b, std.num.max(c.1, a)) } }
+        while b - a > 65536 {
+            let m = (a + b) / 2
+            let w = t.bytes(m, 65536)
+            let k = flac_after(w, 0, 0, t.each)
+            let here: Option<Head> = if k > 0 { flac(w, k, t.each) } else { .None }
+            let Some(h) = here else {
+                b = m
+                continue
+            }
+            if h.number <= point { a = m + k } else { b = m }
+        }
+        t.at = a
+        let was: i64 = 0
+        loop {
+            let at = t.at
+            let Some(p) = t.next_flac(rate) else { break }
+            was = p.time
+            if p.time + p.long > to {
+                t.at = at
+                break
+            }
+        }
+        return was
+    }
+    // The others are counted from the start when that's near, else it's a good guess.
+    let frame = point / t.each
+    let start = millionths((frame * t.each).to_i64(), rate)
+    let (k, n) = (0u64, t.cues.len())
+    while k + 1 < n && t.cues[k + 1].0 <= start { k += 1 }
+    let (from, at) = t.cues[k]
+    let (till, end) = if k + 1 < n { t.cues[k + 1] } else { (t.long, t.stop) }
+    // A little early: the search below goes forward.
+    t.at = at + (if till > from { ((end - at).to_f64() * (std.num.max(start, from) - from).to_f64() / (till - from).to_f64()).to_u64() } else { 0 })
+    t.at -= std.num.min(8, t.at)
+    t.at = std.num.max(std.num.min(t.at, t.stop), t.first)
+    if frame > 0 {
+        // To where two follow each other.
+        let w = t.bytes(t.at, 32768)
+        for i in 0..w.len() { if head(t.bare, w, i, 0) is .Some(h) { if !h.part && h.rate.to_u64() == rate && head(t.bare, w, i + h.size, 0) is .Some(_) {
+            t.at += i
+            break
+        } } }
+    }
+    t.count = frame * t.each
+    millionths(t.count.to_i64(), rate)
+}
