@@ -1,14 +1,16 @@
 /// From how much of each pitch back to sound.
 namespace sound
 
-/// Sums of turning numbers, for any count made of twos, threes and fives.
-struct Turns { n: u64 = 0, steps: Vec<u64> = [], re: Vec<f32> = [], im: Vec<f32> = [], a: [Vec<f32>; 2] = [[], []], b: [Vec<f32>; 2] = [[], []] }
+/// Sums of turning numbers, for any count made of twos, threes and fives. Counts that eight times
+/// eight go into are done eight at a time.
+struct Turns { n: u64 = 0, wide: bool = false, steps: [u8; 12] = [0; 12], many: u64 = 0, re: Vec<f32> = [], im: Vec<f32> = [], first: Vec<f32> = [], ar: Vec<f32> = [], ai: Vec<f32> = [], br: Vec<f32> = [], bi: Vec<f32> = [] }
 
 fn Turns.new(n: u64) -> Turns {
-    let t = Turns { n, a: [std.Vec.filled(n, 0.0f32), std.Vec.filled(n, 0.0f32)], b: [std.Vec.filled(n, 0.0f32), std.Vec.filled(n, 0.0f32)] }
-    let left = n
+    let t = Turns { n, wide: n % 8 == 0 && n >= 64, ar: std.Vec.filled(n, 0.0f32), ai: std.Vec.filled(n, 0.0f32), br: std.Vec.filled(n, 0.0f32), bi: std.Vec.filled(n, 0.0f32) }
+    let left = if t.wide { n / 8 } else { n }
     for r in [4u64, 2, 3, 5] { while left % r == 0 && left > 1 {
-        t.steps.push(r)
+        t.steps[t.many] = r.to_u8()
+        t.many += 1
         left /= r
     } }
     for i in 0..n {
@@ -16,17 +18,42 @@ fn Turns.new(n: u64) -> Turns {
         t.re.push(std.f64.cos(a).to_f32())
         t.im.push(std.f64.sin(a).to_f32())
     }
+    if t.wide {
+        // The first step's turns, in the order they're wanted; the last eight may overlap.
+        let (m, q) = (n / 8, 0u64)
+        while q < m {
+            let from = std.num.min(q, m - 8)
+            for i in 1..8u64 {
+                for k in 0..8u64 { t.first.push(t.re[i * (from + k)]) }
+                for k in 0..8u64 { t.first.push(t.im[i * (from + k)]) }
+            }
+            q += 8
+        }
+    }
     move t
 }
 
-/// What's in `a` is turned forward and lies in `a` again.
+/// What's in `ar` and `ai` is turned forward and lies there again.
 fn Turns.go(mut t: Turns) {
     let (n, s) = (t.n, 1u64)
-    let steps = t.steps.clone()
-    for r in steps {
+    if t.wide {
+        eights(t.first, t.ar, t.ai, mut t.br, mut t.bi, n / 8)
+        std.mem.swap(mut t.ar, mut t.br)
+        std.mem.swap(mut t.ai, mut t.bi)
+        n /= 8
+        s = 8
+    }
+    for i in 0..t.many {
+        let r = t.steps[i].to_u64()
         let m = n / r
-        match r { 4 => four(t.re, t.im, t.a, mut t.b, m, s), 2 => two(t.re, t.im, t.a, mut t.b, m, s), _ => many(t.re, t.im, t.a, mut t.b, m, s, r) }
-        std.mem.swap(mut t.a, mut t.b)
+        if !t.wide { many(t.re, t.im, t.ar, t.ai, mut t.br, mut t.bi, m, s, r) } else { match r {
+            4 => fours(t.re, t.im, t.ar, t.ai, mut t.br, mut t.bi, m, s)
+            2 => twos(t.re, t.im, t.ar, t.ai, mut t.br, mut t.bi, m, s)
+            3 => threes(t.re, t.im, t.ar, t.ai, mut t.br, mut t.bi, m, s)
+            _ => fives(t.re, t.im, t.ar, t.ai, mut t.br, mut t.bi, m, s)
+        } }
+        std.mem.swap(mut t.ar, mut t.br)
+        std.mem.swap(mut t.ai, mut t.bi)
         n = m
         s *= r
     }
@@ -36,84 +63,181 @@ fn Turns.go(mut t: Turns) {
 priv fn at8(v: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, i) }
 @inline(always)
 priv fn to8(mut v: [f32], i: u64, x: simd<f32, 8>) { std.simd.f32x8.store_slice(x, mut v, i) }
+@inline(always)
+priv fn all8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+/// a * b + c, in one.
+@inline(always)
+priv fn mad(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(a, b, c) }
 
-priv fn two(re: [f32], im: [f32], a: [Vec<f32>; 2], mut b: [Vec<f32>; 2], m: u64, s: u64) {
-    let far = m * s
-    for q in 0..m {
-        let (wr, wi) = (re[q * s], im[q * s])
-        for k in 0..s {
-            let (x, y) = (k + s * q, k + 2 * s * q)
-            let (r0, i0, r1, i1) = (a[0][x], a[1][x], a[0][x + far], a[1][x + far])
-            b[0][y] = r0 + r1
-            b[1][y] = i0 + i1
-            let (r, i) = (r0 - r1, i0 - i1)
-            b[0][y + s] = r * wr - i * wi
-            b[1][y + s] = r * wi + i * wr
-        }
-    }
+@inline(always)
+priv fn mix_lo(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.from_array([a.lane(0), b.lane(0), a.lane(1), b.lane(1), a.lane(4), b.lane(4), a.lane(5), b.lane(5)]) }
+@inline(always)
+priv fn mix_hi(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.from_array([a.lane(2), b.lane(2), a.lane(3), b.lane(3), a.lane(6), b.lane(6), a.lane(7), b.lane(7)]) }
+@inline(always)
+priv fn two_lo(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.from_array([a.lane(0), a.lane(1), b.lane(0), b.lane(1), a.lane(4), a.lane(5), b.lane(4), b.lane(5)]) }
+@inline(always)
+priv fn two_hi(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.from_array([a.lane(2), a.lane(3), b.lane(2), b.lane(3), a.lane(6), a.lane(7), b.lane(6), b.lane(7)]) }
+@inline(always)
+priv fn half_lo(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)]) }
+@inline(always)
+priv fn half_hi(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.from_array([a.lane(4), a.lane(5), a.lane(6), a.lane(7), b.lane(4), b.lane(5), b.lane(6), b.lane(7)]) }
+
+/// Eight rows are laid down as eight columns.
+@inline(always)
+priv fn across(v: [simd<f32, 8>; 8], mut out: [f32], at: u64) {
+    let (a0, a1, a2, a3) = (mix_lo(v[0], v[1]), mix_hi(v[0], v[1]), mix_lo(v[2], v[3]), mix_hi(v[2], v[3]))
+    let (a4, a5, a6, a7) = (mix_lo(v[4], v[5]), mix_hi(v[4], v[5]), mix_lo(v[6], v[7]), mix_hi(v[6], v[7]))
+    let (b0, b1, b2, b3) = (two_lo(a0, a2), two_hi(a0, a2), two_lo(a1, a3), two_hi(a1, a3))
+    let (b4, b5, b6, b7) = (two_lo(a4, a6), two_hi(a4, a6), two_lo(a5, a7), two_hi(a5, a7))
+    to8(mut out, at, half_lo(b0, b4))
+    to8(mut out, at + 8, half_lo(b1, b5))
+    to8(mut out, at + 16, half_lo(b2, b6))
+    to8(mut out, at + 24, half_lo(b3, b7))
+    to8(mut out, at + 32, half_hi(b0, b4))
+    to8(mut out, at + 40, half_hi(b1, b5))
+    to8(mut out, at + 48, half_hi(b2, b6))
+    to8(mut out, at + 56, half_hi(b3, b7))
 }
 
-priv fn four(re: [f32], im: [f32], a: [Vec<f32>; 2], mut b: [Vec<f32>; 2], m: u64, s: u64) {
+/// The first step, by eights.
+priv fn eights(w: [f32], ar: [f32], ai: [f32], mut br: [f32], mut bi: [f32], m: u64) {
+    let (q, t) = (0u64, 0u64)
+    let h = all8(0.70710678)
+    while q < m {
+        let x = std.num.min(q, m - 8)
+        let (r0, r1, r2, r3) = (at8(ar, x), at8(ar, x + m), at8(ar, x + 2 * m), at8(ar, x + 3 * m))
+        let (r4, r5, r6, r7) = (at8(ar, x + 4 * m), at8(ar, x + 5 * m), at8(ar, x + 6 * m), at8(ar, x + 7 * m))
+        let (i0, i1, i2, i3) = (at8(ai, x), at8(ai, x + m), at8(ai, x + 2 * m), at8(ai, x + 3 * m))
+        let (i4, i5, i6, i7) = (at8(ai, x + 4 * m), at8(ai, x + 5 * m), at8(ai, x + 6 * m), at8(ai, x + 7 * m))
+        let (a0r, a0i, a1r, a1i) = (r0 + r4, i0 + i4, r0 - r4, i0 - i4)
+        let (a2r, a2i, a3r, a3i) = (r2 + r6, i2 + i6, i6 - i2, r2 - r6)
+        let (b0r, b0i, b1r, b1i) = (r1 + r5, i1 + i5, r1 - r5, i1 - i5)
+        let (b2r, b2i, b3r, b3i) = (r3 + r7, i3 + i7, i7 - i3, r3 - r7)
+        let (e0r, e0i, e2r, e2i) = (a0r + a2r, a0i + a2i, a0r - a2r, a0i - a2i)
+        let (e1r, e1i, e3r, e3i) = (a1r + a3r, a1i + a3i, a1r - a3r, a1i - a3i)
+        let (o0r, o0i, o2r, o2i) = (b0r + b2r, b0i + b2i, b2i - b0i, b0r - b2r)
+        let (c1r, c1i, c3r, c3i) = (b1r + b3r, b1i + b3i, b1r - b3r, b1i - b3i)
+        let (o1r, o1i, o3r, o3i) = (h * (c1r - c1i), h * (c1r + c1i), h * (std.simd.f32x8.neg(c3r) - c3i), h * (c3r - c3i))
+        let (z1r, z1i) = by(e1r + o1r, e1i + o1i, w, t)
+        let (z2r, z2i) = by(e2r + o2r, e2i + o2i, w, t + 16)
+        let (z3r, z3i) = by(e3r + o3r, e3i + o3i, w, t + 32)
+        let (z4r, z4i) = by(e0r - o0r, e0i - o0i, w, t + 48)
+        let (z5r, z5i) = by(e1r - o1r, e1i - o1i, w, t + 64)
+        let (z6r, z6i) = by(e2r - o2r, e2i - o2i, w, t + 80)
+        let (z7r, z7i) = by(e3r - o3r, e3i - o3i, w, t + 96)
+        across([e0r + o0r, z1r, z2r, z3r, z4r, z5r, z6r, z7r], mut br, 8 * x)
+        across([e0i + o0i, z1i, z2i, z3i, z4i, z5i, z6i, z7i], mut bi, 8 * x)
+        q += 8
+        t += 112
+    }
+}
+@inline(always)
+priv fn by(r: simd<f32, 8>, i: simd<f32, 8>, w: [f32], t: u64) -> (simd<f32, 8>, simd<f32, 8>) { turned8(r, i, at8(w, t), at8(w, t + 8)) }
+@inline(always)
+priv fn turned8(r: simd<f32, 8>, i: simd<f32, 8>, c: simd<f32, 8>, s: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) { (r * c - i * s, r * s + i * c) }
+@inline(always)
+priv fn put2(mut br: [f32], mut bi: [f32], y: u64, v: (simd<f32, 8>, simd<f32, 8>)) {
+    to8(mut br, y, v.0)
+    to8(mut bi, y, v.1)
+}
+
+priv fn twos(re: [f32], im: [f32], ar: [f32], ai: [f32], mut br: [f32], mut bi: [f32], m: u64, s: u64) {
     let far = m * s
     for q in 0..m {
-        let (w1r, w1i, w2r, w2i, w3r, w3i) = (re[q * s], im[q * s], re[2 * q * s], im[2 * q * s], re[3 * q * s], im[3 * q * s])
+        let (c1, s1) = (all8(re[q * s]), all8(im[q * s]))
         let k: u64 = 0
-        while k + 8 <= s {
-            let (x, y) = (k + s * q, k + 4 * s * q)
-            let (r0, r1, r2, r3) = (at8(a[0], x), at8(a[0], x + far), at8(a[0], x + 2 * far), at8(a[0], x + 3 * far))
-            let (i0, i1, i2, i3) = (at8(a[1], x), at8(a[1], x + far), at8(a[1], x + 2 * far), at8(a[1], x + 3 * far))
-            let (sr, si, dr, di) = (r0 + r2, i0 + i2, r0 - r2, i0 - i2)
-            let (tr, ti, er, ei) = (r1 + r3, i1 + i3, i3 - i1, r1 - r3)
-            to8(mut b[0], y, sr + tr)
-            to8(mut b[1], y, si + ti)
-            let (pr, pi) = (dr + er, di + ei)
-            to8(mut b[0], y + s, pr * std.simd.f32x8.splat(w1r) - pi * std.simd.f32x8.splat(w1i))
-            to8(mut b[1], y + s, pr * std.simd.f32x8.splat(w1i) + pi * std.simd.f32x8.splat(w1r))
-            let (pr, pi) = (sr - tr, si - ti)
-            to8(mut b[0], y + 2 * s, pr * std.simd.f32x8.splat(w2r) - pi * std.simd.f32x8.splat(w2i))
-            to8(mut b[1], y + 2 * s, pr * std.simd.f32x8.splat(w2i) + pi * std.simd.f32x8.splat(w2r))
-            let (pr, pi) = (dr - er, di - ei)
-            to8(mut b[0], y + 3 * s, pr * std.simd.f32x8.splat(w3r) - pi * std.simd.f32x8.splat(w3i))
-            to8(mut b[1], y + 3 * s, pr * std.simd.f32x8.splat(w3i) + pi * std.simd.f32x8.splat(w3r))
+        while k < s {
+            let (x, y) = (k + s * q, k + 2 * s * q)
+            let (r0, r1, i0, i1) = (at8(ar, x), at8(ar, x + far), at8(ai, x), at8(ai, x + far))
+            put2(mut br, mut bi, y, (r0 + r1, i0 + i1))
+            put2(mut br, mut bi, y + s, turned8(r0 - r1, i0 - i1, c1, s1))
             k += 8
         }
+    }
+}
+
+priv fn threes(re: [f32], im: [f32], ar: [f32], ai: [f32], mut br: [f32], mut bi: [f32], m: u64, s: u64) {
+    let far = m * s
+    let (h, d) = (all8(-0.5), all8(0.8660254))
+    for q in 0..m {
+        let (c1, s1, c2, s2) = (all8(re[q * s]), all8(im[q * s]), all8(re[2 * q * s]), all8(im[2 * q * s]))
+        let k: u64 = 0
         while k < s {
-            let (x, y) = (k + s * q, k + 4 * s * q)
-            let (r0, r1, r2, r3) = (a[0][x], a[0][x + far], a[0][x + 2 * far], a[0][x + 3 * far])
-            let (i0, i1, i2, i3) = (a[1][x], a[1][x + far], a[1][x + 2 * far], a[1][x + 3 * far])
-            let (sr, si, dr, di) = (r0 + r2, i0 + i2, r0 - r2, i0 - i2)
-            let (tr, ti, er, ei) = (r1 + r3, i1 + i3, i3 - i1, r1 - r3)
-            b[0][y] = sr + tr
-            b[1][y] = si + ti
-            let (pr, pi) = (dr + er, di + ei)
-            b[0][y + s] = pr * w1r - pi * w1i
-            b[1][y + s] = pr * w1i + pi * w1r
-            let (pr, pi) = (sr - tr, si - ti)
-            b[0][y + 2 * s] = pr * w2r - pi * w2i
-            b[1][y + 2 * s] = pr * w2i + pi * w2r
-            let (pr, pi) = (dr - er, di - ei)
-            b[0][y + 3 * s] = pr * w3r - pi * w3i
-            b[1][y + 3 * s] = pr * w3i + pi * w3r
-            k += 1
+            let (x, y) = (k + s * q, k + 3 * s * q)
+            let (r0, r1, r2) = (at8(ar, x), at8(ar, x + far), at8(ar, x + 2 * far))
+            let (i0, i1, i2) = (at8(ai, x), at8(ai, x + far), at8(ai, x + 2 * far))
+            let (pr, pi, mr, mi) = (r1 + r2, i1 + i2, (r1 - r2) * d, (i1 - i2) * d)
+            let (ur, ui) = (mad(pr, h, r0), mad(pi, h, i0))
+            put2(mut br, mut bi, y, (r0 + pr, i0 + pi))
+            put2(mut br, mut bi, y + s, turned8(ur - mi, ui + mr, c1, s1))
+            put2(mut br, mut bi, y + 2 * s, turned8(ur + mi, ui - mr, c2, s2))
+            k += 8
         }
     }
 }
 
-priv fn many(re: [f32], im: [f32], a: [Vec<f32>; 2], mut b: [Vec<f32>; 2], m: u64, s: u64, r: u64) {
+priv fn fours(re: [f32], im: [f32], ar: [f32], ai: [f32], mut br: [f32], mut bi: [f32], m: u64, s: u64) {
+    let far = m * s
+    for q in 0..m {
+        let (c1, s1, c2, s2, c3, s3) = (all8(re[q * s]), all8(im[q * s]), all8(re[2 * q * s]), all8(im[2 * q * s]), all8(re[3 * q * s]), all8(im[3 * q * s]))
+        let k: u64 = 0
+        while k < s {
+            let (x, y) = (k + s * q, k + 4 * s * q)
+            let (r0, r1, r2, r3) = (at8(ar, x), at8(ar, x + far), at8(ar, x + 2 * far), at8(ar, x + 3 * far))
+            let (i0, i1, i2, i3) = (at8(ai, x), at8(ai, x + far), at8(ai, x + 2 * far), at8(ai, x + 3 * far))
+            let (sr, si, dr, di) = (r0 + r2, i0 + i2, r0 - r2, i0 - i2)
+            let (tr, ti, er, ei) = (r1 + r3, i1 + i3, i3 - i1, r1 - r3)
+            put2(mut br, mut bi, y, (sr + tr, si + ti))
+            put2(mut br, mut bi, y + s, turned8(dr + er, di + ei, c1, s1))
+            put2(mut br, mut bi, y + 2 * s, turned8(sr - tr, si - ti, c2, s2))
+            put2(mut br, mut bi, y + 3 * s, turned8(dr - er, di - ei, c3, s3))
+            k += 8
+        }
+    }
+}
+
+priv fn fives(re: [f32], im: [f32], ar: [f32], ai: [f32], mut br: [f32], mut bi: [f32], m: u64, s: u64) {
+    let far = m * s
+    let (g1, g2, d1, d2) = (all8(0.309016994), all8(-0.809016994), all8(0.951056516), all8(0.587785252))
+    for q in 0..m {
+        let (c1, s1, c2, s2) = (all8(re[q * s]), all8(im[q * s]), all8(re[2 * q * s]), all8(im[2 * q * s]))
+        let (c3, s3, c4, s4) = (all8(re[3 * q * s]), all8(im[3 * q * s]), all8(re[4 * q * s]), all8(im[4 * q * s]))
+        let k: u64 = 0
+        while k < s {
+            let (x, y) = (k + s * q, k + 5 * s * q)
+            let (r0, r1, r2, r3, r4) = (at8(ar, x), at8(ar, x + far), at8(ar, x + 2 * far), at8(ar, x + 3 * far), at8(ar, x + 4 * far))
+            let (i0, i1, i2, i3, i4) = (at8(ai, x), at8(ai, x + far), at8(ai, x + 2 * far), at8(ai, x + 3 * far), at8(ai, x + 4 * far))
+            let (pr, pi, mr, mi) = (r1 + r4, i1 + i4, r1 - r4, i1 - i4)
+            let (qr, qi, nr, ni) = (r2 + r3, i2 + i3, r2 - r3, i2 - i3)
+            put2(mut br, mut bi, y, (r0 + pr + qr, i0 + pi + qi))
+            let (ur, ui) = (mad(pr, g1, mad(qr, g2, r0)), mad(pi, g1, mad(qi, g2, i0)))
+            let (vr, vi) = (mad(mr, d1, nr * d2), mad(mi, d1, ni * d2))
+            put2(mut br, mut bi, y + s, turned8(ur - vi, ui + vr, c1, s1))
+            put2(mut br, mut bi, y + 4 * s, turned8(ur + vi, ui - vr, c4, s4))
+            let (ur, ui) = (mad(pr, g2, mad(qr, g1, r0)), mad(pi, g2, mad(qi, g1, i0)))
+            let (vr, vi) = (mr * d2 - nr * d1, mi * d2 - ni * d1)
+            put2(mut br, mut bi, y + 2 * s, turned8(ur - vi, ui + vr, c2, s2))
+            put2(mut br, mut bi, y + 3 * s, turned8(ur + vi, ui - vr, c3, s3))
+            k += 8
+        }
+    }
+}
+
+priv fn many(re: [f32], im: [f32], ar: [f32], ai: [f32], mut br: [f32], mut bi: [f32], m: u64, s: u64, r: u64) {
     let far = m * s
     let n = re.len()
     for q in 0..m { for k in 0..s {
         let (x, y) = (k + s * q, k + r * s * q)
         for i in 0..r {
-            let (sr, si) = (a[0][x], a[1][x])
+            let (sr, si) = (ar[x], ai[x])
             for j in 1..r {
                 let w = i * j % r * (n / r)
-                sr += a[0][x + j * far] * re[w] - a[1][x + j * far] * im[w]
-                si += a[0][x + j * far] * im[w] + a[1][x + j * far] * re[w]
+                sr += ar[x + j * far] * re[w] - ai[x + j * far] * im[w]
+                si += ar[x + j * far] * im[w] + ai[x + j * far] * re[w]
             }
             let w = q * s * i
-            b[0][y + i * s] = sr * re[w] - si * im[w]
-            b[1][y + i * s] = sr * im[w] + si * re[w]
+            br[y + i * s] = sr * re[w] - si * im[w]
+            bi[y + i * s] = sr * im[w] + si * re[w]
         }
     } }
 }
@@ -137,15 +261,54 @@ fn Wave.new(n: u64) -> Wave {
 fn Wave.back(mut w: Wave, x: [f32], from: u64, step: u64, mut out: [f32], to: u64, by: f32) {
     let q = w.n / 4
     let half = w.n / 2
+    if step == 1 && w.turns.wide {
+        w.wide(x, from, mut out, to, by)
+        return
+    }
     for k in 0..q {
         let (a, b) = (x[from + (half - 1 - 2 * k) * step] * by, x[from + 2 * k * step] * by)
-        w.turns.a[0][k] = a * w.c[k] - b * w.s[k]
-        w.turns.a[1][k] = b * w.c[k] + a * w.s[k]
+        w.turns.ar[k] = a * w.c[k] - b * w.s[k]
+        w.turns.ai[k] = b * w.c[k] + a * w.s[k]
     }
     w.turns.go()
     for k in 0..q {
-        let (r, i) = (w.turns.a[0][k], w.turns.a[1][k])
+        let (r, i) = (w.turns.ar[k], w.turns.ai[k])
         out[to + 2 * k] = r * w.c[k] - i * w.s[k]
         out[to + half - 1 - 2 * k] = 0.0 - (i * w.c[k] + r * w.s[k])
+    }
+}
+
+@inline(always)
+priv fn evens(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.from_array([a.lane(0), a.lane(2), a.lane(4), a.lane(6), b.lane(0), b.lane(2), b.lane(4), b.lane(6)]) }
+/// The odd ones, last first.
+@inline(always)
+priv fn odds(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.from_array([b.lane(7), b.lane(5), b.lane(3), b.lane(1), a.lane(7), a.lane(5), a.lane(3), a.lane(1)]) }
+/// `a` forward and `b` backward in turn.
+@inline(always)
+priv fn meet(mut out: [f32], at: u64, a: simd<f32, 8>, b: simd<f32, 8>) {
+    to8(mut out, at, std.simd.f32x8.from_array([a.lane(0), b.lane(7), a.lane(1), b.lane(6), a.lane(2), b.lane(5), a.lane(3), b.lane(4)]))
+    to8(mut out, at + 8, std.simd.f32x8.from_array([a.lane(4), b.lane(3), a.lane(5), b.lane(2), a.lane(6), b.lane(1), a.lane(7), b.lane(0)]))
+}
+
+priv fn Wave.wide(mut w: Wave, x: [f32], from: u64, mut out: [f32], to: u64, by: f32) {
+    let q = w.n / 4
+    let half = w.n / 2
+    let (k, g) = (0u64, all8(by))
+    while k < q {
+        let (p, o) = (from + 2 * k, from + half - 16 - 2 * k)
+        let (a, b) = (odds(at8(x, o), at8(x, o + 8)) * g, evens(at8(x, p), at8(x, p + 8)) * g)
+        put2(mut w.turns.ar, mut w.turns.ai, k, turned8(a, b, at8(w.c, k), at8(w.s, k)))
+        k += 8
+    }
+    w.turns.go()
+    let (k, o) = (0u64, q - 8)
+    loop {
+        let (a, b) = turned8(at8(w.turns.ar, k), at8(w.turns.ai, k), at8(w.c, k), at8(w.s, k))
+        let (c, d) = turned8(at8(w.turns.ar, o), at8(w.turns.ai, o), at8(w.c, o), at8(w.s, o))
+        meet(mut out, to + 2 * k, a, std.simd.f32x8.neg(d))
+        meet(mut out, to + 2 * o, c, std.simd.f32x8.neg(b))
+        if k + 8 >= o { break }
+        k += 8
+        o -= 8
     }
 }
