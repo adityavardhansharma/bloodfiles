@@ -1,0 +1,469 @@
+/// The waves of VP9 turned into points and added to a picture (section 8.7): rows first, sixteen at
+/// a time, then columns. Every step is rounded as the specification says, since the next picture
+/// is copied from this one.
+namespace movie.waves9
+
+/// The cosine of `k` 128ths of a circle, in 16384ths.
+priv const COS: [i16; 33] = [16384, 16364, 16305, 16207, 16069, 15893, 15679, 15426, 15137, 14811, 14449, 14053, 13623, 13160, 12665, 12140, 11585, 11003, 10394, 9760, 9102, 8423, 7723, 7005, 6270, 5520, 4756, 3981, 3196, 2404, 1606, 804, 0]
+
+@inline(always)
+priv fn w_gb(mem: movie.World, p: u64) -> simd<i16, 16> { std.simd.i16x16.load(mem.v, p & movie.SEA) }
+@inline(always)
+priv fn w_pb(mut mem: movie.World, p: u64, v: simd<i16, 16>) { std.simd.i16x16.store(v, mut mem.v, p & movie.SEA) }
+@inline(always)
+priv fn w_ga(mem: movie.World, p: u64) -> simd<i16, 8> { std.simd.i16x8.load(mem.v, p & movie.SEA) }
+@inline(always)
+priv fn w_pa(mut mem: movie.World, p: u64, v: simd<i16, 8>) { std.simd.i16x8.store(v, mut mem.v, p & movie.SEA) }
+@inline(always)
+priv fn w_g32(mem: movie.World, p: u64) -> u32 { std.bytes.load_u32_le(mem.v, p & movie.SEA) }
+@inline(always)
+priv fn w_g64(mem: movie.World, p: u64) -> u64 { std.bytes.load_u64_le(mem.v, p & movie.SEA) }
+
+@inline(always)
+priv fn w_pairs(v: simd<i16, 16>) -> simd<u32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+@inline(always)
+priv fn w_small(v: simd<u32, 8>) -> simd<i16, 16> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+@inline(always)
+priv fn w_bits(v: simd<i32, 8>) -> simd<u32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(v, mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn thin16(v: simd<i16, 16>) -> simd<u8, 16> {
+    let c: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut c, 0)
+    let (a, b) = (std.simd.u8x16.load(c, 0), std.simd.u8x16.load(c, 16))
+    std.simd.u8x16.from_array([a.lane(0), a.lane(2), a.lane(4), a.lane(6), a.lane(8), a.lane(10), a.lane(12), a.lane(14), b.lane(0), b.lane(2), b.lane(4), b.lane(6), b.lane(8), b.lane(10), b.lane(12), b.lane(14)])
+}
+@inline(always)
+priv fn thin8(v: simd<i16, 8>) -> u64 {
+    let c: [u8; 16] = [0; 16]
+    std.simd.i16x8.store(v, mut c, 0)
+    let a = std.simd.u8x16.load(c, 0)
+    std.simd.u8x16.store(std.simd.u8x16.from_array([a.lane(0), a.lane(2), a.lane(4), a.lane(6), a.lane(8), a.lane(10), a.lane(12), a.lane(14), a.lane(0), a.lane(2), a.lane(4), a.lane(6), a.lane(8), a.lane(10), a.lane(12), a.lane(14)]), mut c, 0)
+    std.bytes.load_u64_le(c, 0)
+}
+@inline(always)
+priv fn wide8(b: u64) -> simd<i16, 8> {
+    let c: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut c, 0, b)
+    let a = std.simd.i16x16.widen_u8(std.simd.u8x16.load(c, 0))
+    let d: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(a, mut d, 0)
+    std.simd.i16x8.load(d, 0)
+}
+@inline(always)
+priv fn plus16(mut mem: movie.World, p: u64, v: simd<i16, 16>, top: i32, wide: bool) {
+    let (low, high) = (std.simd.i16x16.splat(0), std.simd.i16x16.splat(top.to_i16()))
+    if wide {
+        w_pb(mut mem, p, std.simd.i16x16.min(high, std.simd.i16x16.max(low, std.simd.i16x16.sat_add(w_gb(mem, p), v))))
+    } else {
+        let a = std.simd.i16x16.widen_u8(std.simd.u8x16.load(mem.v, p & movie.SEA))
+        std.simd.u8x16.store(thin16(std.simd.i16x16.min(high, std.simd.i16x16.max(low, std.simd.i16x16.sat_add(a, v)))), mut mem.v, p & movie.SEA)
+    }
+}
+@inline(always)
+priv fn plus8(mut mem: movie.World, p: u64, v: simd<i16, 8>, top: i32, wide: bool) {
+    let (low, high) = (std.simd.i16x8.splat(0), std.simd.i16x8.splat(top.to_i16()))
+    if wide {
+        w_pa(mut mem, p, std.simd.i16x8.min(high, std.simd.i16x8.max(low, std.simd.i16x8.sat_add(w_ga(mem, p), v))))
+    } else {
+        let r = thin8(std.simd.i16x8.min(high, std.simd.i16x8.max(low, std.simd.i16x8.sat_add(wide8(w_g64(mem, p)), v))))
+        std.bytes.store_u64_le_slice(mut mem.v, p & movie.SEA, r)
+    }
+}
+@inline(always)
+priv fn plus4(mut mem: movie.World, p: u64, v: simd<i16, 8>, top: i32, wide: bool) {
+    let (low, high) = (std.simd.i16x8.splat(0), std.simd.i16x8.splat(top.to_i16()))
+    if wide {
+        let c: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut c, 0, w_g64(mem, p))
+        std.simd.i16x8.store(std.simd.i16x8.min(high, std.simd.i16x8.max(low, std.simd.i16x8.sat_add(std.simd.i16x8.load(c, 0), v))), mut c, 0)
+        std.bytes.store_u64_le_slice(mut mem.v, p & movie.SEA, std.bytes.load_u64_le(c, 0))
+    } else {
+        let r = thin8(std.simd.i16x8.min(high, std.simd.i16x8.max(low, std.simd.i16x8.sat_add(wide8(w_g32(mem, p).to_u64()), v))))
+        std.bytes.store_u32_le_slice(mut mem.v, p & movie.SEA, (r & 0xFFFFFFFF).to_u32())
+    }
+}
+
+/// Sixteen numbers twice as fine as they're kept: those of the even places and of the odd.
+@derive(Copy)
+priv struct Fine9 { e: simd<i32, 8>, o: simd<i32, 8> }
+
+@inline(always)
+priv fn weight(a: i32, b: i32) -> simd<i16, 16> { w_small(std.simd.u32x8.splat((a.to_i16().to_u16().to_u32()) | b.to_i16().to_u16().to_u32() << 16)) }
+/// a x + b y.
+@inline(always)
+priv fn mixed(x: simd<i16, 16>, y: simd<i16, 16>, a: i32, b: i32) -> Fine9 {
+    let (p, q, k) = (w_pairs(x), w_pairs(y), weight(a, b))
+    let e = w_small((p & std.simd.u32x8.splat(0xFFFF)) | (q << std.simd.u32x8.splat(16)))
+    let o = w_small((p >> std.simd.u32x8.splat(16)) | (q & std.simd.u32x8.splat(0xFFFF0000)))
+    Fine9 { e: std.simd.i16x16.madd(e, k), o: std.simd.i16x16.madd(o, k) }
+}
+@inline(always)
+@overflow(wrap)
+priv fn Fine9.with(a: Fine9, b: Fine9) -> Fine9 { Fine9 { e: a.e + b.e, o: a.o + b.o } }
+@inline(always)
+@overflow(wrap)
+priv fn Fine9.less(a: Fine9, b: Fine9) -> Fine9 { Fine9 { e: a.e - b.e, o: a.o - b.o } }
+@inline(always)
+@overflow(wrap)
+priv fn Fine9.near(a: Fine9) -> simd<i16, 16> {
+    let (r, by) = (std.simd.i32x8.splat(8192), std.simd.i32x8.splat(14))
+    w_small((w_bits((a.e + r) >> by) & std.simd.u32x8.splat(0xFFFF)) | (w_bits((a.o + r) >> by) << std.simd.u32x8.splat(16)))
+}
+
+@inline(always)
+priv fn c(k: u64) -> i32 { COS[k].to_i32() }
+/// `a` and `b` turned by an angle: one way and across it.
+@inline(always)
+priv fn spin(a: simd<i16, 16>, b: simd<i16, 16>, k: u64) -> (simd<i16, 16>, simd<i16, 16>) { (mixed(a, b, c(32 - k), -c(k)).near(), mixed(a, b, c(k), c(32 - k)).near()) }
+/// The same for pairs that go the other way: -a s - b c and -a c + b s.
+@inline(always)
+priv fn back(a: simd<i16, 16>, b: simd<i16, 16>, k: u64) -> (simd<i16, 16>, simd<i16, 16>) { (mixed(a, b, -c(32 - k), -c(k)).near(), mixed(a, b, -c(k), c(32 - k)).near()) }
+/// (b - a) and (a + b), each by the cosine of an eighth of a circle.
+@inline(always)
+priv fn halved(a: simd<i16, 16>, b: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) { (mixed(a, b, -c(16), c(16)).near(), mixed(a, b, c(16), c(16)).near()) }
+
+@inline(always)
+@overflow(wrap)
+priv fn dct4(s0: simd<i16, 16>, s1: simd<i16, 16>, s2: simd<i16, 16>, s3: simd<i16, 16>) -> [simd<i16, 16>; 4] {
+    let (b, a) = halved(s2, s0)
+    let (c, d) = spin(s1, s3, 8)
+    [a + d, b + c, b - c, a - d]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dct8(s: [simd<i16, 16>; 32], k: u64) -> [simd<i16, 16>; 8] {
+    let o = dct4(s[0], s[2 * k], s[4 * k], s[6 * k])
+    let (a, d) = spin(s[k], s[7 * k], 4)
+    let (b, c) = spin(s[5 * k], s[3 * k], 20)
+    let (e, f, g, h) = (a + b, a - b, d - c, d + c)
+    let (m, n) = halved(f, g)
+    [o[0] + h, o[1] + n, o[2] + m, o[3] + e, o[3] - e, o[2] - m, o[1] - n, o[0] - h]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dct16(s: [simd<i16, 16>; 32], k: u64) -> [simd<i16, 16>; 16] {
+    let o = dct8(s, 2 * k)
+    let (a0, a7) = spin(s[k], s[15 * k], 2)
+    let (a1, a6) = spin(s[9 * k], s[7 * k], 18)
+    let (a2, a5) = spin(s[5 * k], s[11 * k], 10)
+    let (a3, a4) = spin(s[13 * k], s[3 * k], 26)
+    let (b0, b1, b2, b3) = (a0 + a1, a0 - a1, a3 - a2, a2 + a3)
+    let (b4, b5, b6, b7) = (a4 + a5, a4 - a5, a7 - a6, a6 + a7)
+    let (c1, c6) = spin(b6, b1, 8)
+    let (c2, c5) = back(b2, b5, 8)
+    let (e0, e1, e2, e3) = (b0 + b3, c1 + c2, c1 - c2, b0 - b3)
+    let (e4, e5, e6, e7) = (b7 - b4, c6 - c5, c5 + c6, b4 + b7)
+    let (f2, f5) = halved(e2, e5)
+    let (f3, f4) = halved(e3, e4)
+    let x: [simd<i16, 16>; 8] = [e7, e6, f5, f4, f3, f2, e1, e0]
+    let r: [simd<i16, 16>; 16] = [o[0]; 16]
+    for i in 0..8u64 {
+        r[i] = o[i] + x[i]
+        r[15 - i] = o[i] - x[i]
+    }
+    r
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dct32(s: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let o = dct16(s, 2)
+    let (a16, a31) = spin(s[1], s[31], 1)
+    let (a17, a30) = spin(s[17], s[15], 17)
+    let (a18, a29) = spin(s[9], s[23], 9)
+    let (a19, a28) = spin(s[25], s[7], 25)
+    let (a20, a27) = spin(s[5], s[27], 5)
+    let (a21, a26) = spin(s[21], s[11], 21)
+    let (a22, a25) = spin(s[13], s[19], 13)
+    let (a23, a24) = spin(s[29], s[3], 29)
+    let (b16, b17, b18, b19) = (a16 + a17, a16 - a17, a19 - a18, a18 + a19)
+    let (b20, b21, b22, b23) = (a20 + a21, a20 - a21, a23 - a22, a22 + a23)
+    let (b24, b25, b26, b27) = (a24 + a25, a24 - a25, a27 - a26, a26 + a27)
+    let (b28, b29, b30, b31) = (a28 + a29, a28 - a29, a31 - a30, a30 + a31)
+    let (c17, c30) = spin(b30, b17, 4)
+    let (c18, c29) = back(b18, b29, 4)
+    let (c21, c26) = spin(b26, b21, 20)
+    let (c22, c25) = back(b22, b25, 20)
+    let (d16, d17, d18, d19) = (b16 + b19, c17 + c18, c17 - c18, b16 - b19)
+    let (d20, d21, d22, d23) = (b23 - b20, c22 - c21, c21 + c22, b20 + b23)
+    let (d24, d25, d26, d27) = (b24 + b27, c25 + c26, c25 - c26, b24 - b27)
+    let (d28, d29, d30, d31) = (b31 - b28, c30 - c29, c29 + c30, b28 + b31)
+    let (e18, e29) = spin(d29, d18, 8)
+    let (e19, e28) = spin(d28, d19, 8)
+    let (e20, e27) = back(d20, d27, 8)
+    let (e21, e26) = back(d21, d26, 8)
+    let (f16, f17, f18, f19) = (d16 + d23, d17 + d22, e18 + e21, e19 + e20)
+    let (f20, f21, f22, f23) = (e19 - e20, e18 - e21, d17 - d22, d16 - d23)
+    let (f24, f25, f26, f27) = (d31 - d24, d30 - d25, e29 - e26, e28 - e27)
+    let (f28, f29, f30, f31) = (e27 + e28, e26 + e29, d25 + d30, d24 + d31)
+    let (g20, g27) = halved(f20, f27)
+    let (g21, g26) = halved(f21, f26)
+    let (g22, g25) = halved(f22, f25)
+    let (g23, g24) = halved(f23, f24)
+    let x: [simd<i16, 16>; 16] = [f31, f30, f29, f28, g27, g26, g25, g24, g23, g22, g21, g20, f19, f18, f17, f16]
+    let r: [simd<i16, 16>; 32] = [o[0]; 32]
+    for i in 0..16u64 {
+        r[i] = o[i] + x[i]
+        r[31 - i] = o[i] - x[i]
+    }
+    r
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sine4(s: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 4] {
+    let none = std.simd.i16x16.splat(0)
+    let a = mixed(s[0], s[2], 5283, 15212).with(mixed(s[3], none, 9929, 0))
+    let b = mixed(s[0], s[2], 9929, -5283).with(mixed(s[3], none, -15212, 0))
+    let c = mixed(s[1], none, 13377, 0)
+    let d = mixed(s[0], s[2], 13377, -13377).with(mixed(s[3], none, 13377, 0))
+    [a.with(c).near(), b.with(c).near(), d.near(), a.with(b).less(c).near()]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sine8(s: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 8] {
+    let x: [simd<i16, 16>; 8] = [s[7], s[0], s[5], s[2], s[3], s[4], s[1], s[6]]
+    let p: [Fine9; 8] = [mixed(x[0], x[1], c(2), c(30)), mixed(x[0], x[1], c(30), -c(2)), mixed(x[2], x[3], c(10), c(22)), mixed(x[2], x[3], c(22), -c(10)), mixed(x[4], x[5], c(18), c(14)), mixed(x[4], x[5], c(14), -c(18)), mixed(x[6], x[7], c(26), c(6)), mixed(x[6], x[7], c(6), -c(26))]
+    let (q0, q1, q2, q3) = (p[0].with(p[4]).near(), p[1].with(p[5]).near(), p[2].with(p[6]).near(), p[3].with(p[7]).near())
+    let (q4, q5, q6, q7) = (p[0].less(p[4]).near(), p[1].less(p[5]).near(), p[2].less(p[6]).near(), p[3].less(p[7]).near())
+    let (e4, e5, e6, e7) = (mixed(q4, q5, c(8), c(24)), mixed(q4, q5, c(24), -c(8)), mixed(q6, q7, -c(24), c(8)), mixed(q6, q7, c(8), c(24)))
+    let (f0, f1, f2, f3) = (q0 + q2, q1 + q3, q0 - q2, q1 - q3)
+    let (f4, f5, f6, f7) = (e4.with(e6).near(), e5.with(e7).near(), e4.less(e6).near(), e5.less(e7).near())
+    let none = std.simd.i16x16.splat(0)
+    let (g, h) = halved(f3, f2)
+    let (i, j) = halved(f7, f6)
+    [f0, none - f4, j, none - h, g, none - i, f5, none - f1]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sine16(s: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 16] {
+    let none = std.simd.i16x16.splat(0)
+    let zero = Fine9 { e: std.simd.i32x8.splat(0), o: std.simd.i32x8.splat(0) }
+    let p: [Fine9; 16] = [zero; 16]
+    for i in 0..8u64 {
+        let k = 1 + 4 * i
+        p[2 * i] = mixed(s[15 - 2 * i], s[2 * i], c(k), c(32 - k))
+        p[2 * i + 1] = mixed(s[15 - 2 * i], s[2 * i], c(32 - k), -c(k))
+    }
+    let q: [simd<i16, 16>; 16] = [none; 16]
+    for i in 0..8u64 {
+        q[i] = p[i].with(p[i + 8]).near()
+        q[i + 8] = p[i].less(p[i + 8]).near()
+    }
+    let (s8, s9, s10, s11) = (mixed(q[8], q[9], c(4), c(28)), mixed(q[8], q[9], c(28), -c(4)), mixed(q[10], q[11], c(20), c(12)), mixed(q[10], q[11], c(12), -c(20)))
+    let (s12, s13, s14, s15) = (mixed(q[12], q[13], -c(28), c(4)), mixed(q[12], q[13], c(4), c(28)), mixed(q[14], q[15], -c(12), c(20)), mixed(q[14], q[15], c(20), c(12)))
+    let t: [simd<i16, 16>; 16] = [q[0] + q[4], q[1] + q[5], q[2] + q[6], q[3] + q[7], q[0] - q[4], q[1] - q[5], q[2] - q[6], q[3] - q[7], s8.with(s12).near(), s9.with(s13).near(), s10.with(s14).near(), s11.with(s15).near(), s8.less(s12).near(), s9.less(s13).near(), s10.less(s14).near(), s11.less(s15).near()]
+    for h in 0..2u64 {
+        let k = h * 8
+        let (a, b) = (mixed(t[k + 4], t[k + 5], c(8), c(24)), mixed(t[k + 4], t[k + 5], c(24), -c(8)))
+        let (e, d) = (mixed(t[k + 6], t[k + 7], -c(24), c(8)), mixed(t[k + 6], t[k + 7], c(8), c(24)))
+        q[k] = t[k] + t[k + 2]
+        q[k + 1] = t[k + 1] + t[k + 3]
+        q[k + 2] = t[k] - t[k + 2]
+        q[k + 3] = t[k + 1] - t[k + 3]
+        q[k + 4] = a.with(e).near()
+        q[k + 5] = b.with(d).near()
+        q[k + 6] = a.less(e).near()
+        q[k + 7] = b.less(d).near()
+    }
+    let m = c(16)
+    [q[0], none - q[8], q[12], none - q[4], mixed(q[6], q[7], m, m).near(), mixed(q[14], q[15], -m, -m).near(), mixed(q[10], q[11], m, m).near(), mixed(q[2], q[3], -m, -m).near(), mixed(q[2], q[3], m, -m).near(), mixed(q[10], q[11], -m, m).near(), mixed(q[14], q[15], m, -m).near(), mixed(q[6], q[7], -m, m).near(), q[5], none - q[13], q[9], none - q[1]]
+}
+
+/// Sixteen lines of `n` numbers at once, of which only the first `some` can be anything but
+/// nothing: from rows of 64 bytes at `from` to such rows at `to`. The numbers read are cleared
+/// with `clear`.
+@inline(always)
+priv fn line(mut mem: movie.World, from: u64, to: u64, n: u64, some: u64, sine: bool, clear: bool) {
+    let none = std.simd.i16x16.splat(0)
+    let s: [simd<i16, 16>; 32] = [none; 32]
+    for i in 0..some {
+        s[i] = w_gb(mem, from + i * 64)
+        if clear { w_pb(mut mem, from + i * 64, none) }
+    }
+    if n == 4 {
+        let o = if sine { sine4(s) } else { dct4(s[0], s[1], s[2], s[3]) }
+        for i in 0..4u64 { w_pb(mut mem, to + i * 64, o[i]) }
+    } else if n == 8 {
+        let o = if sine { sine8(s) } else { dct8(s, 1) }
+        for i in 0..8u64 { w_pb(mut mem, to + i * 64, o[i]) }
+    } else if n == 16 {
+        let o = if sine { sine16(s) } else { dct16(s, 1) }
+        for i in 0..16u64 { w_pb(mut mem, to + i * 64, o[i]) }
+    } else {
+        let o = dct32(s)
+        for i in 0..32u64 { w_pb(mut mem, to + i * 64, o[i]) }
+    }
+}
+@inline(never)
+priv fn sines(mut mem: movie.World, from: u64, to: u64, n: u64, clear: bool) { if n == 4 { line(mut mem, from, to, 4, 4, true, clear) } else if n == 8 { line(mut mem, from, to, 8, 8, true, clear) } else { line(mut mem, from, to, 16, 16, true, clear) } }
+@inline(never)
+priv fn four(mut mem: movie.World, from: u64, to: u64, clear: bool) { line(mut mem, from, to, 4, 4, false, clear) }
+@inline(never)
+priv fn eight4(mut mem: movie.World, from: u64, to: u64, clear: bool) { line(mut mem, from, to, 8, 4, false, clear) }
+@inline(never)
+priv fn eight(mut mem: movie.World, from: u64, to: u64, clear: bool) { line(mut mem, from, to, 8, 8, false, clear) }
+@inline(never)
+priv fn sixteen4(mut mem: movie.World, from: u64, to: u64, clear: bool) { line(mut mem, from, to, 16, 4, false, clear) }
+@inline(never)
+priv fn sixteen8(mut mem: movie.World, from: u64, to: u64, clear: bool) { line(mut mem, from, to, 16, 8, false, clear) }
+@inline(never)
+priv fn sixteen(mut mem: movie.World, from: u64, to: u64, clear: bool) { line(mut mem, from, to, 16, 16, false, clear) }
+@inline(never)
+priv fn large4(mut mem: movie.World, from: u64, to: u64, clear: bool) { line(mut mem, from, to, 32, 4, false, clear) }
+@inline(never)
+priv fn large8(mut mem: movie.World, from: u64, to: u64, clear: bool) { line(mut mem, from, to, 32, 8, false, clear) }
+@inline(never)
+priv fn large16(mut mem: movie.World, from: u64, to: u64, clear: bool) { line(mut mem, from, to, 32, 16, false, clear) }
+@inline(never)
+priv fn large(mut mem: movie.World, from: u64, to: u64, clear: bool) { line(mut mem, from, to, 32, 32, false, clear) }
+
+/// `some`: how many of `n`, in fours less one.
+priv fn waves(mut mem: movie.World, from: u64, to: u64, n: u64, some: u64, sine: bool, clear: bool) { if sine { sines(mut mem, from, to, n, clear) } else if n == 4 { four(mut mem, from, to, clear) } else if n == 8 { if some == 0 { eight4(mut mem, from, to, clear) } else { eight(mut mem, from, to, clear) } } else if n == 16 { if some == 0 { sixteen4(mut mem, from, to, clear) } else if some == 1 { sixteen8(mut mem, from, to, clear) } else { sixteen(mut mem, from, to, clear) } } else if some == 0 { large4(mut mem, from, to, clear) } else if some == 1 { large8(mut mem, from, to, clear) } else if some < 4 { large16(mut mem, from, to, clear) } else { large(mut mem, from, to, clear) } }
+
+@inline(always)
+priv fn b_at(mem: movie.World, p: u64) -> simd<u8, 16> { std.simd.u8x16.load(mem.v, p & movie.SEA) }
+@inline(always)
+priv fn lo_16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.from_array([a.lane(0), a.lane(1), b.lane(0), b.lane(1), a.lane(2), a.lane(3), b.lane(2), b.lane(3), a.lane(4), a.lane(5), b.lane(4), b.lane(5), a.lane(6), a.lane(7), b.lane(6), b.lane(7)]) }
+@inline(always)
+priv fn hi_16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.from_array([a.lane(8), a.lane(9), b.lane(8), b.lane(9), a.lane(10), a.lane(11), b.lane(10), b.lane(11), a.lane(12), a.lane(13), b.lane(12), b.lane(13), a.lane(14), a.lane(15), b.lane(14), b.lane(15)]) }
+@inline(always)
+priv fn lo_32(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3), a.lane(4), a.lane(5), a.lane(6), a.lane(7), b.lane(4), b.lane(5), b.lane(6), b.lane(7)]) }
+@inline(always)
+priv fn hi_32(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.from_array([a.lane(8), a.lane(9), a.lane(10), a.lane(11), b.lane(8), b.lane(9), b.lane(10), b.lane(11), a.lane(12), a.lane(13), a.lane(14), a.lane(15), b.lane(12), b.lane(13), b.lane(14), b.lane(15)]) }
+@inline(always)
+priv fn lo_64(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), a.lane(4), a.lane(5), a.lane(6), a.lane(7), b.lane(0), b.lane(1), b.lane(2), b.lane(3), b.lane(4), b.lane(5), b.lane(6), b.lane(7)]) }
+@inline(always)
+priv fn hi_64(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.from_array([a.lane(8), a.lane(9), a.lane(10), a.lane(11), a.lane(12), a.lane(13), a.lane(14), a.lane(15), b.lane(8), b.lane(9), b.lane(10), b.lane(11), b.lane(12), b.lane(13), b.lane(14), b.lane(15)]) }
+/// Eight by eight numbers, turned: rows are 64 bytes apart.
+@inline(always)
+priv fn turn(mut mem: movie.World, p: u64, to: u64) {
+    let r = [b_at(mem, p), b_at(mem, p + 64), b_at(mem, p + 128), b_at(mem, p + 192), b_at(mem, p + 256), b_at(mem, p + 320), b_at(mem, p + 384), b_at(mem, p + 448)]
+    let (a, b, c, d) = (lo_16(r[0], r[1]), hi_16(r[0], r[1]), lo_16(r[2], r[3]), hi_16(r[2], r[3]))
+    let (f, g, h, i) = (lo_16(r[4], r[5]), hi_16(r[4], r[5]), lo_16(r[6], r[7]), hi_16(r[6], r[7]))
+    let (a0, a1, b0, b1) = (lo_32(a, c), hi_32(a, c), lo_32(b, d), hi_32(b, d))
+    let (c0, c1, d0, d1) = (lo_32(f, h), hi_32(f, h), lo_32(g, i), hi_32(g, i))
+    let o = [lo_64(a0, c0), hi_64(a0, c0), lo_64(a1, c1), hi_64(a1, c1), lo_64(b0, d0), hi_64(b0, d0), lo_64(b1, d1), hi_64(b1, d1)]
+    for i in 0..8u64 { std.simd.u8x16.store(o[i], mut mem.v, (to + i * 64) & movie.SEA) }
+}
+
+/// The points themselves, rounded and added.
+@inline(always)
+@overflow(wrap)
+priv fn added(mut mem: movie.World, from: u64, p: u64, s: u64, n: u64, top: i32, wide: bool) {
+    let two: u64 = if wide { 2 } else { 1 }
+    let by: i16 = if n == 4 { 4 } else if n == 8 { 5 } else { 6 }
+    let (r, k) = (1i16 << by - 1, by)
+    for y in 0..n {
+        let (at, to) = (from + y * 64, p + y * s)
+        if n >= 16 { for i in 0..(n / 16) { plus16(mut mem, to + i * 16 * two, (w_gb(mem, at + i * 32) + std.simd.i16x16.splat(r)) >> std.simd.i16x16.splat(k), top, wide) } } else {
+            let v = (w_ga(mem, at) + std.simd.i16x8.splat(r)) >> std.simd.i16x8.splat(k)
+            if n == 8 { plus8(mut mem, to, v, top, wide) } else { plus4(mut mem, to, v, top, wide) }
+        }
+    }
+}
+@inline(never)
+priv fn added8(mut mem: movie.World, from: u64, p: u64, s: u64, n: u64) { if n == 4 { added(mut mem, from, p, s, 4, 255, false) } else if n == 8 { added(mut mem, from, p, s, 8, 255, false) } else if n == 16 { added(mut mem, from, p, s, 16, 255, false) } else { added(mut mem, from, p, s, 32, 255, false) } }
+@inline(never)
+priv fn added16(mut mem: movie.World, from: u64, p: u64, s: u64, n: u64, top: i32) { if n == 4 { added(mut mem, from, p, s, 4, top, true) } else if n == 8 { added(mut mem, from, p, s, 8, top, true) } else if n == 16 { added(mut mem, from, p, s, 16, top, true) } else { added(mut mem, from, p, s, 32, top, true) } }
+
+/// The same added everywhere: what a single number comes to.
+@overflow(wrap)
+fn even(mut mem: movie.World, p: u64, s: u64, n: u64, dc: i64, top: i32, wide: bool) {
+    let a = dc * 11585 + 8192 >> 14
+    let v = (a * 11585 + 8192 >> 14) + (match n { 4 => 8i64, 8 => 16, _ => 32 }) >> (match n { 4 => 4i64, 8 => 5, _ => 6 })
+    let v = film.clamp(-32768, 32767, v.to_i32()).to_i16()
+    let two: u64 = if wide { 2 } else { 1 }
+    for y in 0..n {
+        let to = p + y * s
+        if n == 4 { if wide { plus4(mut mem, to, std.simd.i16x8.splat(v), top, true) } else { plus4(mut mem, to, std.simd.i16x8.splat(v), top, false) } } else if n == 8 { if wide { plus8(mut mem, to, std.simd.i16x8.splat(v), top, true) } else { plus8(mut mem, to, std.simd.i16x8.splat(v), top, false) } } else { for i in 0..(n / 16) { if wide { plus16(mut mem, to + i * 32, std.simd.i16x16.splat(v), top, true) } else { plus16(mut mem, to + i * 16, std.simd.i16x16.splat(v), top, false) } } }
+    }
+}
+
+/// Adds what the numbers at `co` stand for to a square of `n` at `p`, and clears them. They lie
+/// turned: those of a row under each other, 64 bytes apart. `right`, `low`: how far they reach, in
+/// fours less one. `kind`: 1 sines going down, 2 going across. `tmp`: twice 2048 bytes.
+@overflow(wrap)
+fn add(mut mem: movie.World, co: u64, tmp: u64, p: u64, s: u64, n: u64, right: u64, low: u64, kind: u64, top: i32, wide: bool) {
+    let next = tmp + 2048
+    waves(mut mem, co, tmp, n, right, kind & 2 != 0, true)
+    if low > 3 { waves(mut mem, co + 32, tmp + 32, n, right, false, true) }
+    let i: u64 = 0
+    while i <= low {
+        for j in 0..(n + 7 >> 3) { turn(mut mem, tmp + i * 8 + j * 512, next + i * 256 + j * 16) }
+        i += 2
+    }
+    // What's beyond the last is nothing, but it may be asked for.
+    let need = if kind & 1 != 0 { n } else if low > 3 { 32 } else { 0 }
+    let i = (low | 1) * 4 + 4
+    while i < need {
+        w_pb(mut mem, next + i * 64, std.simd.i16x16.splat(0))
+        if n == 32 { w_pb(mut mem, next + i * 64 + 32, std.simd.i16x16.splat(0)) }
+        i += 1
+    }
+    waves(mut mem, next, tmp, n, low, kind & 1 != 0, false)
+    if n == 32 { waves(mut mem, next + 32, tmp + 32, n, low, false, false) }
+    if wide { added16(mut mem, tmp, p, s, n, top) } else { added8(mut mem, tmp, p, s, n) }
+}
+
+@inline(always)
+priv fn point(mem: movie.World, p: u64, wide: bool) -> i32 { if wide { std.bytes.load_u16_le(mem.v, p & movie.SEA).to_i32() } else { mem.v[p & movie.SEA].to_i32() } }
+@inline(always)
+priv fn set(mut mem: movie.World, p: u64, v: i32, wide: bool) { if wide { std.bytes.store_u16_le_slice(mut mem.v, p & movie.SEA, v.to_u16()) } else { mem.v[p & movie.SEA] = v.to_u8() } }
+
+/// The same exactly, for numbers so large that sums of them don't fit sixteen bits, and for sums
+/// where nothing may be lost. `co`: rows of 32 bits each, `n` of them to a row.
+@overflow(wrap)
+fn add_large(mut mem: movie.World, mut co: [i32; 1024], p: u64, s: u64, n: u64, kind: u64, lossless: bool, top: i32, wide: bool) {
+    let u: u64 = if wide { 2 } else { 1 }
+    if lossless { for pass in 0..2u64 { for i in 0..4u64 {
+        let (k, j) = if pass == 0 { (i * 4, 1u64) } else { (i, 4u64) }
+        let by: i32 = if pass == 0 { 2 } else { 0 }
+        let (a, c, d, b) = (co[k] >> by, co[k + j] >> by, co[k + 2 * j] >> by, co[k + 3 * j] >> by)
+        a += c
+        d -= b
+        let e = a - d >> 1
+        b = e - b
+        c = e - c
+        co[k] = a - b
+        co[k + j] = b
+        co[k + 2 * j] = c
+        co[k + 3 * j] = d + c
+    } } } else {
+        let t: u64 = match n { 4 => 0, 8 => 1, 16 => 2, _ => 3 }
+        let (a, o): ([i64; 32], [i64; 32]) = ([0; 32], [0; 32])
+        for y in 0..n {
+            for x in 0..n { a[x] = co[y * n + x].to_i64() }
+            film.wave9(t, kind & 2 == 2, a, mut o)
+            for x in 0..n { co[y * n + x] = o[x].to_i32() }
+        }
+        let by = std.num.min(t.to_i64() + 4, 6)
+        for x in 0..n {
+            for y in 0..n { a[y] = co[y * n + x].to_i64() }
+            film.wave9(t, kind & 1 == 1, a, mut o)
+            for y in 0..n { co[y * n + x] = (o[y] + (1i64 << by - 1) >> by).to_i32() }
+        }
+    }
+    for y in 0..n { for x in 0..n {
+        let at = p + y * s + x * u
+        set(mut mem, at, film.clamp(0, top, point(mem, at, wide) + co[y * n + x]), wide)
+    } }
+}
