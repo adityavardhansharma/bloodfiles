@@ -33,6 +33,9 @@ pub struct Track {
     /// Millionths of a second to leave out at the beginning, and bits a second when told.
     pub skip: i64 = 0, pub bits: u64 = 0
     priv strip: Vec<u8> = [], priv packed: bool = false, priv each: i64 = 0
+    /// Pictures with marks between their parts, whose times only say in which order they're read; and
+    /// sounds that aren't cut where their frames are.
+    marked: bool = false, loose: bool = false
 }
 
 @derive(Copy)
@@ -109,7 +112,7 @@ pub fn open() -> Tape needs { Source } fails { Trouble } {
     let t = Tape { size: Source.long() }
     let d = t.bytes(0, 4096)
     if d.len() < 12 { fail Trouble.Unknown }
-    if be(d, 0, 4) == 0x1A45DFA3 { t.clusters()? } else if boxy(d) { t.boxes()? } else if d[0..4] == b"OggS" { t.leaves()? } else if stream_step(d) is .Some(s) { t.stream(s.0, s.1)? } else if !t.frames(d) { fail Trouble.Unknown }
+    if be(d, 0, 4) == 0x1A45DFA3 { t.clusters()? } else if boxy(d) { t.boxes()? } else if d[0..4] == b"OggS" { t.leaves()? } else if d[0..4] == b"RIFF" && d[8..12] == b"AVI " { t.riff()? } else if d[0..3] == b"FLV" { t.flv(be(d, 5, 4)) } else if stream_step(d) is .Some(s) { t.stream(s.0, s.1)? } else if !t.frames(d) { fail Trouble.Unknown }
     if t.tracks.len() == 0 { fail Trouble.Unknown }
     move t
 }
@@ -159,6 +162,9 @@ pub fn Tape.unmute(mut t: Tape) {
     t.stride = WINDOW
 }
 
+/// Whether the times of a track only say in which order its pictures are read.
+pub fn Tape.blind(t: Tape, n: u64) -> bool { t.tracks[n].marked }
+
 /// The track pictures come from, if any.
 pub fn Tape.pictures(t: Tape) -> Option<u64> {
     for i in 0..t.tracks.len() { if t.tracks[i].sort == .Video { return .Some(i) } }
@@ -166,7 +172,8 @@ pub fn Tape.pictures(t: Tape) -> Option<u64> {
 }
 
 /// The next one of those the file has a list of: whichever is earliest.
-priv fn Tape.listed(mut t: Tape) -> Option<Packet> needs { Source } {
+priv fn Tape.listed(mut t: Tape) -> Option<Packet> needs { Source } { loop {
+    if t.found.pop_front() is .Some(p) { return .Some(move p) }
     let (best, when): (Option<u64>, i64) = (.None, 0)
     for i in 0..t.lists.len() { if t.next[i] < t.lists[i].len() && (if t.alone is .Some(k) { k == i } else { t.tracks[i].sort != .Other }) {
         let s = t.lists[i][t.next[i]].time
@@ -181,10 +188,21 @@ priv fn Tape.listed(mut t: Tape) -> Option<Packet> needs { Source } {
     t.next[i] = k + 1
     let long = if k + 1 < t.lists[i].len() { t.lists[i][k + 1].time - s.time } else if k > 0 { s.time - t.lists[i][k - 1].time } else { 0 }
     let d = t.bytes(s.at, s.size.to_u64())
-    .Some(Packet { track: i, time: s.time + s.shift.to_i64(), long, key: s.key, d: move d })
-}
+    if t.tracks[i].loose {
+        t.sounds_of(i, d, .Some(s.time))
+        continue
+    }
+    if t.tracks[i].marked {
+        let sets: Vec<Vec<u8>> = []
+        let (out, _) = prefixed(d, t.tracks[i].code, mut sets)
+        if out.len() == 0 { continue }
+        d = move out
+    }
+    return .Some(Packet { track: i, time: s.time + s.shift.to_i64(), long, key: s.key, d: move d })
+} }
 
 priv fn Tape.list_seek(mut t: Tape, time: i64) -> i64 {
+    if t.rests.len() > 0 { t.fresh() }
     let to = std.num.max(time, 0)
     if t.pictures() is .Some(v) {
         let k: u64 = 0

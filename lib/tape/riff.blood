@@ -1,0 +1,348 @@
+/// AVI and FLV: older boxes. Both are gone through once for a list of all packets.
+namespace tape
+
+/// What Windows calls the ways to store sound; `more`: what follows its sixteen bytes.
+priv fn wave_kind(kind: u64, deep: u64, more: [u8], mut c: Track) {
+    match kind {
+        1 | 3 => {
+            c.code = .Pcm
+            c.name = "PCM"
+            c.plain = Plain { bytes: std.num.max((deep + 7) / 8, 1), real: kind == 3, positive: deep <= 8 }
+        }
+        0x50 => named(mut c, .Mp3, "MP2")
+        0x55 => named(mut c, .Mp3, "MP3")
+        0xFF | 0x706D | 0x4143 => {
+            named(mut c, .Aac, "AAC")
+            c.setup = more.to_vec()
+        }
+        0x2000 => named(mut c, .Ac3, "Dolby Digital")
+        0x2001 => named(mut c, .Other, "DTS")
+        0xF1AC => {
+            named(mut c, .Flac, "FLAC")
+            c.setup = more.to_vec()
+        }
+        _ => c.name = "?"
+    }
+}
+
+fn Tape.riff(mut t: Tape) needs { Source } fails { Trouble } {
+    t.kind = .Boxes
+    t.shape = "AVI"
+    // For each track: how long a step is, and the bytes of one when they're all alike.
+    let (steps, begins, wide): (Vec<(u64, u64)>, Vec<u64>, Vec<u64>) = ([], [], [])
+    let (large, movi, movi_end): (Vec<(u64, u64)>, u64, u64) = ([], 0, 0)
+    let index: Option<(u64, u64)> = .None
+    let at: u64 = 12
+    // More than two billion bytes are several files behind each other.
+    loop {
+        let h = t.bytes(at, 12)
+        if h.len() < 8 { break }
+        let (k, n) = (h[0..4], le(h, 4, 4))
+        if h.len() == 12 && (k == b"LIST" || k == b"RIFF") {
+            if h[8..12] == b"movi" {
+                if movi == 0 {
+                    movi = at + 8
+                    movi_end = std.num.min(at + 8 + n, t.size)
+                }
+                if n == 0 || at + 8 + n + 8 > t.size { break }
+                at += 8 + n + n % 2
+            } else if h[8..12] == b"INFO" || h[8..12] == b"hdrl" || h[8..12] == b"strl" || h[8..12] == b"odml" || k == b"RIFF" { at += 12 } else { at += 8 + n + n % 2 }
+            continue
+        }
+        if k == b"strh" {
+            let d = t.bytes(at + 8, std.num.min(n, 64))
+            if d.len() < 48 { fail Trouble.Broken }
+            let c = Track { id: t.tracks.len() }
+            c.sort = match std.text.from_utf8_lossy(d[0..4]) { "vids" => .Video, "auds" => .Sound, _ => .Other }
+            let (scale, rate) = (std.num.max(le(d, 20, 4), 1), std.num.max(le(d, 24, 4), 1))
+            steps.push((scale, rate))
+            begins.push(le(d, 28, 4))
+            wide.push(if c.sort == .Sound { le(d, 44, 4) } else { 0 })
+            if c.sort == .Video { c.fps = rate.to_f64() / scale.to_f64() }
+            t.long = std.num.max(t.long, millionths((le(d, 32, 4) * scale).to_i64(), rate))
+            t.tracks.push(move c)
+            t.lists.push([])
+            t.next.push(0)
+        } else if k == b"strf" && t.tracks.len() > 0 {
+            let d = t.bytes(at + 8, std.num.min(n, 65536))
+            let i = t.tracks.len() - 1
+            if t.tracks[i].sort == .Video && d.len() >= 40 {
+                t.tracks[i].w = le(d, 4, 4).to_u32()
+                let high = le(d, 8, 4)
+                t.tracks[i].h = (if high > 1 << 31 { (1 << 32) - high } else { high }).to_u32()
+                let word: Vec<u8> = []
+                for x in d[16..20] { word.push(if x >= 97 && x < 123 { x - 32 } else { x }) }
+                match std.text.from_utf8_lossy(word) {
+                    "H264" | "X264" | "AVC1" | "DAVC" => named(mut t.tracks[i], .H264, "H.264")
+                    "HEVC" | "H265" | "HVC1" | "HEV1" | "X265" => named(mut t.tracks[i], .H265, "H.265")
+                    "MJPG" | "DMB1" | "AVRN" => named(mut t.tracks[i], .Jpeg, "Motion JPEG")
+                    "XVID" | "DIVX" | "DX50" | "FMP4" | "MP4V" => named(mut t.tracks[i], .Mpeg4, "MPEG-4")
+                    "VP90" => named(mut t.tracks[i], .Vp9, "VP9")
+                    "VP80" => named(mut t.tracks[i], .Vp8, "VP8")
+                    "AV01" => named(mut t.tracks[i], .Av1, "AV1")
+                    _ => t.tracks[i].name = "${std.text.from_utf8_lossy(word)}"
+                }
+                t.tracks[i].setup = d[40..d.len()].to_vec()
+            } else if t.tracks[i].sort == .Sound && d.len() >= 14 {
+                t.tracks[i].channels = le(d, 2, 2).to_u32()
+                t.tracks[i].rate = le(d, 4, 4).to_u32()
+                t.tracks[i].bits = le(d, 8, 4) * 8
+                wave_kind(le(d, 0, 2), le(d, 14, 2), if d.len() > 18 { d[18..d.len()] } else { d[0..0] }, mut t.tracks[i])
+                if t.tracks[i].code == .Other { t.tracks[i].sort = .Other }
+            }
+        } else if k == b"indx" && t.tracks.len() > 0 {
+            // A list of lists.
+            let d = t.bytes(at + 8, std.num.min(n, 1 << 20))
+            if le(d, 0, 2) == 4 && be(d, 3, 1) == 0 { for i in 0..std.num.min(le(d, 4, 4), d.len() / 16) { large.push((t.tracks.len() - 1, le(d, 24 + 16 * i, 8))) } }
+        } else if k == b"idx1" && index is .None { index = .Some((at + 8, n)) } else if k == b"INAM" { t.title = text(t.bytes(at + 8, std.num.min(n, 1000))) } else if k == b"IART" { t.artist = text(t.bytes(at + 8, std.num.min(n, 1000))) }
+        at += 8 + n + n % 2
+    }
+    if movi == 0 || t.tracks.len() == 0 { fail Trouble.Broken }
+    if large.len() > 0 { for l in large {
+        let h = t.bytes(l.1, 32)
+        let n = std.num.min(le(h, 12, 4), 1 << 24)
+        let from = le(h, 20, 8)
+        let d = Source.read(l.1 + 32, n * 8)
+        if h.len() == 32 { for i in 0..(d.len() / 8) {
+            let size = le(d, 8 * i + 4, 4)
+            t.enlist(l.0, from + le(d, 8 * i, 4), size & 0x7FFFFFFF, size >> 31 == 0)
+        } }
+    } } else if index is .Some(x) {
+        let d = Source.read(x.0, x.1)
+        // Places count from the list's name, or from the start of the file.
+        let from: u64 = if d.len() >= 16 && le(d, 8, 4) < movi { movi } else { 0 }
+        for i in 0..(d.len() / 16) {
+            let e = 16 * i
+            if whose_chunk(d[e..(e + 4)]) is .Some(k) { t.enlist(k, from + le(d, e + 8, 4) + 8, le(d, e + 12, 4), le(d, e + 4, 4) & 16 != 0) }
+        }
+    }
+    let any = false
+    for l in t.lists { if l.len() > 0 { any = true } }
+    if !any {
+        // Never finished, or without a list: one after another.
+        let had = t.stride
+        t.stride = 65536
+        let at = movi + 4
+        while at + 8 <= (if movi_end > at { movi_end } else { t.size }) {
+            let h = t.bytes(at, 12)
+            if h.len() < 8 { break }
+            if h[0..4] == b"LIST" {
+                at += 12
+                continue
+            }
+            let n = le(h, 4, 4)
+            if whose_chunk(h[0..4]) is .Some(k) { if at + 8 + n <= t.size { t.enlist(k, at + 8, n, k >= t.tracks.len() || t.tracks[k].sort != .Video || t.lists[k].len() == 0 || t.whole_at(k, at + 8, n)) } }
+            at += 8 + n + n % 2
+        }
+        t.stride = had
+    }
+    // When each of them is.
+    for k in 0..t.tracks.len() {
+        let (scale, rate) = steps[k]
+        let n = begins[k]
+        let vary = t.tracks[k].code == .Mp3 || t.tracks[k].code == .Aac || t.tracks[k].code == .Ac3
+        for i in 0..t.lists[k].len() {
+            t.lists[k][i].time = millionths((n * scale).to_i64(), rate)
+            n += if wide[k] > 0 && !(vary && wide[k] >= 960) { std.num.max(t.lists[k][i].size.to_u64() / wide[k], 1) } else { 1 }
+        }
+        t.long = std.num.max(t.long, if t.tracks[k].sort == .Other { 0 } else { millionths((n * scale).to_i64(), rate) })
+        // Some have an empty one wherever the picture before stays.
+        let left: Vec<Sample> = []
+        for x in t.lists[k] { if x.size > 0 { left.push(x) } }
+        if t.tracks[k].sort == .Video && left.len() * 2 < t.lists[k].len() && n > 0 { t.tracks[k].fps = left.len().to_f64() * rate.to_f64() / (n * scale).to_f64() }
+        t.lists[k] = move left
+        t.unmarked(k)
+        if t.tracks[k].sort == .Sound { t.recut(k) }
+    }
+}
+
+/// `01wb`: of track one.
+priv fn whose_chunk(d: [u8]) -> Option<u64> {
+    if d[0] < 48 || d[0] > 57 || d[1] < 48 || d[1] > 57 || d[2] == 'i' && d[3] == 'x' || d[2] == 'p' && d[3] == 'c' { return .None }
+    .Some((d[0] - 48).to_u64() * 10 + (d[1] - 48).to_u64())
+}
+
+priv fn Tape.enlist(mut t: Tape, k: u64, at: u64, size: u64, key: bool) {
+    if k < t.lists.len() && size < 1 << 31 && at + size <= t.size { t.lists[k].push(Sample { at, size: size.to_u32(), shift: 0, time: 0, key }) }
+}
+
+priv fn Tape.whole_at(mut t: Tape, k: u64, at: u64, size: u64) -> bool needs { Source } {
+    let code = t.tracks[k].code
+    if code != .H264 && code != .H265 { return code == .Jpeg }
+    let sets: Vec<Vec<u8>> = []
+    prefixed(t.bytes(at, std.num.min(size, 2048)), code, mut sets).1
+}
+
+/// Pictures that lie there as a stream has them: what's needed first is in the first of them.
+priv fn Tape.unmarked(mut t: Tape, k: u64) needs { Source } {
+    let code = t.tracks[k].code
+    if code != .H264 && code != .H265 || t.lists[k].len() == 0 { return }
+    let had = std.mem.take(mut t.tracks[k].setup)
+    // A setup as MP4 has it: then so are the packets.
+    if had.len() > 6 && had[0] == 1 {
+        t.tracks[k].setup = move had
+        return
+    }
+    t.tracks[k].marked = true
+    let sets: Vec<Vec<u8>> = []
+    let _ = prefixed(had, code, mut sets)
+    for i in 0..std.num.min(t.lists[k].len(), 8) {
+        if setup_from(sets, mut t.tracks[k]) { break }
+        let s = t.lists[k][i]
+        let d = t.bytes(s.at, s.size.to_u64())
+        let _ = prefixed(d, code, mut sets)
+    }
+    let _ = setup_from(sets, mut t.tracks[k])
+}
+
+/// FLV: every packet with its time in front, and nowhere a list of them.
+fn Tape.flv(mut t: Tape, from: u64) needs { Source } {
+    t.kind = .Boxes
+    t.shape = "FLV"
+    let slot: [Option<u64>; 2] = [.None, .None]
+    let base: Option<i64> = .None
+    let at = from + 4
+    let had = t.stride
+    t.stride = 65536
+    while at + 16 < t.size {
+        let h = t.bytes(at, 20)
+        let (kind, n) = (h[0] & 31, be(h, 1, 3))
+        let time = (be(h, 4, 3) | be(h, 7, 1) << 24).to_i64() * 1000
+        let body = at + 11
+        at = body + n + 4
+        if kind != 8 && kind != 9 || n < 2 || body + n > t.size { continue }
+        let which: u64 = if kind == 9 { 0 } else { 1 }
+        let b = h[11..20]
+        if slot[which] is .None {
+            let c = Track { sort: if kind == 9 { .Video } else { .Sound }, id: kind.to_u64() }
+            if kind == 9 {
+                if b[0] & 128 != 0 { match std.text.from_utf8_lossy(b[1..5]) {
+                    "hvc1" => named(mut c, .H265, "H.265")
+                    "avc1" => named(mut c, .H264, "H.264")
+                    "av01" => named(mut c, .Av1, "AV1")
+                    "vp09" => named(mut c, .Vp9, "VP9")
+                    _ => c.name = "?"
+                } } else { match b[0] & 15 {
+                    7 => named(mut c, .H264, "H.264")
+                    12 => named(mut c, .H265, "H.265")
+                    2 => c.name = "Sorenson"
+                    4 => c.name = "VP6"
+                    _ => c.name = "?"
+                } }
+            } else {
+                c.rate = 5500u32 << (b[0] >> 2 & 3).to_u32()
+                if c.rate != 5500 { c.rate = [5512u32, 11025, 22050, 44100][(b[0] >> 2 & 3).to_u64()] }
+                c.channels = (b[0] & 1).to_u32() + 1
+                match b[0] >> 4 {
+                    2 | 14 => named(mut c, .Mp3, "MP3")
+                    10 => named(mut c, .Aac, "AAC")
+                    0 | 3 => {
+                        named(mut c, .Pcm, "PCM")
+                        let two = b[0] & 2 != 0
+                        c.plain = Plain { bytes: if two { 2 } else { 1 }, positive: !two }
+                    }
+                    _ => {
+                        c.name = "?"
+                        c.sort = .Other
+                    }
+                }
+            }
+            slot[which] = .Some(t.tracks.len())
+            t.tracks.push(move c)
+            t.lists.push([])
+            t.next.push(0)
+        }
+        let k = slot[which] ?? 0
+        let (skip, shift, key, set) = (1u64, 0u64, true, false)
+        if kind == 9 {
+            key = b[0] >> 4 & 7 == 1
+            if b[0] & 128 != 0 {
+                let what = b[0] & 15
+                set = what == 0
+                skip = if what == 1 && (t.tracks[k].code == .H264 || t.tracks[k].code == .H265) { 8 } else { 5 }
+                if skip == 8 { shift = be(b, 5, 3) }
+                if what != 0 && what != 1 && what != 3 { continue }
+            } else if t.tracks[k].code == .H264 || t.tracks[k].code == .H265 {
+                set = b[1] == 0
+                shift = be(b, 2, 3)
+                skip = 5
+                if b[1] > 1 { continue }
+            }
+        } else if t.tracks[k].code == .Aac {
+            set = b[1] == 0
+            skip = 2
+        }
+        if n <= skip { continue }
+        if set {
+            let d = t.bytes(body + skip, n - skip)
+            if t.tracks[k].setup.len() == 0 {
+                if t.tracks[k].sort == .Video { for u in first_sets(d, t.tracks[k].code) {
+                    let l = if t.tracks[k].code == .H264 { look4(u) } else { look5(u) }
+                    t.tracks[k].w = l.w
+                    t.tracks[k].h = l.h
+                    t.tracks[k].show = l.show
+                } }
+                t.tracks[k].setup = move d
+            }
+            continue
+        }
+        if base is .None { base = .Some(time) }
+        let move_by = if shift >= 1 << 23 { shift.to_i64() - (1 << 24) } else { shift.to_i64() }
+        t.lists[k].push(Sample { at: body + skip, size: (n - skip).to_u32(), shift: (move_by * 1000).to_i32(), time: time - (base ?? 0), key })
+        t.long = std.num.max(t.long, time - (base ?? 0))
+    }
+    t.stride = had
+    for k in 0..t.tracks.len() {
+        let n = t.lists[k].len()
+        if t.tracks[k].sort == .Video && n > 1 {
+            let long = t.lists[k][n - 1].time - t.lists[k][0].time
+            if long > 0 { t.tracks[k].fps = (n - 1).to_f64() * 1000000.0 / long.to_f64() }
+        }
+        if t.tracks[k].sort == .Sound { t.recut(k) }
+    }
+}
+
+/// The unit about the whole stretch, out of a setup.
+priv fn first_sets(d: [u8], code: Code) -> Vec<Vec<u8>> {
+    if code == .H264 {
+        let n = be(d, 6, 2)
+        return if d.len() > 8 + n { [d[8..(8 + n)].to_vec()] } else { [] }
+    }
+    if code != .H265 { return [] }
+    let at: u64 = 23
+    for _ in 0..be(d, 22, 1) {
+        let kind = be(d, at, 1) & 63
+        let n = be(d, at + 1, 2)
+        at += 3
+        for _ in 0..n {
+            let m = be(d, at, 2)
+            if kind == 33 && at + 2 + m <= d.len() { return [d[(at + 2)..(at + 2 + m)].to_vec()] }
+            at += 2 + m
+        }
+    }
+    []
+}
+
+/// Whether the frames of a sound have to be looked for in what the box calls its packets.
+priv fn Tape.recut(mut t: Tape, k: u64) needs { Source } {
+    let code = t.tracks[k].code
+    if t.lists[k].len() == 0 { return }
+    if code == .Mp3 || code == .Ac3 || code == .Aac && t.tracks[k].setup.len() < 2 {
+        while t.rests.len() < t.tracks.len() {
+            t.rests.push([])
+            t.grain.push(0)
+        }
+        t.tracks[k].loose = true
+        // What the first of them says is right.
+        t.tracks[k].rate = 0
+        t.tracks[k].setup = []
+        for i in 0..std.num.min(t.lists[k].len(), 16) {
+            if t.tracks[k].rate > 0 { break }
+            let s = t.lists[k][i]
+            let d = t.bytes(s.at, s.size.to_u64())
+            t.sounds_of(k, d, .None)
+        }
+        t.fresh()
+        if t.tracks[k].rate == 0 { t.tracks[k].sort = .Other }
+    }
+}
