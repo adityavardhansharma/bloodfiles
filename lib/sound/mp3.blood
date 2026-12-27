@@ -1,25 +1,26 @@
-/// MP3: MPEG-1, 2 and 2.5, layer III.
+/// MP3: MPEG-1, 2 and 2.5, layer III (and what layer II shares with it).
 namespace sound
 
 priv const MORE: [u8; 22] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0]
 priv const SIZES: [[u8; 16]; 2] = [[0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4], [0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3]]
-priv const BRATES: [[u16; 16]; 2] = [[0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0], [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]]
+priv const BRATES: [[u16; 16]; 3] = [[0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0], [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0], [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0]]
 priv const RATES3: [u32; 9] = [44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000]
 
 /// What the four bytes in front of a frame say.
 @derive(Copy)
-pub struct Mp3Head { pub rate: u32, pub channels: u32, pub bytes: u64, pub points: u64, pub bits: u32, index: u64, half: bool, mode: u32, extra: u32, checked: bool }
+pub struct Mp3Head { pub rate: u32, pub channels: u32, pub bytes: u64, pub points: u64, pub bits: u32, index: u64, half: bool, pub layer: u32, mode: u32, extra: u32, checked: bool }
 
 pub fn mp3_head(d: [u8], at: u64) -> Option<Mp3Head> {
     if at + 4 > d.len() || d[at] != 0xFF || d[at + 1] & 0xE0 != 0xE0 { return .None }
     let (b1, b2, b3) = (d[at + 1], d[at + 2], d[at + 3])
     let version = b1 >> 3 & 3
-    if version == 1 || b1 >> 1 & 3 != 1 || b2 >> 4 == 15 || b2 >> 4 == 0 || b2 >> 2 & 3 == 3 { return .None }
+    let layer = 4 - (b1 >> 1 & 3).to_u32()
+    if version == 1 || layer != 3 && layer != 2 || b2 >> 4 == 15 || b2 >> 4 == 0 || b2 >> 2 & 3 == 3 { return .None }
     let half = version != 3
     let index = (b2 >> 2 & 3).to_u64() + (match version { 3 => 0u64, 2 => 3, _ => 6 })
-    let bits = BRATES[if half { 1u64 } else { 0 }][(b2 >> 4).to_u64()].to_u32() * 1000
+    let bits = BRATES[if half { 1u64 } else if layer == 2 { 2 } else { 0 }][(b2 >> 4).to_u64()].to_u32() * 1000
     let rate = RATES3[index]
-    .Some(Mp3Head { rate, channels: if b3 >> 6 == 3 { 1 } else { 2 }, bytes: ((if half { 72u32 } else { 144 }) * bits / rate + (b2 >> 1 & 1).to_u32()).to_u64(), points: if half { 576 } else { 1152 }, bits, index, half, mode: (b3 >> 6).to_u32(), extra: (b3 >> 4 & 3).to_u32(), checked: b1 & 1 == 0 })
+    .Some(Mp3Head { rate, channels: if b3 >> 6 == 3 { 1 } else { 2 }, bytes: ((if half && layer == 3 { 72u32 } else { 144 }) * bits / rate + (b2 >> 1 & 1).to_u32()).to_u64(), points: if half && layer == 3 { 576 } else { 1152 }, bits, index, half, layer, mode: (b3 >> 6).to_u32(), extra: (b3 >> 4 & 3).to_u32(), checked: b1 & 1 == 0 })
 }
 
 /// Half a frame of one channel.
@@ -38,7 +39,7 @@ pub struct Mp3 {
     pairs: Vec<Codes>, quads: Vec<Codes>, power: Vec<f32>, loud: [f32; 512], long: Wave, short: Wave, windows: [[f32; 36]; 4], window: [f32; 512], bend: [[f32; 8]; 2]
     /// `over`: what the last half frame has for the next, all bands of one time together.
     kept: Vec<u8> = [], over: [Vec<f32>; 2], v: [Vec<f32>; 2], at: [u64; 2] = [0; 2], step: [[u8; 40]; 2] = [[0; 40]; 2]
-    x: [Vec<f32>; 2], cos: [f32; 32], turned: Vec<f32>, plain: [Vec<f32>; 2]
+    x: [Vec<f32>; 2], cos: [f32; 32], turned: Vec<f32>, plain: [Vec<f32>; 2], triples: Vec<[f32; 4]> = [], falls: Vec<f32> = [], other: Vec<f32> = []
 }
 
 /// How much more there is in a half frame's numbers than it says, so that eight at once never end outside.
@@ -47,7 +48,7 @@ priv const ROOM: u64 = 608
 pub fn Mp3.new() -> Mp3 {
     let m = Mp3 { pairs: [], quads: [], power: [], loud: [0.0; 512], long: Wave.side(36, 8), short: Wave.side(12, 8), windows: [[0.0; 36]; 4], window: [0.0; 512], bend: [[0.0; 8]; 2]
         over: [std.Vec.filled(576, 0.0f32), std.Vec.filled(576, 0.0f32)], v: [std.Vec.filled(1024, 0.0f32), std.Vec.filled(1024, 0.0f32)], x: [std.Vec.filled(ROOM, 0.0f32), std.Vec.filled(ROOM, 0.0f32)], cos: [0.0; 32]
-        turned: std.Vec.filled(24 * 32, 0.0f32), plain: [std.Vec.filled(576, 0.0f32), std.Vec.filled(576, 0.0f32)] }
+        turned: std.Vec.filled(44 * 32, 0.0f32), plain: [std.Vec.filled(576, 0.0f32), std.Vec.filled(576, 0.0f32)] }
     for i in 0..15u64 {
         let c = Codes.new(MP3_CODES[MP3_FROM[i]..MP3_FROM[i + 1]], MP3_BITS[MP3_FROM[i]..MP3_FROM[i + 1]], 9)
         for k in 0..c.first.len() {
@@ -100,6 +101,10 @@ pub fn Mp3.packet(mut m: Mp3, d: [u8], mut out: Vec<f32>) fails { Trouble } {
     m.rate = h.rate
     m.channels = h.channels
     let ch = h.channels.to_u64()
+    if h.layer == 2 {
+        m.two(h, d, mut out)?
+        return
+    }
     let halves: u64 = if h.half { 1 } else { 2 }
     let t = Taps.new(d)
     t.at = if h.checked { 48 } else { 32 }
@@ -513,12 +518,19 @@ priv fn Mp3.sound(mut m: Mp3, c: u64, g: Grain, index: u64, last: u64) {
     }
     m.x[c] = move x
     m.over[c] = move over
+    m.points(turned, 0, c)
+    m.turned = move turned
+}
+
+/// 18 times 32 bands, from `row` on, become 576 points in `plain`.
+fn Mp3.points(mut m: Mp3, turned: [f32], row: u64, c: u64) {
+    let none = all8(0.0)
     let v = std.mem.take(mut m.v[c])
     let out = std.mem.take(mut m.plain[c])
     let z: [f32; 256] = [0.0; 256]
     for from in [0u64, 8, 16] {
         let s: [f32; 256] = [0.0; 256]
-        for k in 0..4u64 { crossed(turned, from * 32 + k * 8, 32, mut s, k * 64) }
+        for k in 0..4u64 { crossed(turned, (row + from) * 32 + k * 8, 32, mut s, k * 64) }
         cosines(mut s, m.cos)
         for k in 0..4u64 { crossed(s, k * 64, 8, mut z, k * 64) }
         for i in 0..std.num.min(8u64, 18 - from) {
@@ -545,7 +557,6 @@ priv fn Mp3.sound(mut m: Mp3, c: u64, g: Grain, index: u64, last: u64) {
     }
     m.v[c] = move v
     m.plain[c] = move out
-    m.turned = move turned
 }
 @inline(always)
 fn turned_back(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.from_array([v.lane(7), v.lane(6), v.lane(5), v.lane(4), v.lane(3), v.lane(2), v.lane(1), v.lane(0)]) }
