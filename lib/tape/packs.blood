@@ -1,0 +1,394 @@
+/// MPEG program streams, as discs (.vob) and old cameras (.mpg) have them: packs of all tracks
+/// mixed. And pictures in MPEG-1 and MPEG-2, wherever they come without being cut apart: most of
+/// them don't say when they're shown, so that's worked out from the order they're in.
+namespace tape
+
+/// Where the next beginning (0, 0, 1 and what it is) lies from `at` on.
+@overflow(wrap)
+fn begin_at(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i + 3 < d.len() {
+        let c = d[i + 2]
+        if c > 1 { i += 3 } else if c == 0 { i += 1 } else {
+            if d[i] == 0 && d[i + 1] == 0 { return i }
+            i += 3
+        }
+    }
+    d.len()
+}
+
+/// A stretch of one track: whose, when, where its bytes are, and where the next one begins.
+@derive(Copy)
+struct Load { at: u64, id: u64, when: Option<u64>, from: u64, to: u64 }
+
+/// The next stretch that belongs to somebody. `at`: behind it.
+priv fn Tape.piece(mut t: Tape, mut at: u64) -> Option<Load> needs { Source } { loop {
+    let d = t.bytes(at, 48)
+    if d.len() < 12 { return .None }
+    if be(d, 0, 3) != 1 || d[3] < 0xB9 {
+        // Somewhere in between: on to the next.
+        let w = t.bytes(at, 4096)
+        let i: u64 = 0
+        loop {
+            i = begin_at(w, i)
+            if i + 3 >= w.len() || w[i + 3] >= 0xBA { break }
+            i += 3
+        }
+        if w.len() < 4096 && i >= w.len() { return .None }
+        at += if i >= w.len() { w.len() - 3 } else { std.num.max(i, 1) }
+        continue
+    }
+    let c = d[3].to_u64()
+    if c == 0xBA {
+        at += if d[4] >> 6 == 1 { 14 + be(t.bytes(at + 13, 1), 0, 1) & 7 } else { 12 }
+        continue
+    }
+    if c == 0xB9 {
+        at += 4
+        continue
+    }
+    let (here, to) = (at, at + 6 + be(d, 4, 2))
+    at = to
+    if !(c == 0xBD || c >= 0xC0 && c < 0xF0 || c == 0xFD) || to <= here + 6 { continue }
+    let when: Option<u64> = .None
+    let from: u64 = 9
+    if d[6] >> 6 == 2 {
+        if d[7] & 128 != 0 { when = .Some(moment(d, 9)) }
+        from = 9 + d[8].to_u64()
+    } else {
+        // The older kind.
+        from = 6
+        while from < 24 && d[from] == 0xFF { from += 1 }
+        if d[from] >> 6 == 1 { from += 2 }
+        if d[from] >> 4 == 2 || d[from] >> 4 == 3 {
+            when = .Some(moment(d, from))
+            from += if d[from] >> 4 == 2 { 5 } else { 10 }
+        } else { from += 1 }
+    }
+    if here + from >= to { continue }
+    let id = c
+    if c == 0xBD {
+        // Discs say in the first byte which it is.
+        let k = t.bytes(here + from, 4)
+        if k.len() < 4 { return .None }
+        if be(k, 0, 2) == 0x0B77 { id = 0xBD80 } else {
+            id = 0xBD00 | k[0].to_u64()
+            from += if k[0] >= 0x80 && k[0] < 0xC8 { 4 } else { 1 }
+        }
+        if here + from >= to { continue }
+    }
+    return .Some(Load { at: here, id, when, from: here + from, to: std.num.min(to, t.size) })
+} }
+
+fn is_packs(d: [u8]) -> bool { be(d, 0, 4) == 0x1BA && (d[4] >> 6 == 1 || d[4] >> 4 == 2) }
+
+fn Tape.packs(mut t: Tape) needs { Source } fails { Trouble } {
+    t.kind = .Packs
+    t.shape = "MPEG-PS"
+    t.each = 1
+    let till = std.num.min(t.size, 24 * WINDOW)
+    let at: u64 = 0
+    let least: Option<u64> = .None
+    let last: Vec<u64> = []
+    // Who's in it: what comes late, like words, is looked for a while.
+    while at < till && (at < 8 * WINDOW || t.tracks.len() == 0) {
+        let Some(p) = t.piece(mut at) else { break }
+        if p.when is .Some(w) { least = .Some(if least is .Some(l) { if (w + ROUND - l) % ROUND > ROUND / 2 { w } else { l } } else { w }) }
+        if last.contains(p.id) { continue }
+        last.push(p.id)
+        let c = Track { id: p.id }
+        let s = p.id & 0xFF
+        if p.id < 0x100 {
+            if s >= 0xE0 && s < 0xF0 {
+                if t.bytes(p.from, 4)[0..4] == b"\x00\x00\x00\x01" { as_that(mut c, .Video, .H264, "H.264") } else { as_that(mut c, .Video, .Mpeg2, "MPEG-2") }
+            } else if s >= 0xC0 && s < 0xE0 { as_that(mut c, .Sound, .Mp3, "MP2") } else { continue }
+        } else if s >= 0x20 && s < 0x40 {
+            as_that(mut c, .Words, .Vob, "DVD")
+        } else if s >= 0x80 && s < 0x88 { as_that(mut c, .Sound, .Ac3, "Dolby Digital") } else if s >= 0xA0 && s < 0xA8 { as_that(mut c, .Sound, .Pcm, "PCM") } else if s >= 0x88 && s < 0x90 { as_that(mut c, .Sound, .Other, "DTS") } else { continue }
+        // In the order of their numbers, not of their coming.
+        let i: u64 = 0
+        while i < t.tracks.len() && (rank(t.tracks[i]), t.tracks[i].id) < (rank(c), c.id) { i += 1 }
+        (try t.tracks.insert(i, move c)).ok()
+        t.pages.push([])
+        t.rests.push([])
+        t.grain.push(0)
+    }
+    if t.tracks.len() == 0 { fail Trouble.Unknown }
+    t.scale = least ?? 0
+    t.at = 0
+    let need = 0u64
+    for c in t.tracks { if c.sort == .Sound && c.code != .Other || c.sort == .Video { need += 1 } }
+    while t.at < till {
+        if t.carried() is .None { break }
+        let known = 0u64
+        for c in t.tracks { if c.sort == .Sound && c.rate > 0 || c.sort == .Video && c.w > 0 { known += 1 } }
+        if known >= need || t.at > 8 * WINDOW && known > 0 { break }
+    }
+    for i in 0..t.tracks.len() { if t.tracks[i].sort == .Sound && t.tracks[i].rate == 0 && t.tracks[i].code != .Other { t.tracks[i].sort = .Other } }
+    let main = t.leader()
+    if t.pictures() is .Some(v) {
+        let size = "size: ${t.tracks[v].w}x${t.tracks[v].h}\n"
+        for i in 0..t.tracks.len() { if t.tracks[i].code == .Vob { t.tracks[i].setup = std.bytes.of_str(size) } }
+    }
+    t.fresh()
+    at = t.size.saturating_sub(4 * WINDOW)
+    while t.piece(mut at) is .Some(p) { if p.id == t.tracks[main].id { if p.when is .Some(x) { t.long = std.num.max(t.long, t.since(x)) } } }
+    if t.tracks[main].fps > 0.0 { t.long += (1000000.0 / t.tracks[main].fps).to_i64() }
+    t.at = 0
+}
+priv fn rank(c: Track) -> u64 { match c.sort { .Video => 0, .Sound => 1, .Words => 2, .Other => 3 } }
+
+/// One stretch more; whether there was one.
+fn Tape.unpacked(mut t: Tape) -> bool needs { Source } {
+    let at = t.at
+    let got = t.piece(mut at)
+    t.at = at
+    let Some(p) = got else { return false }
+    let k: u64 = 0
+    while k < t.tracks.len() && t.tracks[k].id != p.id { k += 1 }
+    if k == t.tracks.len() || t.tracks[k].sort == .Other || (if t.alone is .Some(a) { a != k } else { false }) { return true }
+    let when: Option<i64> = if p.when is .Some(w) { .Some(t.since(w)) } else { .None }
+    let d = t.bytes(p.from, p.to - p.from)
+    if t.tracks[k].sort == .Video { t.picture_of(k, d, when) } else if t.tracks[k].sort == .Sound {
+        if t.tracks[k].code == .Pcm { t.plain_disc(k, d, when) } else { t.sounds_of(k, d, when) }
+    } else {
+        // A caption's first two bytes say how long it is; it may lie in several.
+        if when is .Some(w) {
+            t.pages[k].clear()
+            t.grain[k] = w
+        }
+        t.pages[k].push_bytes(d)
+        let n = be(t.pages[k], 0, 2)
+        if n > 4 && t.pages[k].len() >= n {
+            let d = std.mem.take(mut t.pages[k])
+            t.found.push_back(Packet { track: k, time: t.grain[k], key: true, d: d[0..n].to_vec() })
+        }
+    }
+    true
+}
+
+/// Where the first stretch of track `id` that says when is, from `from` on: whether one can begin
+/// there.
+fn Tape.packs_told(mut t: Tape, id: u64, from: u64, till: u64) -> Option<(u64, i64, bool)> needs { Source } {
+    let at = from
+    while at < till {
+        let Some(p) = t.piece(mut at) else { return .None }
+        if p.id != id { continue }
+        let Some(w) = p.when else { continue }
+        let d = t.bytes(p.from, std.num.min(p.to - p.from, 4096))
+        let (i, key) = (begin_at(d, 0), false)
+        while i + 3 < d.len() {
+            if d[i + 3] == 0xB3 || d[i + 3] == 0x67 || d[i + 3] == 0x65 { key = true }
+            i = begin_at(d, i + 3)
+        }
+        return .Some((p.at, t.since(w), key))
+    }
+    .None
+}
+
+/// Plain numbers on a disc: three bytes about them, then the numbers. The finer ones have their
+/// lower parts after each four.
+priv fn Tape.plain_disc(mut t: Tape, k: u64, d: [u8], when: Option<i64>) {
+    if d.len() < 4 { return }
+    let ch = (d[1] & 7).to_u64() + 1
+    let rate = [48000u32, 96000, 44100, 32000][(d[1] >> 4 & 3).to_u64()]
+    let deep = (d[1] >> 6).to_u64()
+    if deep == 3 { return }
+    if t.tracks[k].rate == 0 {
+        t.tracks[k].rate = rate
+        t.tracks[k].channels = ch.to_u32()
+        t.tracks[k].plain = Plain { bytes: if deep == 0 { 2 } else { 3 }, big: true }
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 3
+    let n: u64 = 0
+    if deep == 0 {
+        n = (d.len() - 3) / (2 * ch)
+        out.push_bytes(d[3..(3 + n * 2 * ch)])
+    } else {
+        // Two moments at a time.
+        let many = 2 * ch
+        let all = many * 2 + (if deep == 1 { ch } else { many })
+        while i + all <= d.len() {
+            for j in 0..many {
+                out.push_bytes(d[(i + j * 2)..(i + j * 2 + 2)])
+                out.push(if deep == 2 { d[i + many * 2 + j] } else if j & 1 == 0 { d[i + many * 2 + j / 2] & 0xF0 } else { d[i + many * 2 + j / 2] << 4 })
+            }
+            i += all
+            n += 2
+        }
+    }
+    let time = when ?? t.grain[k]
+    let long = millionths(n.to_i64(), rate.to_u64())
+    t.grain[k] = time + long
+    t.found.push_back(Packet { track: k, time, long, key: true, d: move out })
+}
+
+/// What's known of a track of old pictures on the way.
+@derive(std.Default)
+struct Reel {
+    /// Not cut yet, how far that was looked through, and which times belong to what begins from where on.
+    rest: Vec<u8> = [], seen: u64 = 0, marks: Vec<(u64, i64)> = [], drawn: bool = false
+    /// Cut, but waiting for a time: for the last one others are made from it's the next of those that tells.
+    wait: Vec<Packet> = [], late: bool = false, late_told: bool = false, late_time: i64 = 0, late_long: i64 = 0
+    clock: i64 = 0, half: bool = false, before: i64 = 0, whole: bool = false
+}
+
+fn Reel.fresh(mut r: Reel) {
+    r.rest.clear()
+    r.seen = 0
+    r.marks.clear()
+    r.drawn = false
+    r.wait.clear()
+    r.late = false
+    r.half = false
+    r.clock = 0
+}
+
+/// More bytes of track `k`: every picture that's whole by now gets its time and goes out.
+fn Tape.old_pictures(mut t: Tape, k: u64, d: [u8], when: Option<i64>) {
+    while t.reels.len() <= k { t.reels.push(Reel {}) }
+    let r = std.mem.take(mut t.reels[k])
+    if when is .Some(w) { r.marks.push((r.rest.len(), w)) }
+    r.rest.push_bytes(d)
+    let (from, i) = (0u64, begin_at(r.rest, r.seen))
+    while i + 3 < r.rest.len() {
+        let c = r.rest[i + 3]
+        if c > 0 && c < 0xB0 { r.drawn = true } else if r.drawn && (c == 0 || c == 0xB3 || c == 0xB8 || c == 0xB7) {
+            // The end belongs to what it ends.
+            let to = if c == 0xB7 { i + 4 } else { i }
+            t.one_picture(k, mut r, from, to)
+            from = to
+            r.drawn = false
+        }
+        i = begin_at(r.rest, i + 4)
+    }
+    r.seen = std.num.max(r.rest.len().saturating_sub(3), from) - from
+    if from > 0 {
+        let left = r.rest[from..].to_vec()
+        r.rest.clear()
+        r.rest.push_bytes(left)
+        for m in 0..r.marks.len() { r.marks[m] = (r.marks[m].0 - std.num.min(from, r.marks[m].0), r.marks[m].1) }
+    }
+    // Nothing's that large.
+    if r.rest.len() > 1 << 24 { r.fresh() }
+    t.reels[k] = move r
+}
+
+/// Nothing more comes.
+fn Tape.old_over(mut t: Tape, k: u64) {
+    if k >= t.reels.len() { return }
+    let r = std.mem.take(mut t.reels[k])
+    if r.drawn { t.one_picture(k, mut r, 0, r.rest.len()) }
+    r.rest.clear()
+    r.seen = 0
+    r.drawn = false
+    if r.late && !r.late_told { for i in 0..r.wait.len() { if r.wait[i].time == LATER { r.wait[i].time = r.clock } } }
+    r.late = false
+    t.handed(mut r)
+    t.reels[k] = move r
+}
+
+/// The time of one whose turn isn't known yet.
+priv const LATER: i64 = -4_000_000_000_000_000
+
+priv fn Tape.handed(mut t: Tape, mut r: Reel) {
+    let n: u64 = 0
+    while n < r.wait.len() && r.wait[n].time != LATER { n += 1 }
+    if n == 0 { return }
+    let all = std.mem.take(mut r.wait)
+    let i: u64 = 0
+    for p in move all {
+        if i < n { t.found.push_back(move p) } else { r.wait.push(move p) }
+        i += 1
+    }
+}
+
+priv fn Tape.one_picture(mut t: Tape, k: u64, mut r: Reel, from: u64, to: u64) {
+    // The last time told no later than where it begins.
+    let when: Option<i64> = .None
+    let left: Vec<(u64, i64)> = []
+    for m in r.marks { if m.0 <= from { when = .Some(m.1) } else { left.push(m) } }
+    r.marks = move left
+    let (kind, lines, more, key, often) = (0u8, 3u8, false, false, 2.0f64)
+    let i = begin_at(r.rest, from)
+    while i + 8 < to {
+        let c = r.rest[i + 3]
+        if c > 0 && c < 0xB0 { break }
+        if c == 0xB3 {
+            r.whole = true
+            told_by(r.rest[i..std.num.min(to, i + 400)], mut t.tracks[k], mut r.whole)
+        } else if c == 0 { kind = r.rest[i + 5] >> 3 & 7 } else if c == 0xB5 && r.rest[i + 4] >> 4 == 8 {
+            lines = r.rest[i + 6] & 3
+            more = r.rest[i + 7] & 2 != 0
+            // Where only whole pictures are, it may even be shown three times.
+            if more && r.whole && r.rest[i + 7] & 128 != 0 { often = 3.0 }
+        }
+        i = begin_at(r.rest, i + 4)
+    }
+    if kind == 1 { key = true }
+    let each = if t.tracks[k].fps > 0.0 { 1000000.0 / t.tracks[k].fps } else { 40000.0 }
+    let p = Packet { track: k, time: 0, long: each.to_i64(), key, d: r.rest[from..to].to_vec() }
+    if lines != 3 && lines != 0 && r.half {
+        // The other half of the one before.
+        r.half = false
+        p.key = false
+        p.time = r.before
+        r.wait.push(move p)
+        t.handed(mut r)
+        return
+    }
+    r.half = lines != 3 && lines != 0
+    let long = (if more && !r.whole { each * 1.5 } else if more { each * often } else { each }).to_i64()
+    if kind == 3 {
+        p.time = when ?? r.clock
+        r.clock = p.time + long
+    } else {
+        if r.late {
+            if r.late_told { r.clock = r.late_time + r.late_long } else {
+                for i in 0..r.wait.len() { if r.wait[i].time == LATER { r.wait[i].time = r.clock } }
+                r.clock += r.late_long
+            }
+        }
+        r.late = true
+        r.late_told = when is .Some(_)
+        r.late_time = when ?? 0
+        r.late_long = long
+        p.time = when ?? LATER
+    }
+    r.before = p.time
+    r.wait.push(move p)
+    t.handed(mut r)
+}
+
+/// What stands at the very beginning: how large pictures are, how many there are in a second, and
+/// what shape.
+fn told_by(d: [u8], mut c: Track, mut whole: bool) {
+    if d.len() < 12 { return }
+    let (w, h) = (be(d, 4, 3) >> 12, be(d, 4, 3) & 0xFFF)
+    let (shape, rate) = (d[7] >> 4, (d[7] & 15).to_u64())
+    let two = false
+    let i = begin_at(d, 4)
+    let (n, m) = (1.0f64, 1.0f64)
+    while i + 9 < d.len() && d[i + 3] == 0xB5 {
+        if d[i + 4] >> 4 == 1 {
+            two = true
+            whole = d[i + 5] & 8 != 0
+            w |= (be(d, i + 5, 2) >> 7 & 3) << 12
+            h |= (be(d, i + 5, 2) >> 5 & 3) << 12
+            n = (d[i + 9] >> 5 & 3).to_f64() + 1.0
+            m = (d[i + 9] & 31).to_f64() + 1.0
+        }
+        i = begin_at(d, i + 4)
+    }
+    if c.w == 0 {
+        c.w = w.to_u32()
+        c.h = h.to_u32()
+    }
+    if !two { c.name = "MPEG-1" }
+    if rate >= 1 && rate <= 8 { c.fps = [24000.0f64 / 1001.0, 24.0, 25.0, 30000.0 / 1001.0, 30.0, 50.0, 60000.0 / 1001.0, 60.0][rate - 1] * n / m }
+    if two && c.show[0] == 0 && h > 0 {
+        let (a, b): (u64, u64) = match shape { 2 => (4, 3), 3 => (16, 9), 4 => (221, 100), _ => (0, 1) }
+        if a > 0 { c.show = [((h * a + b / 2) / b).to_u32(), h.to_u32()] }
+    }
+}
