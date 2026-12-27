@@ -1,0 +1,69 @@
+/// How loud a film or a song is all along, without hearing all of it: a few packets here and there
+/// say enough for a line as wide as a window.
+namespace play
+
+/// The loudness at `points` places, 0 to 255 and the loudest 255. Empty when the track can't be
+/// heard, or `on` says no before it's done.
+pub fn wave(path: [u8], n: u64, points: u64, on: || -> bool) -> Vec<u8> needs { std.os.Libc } {
+    let Some(m) = disk.stat(path) else { return [] }
+    let opened = try std.os.open_bytes(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)
+    let Ok(fd) = move opened else { return [] }
+    let raw = fd.borrow().raw_fd()
+    let out = provide { Opened(raw, m.size) } { wave_open(n, points, on) }
+    std.os.close_quiet(move fd)
+    move out
+}
+
+/// Packets heard at each place, and how many may be broken before it's given up: MP3 packets lean
+/// on those before them.
+const HEARD: u64 = 3
+const TRIED: u64 = 9
+
+priv fn wave_open(n: u64, points: u64, on: || -> bool) -> Vec<u8> needs { tape.Source } {
+    let got = try tape.open()
+    let Ok(x) = move got else { return [] }
+    let t = move x
+    if n >= t.tracks.len() || t.long <= 0 || points == 0 { return [] }
+    let Some(e) = Ear.new(t.tracks[n]) else { return [] }
+    let ear = move e
+    t.sip(n)
+    let loud = std.Vec.filled<f32>(points, -1.0)
+    let some: Vec<f32> = []
+    let last: i64 = -1
+    for p in 0..points {
+        if p % 16 == 0 && !on() { return [] }
+        // What was already heard on the way doesn't need to be heard again.
+        if loud[p] >= 0.0 { continue }
+        let from = (t.long.to_f64() * (p.to_f64() + 0.5) / points.to_f64()).to_i64()
+        let _ = t.seek(from)
+        ear.reset()
+        let heard: u64 = 0
+        for k in 0..TRIED {
+            if heard == HEARD { break }
+            let Some(g) = t.packet() else { break }
+            if g.time <= last { continue }
+            some.clear()
+            ear.packet(g.d, mut some)
+            // The first after a jump lacks the half that came before.
+            if some.len() == 0 || k == 0 { continue }
+            last = g.time
+            heard += 1
+            let sum: f64 = 0.0
+            for v in some { sum += v.to_f64() * v.to_f64() }
+            let r = std.f64.sqrt(sum / some.len().to_f64()).to_f32()
+            let at = std.num.clamp((g.time.to_f64() / t.long.to_f64() * points.to_f64()).to_i64(), 0, points.to_i64() - 1).to_u64()
+            loud[at] = std.num.max(loud[at], r)
+        }
+    }
+    let most: f32 = 0.0
+    for v in loud { most = std.num.max(most, v) }
+    // Where nothing was heard, it's as loud as before.
+    let out = std.Vec.with_capacity<u8>(points)
+    let was: f32 = 0.0
+    for v in loud {
+        if v >= 0.0 { was = v }
+        // As the ear has it: half the sound isn't half as loud.
+        out.push(if most <= 0.0 { 0u8 } else { (std.f64.pow((was / most).to_f64(), 0.7) * 255.0).to_u8() })
+    }
+    move out
+}
