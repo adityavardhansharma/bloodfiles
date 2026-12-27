@@ -86,8 +86,9 @@ priv fn few_palette(px: [u8], most: u64) -> Vec<[f32; 3]> {
     // Each colour moves to the middle of what it's nearest to.
     for _ in 0..3u64 {
         let sum: Vec<[f32; 4]> = Vec.filled(out.len(), [0.0f32; 4])
+        let set = few_set(out)
         for b in bins {
-            let k = few_near(out, b.r, b.g, b.b)
+            let k = few_near(set, b.r, b.g, b.b)
             let v = sum[k]
             sum[k] = [v[0] + b.r * b.n, v[1] + b.g * b.n, v[2] + b.b * b.n, v[3] + b.n]
         }
@@ -96,17 +97,42 @@ priv fn few_palette(px: [u8], most: u64) -> Vec<[f32; 3]> {
     out
 }
 
-@inline
-priv fn few_near(of: Vec<[f32; 3]>, r: f32, g: f32, b: f32) -> u64 {
-    let least: f32 = 1.0e12
-    let at: u64 = 0
-    for k in 0..of.len() {
-        let c = of[k]
-        let (x, y, z) = (c[0] - r, c[1] - g, c[2] - b)
-        let d = x * x * 0.3 + y * y * 0.59 + z * z * 0.2
-        if d < least { least = d; at = k }
+/// Colours as numbers that are compared eight at a time: all reds, all greens, all blues.
+priv struct FewSet { v: [u8; 3072], n: u64 }
+
+priv fn few_set(of: Vec<[f32; 3]>) -> FewSet {
+    let s = FewSet { v: [0; 3072], n: of.len() + 7 & ~7u64 }
+    for i in 0..256u64 { for c in 0..3u64 {
+        // Beyond the last one lies nothing that's ever near.
+        let x: f32 = if i < of.len() { of[i][c] } else { 100000.0 }
+        std.bytes.store_u32_le_slice(mut s.v, c * 1024 + i * 4, std.f32.to_bits(x))
+    } }
+    s
+}
+
+/// Which is nearest: green counts most, blue least.
+@overflow(wrap)
+priv fn few_near(s: FewSet, r: f32, g: f32, b: f32) -> u64 {
+    let (x, y, z) = (std.simd.f32x8.splat(r), std.simd.f32x8.splat(g), std.simd.f32x8.splat(b))
+    let (wx, wy, wz) = (std.simd.f32x8.splat(0.3), std.simd.f32x8.splat(0.59), std.simd.f32x8.splat(0.2))
+    let least = std.simd.f32x8.splat(1.0e12)
+    let which = std.simd.i32x8.splat(0)
+    let at = std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let i: u64 = 0
+    while i < s.n {
+        let o = i * 4 & 1023
+        let (p, q, t) = (std.simd.f32x8.sub(std.simd.f32x8.load(s.v, o), x), std.simd.f32x8.sub(std.simd.f32x8.load(s.v, 1024 + o), y), std.simd.f32x8.sub(std.simd.f32x8.load(s.v, 2048 + o), z))
+        let d = std.simd.f32x8.fma(std.simd.f32x8.mul(p, p), wx, std.simd.f32x8.fma(std.simd.f32x8.mul(q, q), wy, std.simd.f32x8.mul(std.simd.f32x8.mul(t, t), wz)))
+        let nearer = d < least
+        which = std.simd.i32x8.select(nearer, at, which)
+        least = std.simd.f32x8.min(d, least)
+        at = at + std.simd.i32x8.splat(8)
+        i += 8
     }
-    at
+    let (l, w) = (least.to_array(), which.to_array())
+    let best: u64 = 0
+    for k in 1..8u64 { if l[k] < l[best] || l[k] == l[best] && w[k] < w[best] { best = k } }
+    w[best].to_u64()
 }
 
 /// The same picture with `most` colours, up to 256. Points are wholly there or not at all.
@@ -120,6 +146,7 @@ pub fn with_fewer(source: view Image, most: u64) -> Image {
     let of = few_palette(px, std.num.max(std.num.min(most, 256) - (if clear { 1u64 } else { 0 }), 2))
     let out = std.Vec.zeroed_u8(px.len())
     if of.len() == 0 { return Image { w: source.w, h: source.h, pixels: move out } }
+    let set = few_set(of)
     // Which is nearest is looked up once for colours that are about the same.
     let known: Vec<u16> = Vec.filled(262144, 0u16)
     let over: Vec<f32> = Vec.filled((w + 2) * 3, 0.0f32)
@@ -136,7 +163,7 @@ pub fn with_fewer(source: view Image, most: u64) -> Image {
             for c in 0..3u64 { v[c] = std.f32.min(std.f32.max(px[at + c].to_f32() + over[e + c] * 0.9, 0.0), 255.0) }
             let key = v[0].to_u64() >> 2 << 12 | v[1].to_u64() >> 2 << 6 | v[2].to_u64() >> 2
             let k = known[key].to_u64()
-            if k == 0 { k = few_near(of, v[0], v[1], v[2]) + 1; known[key] = k.to_u16() }
+            if k == 0 { k = few_near(set, v[0], v[1], v[2]) + 1; known[key] = k.to_u16() }
             let c = of[k - 1]
             let (ahead, behind) = if right { (e + 3, e - 3) } else { (e - 3, e + 3) }
             for i in 0..3u64 {
