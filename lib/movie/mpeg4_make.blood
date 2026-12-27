@@ -1,0 +1,1346 @@
+/// Making MPEG-4 part 2 pictures (ISO/IEC 14496-2, sections 6.2.6 to 7.8): square after square,
+/// each copied from somewhere, made of waves, or both, with much of it guessed from its neighbours.
+namespace movie
+
+/// In a maker's room: a square's waves, how coarse they are, and what the row above left behind: of
+/// each square four blocks' mean and first line of waves, and its fineness.
+const R3_COARSE: u64 = 2048
+const R3_ABOVE: u64 = 4096
+const R3_FINE: u64 = 40960
+
+/// In one piece, in four, the two halves of lines apart, or bent.
+@derive(Copy, Eq)
+enum Way3 { Whole, Four, Halves, Bent }
+
+/// What's known of a square before its waves are read, where that comes first for many.
+@derive(Copy)
+priv struct Told3 { kind: u32 = 0, some: u32 = 0, q: u32 = 0, up: u32 = 0, guess: bool = false, means: [i16; 6] = [0; 6] }
+
+struct Make3 {
+    room: u64, head: Head3 = Head3 {}, d: Vec<u8> = [], at: u64 = 0, end: u64 = 0
+    pic: Pic = Pic {}, refs: [Pic; 2] = [Pic {}; 2], has: [bool; 2] = [false; 2], known: [u32; 2] = [0; 2]
+    across: u64 = 0, down: u64 = 0, next: u64 = 0, col: u64 = 0, row: u64 = 0
+    /// Where this stretch began: nothing before it is asked.
+    first: u64 = 0, q: u32 = 2, q_left: u32 = 0, bad: bool = false
+    /// The square's own: from where (8 before, 4 after), how, the movements, from which halves, and
+    /// whether its halves have waves of their own.
+    from: u32 = 0, way: Way3 = .Whole, mv: [i32; 16] = [0; 16], side: [u64; 4] = [0; 4], split: bool = false
+    /// The last movements, for both directions and halves.
+    last: [i32; 8] = [0; 8]
+    /// Of the square before: the mean and the first column of waves of its two blocks on the right and of its
+    /// colours; the means above that one; and this square's own, columns, then lines.
+    left: [[i16; 8]; 4] = [[0; 8]; 4], corner: [i32; 4] = [1024; 4], own: [[i16; 16]; 8] = [[0; 16]; 8], means: [i32; 8] = [0; 8], odd_rest: i32 = 0
+    /// How movements lie between two pictures, for small ones.
+    near: [i32; 64] = [0; 64], beyond: [i32; 64] = [0; 64]
+    /// Where means and movements come before everything else.
+    told: Vec<Told3> = []
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn seen3(d: [u8], at: u64) -> u64 { std.bytes.load_u64_be(d, std.num.min(at >> 3, d.len() - 8)) << (at & 7) }
+@inline(always)
+@overflow(wrap)
+priv fn Make3.n(mut h: Make3, n: u64) -> u32 {
+    let v = seen3(h.d, h.at) >> (64 - n)
+    h.at += n
+    v.to_u32()
+}
+@inline(always)
+priv fn Make3.flag(mut h: Make3) -> bool { h.n(1) == 1 }
+
+@overflow(wrap)
+fn Make3.make(mut h: Make3, mut mem: World, d: [u8], pool: Pool, mine: u64) needs { std.Unsafe, Near, Own } {
+    let r = Reader { at: 8 }
+    h.pic = r.pic(d)
+    let many = std.num.min(r.n(d), 100)
+    set_number(mine + 8, many)
+    for k in 0..many { set_number(mine + 16 + k * 8, r.n(d)) }
+    set_number(mine, h.pic.done)
+    for i in 0..2u64 {
+        h.has[i] = r.n(d) == 1
+        h.known[i] = 0
+        if h.has[i] { h.refs[i] = r.pic(d) }
+    }
+    h.head = r.head3(d)
+    let (a, b) = r.span(d)
+    h.d = Vec.with_capacity(b - a + 16)
+    h.d.push_bytes(d[a..b])
+    for _ in 0..16 { h.d.push(0) }
+    h.end = (b - a) * 8
+    h.at = h.head.at
+    h.squares(mut mem)
+    // Below and above it's as at its edge.
+    let p = h.pic
+    let e = h.head.eh
+    for (at, s, w, n) in [(p.y, p.ys, p.w, e), (p.u, p.cs, p.cw, e >> 1), (p.v, p.cs, p.cw, e >> 1)] { for y in 0..20u64 { copy3(mut mem, at + (n + y) * s - 32, at + (n - 1) * s - 32, w + 64) } }
+    p.tell(0, ALL_DONE)
+    set_number(mine, 0)
+    for k in 0..many { pool.drop(number(mine + 16 + k * 8).to_u32()) }
+}
+@overflow(wrap)
+priv fn copy3(mut mem: World, to: u64, from: u64, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        let v = std.simd.u8x32.load(mem.v, from + i & SEA)
+        std.simd.u8x32.store(v, mut mem.v, to + i & SEA)
+        i += 32
+    }
+}
+
+/// Where what's known of a square's movements lies: four of them, two for the halves of lines, and
+/// how it was (1: nothing came, 2: four, 4: halves, then which).
+@inline(always)
+@overflow(wrap)
+priv fn Make3.place(h: Make3, n: u64) -> u64 { h.pic.mv + n * 32 }
+
+@overflow(wrap)
+priv fn Make3.squares(mut h: Make3, mut mem: World) needs { std.Unsafe, Near, Own } {
+    h.across = h.pic.w >> 4
+    h.down = h.pic.h >> 4
+    h.next = 0
+    h.col = 0
+    h.row = 0
+    h.q = h.head.q
+    h.split = false
+    for k in 0..2u64 { for i in 0..64u64 { p16(mut mem, h.room + R3_COARSE + k * 128 + i * 2, h.head.coarse[k][i].to_i16()) } }
+    if h.head.kind == 2 {
+        let (l, n) = (h.head.long, h.head.here)
+        for i in 0..64u64 {
+            let v = i.to_i64() - 32
+            h.near[i] = (v * n / l).to_i32()
+            h.beyond[i] = (v * (n - l) / l).to_i32()
+        }
+    }
+    let all = h.across * h.down
+    h.fresh(mut mem)
+    while h.next < all {
+        let good = if h.head.apart { h.stretch(mut mem) } else { h.square(mut mem) }
+        if good && !h.head.apart { h.on(mut mem) }
+        if h.next >= all { break }
+        if !good || h.at > h.end {
+            // Something's broken: on from the next mark.
+            for i in 0..96u64 { p64(mut mem, h.room + i * 8, 0) }
+            if !h.head.marks { break }
+            let found = false
+            h.at = h.at + 7 & ~7u64
+            while h.at + 40 < h.end {
+                if seen3(h.d, h.at) >> 48 == 0 { if h.mark(h.at) is .Some(n) { if n >= h.next {
+                    h.begin(mut mem, n)
+                    found = true
+                    break
+                } } }
+                h.at += 8
+            }
+            if !found { break }
+            continue
+        }
+        if h.head.marks { h.marked(mut mem) }
+    }
+    h.missing(mut mem, all)
+}
+
+/// Whether a stretch ends here: then on to the next one.
+@inline(always)
+@overflow(wrap)
+priv fn Make3.marked(mut h: Make3, mut mem: World) needs { std.Unsafe, Near, Own } {
+    let w = seen3(h.d, h.at)
+    if w >> 48 > 0x7F00 { return }
+    // What only fills up.
+    let few: u64 = if h.head.kind == 0 { 9 } else { 10 }
+    while h.head.kind != 2 && w >> (64 - few) == 1 {
+        h.at += few
+        w = seen3(h.d, h.at)
+    }
+    let b = h.at & 7
+    if w >> 48 != 0x7F00u64 << b & 0x7F00 { return }
+    let back = h.at
+    if h.mark(h.at + 8 - b) is .Some(n) { if n >= h.next {
+        h.begin(mut mem, n)
+        return
+    } }
+    h.at = back
+}
+
+/// The beginning of a stretch at `at`, if there's one: which square it goes on with.
+@overflow(wrap)
+priv fn Make3.mark(mut h: Make3, at: u64) -> Option<u64> {
+    let back = h.at
+    h.at = at
+    let e = h.head
+    let want = match e.kind { 0 => 16u64, 2 => std.num.max(std.num.max(e.far[0], e.far[1]), 2).to_u64() + 15, _ => e.far[0].to_u64() + 15 }
+    let w = seen3(h.d, h.at)
+    if w == 0 || w.leading_zeros() != want {
+        h.at = back
+        return .None
+    }
+    h.at += want + 1
+    let all = h.across * h.down
+    let n = h.n(std.num.max(film.width(all - 1), 1)).to_u64()
+    let q = h.n(e.depth)
+    if n == 0 || n >= all || h.at > h.end {
+        h.at = back
+        return .None
+    }
+    if q != 0 { h.q = q }
+    if h.flag() {
+        // The picture's own words once more.
+        while h.flag() && h.at < h.end {}
+        h.at += 1 + e.bits + 1 + 2 + 3
+        if e.kind == 3 && e.bends {
+            let b = film.Bits { d: h.d.clone(), at: h.at }
+            for _ in 0..e.points { let _ = went(mut b, e.odd) }
+            h.at = b.at
+        }
+        if e.kind != 0 { h.at += 3 }
+        if e.kind == 2 { h.at += 3 }
+    }
+    .Some(n)
+}
+@overflow(wrap)
+priv fn Make3.begin(mut h: Make3, mut mem: World, n: u64) needs { std.Unsafe, Near, Own } {
+    let q = h.q
+    h.missing(mut mem, n)
+    h.q = q
+    h.fresh(mut mem)
+}
+
+/// Nothing's known of the neighbours.
+@overflow(wrap)
+priv fn Make3.fresh(mut h: Make3, mut mem: World) {
+    h.first = h.next
+    for i in 0..h.across { h.no_above(mut mem, i) }
+    h.no_left()
+    h.last = [0; 8]
+}
+@inline(always)
+@overflow(wrap)
+priv fn Make3.no_above(h: Make3, mut mem: World, i: u64) {
+    let v = std.simd.i16x16.from_array([1024, 0, 0, 0, 0, 0, 0, 0, 1024, 0, 0, 0, 0, 0, 0, 0])
+    std.simd.i16x16.store(v, mut mem.v, h.room + R3_ABOVE + i * 64 & SEA)
+    std.simd.i16x16.store(v, mut mem.v, h.room + R3_ABOVE + i * 64 + 32 & SEA)
+}
+@inline(always)
+priv fn Make3.no_left(mut h: Make3) {
+    h.left = [[1024, 0, 0, 0, 0, 0, 0, 0]; 4]
+    h.corner = [1024; 4]
+}
+
+/// Beside the picture it's as at its edge.
+@overflow(wrap)
+priv fn rim3(mut mem: World, at: u64, step: u64, w: u64, from: u64, to: u64) {
+    for y in from..to {
+        let l = at + y * step
+        let (a, b) = (std.simd.u8x32.splat(mem.v[l & SEA]), std.simd.u8x32.splat(mem.v[l + w - 1 & SEA]))
+        std.simd.u8x32.store(a, mut mem.v, l - 32 & SEA)
+        std.simd.u8x32.store(b, mut mem.v, l + w & SEA)
+    }
+}
+
+/// On to the next one; whoever waits is told of a finished row.
+@inline(always)
+@overflow(wrap)
+priv fn Make3.on(mut h: Make3, mut mem: World) needs { std.Unsafe, Near, Own } {
+    h.next += 1
+    h.col += 1
+    if h.col == h.across {
+        h.col = 0
+        h.row += 1
+        h.told_of(mut mem, h.row - 1)
+        h.no_left()
+        h.last = [0; 8]
+    }
+}
+@overflow(wrap)
+priv fn Make3.told_of(h: Make3, mut mem: World, row: u64) needs { std.Unsafe, Near, Own } {
+    let p = h.pic
+    let (a, b) = (row * 16, row * 16 + 16)
+    rim3(mut mem, p.y, p.ys, h.head.ew, a, b)
+    rim3(mut mem, p.u, p.cs, h.head.ew >> 1, a >> 1, b >> 1)
+    rim3(mut mem, p.v, p.cs, h.head.ew >> 1, a >> 1, b >> 1)
+    if row == 0 { for (at, s, w) in [(p.y, p.ys, p.w), (p.u, p.cs, p.cw), (p.v, p.cs, p.cw)] { for y in 1..21u64 { copy3(mut mem, at - y * s - 32, at - 32, w + 64) } } }
+    if row + 1 < h.down { p.tell(0, b.to_u32()) }
+}
+
+/// Up to square `to` nothing came: it's as before.
+@overflow(wrap)
+priv fn Make3.missing(mut h: Make3, mut mem: World, to: u64) needs { std.Unsafe, Near, Own } {
+    while h.next < to {
+        h.nothing(mut mem)
+        h.on(mut mem)
+    }
+}
+/// As the one before, at the same place.
+@overflow(wrap)
+priv fn Make3.nothing(mut h: Make3, mut mem: World) needs { std.Unsafe, Near, Own } {
+    h.from = 8
+    h.way = .Whole
+    h.mv = [0; 16]
+    if h.has[0] { h.taken(mut mem) } else {
+        let p = h.pic
+        for (at, s, n) in [(p.y + h.row * 16 * p.ys + h.col * 16, p.ys, 16u64), (p.u + h.row * 8 * p.cs + h.col * 8, p.cs, 8), (p.v + h.row * 8 * p.cs + h.col * 8, p.cs, 8)] { for y in 0..n { for x in 0..(n >> 3) { p64(mut mem, at + y * s + x * 8, 0x8080808080808080) } } }
+    }
+    h.kept(mut mem, 1)
+    h.plain_ends(mut mem)
+}
+
+/// What later squares and pictures ask of this one's movements.
+@inline(always)
+@overflow(wrap)
+priv fn Make3.kept(h: Make3, mut mem: World, how: u8) {
+    if h.head.kind == 2 { return }
+    let at = h.place(h.next)
+    if h.way != .Four {
+        let (x, y) = if h.way == .Halves {
+            let x = h.mv[0] + h.mv[2]
+            (x >> 1 | x & 1, h.mv[1] + h.mv[3])
+        } else { (h.mv[0], h.mv[1]) }
+        let v = ((y & 0xFFFF) << 16 | x & 0xFFFF).to_u32().to_u64()
+        p64(mut mem, at, v << 32 | v)
+        p64(mut mem, at + 8, v << 32 | v)
+    }
+    if h.way == .Halves {
+        for i in 0..4u64 { p16(mut mem, at + 16 + i * 2, h.mv[i].to_i16()) }
+        p64(mut mem, at + 24, how.to_u64() | h.side[0] << 8 | h.side[1] << 16)
+    } else { p64(mut mem, at + 24, how.to_u64()) }
+}
+/// Nobody can guess waves from this one.
+@inline(always)
+@overflow(wrap)
+priv fn Make3.plain_ends(mut h: Make3, mut mem: World) {
+    let at = h.room + R3_ABOVE + h.col * 64
+    h.corner = [m3_g16(mem, at + 16), m3_g16(mem, at + 32), m3_g16(mem, at + 48), 0]
+    h.no_above(mut mem, h.col)
+    h.left = [[1024, 0, 0, 0, 0, 0, 0, 0]; 4]
+    mem.v[h.room + R3_FINE + h.col & SEA] = h.q.to_u8()
+    h.q_left = h.q
+}
+@inline(always)
+@overflow(wrap)
+priv fn m3_g16(mem: World, p: u64) -> i32 { std.bytes.load_u16_le(mem.v, p & SEA).to_i16().to_i32() }
+
+/// A movement, from what was guessed.
+@inline(always)
+@overflow(wrap)
+priv fn Make3.motion(mut h: Make3, far: u32, guess: i32) -> i32 {
+    let w = seen3(h.d, h.at)
+    let k = w >> 52
+    let e = film.MOVES3[if k < 128 { 128 + k } else { k >> 5 } & 255].to_u64()
+    let n = e >> 8
+    let v = (e & 255).to_i32()
+    if v == 0 {
+        if n == 0 { h.bad = true }
+        h.at += n
+        return guess
+    }
+    let less = w << n >> 63 == 1
+    let r = far.to_u64() - 1 & 7
+    let more = if r > 0 { (w << (n + 1) >> (64 - r)).to_i32() } else { 0 }
+    h.at += n + 1 + r
+    let v = (v - 1 << r.to_i32()) + more + 1
+    let by = 27 - far.to_i32()
+    guess + (if less { -v } else { v }) << by >> by
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn middle3(a: i32, b: i32, c: i32) -> i32 { std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c)) }
+
+/// How piece `k` of a square most likely moves: as the middle one of three neighbours. Those that
+/// aren't there don't move, but if there's only one, it's as that.
+@inline(always)
+@overflow(wrap)
+priv fn Make3.guess(h: Make3, mem: World, k: u64) -> (i32, i32) {
+    let me = h.place(h.next)
+    let row = h.across * 32
+    let above = h.next >= h.first + h.across
+    let right = h.col + 1 < h.across && h.next + 1 >= h.first + h.across
+    let beside = h.col > 0 && h.next > h.first
+    let (a, b, c, ha, hb, hc) = match k {
+        0 => (me - 32 + 4, me - row + 8, me - row + 32 + 8, beside, above, right)
+        1 => (me, me - row + 12, me - row + 32 + 8, true, above, right)
+        2 => (me - 32 + 12, me, me + 4, beside, true, true)
+        _ => (me + 8, me, me + 4, true, true, true)
+    }
+    let va = if ha { std.bytes.load_u32_le(mem.v, a & SEA) } else { 0 }
+    let vb = if hb { std.bytes.load_u32_le(mem.v, b & SEA) } else { 0 }
+    let vc = if hc { std.bytes.load_u32_le(mem.v, c & SEA) } else { 0 }
+    if !hb && ha != hc {
+        va = va | vc
+        vb = va
+    }
+    let x = middle3(va.to_u16().to_i16().to_i32(), vb.to_u16().to_i16().to_i32(), vc.to_u16().to_i16().to_i32())
+    let y = middle3((va >> 16).to_u16().to_i16().to_i32(), (vb >> 16).to_u16().to_i16().to_i32(), (vc >> 16).to_u16().to_i16().to_i32())
+    (x, y)
+}
+
+/// How much a bent square moves altogether, across or down.
+@overflow(wrap)
+priv fn Make3.bent_mean(h: Make3, n: u64) -> i32 {
+    let e = h.head
+    let (a, q): (i32, i32) = (e.exact.to_i32(), if e.quarter { 1 } else { 0 })
+    let len = 1i32 << e.far[0].to_i32() + 4
+    let sum = if e.single {
+        if e.odd && a >= q { e.off[n] / (1i32 << a - q) } else {
+            let v = e.off[n] << q
+            if a > 0 { v + (1i32 << a - 1) >> a } else { v }
+        }
+    } else {
+        let (dx, dy, s) = (e.step[n * 2], e.step[n * 2 + 1], e.down_by)
+        if n == 1 { dy -= 1i32 << s + a + 1 } else { dx -= 1i32 << s + a + 1 }
+        let at = e.off[n] + dx * (h.col * 16).to_i32() + dy * (h.row * 16).to_i32()
+        let sum = 0i32
+        for y in 0..16i32 {
+            let v = at + dy * y
+            for _ in 0..16 {
+                sum += v >> s
+                v += dx
+            }
+        }
+        let by = a + 8 - q
+        sum + (1i32 << by - 1) >> by
+    }
+    std.num.max(-len, std.num.min(sum, len - 1))
+}
+
+/// A little finer or coarser.
+@inline(always)
+@overflow(wrap)
+priv fn Make3.finer(mut h: Make3) {
+    let v = h.n(2)
+    let q = h.q.to_i32() + (match v { 0 => -1i32, 1 => -2, 2 => 1, _ => 2 })
+    h.q = std.num.max(1i32, std.num.min(q, 31)).to_u32()
+}
+@inline(always)
+@overflow(wrap)
+priv fn Make3.quarters_with(mut h: Make3) -> u32 {
+    let e = film.PARTS3[seen3(h.d, h.at) >> 58 & 63].to_u32()
+    h.at += (e >> 8).to_u64()
+    if e == 0 { h.bad = true }
+    e & 15
+}
+
+/// The next square; whether there was one.
+@overflow(wrap)
+priv fn Make3.square(mut h: Make3, mut mem: World) -> bool needs { std.Unsafe, Near, Own } {
+    let kind = h.head.kind
+    h.bad = false
+    if kind == 2 { return h.between(mut mem) }
+    let what: u32 = 0
+    if kind == 0 {
+        loop {
+            let e = film.SQUARES3[seen3(h.d, h.at) >> 55 & 511].to_u32()
+            if e == 0 || h.at > h.end { return false }
+            h.at += (e >> 8).to_u64()
+            what = e & 255
+            if what != 8 { break }
+        }
+        h.way = .Whole
+        h.mv[0] = 0
+        h.mv[1] = 0
+        h.kept(mut mem, 0)
+        return h.whole(mut mem, what & 3, what & 4 != 0)
+    }
+    loop {
+        if h.at > h.end { return false }
+        let w = seen3(h.d, h.at)
+        if w >> 63 == 1 {
+            h.at += 1
+            if !h.bends() {
+                h.nothing(mut mem)
+                return true
+            }
+            h.from = 8
+            h.way = .Bent
+            h.mv[0] = h.bent_mean(0)
+            h.mv[1] = h.bent_mean(1)
+            h.kept(mut mem, 0)
+            h.taken(mut mem)
+            h.plain_ends(mut mem)
+            return true
+        }
+        let k = w << 1 >> 51
+        let e = film.OTHERS3[if k < 64 { 512 + k } else { k >> 4 } % 576].to_u32()
+        if e == 0 { return false }
+        h.at += 1 + (e >> 8).to_u64()
+        what = e & 255
+        if what != 20 { break }
+    }
+    if what & 4 != 0 {
+        h.way = .Whole
+        h.mv[0] = 0
+        h.mv[1] = 0
+        h.kept(mut mem, 0)
+        return h.whole(mut mem, what & 3, what & 8 != 0)
+    }
+    let bent = what & 16 == 0 && h.bends() && h.flag()
+    let some = what & 3 | (h.quarters_with() ^ 15) << 2
+    if what & 8 != 0 { h.finer() }
+    if !h.head.plain && some != 0 { h.split = h.flag() }
+    h.from = 8
+    let far = h.head.far[0]
+    let how: u8 = 0
+    if what & 16 != 0 {
+        h.way = .Four
+        how = 2
+        // Lavc forgets the last movement before a stretch here, writing as well as reading.
+        if h.head.lost && h.next == h.first && h.col > 0 { p32(mut mem, h.place(h.next - 1) + 12, 0) }
+        for i in 0..4u64 {
+            let (x, y) = h.guess(mem, i)
+            let x = h.motion(far, x)
+            let y = h.motion(far, y)
+            h.mv[i * 2] = x
+            h.mv[i * 2 + 1] = y
+            p32(mut mem, h.place(h.next) + i * 4, ((y & 0xFFFF) << 16 | x & 0xFFFF).to_u32())
+        }
+    } else if bent {
+        h.way = .Bent
+        h.mv[0] = h.bent_mean(0)
+        h.mv[1] = h.bent_mean(1)
+    } else if !h.head.plain && h.flag() {
+        h.way = .Halves
+        how = 4
+        h.side[0] = h.n(1).to_u64()
+        h.side[1] = h.n(1).to_u64()
+        let (x, y) = h.guess(mem, 0)
+        for i in 0..2u64 {
+            h.mv[i * 2] = h.motion(far, x)
+            h.mv[i * 2 + 1] = h.motion(far, y / 2)
+        }
+    } else {
+        h.way = .Whole
+        let (x, y) = h.guess(mem, 0)
+        h.mv[0] = h.motion(far, x)
+        h.mv[1] = h.motion(far, y)
+    }
+    if h.bad { return false }
+    h.kept(mut mem, how)
+    h.taken(mut mem)
+    h.plain_ends(mut mem)
+    h.added(mut mem, some)
+}
+@inline(always)
+priv fn Make3.bends(h: Make3) -> bool { h.head.kind == 3 && h.head.bends }
+
+/// The waves that are added to what was copied.
+@inline
+@overflow(wrap)
+priv fn Make3.added(mut h: Make3, mut mem: World, some: u32) -> bool {
+    if some == 0 { return true }
+    for b in 0..6u64 { if some >> (5 - b.to_u32()) & 1 == 1 {
+        let got = h.waves(mut mem, b, false, 0, 0)
+        if got < 0 { return false }
+        h.put(mut mem, b, false, got == 0)
+    } }
+    h.at <= h.end + 7
+}
+
+/// A square between two pictures.
+@overflow(wrap)
+priv fn Make3.between(mut h: Make3, mut mem: World) -> bool needs { std.Unsafe, Near, Own } {
+    let r = h.refs[1]
+    if h.known[1] < (h.row * 16 + 16).to_u32() { h.known[1] = r.wait(0, if h.row + 1 < h.down { (h.row * 16 + 16).to_u32() } else { ALL_DONE }) }
+    let there = r.mv + h.next * 32
+    // Where nothing came for the one after, nothing comes here.
+    if mem.v[there + 24 & SEA] & 1 == 1 {
+        h.nothing(mut mem)
+        return true
+    }
+    if h.at > h.end { return false }
+    let (some, what): (u32, u32) = (0, 0)
+    if !h.flag() {
+        let none = h.flag()
+        let w = seen3(h.d, h.at)
+        let z = w.leading_zeros()
+        if z > 3 { return false }
+        h.at += z + 1
+        // Told from both (0), both (1), after (2), before (3).
+        what = z.to_u32()
+        if !none { some = h.n(6) }
+        if what != 0 && some != 0 { if h.flag() { h.q = std.num.max(1i32, std.num.min(h.q.to_i32() + h.n(1).to_i32() * 4 - 2, 31)).to_u32() } }
+    } else { what = 4 }
+    h.way = .Whole
+    let halves = false
+    if !h.head.plain && what < 4 {
+        if some != 0 { h.split = h.flag() }
+        if what != 0 && h.flag() {
+            halves = true
+            h.way = .Halves
+            if what != 2 {
+                h.side[0] = h.n(1).to_u64()
+                h.side[1] = h.n(1).to_u64()
+            }
+            if what != 3 {
+                h.side[2] = h.n(1).to_u64()
+                h.side[3] = h.n(1).to_u64()
+            }
+        }
+    }
+    if what == 0 || what == 4 {
+        let (x, y) = if what == 0 {
+            let x = h.motion(1, 0)
+            (x, h.motion(1, 0))
+        } else { (0i32, 0i32) }
+        h.direct(mem, there, x, y)
+    } else {
+        h.from = if what == 1 { 12 } else if what == 2 { 4 } else { 8 }
+        for i in 0..2u64 {
+            if h.from & (if i == 0 { 8u32 } else { 4 }) == 0 { continue }
+            let far = h.head.far[i]
+            if halves {
+                for j in 0..2u64 {
+                    let l = i * 4 + j * 2
+                    let x = h.motion(far, h.last[l])
+                    let y = h.motion(far, h.last[l + 1] / 2)
+                    h.last[l] = x
+                    h.last[l + 1] = y * 2
+                    h.mv[i * 8 + j * 2] = x
+                    h.mv[i * 8 + j * 2 + 1] = y
+                }
+            } else {
+                let x = h.motion(far, h.last[i * 4])
+                let y = h.motion(far, h.last[i * 4 + 1])
+                h.last[i * 4] = x
+                h.last[i * 4 + 1] = y
+                h.last[i * 4 + 2] = x
+                h.last[i * 4 + 3] = y
+                h.mv[i * 8] = x
+                h.mv[i * 8 + 1] = y
+            }
+        }
+    }
+    if h.bad { return false }
+    h.taken(mut mem)
+    h.added(mut mem, some)
+}
+
+/// Movements that go through this picture on the way from one to the other, a little corrected.
+@overflow(wrap)
+priv fn Make3.direct(mut h: Make3, mem: World, there: u64, x: i32, y: i32) {
+    h.from = 12
+    let how = mem.v[there + 24 & SEA]
+    if how & 4 != 0 {
+        h.way = .Halves
+        for i in 0..2u64 {
+            let side = mem.v[there + 25 + i & SEA].to_i64()
+            let d = if h.head.top_first { i.to_i64() - side } else { side - i.to_i64() }
+            let (long, here) = (h.head.long_half + d, h.head.here_half + d)
+            h.side[i] = side.to_u64()
+            h.side[2 + i] = i
+            for k in 0..2u64 {
+                let v = m3_g16(mem, there + 16 + i * 4 + k * 2).to_i64()
+                let more = if k == 0 { x } else { y }
+                let a = (if long == 0 { 0 } else { v * here / long }).to_i32() + more
+                h.mv[i * 2 + k] = a
+                h.mv[8 + i * 2 + k] = if more != 0 { a - v.to_i32() } else { (if long == 0 { 0 } else { v * (here - long) / long }).to_i32() }
+            }
+        }
+        return
+    }
+    let four = how & 2 != 0
+    h.way = if four || h.head.quarter && !h.head.one { .Four } else { .Whole }
+    for i in 0..(if four { 4u64 } else { 1 }) { for k in 0..2u64 {
+        let v = m3_g16(mem, there + i * 4 + k * 2)
+        let more = if k == 0 { x } else { y }
+        let small = v >= -32 && v < 32
+        let j = (v + 32).to_u64() & 63
+        let a = (if small { h.near[j] } else { (v.to_i64() * h.head.here / h.head.long).to_i32() }) + more
+        h.mv[i * 2 + k] = a
+        h.mv[8 + i * 2 + k] = if more != 0 { a - v } else if small { h.beyond[j] } else { (v.to_i64() * (h.head.here - h.head.long) / h.head.long).to_i32() }
+    } }
+    if !four && h.way == .Four { for i in 1..4u64 { for k in 0..2u64 {
+        h.mv[i * 2 + k] = h.mv[k]
+        h.mv[8 + i * 2 + k] = h.mv[8 + k]
+    } } }
+}
+
+/// The square as it was elsewhere.
+@overflow(wrap)
+priv fn Make3.taken(mut h: Make3, mut mem: World) needs { std.Unsafe, Near, Own } {
+    let mean = false
+    let e = h.head
+    for i in 0..2u64 {
+        if h.from & (if i == 0 { 8u32 } else { 4 }) == 0 { continue }
+        let (col, row, m) = (h.col.to_i32(), h.row.to_i32(), i * 8)
+        match h.way {
+            .Whole => {
+                let (mx, my) = (h.mv[m], h.mv[m + 1])
+                if e.quarter {
+                    h.fine(mut mem, i, 0, 0, 0, 0, 0, true, mx, my, mean)
+                    let (cx, cy) = if e.tint == 2 { (tint2(mx), tint2(my)) } else if e.tint == 1 { (mx >> 1 | mx & 1, my >> 1 | my & 1) } else { (mx / 2, my / 2) }
+                    h.colours(mut mem, i, 0, 0, 0, 8, cx >> 1 | cx & 1, cy >> 1 | cy & 1, mean)
+                } else {
+                    h.lump(mut mem, i, 0, 0, 0, 0, h.pic.y + h.row * 16 * h.pic.ys + h.col * 16, col * 16 + (mx >> 1), row * 16 + (my >> 1), (mx & 1 | (my & 1) << 1).to_u32(), true, 16, mean)
+                    h.colours(mut mem, i, 0, 0, 0, 8, mx >> 1 | mx & 1, my >> 1 | my & 1, mean)
+                }
+            }
+            .Four => {
+                let (sx, sy) = (0i32, 0i32)
+                for k in 0..4u64 {
+                    let (mx, my) = (h.mv[m + k * 2], h.mv[m + k * 2 + 1])
+                    if e.quarter {
+                        h.fine(mut mem, i, 0, 0, 0, (k & 1) * 8, (k >> 1) * 8, false, mx, my, mean)
+                        sx += mx / 2
+                        sy += my / 2
+                    } else {
+                        let (bx, by) = (h.col * 16 + (k & 1) * 8, h.row * 16 + (k >> 1) * 8)
+                        let (x, y, half) = held(bx.to_i32() + (mx >> 1), by.to_i32() + (my >> 1), (mx & 1 | (my & 1) << 1).to_u32(), 16, e.w.to_i32(), e.h.to_i32())
+                        h.lump(mut mem, i, 0, 0, 0, 0, h.pic.y + by * h.pic.ys + bx, x, y, half, false, 8, mean)
+                        sx += mx
+                        sy += my
+                    }
+                }
+                let (cx, cy) = (tint8(sx), tint8(sy))
+                let (x, y, half) = held(col * 8 + (cx >> 1), row * 8 + (cy >> 1), (cx & 1 | (cy & 1) << 1).to_u32(), 8, (e.w >> 1).to_i32(), (e.h >> 1).to_i32())
+                for p in 1..3u64 { h.lump(mut mem, i, p, 0, 0, 0, (if p == 1 { h.pic.u } else { h.pic.v }) + h.row * 8 * h.pic.cs + h.col * 8, x, y, half, false, 8, mean) }
+            }
+            .Halves => for j in 0..2u64 {
+                let (mx, my, side) = (h.mv[m + j * 2], h.mv[m + j * 2 + 1], h.side[i * 2 + j])
+                if e.quarter {
+                    h.fine(mut mem, i, 1, side, j, 0, 0, false, mx, my, mean)
+                    h.fine(mut mem, i, 1, side, j, 8, 0, false, mx, my, mean)
+                    let (cx, cy) = (mx / 2, my >> 1)
+                    h.colours(mut mem, i, 1, side, j, 4, cx >> 1 | cx & 1, cy >> 1 | cy & 1, mean)
+                } else {
+                    h.lump(mut mem, i, 0, 1, side, j, h.pic.y + h.row * 16 * h.pic.ys + h.col * 16, col * 16 + (mx >> 1), row * 8 + (my >> 1), (mx & 1 | (my & 1) << 1).to_u32(), true, 8, mean)
+                    h.colours(mut mem, i, 1, side, j, 4, mx >> 1 | mx & 1, if e.tint_half { my >> 1 } else { my >> 1 | my & 1 }, mean)
+                }
+            }
+            .Bent => h.bent(mut mem)
+        }
+        mean = true
+    }
+}
+/// How colour moves with four pieces: a sixteenth of their sum, mostly in halves.
+@inline(always)
+@overflow(wrap)
+priv fn tint8(v: i32) -> i32 {
+    let k = v & 15
+    (v >> 3) + (if k >= 3 && k < 8 || k >= 14 { 1 } else { 0 })
+}
+@overflow(wrap)
+priv fn tint2(v: i32) -> i32 { (v >> 1) + (match v & 7 { 2 | 3 | 7 => 1, _ => 0 }) }
+/// Far outside it doesn't matter how far.
+@inline(always)
+@overflow(wrap)
+priv fn held(x: i32, y: i32, half: u32, n: i32, w: i32, h: i32) -> (i32, i32, u32) {
+    let (x, y) = (std.num.max(-n, std.num.min(x, w)), std.num.max(-n, std.num.min(y, h)))
+    (x, y, half & (if x == w { 2u32 } else { 3 }) & (if y == h { 1u32 } else { 3 }))
+}
+
+/// Waits until lines up to `to` of the picture `who` are there.
+@inline(always)
+@overflow(wrap)
+priv fn Make3.there(mut h: Make3, who: u64, to: i32) needs { std.Unsafe, Near, Own } {
+    let need = if to > (h.down.to_i32() - 1) * 16 { ALL_DONE } else { std.num.max(to, 0).to_u32() }
+    if need > h.known[who & 1] { h.known[who & 1] = h.refs[who & 1].wait(0, need) }
+}
+
+/// Points of plane `plane` moved by whole ones and halves: from picture `who`, whose lines lie `by`
+/// doublings apart and begin at `side`, to those from `to` on.
+@inline
+@overflow(wrap)
+priv fn Make3.lump(mut h: Make3, mut mem: World, who: u64, plane: u64, by: u64, side: u64, half_to: u64, to: u64, x: i32, y: i32, half: u32, wide: bool, n: u64, mean: bool) needs { std.Unsafe, Near, Own } {
+    let r = h.refs[who & 1]
+    let (at, s, w, all) = if plane == 0 { (r.y, r.ys, h.head.ew.to_i32(), h.head.eh.to_i32()) } else { (if plane == 1 { r.u } else { r.v }, r.cs, (h.head.ew >> 1).to_i32(), (h.head.eh >> 1).to_i32()) }
+    let x = std.num.max(-17i32, std.num.min(x, w))
+    let y = std.num.max(-(n.to_i32()) - 1, std.num.min(y, all >> by.to_i32()))
+    h.there(who, (y + n.to_i32() + 1) << (by.to_i32() + (if plane == 0 { 0 } else { 1 })))
+    let from = at + side * s + (y.to_i64().to_u64() * s << by) + x.to_i64().to_u64()
+    if n == 16 {
+        let q = from + (h.col & 3) * 4 * s + 64
+        for i in 0..4u64 { Near.soon(std.ffi.Ptr.from_raw<u8>(q + i * s | HERE), 0, 3, 1) }
+    }
+    if h.head.low { movie.waves2.moved_low(mut mem, to + half_to * s, from, s << by, n, half, wide) } else { movie.waves2.moved(mut mem, to + half_to * s, from, s << by, n, half, wide, mean) }
+}
+/// The same for both colours, `cx` and `cy` in halves.
+@inline
+@overflow(wrap)
+priv fn Make3.colours(mut h: Make3, mut mem: World, who: u64, by: u64, side: u64, half_to: u64, n: u64, cx: i32, cy: i32, mean: bool) needs { std.Unsafe, Near, Own } {
+    let (x, y) = (h.col.to_i32() * 8 + (cx >> 1), h.row.to_i32() * (if by == 1 { 4 } else { 8 }) + (cy >> 1))
+    for p in 1..3u64 { h.lump(mut mem, who, p, by, side, half_to, (if p == 1 { h.pic.u } else { h.pic.v }) + h.row * 8 * h.pic.cs + h.col * 8, x, y, (cx & 1 | (cy & 1) << 1).to_u32(), false, n, mean) }
+}
+/// Brightness moved by quarters, sixteen by sixteen points or eight by eight, those from `ox` and
+/// `oy` of the square on.
+@inline
+@overflow(wrap)
+priv fn Make3.fine(mut h: Make3, mut mem: World, who: u64, by: u64, side: u64, half_to: u64, ox: u64, oy: u64, wide: bool, mx: i32, my: i32, mean: bool) needs { std.Unsafe, Near, Own } {
+    let (p, r, e) = (h.pic, h.refs[who & 1], h.head)
+    let n: i32 = if wide { 16 } else { 8 }
+    let (x, y) = ((h.col * 16 + ox).to_i32() + (mx >> 2), (if by == 1 { h.row * 8 } else { h.row * 16 + oy }).to_i32() + (my >> 2))
+    let (fx, fy) = (mx & 3, my & 3)
+    if !wide && by == 0 {
+        x = std.num.max(-16i32, std.num.min(x, e.w.to_i32()))
+        y = std.num.max(-16i32, std.num.min(y, e.h.to_i32()))
+        if x == e.w.to_i32() { fx = 0 }
+        if y == e.h.to_i32() { fy = 0 }
+    }
+    let x = std.num.max(-17i32, std.num.min(x, e.ew.to_i32()))
+    let y = std.num.max(-n - 1, std.num.min(y, e.eh.to_i32() >> by.to_i32()))
+    h.there(who, (y + n + 1) << by.to_i32())
+    let from = r.y + side * p.ys + (y.to_i64().to_u64() * p.ys << by) + x.to_i64().to_u64()
+    if wide {
+        let q = from + (h.col & 3) * 4 * p.ys + 64
+        for i in 0..4u64 { Near.soon(std.ffi.Ptr.from_raw<u8>(q + i * p.ys | HERE), 0, 3, 1) }
+    }
+    movie.waves2.quarters(mut mem, p.y + (h.row * 16 + oy + half_to) * p.ys + h.col * 16 + ox, from, p.ys << by, fx.to_u32(), fy.to_u32(), e.low, mean, wide)
+}
+
+/// A square of a picture that bends, or moves as a whole.
+@overflow(wrap)
+priv fn Make3.bent(mut h: Make3, mut mem: World) needs { std.Unsafe, Near, Own } {
+    let (e, p, r) = (h.head, h.pic, h.refs[0])
+    let a = e.exact.to_i32()
+    for k in 0..3u64 {
+        let (at, to, s, n): (u64, u64, u64, u64) = match k { 0 => (r.y, p.y, p.ys, 16), 1 => (r.u, p.u, p.cs, 8), _ => (r.v, p.v, p.cs, 8) }
+        let c: u64 = if k == 0 { 0 } else { 2 }
+        let to = to + h.row * n * s + h.col * n
+        let low: i32 = if k == 0 { 0 } else { 1 }
+        let (col, row, m) = (h.col.to_i32(), h.row.to_i32(), n.to_i32())
+        if e.single {
+            let (mx, my) = (e.off[c], e.off[c + 1])
+            let (w, all) = (e.w.to_i32() >> low, e.h.to_i32() >> low)
+            let x = std.num.max(-m, std.num.min(col * m + (mx >> a + 1), w))
+            let y = std.num.max(-m, std.num.min(row * m + (my >> a + 1), all))
+            let (fx, fy) = (if x == w { 0 } else { (mx << 3 - a) & 15 }, if y == all { 0 } else { (my << 3 - a) & 15 })
+            let (x, y) = (std.num.min(x, e.ew.to_i32() >> low), std.num.min(y, e.eh.to_i32() >> low))
+            h.there(0, (y + m + 1) << low)
+            movie.waves2.leaned(mut mem, to, at + y.to_i64().to_u64() * s + x.to_i64().to_u64(), s, n, fx.to_u32(), fy.to_u32(), e.low)
+            continue
+        }
+        h.there(0, 0x7FFF_FFF0)
+        let b = movie.waves2.Bend {
+            x: e.off[c] + e.step[0] * col * m + e.step[1] * row * m, y: e.off[c + 1] + e.step[2] * col * m + e.step[3] * row * m
+            xx: e.step[0], xy: e.step[1], yx: e.step[2], yy: e.step[3], fine: a + 1, round: (1i32 << 2 * a + 1) - (if e.low { 1 } else { 0 })
+        }
+        movie.waves2.bent(mut mem, to, at, s, n, b, (e.ew.to_i32() + low >> low) - 1, (e.eh.to_i32() + low >> low) - 1)
+    }
+}
+
+/// Block `b` of the square: put down, or added.
+@inline
+@overflow(wrap)
+priv fn Make3.put(h: Make3, mut mem: World, b: u64, whole: bool, flat: bool) {
+    let p = h.pic
+    let c = h.room + b * 128
+    let split = h.split && b < 4
+    let to = if b < 4 { p.y + (h.row * 16 + (if split { b >> 1 } else { (b >> 1) * 8 })) * p.ys + h.col * 16 + (b & 1) * 8 } else { (if b == 4 { p.u } else { p.v }) + h.row * 8 * p.cs + h.col * 8 }
+    let s = if b < 4 { p.ys } else { p.cs }
+    let step = if split { s * 2 } else { s }
+    if h.head.xvid { if whole { movie.waves2.whole8x(mut mem, to, step, c) } else { movie.waves2.added8x(mut mem, to, step, c) } } else if flat { movie.waves2.flat8(mut mem, to, step, c, whole) } else if whole { movie.waves2.whole8(mut mem, to, step, c) } else { movie.waves2.added8(mut mem, to, step, c) }
+}
+
+/// A square that stands on its own.
+@overflow(wrap)
+priv fn Make3.whole(mut h: Make3, mut mem: World, tint: u32, finer: bool) -> bool {
+    let guess = h.flag()
+    let some = tint | h.quarters_with() << 2
+    let apart = h.q < h.head.mean
+    if finer { h.finer() }
+    if !h.head.plain { h.split = h.flag() }
+    if h.bad { return false }
+    for b in 0..6u64 {
+        let level: i32 = 0
+        if apart { level = h.mean_told(b) }
+        let (up, from) = h.mean_guess(mem, b)
+        let got = 0i32
+        if some >> (5 - b.to_u32()) & 1 == 1 {
+            got = h.waves(mut mem, b, true, if apart { 1 } else { 0 }, if !guess { 1 } else if up { 2 } else { 3 })
+            if got < 0 { return false }
+            if !apart { level = h.own[b][0].to_i32() }
+        } else {
+            h.own[b] = [0; 16]
+            h.odd_rest = 0
+        }
+        h.mean_set(b, level, from)
+        got |= h.ends(mut mem, b, guess, up)
+        h.put(mut mem, b, true, got == 0)
+    }
+    if h.bad { return false }
+    h.kept_ends(mut mem)
+    h.at <= h.end + 7
+}
+
+/// How far a mean is from what was guessed.
+@inline(always)
+@overflow(wrap)
+priv fn Make3.mean_told(mut h: Make3, b: u64) -> i32 {
+    let w = seen3(h.d, h.at)
+    let z = w.leading_zeros()
+    let (size, n): (u64, u64) = if b < 4 { if z >= 2 { (z + 2, z + 1) } else { match w >> 61 { 2 => (3, 3), 3 => (0, 3), 4 | 5 => (2, 2), _ => (1, 2) } } } else if z == 0 { (if w >> 62 == 3 { 0 } else { 1 }, 2) } else { (z + 1, if z == 1 { 2 } else { z + 1 }) }
+    if size > 12 {
+        h.bad = true
+        return 0
+    }
+    h.at += n
+    if size == 0 { return 0 }
+    let v = (w << n >> (64 - size)).to_i32()
+    h.at += size + (if size > 8 { 1 } else { 0 })
+    if v >> (size - 1).to_i32() == 0 { v - (1i32 << size.to_i32()) + 1 } else { v }
+}
+
+/// The mean its neighbours have: the one above's, if things change more from left to right there.
+@inline(always)
+@overflow(wrap)
+priv fn Make3.mean_guess(h: Make3, mem: World, b: u64) -> (bool, i32) {
+    let at = h.room + R3_ABOVE + h.col * 64
+    let (a, c, d): (i32, i32, i32) = match b {
+        0 => (h.left[0][0].to_i32(), h.corner[0], m3_g16(mem, at))
+        1 => (h.means[0], m3_g16(mem, at), m3_g16(mem, at + 16))
+        2 => (h.left[1][0].to_i32(), h.left[0][0].to_i32(), h.means[0])
+        3 => (h.means[2], h.means[0], h.means[1])
+        4 => (h.left[2][0].to_i32(), h.corner[1], m3_g16(mem, at + 32))
+        _ => (h.left[3][0].to_i32(), h.corner[2], m3_g16(mem, at + 48))
+    }
+    if size3(a - c) < size3(c - d) { (true, d) } else { (false, a) }
+}
+@inline(always)
+@overflow(wrap)
+priv fn Make3.mean_set(mut h: Make3, b: u64, level: i32, from: i32) {
+    let c = film.MEANS3[(if b < 4 { 0u64 } else { 32 }) + h.q.to_u64() & 63].to_i32()
+    let v = level + (from + (c >> 1)) / c
+    h.own[b][0] = v.to_i16()
+    let m = v * c
+    if m < 0 { m = 0 } else if m > 2047 && !h.head.clip { m = 2047 }
+    h.means[b] = m
+}
+
+/// The first line and column of a block's waves, where they lie at the edge: most like those beside it.
+/// Whether there was any.
+@inline(always)
+@overflow(wrap)
+priv fn Make3.ends(mut h: Make3, mut mem: World, b: u64, guess: bool, up: bool) -> i32 {
+    let to = h.room + b * 128
+    let q = h.q.to_i32()
+    if guess {
+        let above = h.room + R3_ABOVE + h.col * 64
+        if up {
+            let was = if b == 2 || b == 3 { q } else { mem.v[h.room + R3_FINE + h.col & SEA].to_i32() }
+            for i in 1..8u64 {
+                let v = match b { 0 => m3_g16(mem, above + i * 2), 1 => m3_g16(mem, above + 16 + i * 2), 2 => h.own[0][8 + i].to_i32(), 3 => h.own[1][8 + i].to_i32(), 4 => m3_g16(mem, above + 32 + i * 2), _ => m3_g16(mem, above + 48 + i * 2) }
+                h.own[b][8 + i] += like3(v, was, q).to_i16()
+            }
+        } else {
+            let was = if b == 1 || b == 3 { q } else { h.q_left.to_i32() }
+            for i in 1..8u64 {
+                let v = match b { 0 => h.left[0][i], 1 => h.own[0][i], 2 => h.left[1][i], 3 => h.own[2][i], 4 => h.left[2][i], _ => h.left[3][i] }
+                h.own[b][i] += like3(v.to_i32(), was, q).to_i16()
+            }
+        }
+    }
+    let c = film.MEANS3[(if b < 4 { 0u64 } else { 32 }) + h.q.to_u64() & 63].to_i32()
+    let mean = h.own[b][0].to_i32() * c
+    p16(mut mem, to, mean.to_i16())
+    let (o, any, odd) = (h.own[b], 0i32, mean)
+    if some3(o) {
+        any = 1
+        for i in 1..8u64 { for (l, at) in [(o[i], i * 8), (o[8 + i], i)] { if l != 0 {
+            let x = h.level3(mem, l.to_i32(), at)
+            odd ^= x
+            p16(mut mem, to + film.LIES3[at & 63].to_u64() * 2, x.to_i16())
+        } } }
+    }
+    // Not all of them may be even together.
+    if h.head.tables && (odd ^ h.odd_rest) & 1 == 0 {
+        p16(mut mem, to + 126, (m3_g16(mem, to + 126) ^ 1).to_i16())
+        any = 1
+    }
+    any
+}
+@inline(always)
+@overflow(wrap)
+priv fn size3(v: i32) -> i32 { if v < 0 { -v } else { v } }
+/// Whether there's anything besides the mean.
+@inline(always)
+@overflow(wrap)
+priv fn some3(o: [i16; 16]) -> bool {
+    let any: i16 = 0
+    for i in 1..8u64 { any |= o[i] | o[8 + i] }
+    any != 0
+}
+@inline(always)
+@overflow(wrap)
+priv fn like3(v: i32, was: i32, q: i32) -> i32 { if v == 0 || was == q { v } else {
+    let x = v * was
+    (if x >= 0 { x + (q >> 1) } else { x - (q >> 1) }) / q
+} }
+/// How high a wave of a whole block really is.
+@inline(always)
+@overflow(wrap)
+priv fn Make3.level3(h: Make3, mem: World, l: i32, at: u64) -> i32 {
+    let q = h.q.to_i32()
+    let v = if h.head.tables {
+        let v = size3(l) * q * 2 * m3_g16(mem, h.room + R3_COARSE + at * 2) >> 4
+        if l < 0 { -v } else { v }
+    } else if l < 0 { l * q * 2 - (q - 1 | 1) } else { l * q * 2 + (q - 1 | 1) }
+    std.num.max(-2048i32, std.num.min(v, 2047))
+}
+
+/// What the squares beside and below will ask.
+@overflow(wrap)
+priv fn Make3.kept_ends(mut h: Make3, mut mem: World) {
+    let at = h.room + R3_ABOVE + h.col * 64
+    h.corner = [m3_g16(mem, at + 16), m3_g16(mem, at + 32), m3_g16(mem, at + 48), 0]
+    for (k, b) in [(0u64, 2u64), (1, 3), (2, 4), (3, 5)] {
+        let o = h.own[b]
+        p16(mut mem, at + k * 16, h.means[b].to_i16())
+        for i in 1..8u64 { p16(mut mem, at + k * 16 + i * 2, o[8 + i]) }
+    }
+    for (k, b) in [(0u64, 1u64), (1, 3), (2, 4), (3, 5)] {
+        let o = h.own[b]
+        h.left[k] = [h.means[b].to_i16(), o[1], o[2], o[3], o[4], o[5], o[6], o[7]]
+    }
+    mem.v[h.room + R3_FINE + h.col & SEA] = h.q.to_u8()
+    h.q_left = h.q
+}
+
+/// The waves of block `b`: which was the last, below nothing when it's broken. Of whole blocks the
+/// first line and column are only written down, since something's added to them. `scan`: in which
+/// order.
+@inline(always)
+@overflow(wrap)
+priv fn Make3.waves(mut h: Make3, mut mem: World, b: u64, whole: bool, first: u64, scan: u64) -> i32 {
+    // Zigzag, or down first; whole ones across first where they're like those above.
+    let set: u64 = if !whole { if h.head.down { 128 } else { 0 } } else { match scan { 1 => if h.head.down { 128 } else { 0 }, 2 => if h.head.down { 128 } else { 64 }, _ => 128 } }
+    if h.head.both && h.head.apart { return h.waves_both(mut mem, b, whole, first, set) }
+    let to = h.room + b * 128
+    let q = h.q.to_i32()
+    let tables = h.head.tables
+    let (mul, add) = (q * 2, q - 1 | 1)
+    let (at, i) = (h.at, first - 1)
+    let w = seen3(h.d, at)
+    let left: u64 = 57
+    let odd: i32 = 0
+    let o: [i16; 16] = [0; 16]
+    let (codes, high, far): (u64, u64, u64) = if whole { (0, 0, 0) } else { (640, 128, 64) }
+    loop {
+        if left < 30 {
+            w = seen3(h.d, at)
+            left = 57
+        }
+        let k = w >> 52
+        let e = film.COEFS3[codes + (if k < 512 { 128 + k } else { k >> 5 }) & 2047].to_u32()
+        let n = (e & 15).to_u64()
+        let (l, run, last) = ((e >> 11).to_i32(), (e >> 5 & 63).to_u64(), e & 16)
+        let less: i32 = 0
+        if l != 0 {
+            less = -(w << n >> 63).to_i32()
+            w <<= n + 1
+            left -= n + 1
+            at += n + 1
+        } else {
+            if n != 7 { return -1 }
+            let v = w << 7
+            if v >> 62 == 3 {
+                // Told outright.
+                last = (v >> 61 & 1).to_u32() << 4
+                run = v >> 55 & 63
+                l = ((v << 10).to_i64() >> 52).to_i32()
+                less = l >> 31
+                l = (l ^ less) - less
+                w <<= 30
+                left -= 30
+                at += 30
+            } else {
+                let by: u64 = if v >> 63 == 0 { 1 } else { 2 }
+                let v = v << by
+                let k = v >> 52
+                let e = film.COEFS3[codes + (if k < 512 { 128 + k } else { k >> 5 }) & 2047].to_u32()
+                let n = (e & 15).to_u64()
+                l = (e >> 11).to_i32()
+                if l == 0 { return -1 }
+                run = (e >> 5 & 63).to_u64()
+                last = e & 16
+                less = -(v << n >> 63).to_i32()
+                if by == 1 { l += film.HIGH3[high + (last * 4).to_u64() + run & 255].to_i32() } else { run += film.FAR3[far + (last * 2).to_u64() + l.to_u64() & 127].to_u64() + 1 }
+                let used = 7 + by + n + 1
+                w <<= used
+                left -= used
+                at += used
+            }
+        }
+        i += run + 1
+        if i > 63 { return -1 }
+        let p = film.SCAN3[set + i & 255].to_u64() & 63
+        if whole && (p < 8 || p & 7 == 0) {
+            let v = ((l ^ less) - less).to_i16()
+            if p == 0 { o[0] = v } else if p < 8 { o[8 + p & 15] = v } else { o[p >> 3 & 15] = v }
+        } else {
+            let v = if tables {
+                let m = m3_g16(mem, h.room + R3_COARSE + (if whole { 0u64 } else { 128 }) + p * 2)
+                if whole { l * mul * m >> 4 } else { (l * 2 + 1) * mul * m >> 5 }
+            } else { l * mul + add }
+            let v = std.num.max(-2048i32, std.num.min((v ^ less) - less, 2047))
+            odd ^= v
+            p16(mut mem, to + film.LIES3[p].to_u64() * 2, v.to_i16())
+        }
+        if last != 0 { break }
+    }
+    h.at = at
+    if whole {
+        h.own[b] = o
+        h.odd_rest = odd
+        return if i == 0 { 0 } else { 1 }
+    }
+    if tables && odd & 1 == 0 {
+        p16(mut mem, to + 126, (m3_g16(mem, to + 126) ^ 1).to_i16())
+        return 1
+    }
+    if i == 0 { 0 } else { 1 }
+}
+
+/// The same where films can be read from both ends.
+@overflow(wrap)
+priv fn Make3.waves_both(mut h: Make3, mut mem: World, b: u64, whole: bool, first: u64, set: u64) -> i32 {
+    let to = h.room + b * 128
+    let q = h.q.to_i32()
+    let (i, odd) = (first - 1, 0i32)
+    let o: [i16; 16] = [0; 16]
+    let from: u64 = if whole { 0 } else { 170 }
+    loop {
+        let w = seen3(h.d, h.at)
+        let c = (w >> 49).to_u32()
+        // The last that isn't larger.
+        let (lo, hi) = (0u64, 170u64)
+        while hi - lo > 1 {
+            let m = lo + hi >> 1
+            if film.BOTH3[from + m & 511] >> 16 <= c { lo = m } else { hi = m }
+        }
+        let k = film.BOTH3[from + lo & 511]
+        let e = k & 0xFFFF
+        let n = (e & 15).to_u64()
+        if c < k >> 16 || n == 0 || c - (k >> 16) >> (15 - n.to_u32()) != 0 { return -1 }
+        let (l, run, last) = ((e >> 11).to_i32(), (e >> 5 & 63).to_u64(), e >> 4 & 1)
+        let less = w << n >> 63 == 1
+        if l == 0 {
+            let v = w << n
+            if v >> 63 == 0 || v >> 55 & 1 == 0 || v >> 39 & 31 != 16 { return -1 }
+            last = (v >> 62 & 1).to_u32()
+            run = v >> 56 & 63
+            l = (v >> 44 & 2047).to_i32()
+            less = v >> 38 & 1 == 1
+            n += 25
+        }
+        h.at += n + 1
+        i += run + 1
+        if i > 63 { return -1 }
+        let p = film.SCAN3[set + i & 255].to_u64() & 63
+        if whole && (p < 8 || p & 7 == 0) {
+            let v = (if less { -l } else { l }).to_i16()
+            if p == 0 { o[0] = v } else if p < 8 { o[8 + p & 15] = v } else { o[p >> 3 & 15] = v }
+        } else {
+            let v = if whole { h.level3(mem, if less { -l } else { l }, p) } else {
+                let v = if h.head.tables { (l * 2 + 1) * q * 2 * m3_g16(mem, h.room + R3_COARSE + 128 + p * 2) >> 5 } else { l * q * 2 + (q - 1 | 1) }
+                std.num.max(-2048i32, std.num.min(if less { -v } else { v }, 2047))
+            }
+            odd ^= v
+            p16(mut mem, to + film.LIES3[p].to_u64() * 2, v.to_i16())
+        }
+        if last != 0 { break }
+    }
+    if whole {
+        h.own[b] = o
+        h.odd_rest = odd
+        return if i == 0 { 0 } else { 1 }
+    }
+    if h.head.tables && odd & 1 == 0 {
+        p16(mut mem, to + 126, (m3_g16(mem, to + 126) ^ 1).to_i16())
+        return 1
+    }
+    if i == 0 { 0 } else { 1 }
+}
+
+/// To square `n`, without telling anybody.
+@overflow(wrap)
+priv fn Make3.seek(mut h: Make3, n: u64) {
+    h.next = n
+    h.col = n % h.across
+    h.row = n / h.across
+}
+@overflow(wrap)
+priv fn Make3.along(mut h: Make3) {
+    h.next += 1
+    h.col += 1
+    if h.col == h.across {
+        h.col = 0
+        h.row += 1
+        h.no_left()
+    }
+}
+/// The six means of a square, where they come before its waves.
+@overflow(wrap)
+priv fn Make3.six(mut h: Make3, mut mem: World, mut t: Told3) {
+    for b in 0..6u64 {
+        let level = h.mean_told(b)
+        let (up, from) = h.mean_guess(mem, b)
+        h.own[b] = [0; 16]
+        h.mean_set(b, level, from)
+        t.means[b] = h.own[b][0]
+        if up { t.up |= 1u32 << b.to_u32() }
+    }
+    h.kept_ends(mut mem)
+}
+
+/// A stretch whose squares tell first how they move or their means, then what they hold, and only
+/// then their waves: with some of it lost, the rest can still be seen.
+@overflow(wrap)
+priv fn Make3.stretch(mut h: Make3, mut mem: World) -> bool needs { std.Unsafe, Near, Own } {
+    let (all, kind, begin, q) = (h.across * h.down, h.head.kind, h.next, h.q)
+    let list = std.mem.take(mut h.told)
+    let list = move list
+    list.clear()
+    h.bad = false
+    // How it moves.
+    while h.next < all {
+        let w = seen3(h.d, h.at)
+        if w >> (if kind == 0 { 45 } else { 47 }) == (if kind == 0 { 0x6B001 } else { 0x1F001 }) || h.at > h.end { break }
+        let t = Told3 {}
+        if kind == 0 {
+            let e = film.SQUARES3[w >> 55 & 511].to_u32()
+            if e == 0 { break }
+            h.at += (e >> 8).to_u64()
+            if e & 255 == 8 { continue }
+            if e & 4 != 0 { h.finer() }
+            t = Told3 { kind: 1, some: e & 3, q: h.q }
+            h.six(mut mem, mut t)
+            h.way = .Whole
+            h.mv[0] = 0
+            h.mv[1] = 0
+            h.kept(mut mem, 0)
+        } else if w >> 63 == 1 {
+            h.at += 1
+            h.way = if h.bends() { .Bent } else { .Whole }
+            h.mv[0] = if h.bends() { h.bent_mean(0) } else { 0 }
+            h.mv[1] = if h.bends() { h.bent_mean(1) } else { 0 }
+            h.kept(mut mem, if h.bends() { 0 } else { 1 })
+        } else {
+            let k = w << 1 >> 51
+            let e = film.OTHERS3[if k < 64 { 512 + k } else { k >> 4 } % 576].to_u32()
+            if e == 0 { break }
+            h.at += 1 + (e >> 8).to_u64()
+            let what = e & 255
+            if what == 20 { continue }
+            t = Told3 { kind: if what & 4 != 0 { 1 } else { 2 }, some: what & 11 }
+            h.way = .Whole
+            if what & 4 != 0 {
+                h.mv[0] = 0
+                h.mv[1] = 0
+                h.kept(mut mem, 0)
+            } else {
+                let far = h.head.far[0]
+                if what & 16 != 0 {
+                    h.way = .Four
+                    if h.head.lost && h.next == h.first && h.col > 0 { p32(mut mem, h.place(h.next - 1) + 12, 0) }
+                    for i in 0..4u64 {
+                        let (x, y) = h.guess(mem, i)
+                        let x = h.motion(far, x)
+                        let y = h.motion(far, y)
+                        p32(mut mem, h.place(h.next) + i * 4, ((y & 0xFFFF) << 16 | x & 0xFFFF).to_u32())
+                    }
+                    h.kept(mut mem, 2)
+                } else {
+                    if h.bends() && h.flag() {
+                        t.kind = 3
+                        h.way = .Bent
+                        h.mv[0] = h.bent_mean(0)
+                        h.mv[1] = h.bent_mean(1)
+                    } else {
+                        let (x, y) = h.guess(mem, 0)
+                        h.mv[0] = h.motion(far, x)
+                        h.mv[1] = h.motion(far, y)
+                    }
+                    h.kept(mut mem, 0)
+                }
+            }
+        }
+        if h.bad { break }
+        list.push(t)
+        h.along()
+    }
+    let many = list.len()
+    h.seek(begin)
+    // What the squares hold.
+    let few: u64 = if kind == 0 { 9 } else { 10 }
+    while seen3(h.d, h.at) >> (64 - few) == 1 { h.at += few }
+    let good = many > 0 && !h.bad && seen3(h.d, h.at) >> (if kind == 0 { 45 } else { 47 }) == (if kind == 0 { 0x6B001 } else { 0x1F001 })
+    if good {
+        h.at += if kind == 0 { 19 } else { 17 }
+        if kind != 0 { h.q = q }
+        h.fresh(mut mem)
+        for k in 0..many {
+            let t = list[k]
+            if t.kind == 1 {
+                t.guess = h.flag()
+                let some = h.quarters_with()
+                if kind != 0 {
+                    if t.some & 8 != 0 { h.finer() }
+                    t.q = h.q
+                    h.six(mut mem, mut t)
+                }
+                t.some = t.some & 3 | some << 2
+            } else if t.kind != 0 {
+                let some = h.quarters_with() ^ 15
+                if t.some & 8 != 0 { h.finer() }
+                t.q = h.q
+                t.some = t.some & 3 | some << 2
+            } else { t.q = h.q }
+            if t.kind != 1 { h.plain_ends(mut mem) }
+            list[k] = t
+            h.along()
+        }
+    }
+    h.seek(begin)
+    h.fresh(mut mem)
+    h.q = q
+    h.split = false
+    // And their waves. Without them it's as well as it goes.
+    let fine = good && !h.bad
+    for k in 0..many {
+        let t = list[k]
+        let apart = h.q < h.head.mean
+        if t.q != 0 { h.q = t.q }
+        if t.kind == 1 {
+            if !good && kind != 0 { h.nothing(mut mem) } else {
+                for b in 0..6u64 {
+                    let (up, from) = h.mean_guess(mem, b)
+                    if apart || !fine { up = t.up >> b.to_u32() & 1 == 1 }
+                    let got = 0i32
+                    if fine && t.some >> (5 - b.to_u32()) & 1 == 1 { got = h.waves(mut mem, b, true, if apart { 1 } else { 0 }, if !t.guess { 1 } else if up { 2 } else { 3 }) } else {
+                        h.own[b] = [0; 16]
+                        h.odd_rest = 0
+                    }
+                    if got < 0 {
+                        fine = false
+                        h.own[b] = [0; 16]
+                        for i in 0..16u64 { p64(mut mem, h.room + b * 128 + i * 8, 0) }
+                    }
+                    if apart || !fine {
+                        h.own[b][0] = t.means[b]
+                        let c = film.MEANS3[(if b < 4 { 0u64 } else { 32 }) + h.q.to_u64() & 63].to_i32()
+                        h.means[b] = std.num.max(0i32, std.num.min(t.means[b].to_i32() * c, 2047))
+                    } else {
+                        let level = h.own[b][0].to_i32()
+                        h.mean_set(b, level, from)
+                    }
+                    got |= h.ends(mut mem, b, t.guess && fine, up)
+                    h.put(mut mem, b, true, got == 0)
+                }
+                h.kept_ends(mut mem)
+            }
+        } else {
+            let at = h.place(h.next)
+            h.from = 8
+            for i in 0..8u64 { h.mv[i] = m3_g16(mem, at + i * 2) }
+            h.way = if mem.v[at + 24 & SEA] & 2 != 0 { .Four } else if t.kind == 3 || t.kind == 0 && h.bends() { .Bent } else { .Whole }
+            h.taken(mut mem)
+            h.plain_ends(mut mem)
+            if fine && !h.added(mut mem, t.some) {
+                fine = false
+                for i in 0..96u64 { p64(mut mem, h.room + i * 8, 0) }
+            }
+        }
+        h.on(mut mem)
+    }
+    h.told = move list
+    fine
+}
