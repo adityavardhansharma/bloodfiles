@@ -114,8 +114,9 @@ priv fn part(mut t: Taps, mut x: Vec<i32>, n: u64, wide: u64) fails { Trouble } 
         rests(mut t, mut x, n, order)?
         let sum: u64 = 0
         for i in 0..order { sum += by[i].abs().to_u64() }
-        // Whether what's expected always fits into 32 bits.
-        if order > 0 { if bits_of(sum) + wide <= 32 { if order <= 8 { short_guess(mut x, n, order, by, shift) } else { long_guess(mut x, n, order, by, shift) } } else { wide_guess(mut x, n, order, by, shift) } }
+        // Whether what's expected always fits into 32 bits; or else the number itself, moved up as
+        // far as the sum is: then what's lost above doesn't matter.
+        if order > 0 { if bits_of(sum) + wide <= 32 || wide + shift.to_u64() <= 32 { if order <= 8 { short_guess(mut x, n, order, by, shift) } else { long_guess(mut x, n, order, by, shift) } } else { wide_guess(mut x, n, order, by, shift) } }
     } else { fail .Broken }
     if lost > 0 { for i in 0..n { x[i] = x[i] << lost.to_i32() } }
 }
@@ -225,7 +226,7 @@ priv fn short_guess(mut x: [i32], n: u64, order: u64, by: [i32; 32], shift: i32)
     for i in 0..(order - 1) { a = moved(a + c * std.simd.i32x8.splat(x[i]), zero) }
     let (c0, last, i) = (by[0], x[order - 1], order)
     while i < n {
-        let v = x[i] + (a.lane(0) + c0 * last >> shift)
+        let v = (x[i] << shift) + a.lane(0) + c0 * last >> shift
         x[i] = v
         a = moved(a + c * std.simd.i32x8.splat(last), zero)
         last = v
@@ -246,7 +247,7 @@ priv fn long_guess(mut x: [i32], n: u64, order: u64, by: [i32; 32], shift: i32) 
     for i in 0..n {
         let v = x[i]
         if i >= order {
-            v += a.lane(0) + first * last >> shift
+            v = (v << shift) + a.lane(0) + first * last >> shift
             x[i] = v
         }
         let s = std.simd.i32x8.splat(last)
@@ -262,16 +263,48 @@ priv fn long_guess(mut x: [i32], n: u64, order: u64, by: [i32; 32], shift: i32) 
     }
 }
 
-/// When the sums need more than 32 bits.
+/// When the sums need more than 32 bits. The four before are asked for one by one; each number is
+/// given on to those further away four at a time, as fractions large enough to hold every sum.
 @overflow(wrap)
 priv fn wide_guess(mut x: [i32], n: u64, order: u64, by: [i32; 32], shift: i32) {
-    for i in order..n {
-        let sum: i64 = 0
-        let p = i - order
-        for k in 0..order { sum += by[order - 1 - k & 31].to_i64() * x[p + k].to_i64() }
-        x[i] = (x[i].to_i64() + (sum >> shift.to_i64())).to_i32()
+    let zero = std.simd.f64x4.splat(0.0)
+    let (k0, k1, k2, k3, down) = (by[0].to_i64(), by[1].to_i64(), by[2].to_i64(), by[3].to_i64(), shift.to_i64())
+    let (x1, x2, x3, x4) = (0i64, 0i64, 0i64, 0i64)
+    let (q1, q2, q3, q4, q5) = (0i64, 0i64, 0i64, 0i64, 0i64)
+    let c: [simd<f64, 4>; 8] = [zero; 8]
+    for k in 0..7u64 { c[k] = std.simd.f64x4.from_array([by[4 * k + 4].to_f64(), by[4 * k + 5].to_f64(), by[4 * k + 6].to_f64(), by[4 * k + 7].to_f64()]) }
+    let (c0, c1, c2) = (c[0], c[1], c[2])
+    let a: [simd<f64, 4>; 8] = [zero; 8]
+    let (a0, a1, a2) = (zero, zero, zero)
+    let many = (order + 3) / 4 - 1
+    for i in 0..n {
+        let v = x[i].to_i64()
+        if i >= order {
+            v = (v + (q5 + k0 * x1 + k1 * x2 + k2 * x3 + k3 * x4 >> down)).to_i32().to_i64()
+            x[i] = v.to_i32()
+        }
+        let s = std.simd.f64x4.splat(v.to_f64())
+        q5 = q4
+        q4 = q3
+        q3 = q2
+        q2 = q1
+        if many <= 3 {
+            a0 = std.simd.f64x4.fma(c0, s, moved4(a0, a1))
+            a1 = std.simd.f64x4.fma(c1, s, moved4(a1, a2))
+            a2 = std.simd.f64x4.fma(c2, s, moved4(a2, zero))
+            q1 = a0.lane(0).to_i64()
+        } else {
+            for k in 0..many { a[k] = std.simd.f64x4.fma(c[k], s, moved4(a[k], a[k + 1])) }
+            q1 = a[0].lane(0).to_i64()
+        }
+        x4 = x3
+        x3 = x2
+        x2 = x1
+        x1 = v
     }
 }
+@inline(always)
+priv fn moved4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.from_array([a.lane(1), a.lane(2), a.lane(3), b.lane(0)]) }
 
 /// One frame's sound is added to `out`, from -1 to 1. How many bytes it took.
 pub fn Flac.packet(mut f: Flac, d: [u8], mut out: Vec<f32>) -> u64 fails { Trouble } {
