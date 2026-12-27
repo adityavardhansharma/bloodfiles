@@ -1,0 +1,243 @@
+/// Moving GIFs. A few pictures at a time share the 255 colours that suit them best, and a point is
+/// only written again when it has really changed: what stands still costs nothing and doesn't
+/// flicker. Bands of the picture are gone through at the same time, and so are whole pictures.
+namespace image
+
+/// What the pictures so far have left on the screen, for some rows: what was written, and what the
+/// film had there when it was, both as red, green, blue and 255 if there's anything.
+priv struct GifBand { from: u64, to: u64, shown: Vec<u32>, meant: Vec<u32> }
+
+/// One group's rows: for each picture which colour goes where (255: what's there stays), and
+/// where anything goes at all: left, right, top, bottom.
+priv struct GifDone { band: GifBand, picks: Vec<u8>, box_of: Vec<[u64; 4]> }
+
+pub struct GifMaker {
+    priv w: u64,
+    priv h: u64,
+    priv out: Vec<u8>,
+    priv bands: Vec<GifBand>,
+    /// How far a point may stray, in 255ths, before it's written again.
+    priv calm: u32,
+    /// Where the last picture says how long it stays.
+    priv stays: u64,
+    priv wait: u32,
+}
+
+/// Goes round for ever. `calm`: 0 follows the film to the last bit, 12 makes small files.
+pub fn GifMaker.new(w: u32, h: u32, calm: u32) -> GifMaker fails { Error } {
+    if w == 0 || h == 0 || w > 65535 || h > 65535 { fail Error.PixelLimit { w, h } }
+    let out: Vec<u8> = Vec.with_capacity_u8(1 << 20)
+    out.push_bytes(b"GIF89a")
+    gif_enc_word(mut out, w)
+    gif_enc_word(mut out, h)
+    out.push_bytes([0x70, 0, 0])
+    out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00")
+    let bands: Vec<GifBand> = []
+    let n = std.num.clamp(h.to_u64() / 48, 1, 32)
+    for i in 0..n {
+        let (from, to) = (h.to_u64() * i / n, h.to_u64() * (i + 1) / n)
+        let size = (to - from) * w.to_u64()
+        bands.push(GifBand { from, to, shown: Vec.filled(size, 0u32), meant: Vec.filled(size, 0u32) })
+    }
+    GifMaker { w: w.to_u64(), h: h.to_u64(), out: move out, bands: move bands, calm, stays: 0, wait: 0 }
+}
+
+/// Pictures that follow, each with how long it stays in hundredths of a second. Those that go
+/// together should come together; about eight at a time.
+pub fn GifMaker.add(mut m: GifMaker, frames: Vec<Image>, stays: Vec<u32>) needs { std.tasks.Tasks } fails { Error } {
+    if frames.len() == 0 { return }
+    for f in frames { if f.w.to_u64() != m.w || f.h.to_u64() != m.h || f.pixels.len() != m.w * m.h * 4 { fail Error.Malformed } }
+    let of = gif_shared(frames, m.w, m.h)
+    let table: Vec<u8> = Vec.filled(768, 0u8)
+    for i in 0..of.len() { for c in 0..3u64 { table[i * 3 + c] = (of[i][c] + 0.5).to_u8() } }
+    let done: Vec<GifDone> = []
+    let (w, calm) = (m.w, m.calm)
+    let was = std.mem.take(mut m.bands)
+    scope {
+        let hands: Vec<std.tasks.Task<GifDone, std.tasks.NoError>> = []
+        for i in 0..was.len() { hands.push(fork { gif_rows(was[i], frames, w, of, calm) }) }
+        for t in move hands { done.push(std.tasks.Task.join_ok(move t)) }
+    }
+    let made: Vec<Vec<u8>> = []
+    scope {
+        let hands: Vec<std.tasks.Task<Vec<u8>, std.tasks.NoError>> = []
+        for i in 0..frames.len() { hands.push(fork { gif_piece(done, i, w) }) }
+        for t in move hands { made.push(std.tasks.Task.join_ok(move t)) }
+    }
+    for i in 0..frames.len() {
+        let stay = if i < stays.len() { stays[i] } else { 10 }
+        if made[i].len() == 0 {
+            // Nothing's new: the last one stays longer.
+            m.wait = std.num.min(m.wait + stay, 65535)
+            m.out[m.stays] = m.wait.to_u8()
+            m.out[m.stays + 1] = (m.wait >> 8).to_u8()
+            continue
+        }
+        m.out.push_bytes([0x21, 0xf9, 4, 0x05])
+        m.stays = m.out.len()
+        m.wait = stay
+        gif_enc_word(mut m.out, stay)
+        m.out.push_bytes([255, 0])
+        m.out.push_bytes(made[i].view_of()[0..10])
+        m.out.push_bytes(table)
+        m.out.push_bytes(made[i].view_of()[10..made[i].len()])
+    }
+    for d in move done {
+        let GifDone { band, .. } = move d
+        m.bands.push(move band)
+    }
+}
+
+pub fn GifMaker.done(move m: GifMaker) -> Vec<u8> {
+    let GifMaker { out, .. } = move m
+    out.push(0x3b)
+    out
+}
+
+/// The colours for some pictures: those of points from all of them.
+@overflow(wrap)
+priv fn gif_shared(frames: Vec<Image>, w: u64, h: u64) -> Vec<[f32; 3]> {
+    let each = w * h
+    let step = std.num.max(each * frames.len() / 400_000, 1)
+    let px: Vec<u8> = Vec.with_capacity_u8(each * frames.len() / step * 4 + 64)
+    let at: u64 = 0
+    let all = each * frames.len()
+    while at < all {
+        let p = std.bytes.load_u32_le(frames[at / each].pixels, at % each * 4) | 0xFF000000
+        px.items.push_le(p.to_u64(), 4)
+        // Not the same columns in every row.
+        at += step + (at >> 7 & 1)
+    }
+    few_palette(px, 255)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gif_far(a: u32, b: u32) -> u32 {
+    let r = (a & 255).to_i32() - (b & 255).to_i32()
+    let g = (a >> 8 & 255).to_i32() - (b >> 8 & 255).to_i32()
+    let u = (a >> 16 & 255).to_i32() - (b >> 16 & 255).to_i32()
+    std.num.max(std.num.max(r.abs(), g.abs()), u.abs()).to_u32()
+}
+
+/// Rows of a band in all pictures of a group.
+@overflow(wrap)
+priv fn gif_rows(was: GifBand, frames: Vec<Image>, w: u64, of: Vec<[f32; 3]>, calm: u32) -> GifDone {
+    let rows = was.to - was.from
+    let (shown, meant) = (was.shown.clone(), was.meant.clone())
+    let picks: Vec<u8> = Vec.filled(rows * w * frames.len(), 255u8)
+    let box_of: Vec<[u64; 4]> = []
+    let known: Vec<u16> = Vec.filled(262144, 0u16)
+    let table: Vec<u32> = []
+    for c in of { table.push((c[0] + 0.5).to_u32() | (c[1] + 0.5).to_u32() << 8 | (c[2] + 0.5).to_u32() << 16 | 0xFF000000) }
+    // What was missed goes on to the points around, in 16ths.
+    let over: Vec<i32> = Vec.filled((w + 2) * 4, 0i32)
+    let next: Vec<i32> = Vec.filled((w + 2) * 4, 0i32)
+    for f in 0..frames.len() {
+        let px = frames[f].pixels.view_of()
+        let (left, right, top, bottom) = (w, 0u64, std.u64.MAX, 0u64)
+        for i in 0..over.len() { over[i] = 0; next[i] = 0 }
+        // A few rows above are gone through as well, so that bands don't show.
+        let ahead = std.num.min(was.from, 3)
+        for y in (was.from - ahead)..was.to {
+            let own = y >= was.from
+            let line = if own { (y - was.from) * w } else { 0 }
+            let onward = y & 1 == 0
+            for n in 0..w {
+                let x = if onward { n } else { w - 1 - n }
+                let e = (x + 1) * 4
+                let p = std.bytes.load_u32_le(px, (y * w + x) * 4) | 0xFF000000
+                if own && meant[line + x] != 0 && gif_far(p, meant[line + x]) <= calm { continue }
+                let v = std.simd.i32x4.from_array([(p & 255).to_i32(), (p >> 8 & 255).to_i32(), (p >> 16 & 255).to_i32(), 0])
+                let wish = std.simd.i32x4.max(std.simd.i32x4.min(v + ((std.simd.i32x4.load_slice(over, e) + std.simd.i32x4.splat(8)) >> std.simd.i32x4.splat(4)), std.simd.i32x4.splat(255)), std.simd.i32x4.splat(0))
+                let a = wish.to_array()
+                let key = a[0].to_u64() >> 2 << 12 | a[1].to_u64() >> 2 << 6 | a[2].to_u64() >> 2
+                let k = known[key].to_u64()
+                if k == 0 { k = few_near(of, a[0].to_f32(), a[1].to_f32(), a[2].to_f32()) + 1; known[key] = k.to_u16() }
+                let c = table[k - 1]
+                let miss = wish - std.simd.i32x4.from_array([(c & 255).to_i32(), (c >> 8 & 255).to_i32(), (c >> 16 & 255).to_i32(), 0])
+                let (to, back) = if onward { (e + 4, e - 4) } else { (e - 4, e + 4) }
+                std.simd.i32x4.store_slice(std.simd.i32x4.load_slice(over, to) + miss * std.simd.i32x4.splat(7), mut over, to)
+                std.simd.i32x4.store_slice(std.simd.i32x4.load_slice(next, back) + miss * std.simd.i32x4.splat(3), mut next, back)
+                std.simd.i32x4.store_slice(std.simd.i32x4.load_slice(next, e) + miss * std.simd.i32x4.splat(4), mut next, e)
+                std.simd.i32x4.store_slice(std.simd.i32x4.load_slice(next, to) + miss, mut next, to)
+                if own {
+                    meant[line + x] = p
+                    // The same colour is there already.
+                    if shown[line + x] == c { continue }
+                    shown[line + x] = c
+                    picks[(f * rows + y - was.from) * w + x] = (k - 1).to_u8()
+                    left = std.num.min(left, x)
+                    right = std.num.max(right, x + 1)
+                    top = std.num.min(top, y)
+                    bottom = y + 1
+                }
+            }
+            std.mem.swap(mut over, mut next)
+            for i in 0..next.len() { next[i] = 0 }
+        }
+        box_of.push([left, right, top, bottom])
+    }
+    GifDone { band: GifBand { from: was.from, to: was.to, shown: move shown, meant: move meant }, picks: move picks, box_of: move box_of }
+}
+
+/// Picture `n` as a piece of the file: where it goes, and then, where its colours are to go
+/// between, its points. Nothing if nothing's new.
+priv fn gif_piece(done: Vec<GifDone>, n: u64, w: u64) -> Vec<u8> {
+    let (left, right, top, bottom) = (w, 0u64, std.u64.MAX, 0u64)
+    for d in done {
+        let b = d.box_of[n]
+        if b[1] == 0 { continue }
+        left = std.num.min(left, b[0])
+        right = std.num.max(right, b[1])
+        top = std.num.min(top, b[2])
+        bottom = std.num.max(bottom, b[3])
+    }
+    if right == 0 { return [] }
+    let picks: Vec<u8> = Vec.with_capacity_u8((right - left) * (bottom - top))
+    for d in done { for y in std.num.max(d.band.from, top)..std.num.max(std.num.min(d.band.to, bottom), std.num.max(d.band.from, top)) {
+        let at = (n * (d.band.to - d.band.from) + y - d.band.from) * w
+        picks.push_bytes(d.picks.view_of()[at + left..at + right])
+    } }
+    let out: Vec<u8> = Vec.with_capacity_u8(picks.len() / 2 + 64)
+    out.push(0x2c)
+    for v in [left, top, right - left, bottom - top] { gif_enc_word(mut out, v.to_u32()) }
+    out.push(0x87)
+    out.push(8)
+    gif_write_lzw(picks, 8, mut out)
+    out
+}
+
+/// How far two pictures are from each other, on average, in 255ths.
+@overflow(wrap)
+pub fn gif_apart(a: Image, b: Image) -> u32 {
+    let (sum, n) = (0u64, 0u64)
+    let at: u64 = 0
+    let len = std.num.min(a.pixels.len(), b.pixels.len())
+    while at + 4 <= len {
+        sum += gif_far(std.bytes.load_u32_le(a.pixels, at), std.bytes.load_u32_le(b.pixels, at)).to_u64()
+        n += 1
+        at += 52
+    }
+    (sum / std.num.max(n, 1)).to_u32()
+}
+
+/// Red and blue change places, and nothing's see-through.
+@overflow(wrap)
+pub fn swap_ends(mut i: Image) {
+    let at: u64 = 0
+    let len = i.pixels.len()
+    let (low, green, full) = (std.simd.u32x8.splat(255), std.simd.u32x8.splat(0xFF00), std.simd.u32x8.splat(0xFF000000))
+    while at + 32 <= len {
+        let v = std.simd.u32x8.load(i.pixels, at)
+        std.simd.u32x8.store((v >> std.simd.u32x8.splat(16)) & low | v & green | (v & low) << std.simd.u32x8.splat(16) | full, mut i.pixels, at)
+        at += 32
+    }
+    while at + 4 <= len {
+        let t = i.pixels[at]
+        i.pixels[at] = i.pixels[at + 2]
+        i.pixels[at + 2] = t
+        i.pixels[at + 3] = 255
+        at += 4
+    }
+}

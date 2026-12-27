@@ -154,3 +154,57 @@ priv fn put(path: [u8], words: Vec<(str, str)>, mut eye: watch.Eye, cache: [u8])
     if q.wish.to >= 0 && q.wish.to <= q.wish.from { return watch.Answer { wrong: "--to must come after --from" } }
     watch.answer(path, q, mut eye, cache)
 }
+
+const CROP: str = "--crop takes four parts in percent: left, top, width, height"
+const LOOP_VALUES: [str; 9] = ["--from", "--to", "--for", "--fps", "--size", "--crop", "--quality", "--into", "--calm"]
+
+/// `convert FILM gif`: a stretch of a film as a picture that moves.
+pub fn is_loop(first: str, rest: [Vec<u8>], at: Place) -> bool needs { std.os.Libc } {
+    if first != "convert" { return false }
+    let p = plain(rest, LOOP_VALUES)
+    p.len() == 2 && (p[1].view_of() == b"gif" || kinds.ending(p[1]) == b"gif") && kinds.of(p[0], false, false) == .Video && disk.stat(at.path(p[0])) is .Some(_)
+}
+
+pub fn loop_main(rest: [Vec<u8>], at: Place) -> u8 needs { kernel.Calls, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ipc.Messages, movie.Own } {
+    let p = plain(rest, LOOP_VALUES)
+    let path = at.path(p[0])
+    let into: Vec<u8> = if value(rest, "--into") is .Some(d) { at.path(d) } else { [] }
+    let to = if p[1].view_of() == b"gif" { ops.free_name(convert.place_for(path, into, convert.form_of(b"gif") ?? 0)) } else { at.path(p[1]) }
+    let l = watch.Loop {}
+    for name in ["--from", "--to", "--for"] { if value(rest, name) is .Some(x) {
+        let Some(t) = watch.when(std.text.from_utf8_lossy(x), 0) else { return failed("$name: ${shown(x)} isn't a time") }
+        if name == "--from" { l.from = t } else if name == "--to" { l.to = t } else { l.to = l.from + t }
+    } }
+    if value(rest, "--fps") is .Some(x) { l.fps = (try std.num.parse_f64(std.text.from_utf8_lossy(x))).ok() ?? 0.0 }
+    l.side = number_after(rest, "--size", 0)
+    if value(rest, "--crop") is .Some(x) {
+        let n: u64 = 0
+        for w in std.text.from_utf8_lossy(x).split(",") {
+            let v = (try std.num.parse_f64(w.trim().replace("%", ""))).ok() ?? -1.0
+            if v < 0.0 || v > 100.0 || n > 3 { return failed(CROP) }
+            l.part[n] = v / 100.0
+            n += 1
+        }
+        if n != 4 || l.part[2] < 0.01 || l.part[3] < 0.01 || l.part[0] + l.part[2] > 1.001 || l.part[1] + l.part[3] > 1.001 { return failed(CROP) }
+    }
+    l.calm = number_after(rest, "--calm", 4).to_u32()
+    // What doesn't change can be told apart from what does as finely as asked for.
+    let q = number_after(rest, "--quality", 0)
+    if q > 0 { l.calm = ((100 - std.num.min(q, 100)) / 5).to_u32() }
+    let Some(m) = disk.stat(path) else { return failed("${shown(path)}: it isn't there") }
+    let Some(eye) = watch.Eye.open("/proc/self/exe", false) else { return failed("there's no room to make pictures") }
+    let eye = move eye
+    let opened = try std.os.open_bytes(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)
+    let Ok(fd) = move opened else {
+        eye.close()
+        return failed("${shown(path)}: it can't be read")
+    }
+    let raw = fd.borrow().raw_fd()
+    let (d, wrong) = provide { play.Opened(raw, m.size) } { watch.moving(path, l, mut eye) }
+    eye.close()
+    std.os.close_quiet(move fd)
+    if wrong != "" { return failed("${shown(path)}: $wrong") }
+    if convert.save(to, d) != 0 { return failed("${shown(to)}: it can't be written") }
+    tell_made([], to, flag(rest, "--json"))
+    0
+}
