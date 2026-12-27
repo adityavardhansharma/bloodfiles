@@ -13,7 +13,7 @@ struct From { pic: Pic, poc: i32, long: bool }
 struct Part4 { set: Vec<u8>, d: Vec<u8>, lists: [Vec<From>; 2] }
 
 /// Everything one picture needs to be made, by whoever comes along.
-struct Job4 { pic: Pic, poc: i32, seq: Seq, parts: Vec<Part4>, holds: Vec<u32>, instead: Option<Pic> }
+struct Job4 { pic: Pic, poc: i32, seq: Seq, parts: Vec<Part4>, holds: Vec<u32>, instead: Option<Pic>, hasty: bool }
 
 /// The same as plain bytes: that's how it goes to another task.
 priv fn Job4.packed(j: Job4) -> Vec<u8> {
@@ -26,6 +26,7 @@ priv fn Job4.packed(j: Job4) -> Vec<u8> {
     for n in j.holds { w.n(n.to_u64()) }
     w.n(j.pic.slot.to_u64())
     w.n(j.poc.to_u64())
+    w.n(if j.hasty { 1 } else { 0 })
     w.bytes(j.seq.raw)
     w.n(if j.instead is .Some(_) { 1 } else { 0 })
     if j.instead is .Some(p) { w.pic(p) }
@@ -54,11 +55,17 @@ pub struct Front4 {
     /// Of the pictures before, for telling the order.
     msb: i32, lsb: i32, last_num: u32, last_off: i32, last_kept: u32, all_new: bool
     ahead: u64, used: u64
+    /// Whether edges stay as they are: quicker, and good enough for tiny pictures.
+    pub hasty: bool
+    /// Which part of the ground is ours.
+    lane: u64, lanes: u64, many: u64
     pub out: Vec<Shown>, started: bool
 }
 
 /// `ahead`: how many pictures there may be besides those that are kept: being made, being shown.
-pub fn Front4.new(ahead: u64) -> Front4 { Front4 { ahead, used: 0, seqs: Map.new(), sets: Map.new(), kept: [], waits: [], room: [], size: (0, 0, false), job: .None, head: Head {}, time: 0, msb: 0, lsb: 0, last_num: 0, last_off: 0, last_kept: 0, all_new: false, out: [], started: false } }
+pub fn Front4.new(ahead: u64) -> Front4 { Front4.lane(ahead, 0, 1) }
+/// One of several that work side by side: number `lane` of `lanes`.
+pub fn Front4.lane(ahead: u64, lane: u64, lanes: u64) -> Front4 { Front4 { ahead, used: 0, hasty: false, lane, lanes, many: 0, seqs: Map.new(), sets: Map.new(), kept: [], waits: [], room: [], size: (0, 0, false), job: .None, head: Head {}, time: 0, msb: 0, lsb: 0, last_num: 0, last_off: 0, last_kept: 0, all_new: false, out: [], started: false } }
 
 /// One unit of the stream; a whole picture's job as soon as the next one begins.
 pub fn Front4.unit(mut f: Front4, u: [u8], time: i64, pool: Pool) -> Option<Vec<u8>> needs { Own } fails { film.Trouble } {
@@ -123,6 +130,9 @@ pub fn Front4.flush(mut f: Front4, pool: Pool) -> Option<Vec<u8>> needs { Own } 
     move j
 }
 
+/// Nothing more: when this is over, nobody is at work on any of its pictures.
+pub fn Front4.end(mut f: Front4, pool: Pool) needs { Own } { for p in f.room { pool.left(p.slot) } }
+
 priv fn Front4.begin(mut f: Front4, h: Head, s: Seq, time: i64, pool: Pool) needs { Own } fails { film.Trouble } {
     if h.fresh {
         f.show_all()
@@ -162,18 +172,21 @@ priv fn Front4.begin(mut f: Front4, h: Head, s: Seq, time: i64, pool: Pool) need
     // As many as are kept at most, those being made and those being shown; but only when needed.
     let full = f.room.len() >= s.room + f.ahead
     while !known {
-        let got = pool.take(full)
+        let got = pool.take(f.room, full)
         if got is .None {
             if full { fail film.Trouble.Broken }
             let mbs = s.mw * s.mh
-            let p = Pic.new(s.mw * 16, s.mh * 16, [1, 1], s.grey, mbs * 64, mbs * 4, 0, pool.add(), pool.at - POOL_AT + PICS_AT + f.used, s.bd > 8 || s.bdc > 8)
+            let share = (GROUND - PICS_AT) / f.lanes & ~0x1F_FFFFu64
+            if f.many >= PLACES / f.lanes { fail film.Trouble.Unsupported }
+            slot = (f.lane * (PLACES / f.lanes) + f.many).to_u32()
+            f.many += 1
+            let p = Pic.new(s.mw * 16, s.mh * 16, [1, 1], s.grey, mbs * 64, mbs * 4, 0, slot, pool.at - POOL_AT + PICS_AT + f.lane * share + f.used, s.bd > 8 || s.bdc > 8)
             f.used += p.size + 0x1F_FFFF & ~0x1F_FFFFu64
-            if f.used > GROUND - PICS_AT { fail film.Trouble.Unsupported }
+            if f.used > share { fail film.Trouble.Unsupported }
             let _ = Own.madvise(p.base, p.size, 14)
             f.room.push(p)
             continue
         }
-        // One of an earlier size stays taken for good.
         slot = got ?? 0
         for p in f.room { if p.slot == slot {
             pic = p
@@ -190,7 +203,7 @@ priv fn Front4.begin(mut f: Front4, h: Head, s: Seq, time: i64, pool: Pool) need
     }
     // It's held while it's made, and once more until it's shown.
     pool.hold(slot)
-    f.job = .Some(Job4 { pic, poc, seq: s.clone(), parts: [], holds: if instead is .Some(i) { [i.slot] } else { [] }, instead })
+    f.job = .Some(Job4 { pic, poc, seq: s.clone(), parts: [], holds: if instead is .Some(i) { [i.slot] } else { [] }, instead, hasty: f.hasty })
 }
 
 /// Which one in the order of showing this is.

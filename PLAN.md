@@ -716,4 +716,4 @@ A player without a window, for whoever can only look at single pictures. (Asked 
 - **Differences.** Two moments side by side with what changed marked.
 - **Budget.** `--budget N` chooses how many pictures and how large, so that they cost about N tokens.
 - **Films as they are.** For models that take video: a stretch cut out without encoding it anew.
-- **Forms.** Sheets or single files; Markdown or JSON; and a server that speaks MCP, with a place in the film that's kept between calls.
+- **Forms.** Sheets or single files, words or JSON, all from one command. No server: any agent with a shell runs it and opens the pictures it names; what was found out about a film is kept on the disk, so the next question is answered at once.
