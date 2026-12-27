@@ -1,0 +1,79 @@
+/// The same encoder on all processors: rows are filtered and made small in stretches, and put
+/// together to one stream again.
+namespace image.png
+
+/// Stretches shorter than this aren't worth it, and cost size: each begins without a past.
+priv const STRETCH: u64 = 1 << 20
+
+priv struct Strip { chunk: Vec<u8>, sum: u32, n: u64 }
+
+pub fn encode_wide(source: view image.Image) -> Vec<u8> needs { std.tasks.Tasks } fails { image.Error } {
+    let (w, h) = (source.w.to_u64(), source.h.to_u64())
+    let _ = image.source_bytes(source, image.MAX_RASTER_PIXELS)?
+    let rgb = pixels_opaque(source.pixels.view_of())
+    let stride = 1 + w * (if rgb { 3 } else { 4 })
+    let parts = std.num.min(std.num.min(stride * h / STRETCH, h), 64)
+    if parts < 2 { return encode(source)? }
+    let px: view Vec<u8> = source.pixels
+    let strips: Vec<Strip> = []
+    scope {
+        let hands: Vec<std.tasks.Task<Strip, std.tasks.NoError>> = []
+        for i in 0..parts { hands.push(fork { strip(px, w * 4, stride, rgb, h * i / parts, h * (i + 1) / parts, i + 1 == parts) }) }
+        for t in move hands { strips.push(std.tasks.Task.join_ok(move t)) }
+    }
+    let size: u64 = 128
+    for s in strips { size += s.chunk.len() }
+    let out: Vec<u8> = Vec.with_capacity_u8(size)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr = [0u8; 13]
+    std.bytes.store_u32_le_slice(mut ihdr, 0, source.w.swap_bytes())
+    std.bytes.store_u32_le_slice(mut ihdr, 4, source.h.swap_bytes())
+    ihdr[8] = 8
+    ihdr[9] = if rgb { 2 } else { 6 }
+    chunk(mut out, b"IHDR", ihdr)
+    let sum: u32 = 1
+    for s in strips {
+        out.push_bytes(s.chunk)
+        sum = flate.adler_of(sum, s.sum, s.n)
+    }
+    let end: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut end, 0, sum.swap_bytes())
+    chunk(mut out, b"IDAT", end)
+    chunk(mut out, b"IEND", [])
+    out
+}
+
+/// Rows `a` to `b` as a piece of the file.
+priv fn strip(px: Vec<u8>, row: u64, stride: u64, rgb: bool, a: u64, b: u64, last: bool) -> Strip {
+    let raw: Vec<u8> = Vec.filled(stride * (b - a), 0)
+    let p = px.view_of()
+    let hint: u8 = 2
+    for y in a..b {
+        let cur = p[(y * row)..((y + 1) * row)]
+        let up = if y == 0 { p[0..0] } else { p[((y - 1) * row)..(y * row)] }
+        if y > 0 {
+            let tag = try_same_row_tag(cur, up, rgb)
+            if tag != 255 {
+                raw[(y - a) * stride] = tag
+                hint = tag
+                continue
+            }
+        }
+        let dst = raw.slice_mut((y - a) * stride, (y - a + 1) * stride)
+        hint = filter_row_hint(cur, up, rgb, hint, mut dst)
+    }
+    let made: Vec<u8> = Vec.with_capacity_u8(raw.len() / 2 + 64)
+    std.compress.deflate.deflate_level_into(raw, 6, mut made)
+    if !last {
+        let joiner = flate.Joiner.new()
+        let _ = joiner.open_end(mut made)
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(made.len() + 14)
+    push32(mut out, made.len() + (if a == 0 { 2 } else { 0 }))
+    out.push_bytes(b"IDAT")
+    if a == 0 { out.push_bytes([0x78, 0x9C]) }
+    out.push_bytes(made)
+    let crc = std.hash.crc32(out.view_of()[4..out.len()])
+    push32(mut out, crc.to_u64())
+    Strip { chunk: move out, sum: std.compress.deflate.adler32(raw), n: raw.len() }
+}
