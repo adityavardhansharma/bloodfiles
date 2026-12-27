@@ -1,0 +1,465 @@
+/// Where the blocks of an H.265 picture are copied from (sections 8.5.3.2 and 8.5.3.3).
+namespace movie
+
+/// A movement: for each list how far, in quarters of a point (two numbers of sixteen bits), and
+/// which picture, or none (-1).
+@derive(Copy)
+struct Move5 { v: [u32; 2] = [0; 2], r: [i8; 2] = [-1; 2] }
+
+@inline(always)
+priv fn o_g8(mem: World, p: u64) -> u8 { mem.v[p & SEA] }
+@inline(always)
+priv fn o_p8(mut mem: World, p: u64, v: u8) { mem.v[p & SEA] = v }
+@inline(always)
+priv fn o_g16(mem: World, p: u64) -> u16 { std.bytes.load_u16_le(mem.v, p & SEA) }
+@inline(always)
+priv fn o_p16(mut mem: World, p: u64, v: u16) { std.bytes.store_u16_le_slice(mut mem.v, p & SEA, v) }
+@inline(always)
+priv fn o_g32(mem: World, p: u64) -> u32 { std.bytes.load_u32_le(mem.v, p & SEA) }
+@inline(always)
+priv fn o_p32(mut mem: World, p: u64, v: u32) { std.bytes.store_u32_le_slice(mut mem.v, p & SEA, v) }
+@inline(always)
+priv fn o_g64(mem: World, p: u64) -> u64 { std.bytes.load_u64_le(mem.v, p & SEA) }
+@inline(always)
+priv fn o_p64(mut mem: World, p: u64, v: u64) { std.bytes.store_u64_le_slice(mut mem.v, p & SEA, v) }
+
+@inline(always)
+@overflow(wrap)
+priv fn x_of(v: u32) -> i32 { v.to_i16().to_i32() }
+@inline(always)
+@overflow(wrap)
+priv fn y_of(v: u32) -> i32 { (v >> 16).to_i16().to_i32() }
+@inline(always)
+@overflow(wrap)
+priv fn move_of(x: i32, y: i32) -> u32 { x.to_u32() & 0xFFFF | y.to_u32() << 16 }
+
+/// The movement of the square at `x`, `y`.
+@inline(always)
+@overflow(wrap)
+priv fn Make5.move_at(h: Make5, mem: World, x: u64, y: u64) -> Move5 {
+    let k = (y >> 2) * h.mw + (x >> 2)
+    let (v, r) = (o_g64(mem, h.mv + k * 8), o_g16(mem, h.rf + k * 2))
+    Move5 { v: [(v & 0xFFFFFFFF).to_u32(), (v >> 32).to_u32()], r: [(r & 255).to_u8().to_i8(), (r >> 8).to_u8().to_i8()] }
+}
+
+@inline(always)
+priv fn Move5.none(m: Move5) -> bool { m.r[0] < 0 && m.r[1] < 0 }
+
+/// What isn't pointed at doesn't count.
+@inline(always)
+priv fn Move5.same(a: Move5, b: Move5) -> bool { a.r[0] == b.r[0] && a.r[1] == b.r[1] && (a.r[0] < 0 || a.v[0] == b.v[0]) && (a.r[1] < 0 || a.v[1] == b.v[1]) }
+
+/// Notes for others what a slice points at, and for us where those pictures lie.
+@overflow(wrap)
+fn Make5.tell_slice(mut h: Make5, mut mem: World) {
+    let to = h.slices + (h.now.to_u64() - 1) * SLICE5
+    h.no_later = true
+    for l in 0..2u64 { for i in 0..16u64 {
+        let (poc, slot): (i32, u32) = (0, 0xFFFF)
+        if i < h.lists[l].len() {
+            let f = h.lists[l][i]
+            poc = f.poc
+            slot = f.pic.slot | (if f.long { 0x10000u32 } else { 0 })
+            if poc > h.poc { h.no_later = false }
+            let p = h.room + R5_PICS + l * 512 + i * 32
+            o_p64(mut mem, p, f.pic.y)
+            o_p64(mut mem, p + 8, f.pic.u)
+            o_p64(mut mem, p + 16, f.pic.v)
+            o_p64(mut mem, p + 24, f.pic.done)
+        }
+        o_p32(mut mem, to + l * 128 + i * 8, poc.to_u32())
+        o_p32(mut mem, to + l * 128 + i * 8 + 4, slot)
+        o_p32(mut mem, h.room + R5_KNOWN + l * 64 + i * 4, 0)
+    } }
+    if h.head.motion && h.head.kind != I && h.head.col_at < h.lists[h.head.col].len() {
+        let f = h.lists[h.head.col][h.head.col_at]
+        if h.col.done != f.pic.done || h.seen_col == 0 {
+            h.col = f.pic
+            h.seen_col = 0
+        }
+        h.col_poc = f.poc
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn short8(v: i32) -> i32 { if v < -128 { -128 } else if v > 127 { 127 } else { v } }
+@inline
+@overflow(wrap)
+priv fn short16(v: i32) -> i32 { if v < -32768 { -32768 } else if v > 32767 { 32767 } else { v } }
+
+/// A movement over `from` steps in time made one over `to`.
+@overflow(wrap)
+priv fn scaled(v: u32, from: i32, to: i32) -> u32 {
+    let (td, tb) = (short8(from), short8(to))
+    if td == 0 { return v }
+    let t = (16384 + (td / 2).abs()) / td
+    let k = film.clamp(-4096, 4095, tb * t + 32 >> 6)
+    let (x, y) = (k * x_of(v), k * y_of(v))
+    let (a, b) = ((x.abs() + 127 >> 8), (y.abs() + 127 >> 8))
+    move_of(short16(if x < 0 { 0 - a } else { a }), short16(if y < 0 { 0 - b } else { b }))
+}
+
+/// The movement of the picture before at the same place, or right behind it; `list`, `r`: which
+/// picture it should lead to.
+@overflow(wrap)
+priv fn Make5.before(mut h: Make5, mem: World, x: u64, y: u64, w: u64, n: u64, list: u64, r: u64) -> Option<u32> needs { std.Unsafe, Near, Own } {
+    let (bx, by) = (x + w, y + n)
+    if by >> h.log == y >> h.log && by < h.h && bx < h.w {
+        let got = h.before_at(mem, bx & ~15u64, by & ~15u64, list, r)
+        if got is .Some(_) { return got }
+    }
+    h.before_at(mem, x + w / 2 & ~15u64, y + n / 2 & ~15u64, list, r)
+}
+
+@overflow(wrap)
+priv fn Make5.before_at(mut h: Make5, mem: World, x: u64, y: u64, list: u64, r: u64) -> Option<u32> needs { std.Unsafe, Near, Own } {
+    let c = h.col
+    let row = (y >> h.log).to_u32() + 1
+    if h.seen_col < row { h.seen_col = c.wait(1, row) }
+    let k = (y >> 2) * h.mw + (x >> 2)
+    let refs = o_g16(mem, c.refs + k * 2)
+    if refs == 0xFFFF { return .None }
+    let l: u64 = if refs & 0x80 != 0 { 1 } else if refs & 0x8000 != 0 { 0 } else if h.no_later { list } else { 1 - h.head.col }
+    let at = (y >> h.log) * h.bw + (x >> h.log)
+    let blocks = h.bw * h.bh
+    let mn = h.mw * (h.h / 4)
+    let first = c.extra + mn + 15 & ~15u64
+    let slices = first + blocks * 2 + 63 & ~63u64
+    let one = slices + std.num.min(o_g16(mem, first + at * 2).to_u64(), SLICES5 - 1) * SLICE5 + l * 128 + (refs >> (l * 8).to_u16() & 15).to_u64() * 8
+    let poc = o_g32(mem, one).to_i32()
+    let long = o_g32(mem, one + 4) & 0x10000 != 0
+    let own = h.lists[list][r]
+    if own.long != long { return .None }
+    let v = o_g32(mem, c.mv + k * 8 + l * 4)
+    let (from, to) = (h.col_poc - poc, h.poc - own.poc)
+    .Some(if long || from == to || from == 0 { v } else { scaled(v, from, to) })
+}
+
+/// A part that moves as one beside it does. `x`, `y`, `w`, `n`: the part; `cx`, `cy`, `log`: its
+/// block; `i`: which part it is.
+@overflow(wrap)
+fn Make5.joined(mut h: Make5, mut mem: World, x: u64, y: u64, w: u64, n: u64, cx: u64, cy: u64, log: u64, i: u64) needs { std.Unsafe, Near, Own } fails { film.Trouble } {
+    let which: u64 = 0
+    if h.head.most > 1 && h.a.bin(N_JOIN_AT) == 1 {
+        which = 1
+        while which < h.head.most - 1 && h.a.even() == 1 { which += 1 }
+    }
+    let m = if h.set.merge > 2 && log == 3 { h.beside_move(mem, cx, cy, 8, 8, 0, 0, which) } else { h.beside_move(mem, x, y, w, n, i, h.part, which) }
+    if m.r[0] >= 0 && m.r[1] >= 0 && w + n == 12 { m.r[1] = -1 }
+    h.moved(mut mem, x, y, w, n, m)?
+}
+
+/// The `which`th of those a part can join.
+@overflow(wrap)
+priv fn Make5.beside_move(mut h: Make5, mem: World, x: u64, y: u64, w: u64, n: u64, i: u64, part: u32, which: u64) -> Move5 needs { std.Unsafe, Near, Own } {
+    let all: [Move5; 6] = [Move5 {}; 6]
+    let many: u64 = 0
+    let m = h.side - 1
+    let pl = h.set.merge.to_u64()
+    let left = x & m != 0 || h.has_l
+    let up = y & m != 0 || h.has_a
+    let (ax, ay) = (x >> pl, y >> pl)
+    // To the left, at the lower end.
+    let (a1, has_a1): (Move5, bool) = (Move5 {}, false)
+    if left && !(i == 1 && (part == 2 || part == 6 || part == 7)) && !(x - 1 >> pl == ax && y + n - 1 >> pl == ay) {
+        a1 = h.move_at(mem, x - 1, y + n - 1)
+        has_a1 = !a1.none()
+        if has_a1 {
+            if which == 0 { return a1 }
+            all[0] = a1
+            many = 1
+        }
+    }
+    // Above, at the right end.
+    let (b1, has_b1): (Move5, bool) = (Move5 {}, false)
+    if up && !(i == 1 && (part == 1 || part == 4 || part == 5)) && !(x + w - 1 >> pl == ax && y - 1 >> pl == ay) {
+        b1 = h.move_at(mem, x + w - 1, y - 1)
+        has_b1 = !b1.none()
+        if has_b1 && !(has_a1 && b1.same(a1)) {
+            if which == many { return b1 }
+            all[many] = b1
+            many += 1
+        }
+    }
+    // Beyond that corner.
+    if up && !(x + w >> pl == ax && y - 1 >> pl == ay) && h.there(x + w, y - 1, x, y) {
+        let b = h.move_at(mem, x + w, y - 1)
+        if !b.none() && !(has_b1 && b.same(b1)) {
+            if which == many { return b }
+            all[many] = b
+            many += 1
+        }
+    }
+    // Below the left.
+    if left && !(x - 1 >> pl == ax && y + n >> pl == ay) && h.there(x - 1, y + n, x, y) {
+        let b = h.move_at(mem, x - 1, y + n)
+        if !b.none() && !(has_a1 && b.same(a1)) {
+            if which == many { return b }
+            all[many] = b
+            many += 1
+        }
+    }
+    // The corner above the left.
+    if many < 4 && !(x - 1 >> pl == ax && y - 1 >> pl == ay) && (if x & m != 0 { up } else if y & m != 0 { left } else { h.has_c }) {
+        let b = h.move_at(mem, x - 1, y - 1)
+        if !b.none() && !(has_a1 && b.same(a1)) && !(has_b1 && b.same(b1)) {
+            if which == many { return b }
+            all[many] = b
+            many += 1
+        }
+    }
+    let two = h.head.kind == B
+    if h.head.motion && many < h.head.most {
+        let b = Move5 {}
+        if h.before(mem, x, y, w, n, 0, 0) is .Some(v) {
+            b.v[0] = v
+            b.r[0] = 0
+        }
+        if two && h.before(mem, x, y, w, n, 1, 0) is .Some(v) {
+            b.v[1] = v
+            b.r[1] = 0
+        }
+        if !b.none() {
+            if which == many { return b }
+            all[many] = b
+            many += 1
+        }
+    }
+    // Halves of two of them put together.
+    if two && many > 1 && many < h.head.most {
+        let had = many
+        let pairs: [(u64, u64); 12] = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1), (0, 3), (3, 0), (1, 3), (3, 1), (2, 3), (3, 2)]
+        for k in 0..(had * (had - 1)) {
+            if many >= h.head.most { break }
+            let (a, b) = (all[pairs[k].0], all[pairs[k].1])
+            if a.r[0] < 0 || b.r[1] < 0 { continue }
+            let (p, q) = (h.lists[0][a.r[0].to_u64() & 15], h.lists[1][b.r[1].to_u64() & 15])
+            if p.pic.slot == q.pic.slot && p.poc == q.poc && a.v[0] == b.v[1] { continue }
+            let c = Move5 { v: [a.v[0], b.v[1]], r: [a.r[0], b.r[1]] }
+            if which == many { return c }
+            all[many] = c
+            many += 1
+        }
+    }
+    // The rest stand still.
+    let most = if two { std.num.min(h.head.many[0], h.head.many[1]) } else { h.head.many[0] }
+    let k = which - many
+    let r: i8 = if k < most { k.to_i8() } else { 0 }
+    Move5 { v: [0, 0], r: [r, if two { r } else { -1 }] }
+}
+
+/// One part of a block that's copied; whether it's a whole one that joined another.
+@overflow(wrap)
+fn Make5.piece_of(mut h: Make5, mut mem: World, x: u64, y: u64, w: u64, n: u64, cx: u64, cy: u64, log: u64, deep: u64, i: u64) -> bool needs { std.Unsafe, Near, Own } fails { film.Trouble } {
+    let k = (y >> 2) * h.mw + (x >> 2)
+    if x != cx { for j in 0..(n >> 2) { o_p8(mut mem, h.edge + k + j * h.mw, o_g8(mem, h.edge + k + j * h.mw) | EDGE_PL) } }
+    if y != cy { for j in 0..(w >> 2) { o_p8(mut mem, h.edge + k + j, o_g8(mem, h.edge + k + j) | EDGE_PA) } }
+    if h.a.bin(N_JOIN) == 1 {
+        h.joined(mut mem, x, y, w, n, cx, cy, log, i)?
+        return h.part == 0
+    }
+    // One list or both.
+    let way: u32 = 0
+    if h.head.kind == B {
+        if w + n != 12 && h.a.bin(N_WAY + deep) == 1 { way = 2 } else { way = h.a.bin(N_WAY + 4) }
+    }
+    let m = Move5 {}
+    for l in 0..2u64 {
+        if way != 2 && way.to_u64() != l { continue }
+        let many = h.head.many[l]
+        let r: u64 = 0
+        if many > 1 {
+            while r < many - 1 && r < 2 && h.a.bin(N_REF + r) == 1 { r += 1 }
+            if r == 2 { while r < many - 1 && h.a.even() == 1 { r += 1 } }
+        }
+        let v = if l == 1 && h.head.no_mvd && way == 2 { 0u32 } else { h.apart() }
+        let second = h.a.bin(N_PICK) == 1
+        if r >= h.lists[l].len() { fail film.Trouble.Broken }
+        let g = h.likely_move(mem, x, y, w, n, l, r, second)
+        m.r[l] = r.to_i8()
+        m.v[l] = move_of(x_of(g) + x_of(v), y_of(g) + y_of(v))
+    }
+    h.moved(mut mem, x, y, w, n, m)?
+    false
+}
+
+/// How far a movement is from what was likely.
+@overflow(wrap)
+priv fn Make5.apart(mut h: Make5) -> u32 {
+    let (x0, y0) = (h.a.bin(N_MOVE0) == 1, h.a.bin(N_MOVE0) == 1)
+    let x1 = x0 && h.a.bin(N_MOVE1) == 1
+    let y1 = y0 && h.a.bin(N_MOVE1) == 1
+    let x = if x0 { h.length(x1) } else { 0 }
+    let y = if y0 { h.length(y1) } else { 0 }
+    move_of(x, y)
+}
+
+@overflow(wrap)
+priv fn Make5.length(mut h: Make5, more: bool) -> i32 {
+    let v: i32 = 1
+    if more {
+        let k: u32 = 1
+        v = 2
+        while k < 16 && h.a.even() == 1 {
+            v += 1i32 << k.to_i32()
+            k += 1
+        }
+        v += h.a.evens(k).to_i32()
+    }
+    if h.a.even() == 1 { 0 - v } else { v }
+}
+
+/// What a movement in list `l` to picture `r` is likely to be: the first or the second of what's
+/// found to the left, above, and in the picture before.
+@overflow(wrap)
+priv fn Make5.likely_move(mut h: Make5, mem: World, x: u64, y: u64, w: u64, n: u64, l: u64, r: u64, second: bool) -> u32 needs { std.Unsafe, Near, Own } {
+    let m = h.side - 1
+    let left = x & m != 0 || h.has_l
+    let up = y & m != 0 || h.has_a
+    let none = Move5 {}
+    // Below the left and on the left; behind the right above, above, and at the corner.
+    let a0 = if left && h.there(x - 1, y + n, x, y) { h.move_at(mem, x - 1, y + n) } else { none }
+    let a1 = if left { h.move_at(mem, x - 1, y + n - 1) } else { none }
+    let some = !a0.none() || !a1.none()
+    let a: Option<u32> = .None
+    if some {
+        a = or5(h.straight(a0, l, r), h.straight(a1, l, r))
+        if a is .None { a = or5(h.bent(a0, l, r), h.bent(a1, l, r)) }
+    }
+    let b0 = if up && h.there(x + w, y - 1, x, y) { h.move_at(mem, x + w, y - 1) } else { none }
+    let b1 = if up { h.move_at(mem, x + w - 1, y - 1) } else { none }
+    let b2 = if if x & m != 0 { up } else if y & m != 0 { left } else { h.has_c } { h.move_at(mem, x - 1, y - 1) } else { none }
+    let b = or5(or5(h.straight(b0, l, r), h.straight(b1, l, r)), h.straight(b2, l, r))
+    if !some {
+        if b is .Some(_) { a = b }
+        b = or5(or5(h.bent(b0, l, r), h.bent(b1, l, r)), h.bent(b2, l, r))
+    }
+    let (list, many): ([u32; 3], u64) = ([0; 3], 0)
+    if a is .Some(v) {
+        list[0] = v
+        many = 1
+    }
+    if b is .Some(v) { if many == 0 || list[0] != v {
+        list[many] = v
+        many += 1
+    } }
+    let want: u64 = if second { 1 } else { 0 }
+    if many < 2 && many <= want && h.head.motion { if h.before(mem, x, y, w, n, l, r) is .Some(v) {
+        list[many] = v
+        many += 1
+    } }
+    list[want]
+}
+
+@inline(always)
+priv fn or5(a: Option<u32>, b: Option<u32>) -> Option<u32> { if a is .Some(_) { a } else { b } }
+
+/// A movement that leads to the very picture that's wanted, in either list.
+@inline
+@overflow(wrap)
+priv fn Make5.straight(h: Make5, m: Move5, l: u64, r: u64) -> Option<u32> {
+    let want = h.lists[l][r].poc
+    for k in [l, 1 - l] { if m.r[k] >= 0 && h.lists[k][m.r[k].to_u64() & 15].poc == want { return .Some(m.v[k]) } }
+    .None
+}
+/// One that leads elsewhere, made as long as it should be.
+@overflow(wrap)
+priv fn Make5.bent(h: Make5, m: Move5, l: u64, r: u64) -> Option<u32> {
+    let want = h.lists[l][r]
+    for k in [l, 1 - l] {
+        if m.r[k] < 0 { continue }
+        let o = h.lists[k][m.r[k].to_u64() & 15]
+        if o.long != want.long { continue }
+        if o.long || o.poc == want.poc { return .Some(m.v[k]) }
+        let from = h.poc - o.poc
+        return .Some(scaled(m.v[k], if from == 0 { 1 } else { from }, h.poc - want.poc))
+    }
+    .None
+}
+
+/// Writes a part's movement down and copies its points.
+@overflow(wrap)
+priv fn Make5.moved(mut h: Make5, mut mem: World, x: u64, y: u64, w: u64, n: u64, m: Move5) needs { std.Unsafe, Near, Own } fails { film.Trouble } {
+    let k = (y >> 2) * h.mw + (x >> 2)
+    let v = (if m.r[0] >= 0 { m.v[0] } else { 0 }).to_u64() | (if m.r[1] >= 0 { m.v[1] } else { 0 }).to_u64() << 32
+    let r = m.r[0].to_u8().to_u64() | m.r[1].to_u8().to_u64() << 8
+    let four = r * 0x1000100010001
+    let (cw, cn) = (w >> 2, n >> 2)
+    for j in 0..cn {
+        let (p, q) = (h.mv + (k + j * h.mw) * 8, h.rf + (k + j * h.mw) * 2)
+        for i in 0..cw { o_p64(mut mem, p + i * 8, v) }
+        let i: u64 = 0
+        while i + 4 <= cw {
+            o_p64(mut mem, q + i * 2, four)
+            i += 4
+        }
+        for i in i..cw { o_p16(mut mem, q + i * 2, r.to_u16()) }
+    }
+    for l in 0..2u64 { if m.r[l] >= 0 && m.r[l].to_u64() >= h.lists[l].len() { fail film.Trouble.Broken } }
+    if m.r[0] < 0 && m.r[1] < 0 { fail film.Trouble.Broken }
+    h.fetch(mut mem, x, y, w, n, m)
+}
+
+/// Copies the points of a part from one picture or two.
+@overflow(wrap)
+priv fn Make5.fetch(mut h: Make5, mut mem: World, x: u64, y: u64, w: u64, n: u64, m: Move5) needs { std.Unsafe, Near, Own } {
+    let both = m.r[0] >= 0 && m.r[1] >= 0
+    let (a, b) = (h.room + R5_FIRST, h.room + R5_SECOND)
+    let one: u64 = if m.r[0] >= 0 { 0 } else { 1 }
+    let from: [[u64; 3]; 2] = [[0; 3]; 2]
+    let part: [[u64; 4]; 2] = [[0; 4]; 2]
+    for l in 0..2u64 {
+        if m.r[l] < 0 { continue }
+        let r = m.r[l].to_u64()
+        let (px, py) = ((x * 4).to_i64() + x_of(m.v[l]).to_i64(), (y * 4).to_i64() + y_of(m.v[l]).to_i64())
+        let (iw, ih) = (h.w.to_i64(), h.h.to_i64())
+        // Beyond the edges everything's the same: no need to go far.
+        let (nw, nn) = (w.to_i64(), n.to_i64())
+        let ix = std.num.clamp(px >> 2, -8 - nw, iw + 7)
+        let iy = std.num.clamp(py >> 2, -8 - nn, ih + 7)
+        let low = std.num.max(iy + nn + 4, 1)
+        let need: u32 = if low > ih - 8 { ALL_DONE } else { low.to_u32() }
+        let known = h.room + R5_KNOWN + l * 64 + r * 4
+        let p = h.room + R5_PICS + l * 512 + r * 32
+        if o_g32(mem, known) < need { o_p32(mut mem, known, Pic { done: o_g64(mem, p + 24) }.wait(0, need)) }
+        let two = h.two.to_i64()
+        from[l][0] = o_g64(mem, p) + (iy * h.ys.to_i64() + ix * two).to_u64()
+        let cx = std.num.clamp(px >> 3, -8 - nw / 2, iw / 2 + 7)
+        let cy = std.num.clamp(py >> 3, -8 - nn / 2, ih / 2 + 7)
+        let c = (cy * h.cs.to_i64() + cx * two).to_u64()
+        from[l][1] = o_g64(mem, p + 8) + c
+        from[l][2] = o_g64(mem, p + 16) + c
+        part[l] = [(px & 3).to_u64(), (py & 3).to_u64(), (px & 7).to_u64(), (py & 7).to_u64()]
+    }
+    let half = h.room + R5_HALF
+    for c in 0..(if h.grey { 1u64 } else { 3 }) {
+        let (to, ts) = h.spot(c, x, y)
+        let s: u64 = if c == 0 { 0 } else { 1 }
+        let (w, n) = (w >> s, n >> s)
+        let bd = (if c == 0 { h.seq.bd } else { h.seq.bdc }).to_i32()
+        let (fx, fy) = (part[one][2 * s], part[one][2 * s + 1])
+        if !both && !h.head.weighted && fx | fy == 0 {
+            movie.copy5.plain(mut mem, to, ts, from[one][c], ts, w, n, h.wide)
+            continue
+        }
+        let first = from[one][c]
+        if c == 0 {
+            if h.wide { movie.copy5.bright16(mut mem, a, first, ts, w, n, fx, fy, half, bd) } else { movie.copy5.bright8(mut mem, a, first, ts, w, n, fx, fy, half) }
+            if both { if h.wide { movie.copy5.bright16(mut mem, b, from[1][0], ts, w, n, part[1][0], part[1][1], half, bd) } else { movie.copy5.bright8(mut mem, b, from[1][0], ts, w, n, part[1][0], part[1][1], half) } }
+        } else {
+            if h.wide { movie.copy5.tint16(mut mem, a, first, ts, w, n, fx, fy, half, bd) } else { movie.copy5.tint8(mut mem, a, first, ts, w, n, fx, fy, half) }
+            if both { if h.wide { movie.copy5.tint16(mut mem, b, from[1][c], ts, w, n, part[1][2], part[1][3], half, bd) } else { movie.copy5.tint8(mut mem, b, from[1][c], ts, w, n, part[1][2], part[1][3], half) } }
+        }
+        if !h.head.weighted {
+            movie.copy5.lay(mut mem, to, ts, a, if both { b } else { 0 }, w, n, bd, h.wide)
+            continue
+        }
+        let by = (if c == 0 { h.head.shift } else { h.head.shift_c }) + 14 - bd
+        let k = h.head.weights[one][m.r[one].to_u64()]
+        if both {
+            let q = h.head.weights[1][m.r[1].to_u64()]
+            movie.copy5.weigh(mut mem, to, ts, a, b, w, n, bd, h.wide, Mix { a: k[2 * c], b: q[2 * c], by: by + 1, add: k[2 * c + 1] + q[2 * c + 1] + 1 << by })
+        } else { movie.copy5.weigh(mut mem, to, ts, a, 0, w, n, bd, h.wide, Mix { a: k[2 * c], b: 0, by, add: k[2 * c + 1] }) }
+    }
+}
