@@ -1,0 +1,179 @@
+/// The ears of a player: sound is read, decoded, shaped and given to the desktop a little ahead,
+/// and what is really heard tells everyone what time it is.
+namespace play
+
+/// Where the desktop takes sound, and the pass for it.
+pub struct Outlet { pub socket: str, pub cookie: Vec<u8>, pub name: str, pub sink: str = "" }
+
+/// Plays the deck's sound until it says stop.
+pub fn listen(deck: std.sync.Shared<std.sync.Mutex<Deck>>, to: Outlet) needs { tape.Source, ipc.Messages, std.os.Libc, std.sys.Clock } {
+    let got = try tape.open()
+    let Ok(t) = move got else { return }
+    let t = move t
+    let mouth: Option<speaker.Speaker> = .None
+    let ear: Option<Ear> = .None
+    let (jump, renew, track): (u64, u64, i64) = (0, 0, -1)
+    let form = sound.Form.new(48000, 2)
+    let pace = sound.Tempo.new(1.0, 48000, 2)
+    // What's ready to be given, and how much of it was.
+    let ready: Vec<f32> = []
+    let given: u64 = 0
+    // The time of the first sound given since the last jump, and of the next packet.
+    let (first, begun, next, from): (i64, bool, i64, i64) = (0, false, 0, 0)
+    let (primed, over): (bool, bool) = (false, false)
+    let asked: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        let s = std.sync.Shared.with_mutex<Deck, Stand>(deck, |mut d: Deck| d.stand(now))
+        if s.quit { break }
+        if s.jumps != jump || s.renews != renew {
+            let jumped = s.jumps != jump
+            jump = s.jumps
+            renew = s.renews
+            if s.sound != track {
+                ear = .None
+                t.unmute()
+                if s.sound >= 0 && s.sound.to_u64() < t.tracks.len() {
+                    ear = Ear.new(t.tracks[s.sound.to_u64()])
+                    t.only(s.sound.to_u64())
+                }
+                track = s.sound
+            }
+            if ear is .Some(e) {
+                let (rate, ch) = (e.rate, e.channels)
+                let fits = if mouth is .Some(m) { m.rate == rate && m.channels == ch && !m.dead } else { false }
+                if !fits {
+                    let old = std.mem.replace(mut mouth, .None)
+                    if move old is .Some(o) {
+                        let o = move o
+                        o.close()
+                    }
+                    mouth = speaker.Speaker.open(to.socket, to.cookie, "blood_file", to.name, to.sink, rate, ch)
+                    if mouth is .None { std.sync.Shared.with_mutex<Deck, ()>(deck, |mut d: Deck| d.silent = "The desktop takes no sound") }
+                }
+                form = sound.Form.new(rate, ch)
+                form.level = s.volume
+                pace = sound.Tempo.new(s.speed, rate, ch)
+            }
+            // A little later than now: until then it's ready.
+            from = (if jumped { s.to } else { s.now + (if s.runs { (40000.0 * s.speed).to_i64() } else { 0 }) }) - s.shift
+            if ear is .Some(_) {
+                let old = std.mem.replace(mut ear, .None)
+                if move old is .Some(e) {
+                    let e = move e
+                    e.reset()
+                    ear = .Some(move e)
+                }
+                // Some codecs need to hear a little before they're right.
+                let _ = t.seek(std.num.max(from - 60000, 0))
+            }
+            let old = std.mem.replace(mut mouth, .None)
+            if move old is .Some(m) {
+                let m = move m
+                m.pause(true)
+                m.drop()
+                mouth = .Some(move m)
+            }
+            ready = []
+            given = 0
+            begun = false
+            primed = false
+            over = false
+        }
+        let (e, m) = (std.mem.replace(mut ear, .None), std.mem.replace(mut mouth, .None))
+        let (Some(e), Some(m)) = (move e, move m) else {
+            std.sync.Shared.with_mutex<Deck, ()>(deck, |mut d: Deck| {
+                if d.jumps == jump {
+                    d.heard = jump
+                    d.heard_all = jump
+                    d.go(now)
+                }
+            })
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        let (e, m) = (move e, move m)
+        m.news()
+        let ch = e.channels.to_u64()
+        // As much as is wanted, and as much again to be ready.
+        while !over && ready.len() - given < std.num.max(m.room(), e.rate.to_u64() * ch / 10) {
+            let got = t.packet()
+            let Some(p) = move got else {
+                over = true
+                break
+            }
+            if p.track.to_i64() != track { continue }
+            let x: Vec<f32> = []
+            e.packet(p.d, mut x)
+            let skip = t.tracks[p.track].skip
+            let at = p.time - skip
+            let long = (x.len() / ch).to_i64() * 1_000_000 / e.rate.to_i64()
+            if at + long <= from || x.len() == 0 { continue }
+            if !begun {
+                // From the very step that was asked for.
+                let cut = if from > at { ((from - at) * e.rate.to_i64() / 1_000_000).to_u64() } else { 0 }
+                begun = true
+                first = std.num.max(from, at)
+                next = at
+                x = x[std.num.min(cut * ch, x.len())..x.len()].to_vec()
+                // Nothing to hear yet: silence until there is.
+                if at > from && at - from < 600_000_000 {
+                    first = from
+                    let hush = std.Vec.filled<f32>(((at - from) * e.rate.to_i64() / 1_000_000).to_u64() * ch, 0.0)
+                    pace.pass(hush, mut ready)
+                }
+            } else if at > next + 80000 && at < next + 60_000_000 {
+                let hush = std.Vec.filled<f32>(((at - next) * e.rate.to_i64() / 1_000_000).to_u64() * ch, 0.0)
+                pace.pass(hush, mut ready)
+                next = at
+            }
+            next += long
+            form.bands(s.bands)
+            form.pass(mut x, s.volume, s.night)
+            pace.pass(x, mut ready)
+        }
+        let n = std.num.min(m.room(), ready.len() - given) / ch * ch
+        if n > 0 {
+            m.give(ready[given..(given + n)])
+            given += n
+            if given > 200000 {
+                ready = ready[given..ready.len()].to_vec()
+                given = 0
+            }
+        }
+        if !primed && (m.room() < e.rate.to_u64() * ch / 50 || over) {
+            primed = true
+            std.sync.Shared.with_mutex<Deck, ()>(deck, |mut d: Deck| if d.jumps == jump {
+                d.heard = jump
+                d.go(now)
+            })
+        }
+        let runs = std.sync.Shared.with_mutex<Deck, bool>(deck, |mut d: Deck| d.stand(now).runs && d.jumps == jump)
+        if primed && begun { m.pause(!runs) }
+        if runs && now - asked > 100_000_000 {
+            m.ask(now)
+            asked = now
+        }
+        let done = over && given == ready.len()
+        if runs && begun { if m.heard(now) is .Some(h) {
+            let at = first + (h.to_f64() * s.speed).to_i64() + s.shift
+            let ends = done && h + 5000 >= m.all()
+            std.sync.Shared.with_mutex<Deck, ()>(deck, |mut d: Deck| if d.jumps == jump && d.renews == renew {
+                if ends { d.heard_all = jump } else if h > 0 { d.correct(at, now) }
+            })
+        } }
+        if done && !begun || m.dead { std.sync.Shared.with_mutex<Deck, ()>(deck, |mut d: Deck| if d.jumps == jump {
+            d.heard = jump
+            d.heard_all = jump
+            d.go(now)
+        }) }
+        let b = std.os.poll_batch(m.sock(), 1)
+        let _ = try std.os.Libc.poll(mut b, std.ffi.CNfds.from_u64(if m.dead { 0 } else { 1 }), if primed && !runs { 15 } else { 8 })
+        ear = .Some(move e)
+        mouth = .Some(move m)
+    }
+    if move mouth is .Some(m) {
+        let m = move m
+        m.close()
+    }
+}
