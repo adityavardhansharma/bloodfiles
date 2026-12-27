@@ -190,9 +190,13 @@ with the graphics card's decoder and without.
 | VP9, 1080p, 60 a second | 6.6 %, 236 MB | 15.2 %, 314 MB | 79.6 %, 404 MB |
 | H.265, 10 bit | 6.6–7 %, 207 MB | 15.6 %, 338 MB | 87.6 %, 568 MB |
 | H.264 with sound | 9.8 %, 185 MB | | |
+| AV1, 1080p, 60 a second | 42–49 %, 270–316 MB | no card here has it | 55 %, 409 MB |
 
 The card decodes films here too, asked directly through the driver. Without it, our own H.264
-needs about 13 % more processor cycles than ffmpeg's.
+needs about 13 % more processor cycles than ffmpeg's. AV1 is decoded by our own code from beginning to
+end, exactly as dav1d does on all 58 test films. For the decoding alone **dav1d needs about half as many
+cycles** (1.65 billion against 3.1 for 151 pictures of 1080p); the player as a whole still needs less
+than mpv.
 
 ### Sound
 
