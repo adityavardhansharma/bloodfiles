@@ -1,0 +1,1036 @@
+/// Dolby Digital and Dolby Digital Plus (ATSC A/52, with annex E): from one channel to eight.
+namespace sound
+
+/// One channel of a stream. The first of them is what several others share.
+struct DolbyPart {
+    first: u64 = 0, last: u64 = 0
+    /// How small each pitch is, how loud that makes it, what's heard besides, and how it's written.
+    small: Vec<u8> = [], bands: [i32; 52] = [0; 52], mask: [i32; 52] = [0; 52], way: Vec<u8> = []
+    /// One over how small each is; and the same again where there's only hiss.
+    size: Vec<f32> = [], hiss: Vec<f32> = [], x: Vec<f32> = [], over: Vec<f32> = []
+    /// Six blocks written as one.
+    six: Vec<f32> = [], as_six: bool = false
+    snr: i32 = 0, fast: i32 = 0, news: u8 = 0, hissing: bool = false, quick: bool = false
+    /// Corrections to the mask.
+    extra: u32 = 0, extras: u64 = 0, skips: [u8; 8] = [0; 8], runs: [u8; 8] = [0; 8], by: [u8; 8] = [0; 8]
+    /// Shared upper pitches, and those made from lower ones.
+    shares: bool = false, fresh: bool = true, share: [f32; 20] = [0.0f32; 20]
+    made: bool = false, fresh_made: bool = true, tone: [f32; 20] = [0.0f32; 20], noise: [f32; 20] = [0.0f32; 20], fade: i32 = -1
+}
+
+/// One stream: usually the only one, with a second for the channels past six.
+struct DolbyStream {
+    parts: Vec<DolbyPart> = []
+    plus: bool = false, kind: u32 = 0, blocks: u64 = 6, rate: u32 = 0, index: u64 = 0, half: i32 = 0, mode: u32 = 0, low: bool = false, full: u64 = 0, many: u64 = 0, size: u64 = 0, map: u32 = 0
+    snr_way: u32 = 0, tells_quick: bool = false, tells_hiss: bool = false, tells_mask: bool = false, tells_fast: bool = false, tells_extra: bool = false, tells_skip: bool = false
+    slow_fall: i32 = 0, fast_fall: i32 = 0, slow: i32 = 0, per: i32 = 0, floor: i32 = 0, leak_fast: i32 = 0, leak_slow: i32 = 0, first_leak: bool = false
+    sharing: [bool; 6] = [false; 6], told: [bool; 6] = [false; 6], ways: [[u8; 7]; 6] = [[0; 7]; 6]
+    turning: bool = false, turned: [bool; 20] = [false; 20], cut: [bool; 24] = [false; 24], wide: [u8; 24] = [0; 24], pieces: u64 = 0
+    sums: u64 = 0, sum: [bool; 4] = [false; 4]
+    making: bool = false, from: u64 = 0, start: u64 = 0, end: u64 = 0, made_cut: [bool; 24] = [false; 24], made_wide: [u8; 24] = [0; 24], made_pieces: u64 = 0
+    range: [f32; 2] = [1.0f32; 2]
+    sound: Vec<f32> = [], seed: [i32; 8] = [11, 222, 3333, 44444, 555555, 6666666, 77777777, 888888888]
+}
+
+/// What all streams use.
+struct DolbyKit { long: Wave = Wave {}, short: Wave = Wave {}, rise: Vec<f32> = [], wave: Vec<f32> = [], line: Vec<f32> = [], says: Vec<i32> = [], steps: Vec<u64> = [], ups: Vec<u8> = [], raw: Vec<i32> = [] }
+
+pub struct Dolby {
+    pub rate: u32 = 48000, pub channels: u32 = 0
+    /// Quiet scenes are lifted and loud ones held back, as the film says. Off: just as it was made.
+    pub even: bool = false
+    first: DolbyStream = DolbyStream {}, second: DolbyStream = DolbyStream {}, kit: DolbyKit = DolbyKit {}
+}
+
+const DOLBY_RATES: [u32; 3] = [48000, 44100, 32000]
+const DOLBY_KBITS: [u64; 19] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
+const DOLBY_FULL: [u64; 8] = [2, 1, 2, 3, 3, 4, 4, 5]
+/// Where each channel stands: 0 left, 1 right, 2 middle, 3 deep, 4 and 5 back, 6 and 7 between left,
+/// middle and right, 8 back middle, 9 and 10 sides, 11 above and so on; players expect that order.
+const DOLBY_PLACES: [[u8; 5]; 8] = [[0, 1, 0, 0, 0], [2, 0, 0, 0, 0], [0, 1, 0, 0, 0], [0, 2, 1, 0, 0], [0, 1, 8, 0, 0], [0, 2, 1, 8, 0], [0, 1, 9, 10, 0], [0, 2, 1, 9, 10]]
+/// The same for a second stream, by the bits it says it with; 255 for no second one.
+const DOLBY_MORE: [[u8; 2]; 16] = [[0, 255], [2, 255], [1, 255], [9, 255], [10, 255], [6, 7], [4, 5], [8, 255], [11, 255], [25, 26], [23, 24], [12, 14], [13, 255], [15, 17], [27, 255], [3, 255]]
+
+/// Over `n` bits. (`t.at += t.n(..)` would forget the bits it reads.)
+@inline
+fn Taps.pass(mut t: Taps, n: u64) { t.at += n }
+
+priv fn dolby_level(v: i32, of: i32) -> i32 { (v - of / 2) * 0x100_0000 / of }
+
+fn DolbyKit.new() -> DolbyKit {
+    let k = DolbyKit { long: Wave.new(512), short: Wave.new(256), rise: kaiser(256, 5.0), wave: std.Vec.filled(256, 0.0f32), line: std.Vec.filled(256, 0.0f32), raw: std.Vec.filled(264, 0i32) }
+    // Small numbers come three or two in one code: what each code says in each turn.
+    k.says.push(0)
+    for t in 0..3u64 { for v in 0..32i32 { k.says.push(if v < 27 { dolby_level([v / 9, v / 3 % 3, v % 3][t], 3) } else { 0 }) } }
+    for t in 0..3u64 { for v in 0..128i32 { k.says.push(if v < 125 { dolby_level([v / 25, v / 5 % 5, v % 5][t], 5) } else { 0 }) } }
+    for v in 0..8i32 { k.says.push(if v < 7 { dolby_level(v, 7) } else { 0 }) }
+    for t in 0..2u64 { for v in 0..128i32 { k.says.push(if v < 121 { dolby_level(if t == 0 { v / 11 } else { v % 11 }, 11) } else { 0 }) } }
+    for v in 0..16i32 { k.says.push(if v < 15 { dolby_level(v, 15) } else { 0 }) }
+    // Whose turn it is of the three kinds, together, and the way of writing: from that how many bits,
+    // whose turn is next, where the words are and which upper bits are the number itself.
+    for turn in 0..18u64 { for way in 0..16u64 {
+        let (one, two, four) = (turn % 3, turn / 3 % 3, turn / 9)
+        let (bits, at, keep): (u64, u64, u32) = match way {
+            0 => (0, 0, 0)
+            1 => (if one == 0 { 5u64 } else { 0u64 }, 1 + 32 * one, 0)
+            2 => (if two == 0 { 7u64 } else { 0u64 }, 97 + 128 * two, 0)
+            3 => (3, 481, 0)
+            4 => (if four == 0 { 7u64 } else { 0u64 }, 489 + 128 * four, 0)
+            5 => (4, 745, 0)
+            _ => {
+                let b = if way < 14 { way - 1 } else { way * 2 - 14 }
+                (b, 0, 0xFFFF_FFFFu32 << (24 - b).to_u32())
+            }
+        }
+        match way {
+            1 => one = (one + 1) % 3
+            2 => two = (two + 1) % 3
+            4 => four = 1 - four
+            _ => {}
+        }
+        k.steps.push(bits | (one + 3 * two + 9 * four) * 16 << 8 | at << 18 | keep.to_u64() << 32)
+    } }
+    for v in 0..128u8 { for d in [v / 25, v / 5 % 5, v % 5] { k.ups.push(d) } }
+    move k
+}
+
+fn DolbyStream.new() -> DolbyStream {
+    let s = DolbyStream { sound: std.Vec.filled(6 * 1536, 0.0f32) }
+    for _ in 0..7 { s.parts.push(DolbyPart { small: std.Vec.filled(280, 0u8), way: std.Vec.filled(280, 0u8), size: std.Vec.filled(264, 0.0f32), hiss: std.Vec.filled(264, 0.0f32), x: std.Vec.filled(264, 0.0f32), over: std.Vec.filled(128, 0.0f32) }) }
+    move s
+}
+
+pub fn Dolby.new(rate: u32, channels: u32) -> Dolby { Dolby { rate, channels, first: DolbyStream.new(), second: DolbyStream.new(), kit: DolbyKit.new() } }
+
+/// After a jump: what was before is forgotten.
+pub fn Dolby.reset(mut a: Dolby) {
+    for i in 0..7u64 { for k in 0..128u64 {
+        a.first.parts[i].over[k] = 0.0
+        a.second.parts[i].over[k] = 0.0
+    } }
+}
+
+/// One packet, with all streams that belong together: numbers for all channels in turn.
+pub fn Dolby.packet(mut a: Dolby, d: [u8], mut out: Vec<f32>) fails { Trouble } {
+    if d.len() < 8 { fail Trouble.Broken }
+    let t = Taps.new(d)
+    if d[0] == 0x77 && d[1] == 0x0B {
+        let i: u64 = 0
+        while i + 1 < d.len() {
+            t.d[i] = d[i + 1]
+            t.d[i + 1] = d[i]
+            i += 2
+        }
+    }
+    let (at, end) = (0u64, d.len())
+    let (first, second) = (false, false)
+    while at + 8 <= end {
+        t.at = at * 8
+        if t.n(16) != 0x0B77 {
+            // Filling at the end is fine.
+            if first { break }
+            fail Trouble.Broken
+        }
+        let id = (t.look() >> 35 & 31).to_u32()
+        // The kind and the number of a stream stand in front of everything.
+        let kind = (t.look() >> 62).to_u32()
+        let number = (t.look() >> 59 & 7).to_u32()
+        if id > 10 && (kind == 3 || number != 0) {
+            t.at += 5
+            at += (t.n(11).to_u64() + 1) * 2
+            continue
+        }
+        let more = id > 10 && kind == 1
+        if !more && first {
+            a.give(second, mut out)
+            second = false
+        }
+        if more && !first { fail Trouble.Broken }
+        t.end = end * 8
+        if more {
+            a.second.frame(mut t, id, mut a.kit, a.even)?
+            // Only one that fits the first is of use.
+            second = a.second.blocks == a.first.blocks
+            at += a.second.size
+        } else {
+            a.first.frame(mut t, id, mut a.kit, a.even)?
+            first = true
+            at += a.first.size
+        }
+    }
+    if first { a.give(second, mut out) }
+}
+
+/// Both streams' channels, each in its place, are woven together.
+priv fn Dolby.give(mut a: Dolby, second: bool, mut out: Vec<f32>) {
+    // For each place whose sound is there: which stream's which channel, plus one.
+    let from: [u8; 32] = [0; 32]
+    let s = a.first.mode.to_u64()
+    for i in 0..a.first.full { from[DOLBY_PLACES[s][i].to_u64()] = i.to_u8() + 1 }
+    if a.first.low { from[3] = a.first.full.to_u8() + 1 }
+    if second {
+        let (map, k) = (a.second.map, 0u8)
+        if map == 0 {
+            for i in 0..a.second.full { from[DOLBY_PLACES[a.second.mode.to_u64()][i].to_u64()] = 101 + i.to_u8() }
+            if a.second.low { from[3] = 101 + a.second.full.to_u8() }
+        } else { for i in 0..16u64 { if map >> (15 - i).to_u32() & 1 == 1 { for p in DOLBY_MORE[i] { if p < 32 && k.to_u64() < a.second.many {
+            from[p.to_u64()] = 101 + k
+            k += 1
+        } } } } }
+    }
+    let n = a.first.blocks * 256
+    let (at, had, seen) = (out.len(), out.len(), 0u64)
+    let whose: [u8; 8] = [0; 8]
+    for f in from { if f > 0 && seen < 8 {
+        whose[seen] = f - 1
+        seen += 1
+    } }
+    for _ in 0..(n * seen + 8) { out.push(0.0) }
+    let i: u64 = 0
+    let block: [f32; 64] = [0.0; 64]
+    while i < n {
+        let rows: [simd<f32, 8>; 8] = [all8(0.0); 8]
+        for c in 0..seen { rows[c] = if whose[c] >= 100 { at8(a.second.sound, (whose[c] - 100).to_u64() * 1536 + i) } else { at8(a.first.sound, whose[c].to_u64() * 1536 + i) } }
+        across(rows, mut block, 0)
+        for k in 0..8u64 { to8(mut out, at + k * seen, at8(block, k * 8)) }
+        at += 8 * seen
+        i += 8
+    }
+    out.truncate(had + n * seen)
+    a.channels = seen.to_u32()
+    a.rate = a.first.rate
+}
+
+/// One whole frame.
+priv fn DolbyStream.frame(mut s: DolbyStream, mut t: Taps, id: u32, mut k: DolbyKit, even: bool) fails { Trouble } {
+    if id > 16 { fail Trouble.Unsupported }
+    let head = t.at - 16
+    s.plus = id > 10
+    s.kind = 2
+    s.blocks = 6
+    s.half = 0
+    s.map = 0
+    if s.plus {
+        s.kind = t.n(2)
+        t.at += 3
+        s.size = (t.n(11).to_u64() + 1) * 2
+        let r = t.n(2)
+        // Half rates have never been met.
+        if r == 3 { fail Trouble.Unsupported }
+        s.index = r.to_u64()
+        s.blocks = [1u64, 2, 3, 6][t.n(2).to_u64()]
+        s.rate = DOLBY_RATES[s.index]
+        s.mode = t.n(3)
+        s.low = t.bit()
+        t.at += 5
+    } else {
+        t.at += 16
+        let r = t.n(2)
+        let c = t.n(6).to_u64()
+        if r == 3 || c > 37 { fail Trouble.Broken }
+        s.index = r.to_u64()
+        t.at += 8
+        s.mode = t.n(3)
+        if s.mode == 2 { t.at += 2 } else {
+            if s.mode & 1 == 1 && s.mode != 1 { t.at += 2 }
+            if s.mode & 4 == 4 { t.at += 2 }
+        }
+        s.low = t.bit()
+        s.half = std.num.max(id, 8).to_i32() - 8
+        s.rate = DOLBY_RATES[s.index] >> s.half.to_u32()
+        s.size = match s.index { 0 => DOLBY_KBITS[c / 2] * 4, 1 => (DOLBY_KBITS[c / 2] * 96000 / 44100 + c % 2) * 2, _ => DOLBY_KBITS[c / 2] * 6 }
+    }
+    s.full = DOLBY_FULL[s.mode.to_u64()]
+    s.many = s.full + (if s.low { 1 } else { 0 })
+    if head + s.size * 8 > t.end { fail Trouble.Broken }
+    t.end = head + s.size * 8
+    if s.plus { s.told_plus(mut t) } else { told_plain(mut t, s.mode, id == 6) }
+    let l = s.full + 1
+    if s.low {
+        s.parts[l].first = 0
+        s.parts[l].last = 7
+        s.parts[l].shares = false
+        s.parts[l].made = false
+    }
+    if s.plus { s.ahead(mut t)? } else {
+        s.snr_way = 2
+        s.tells_quick = true
+        s.tells_hiss = true
+        s.tells_mask = true
+        s.tells_fast = false
+        s.tells_extra = true
+        s.tells_skip = true
+        s.first_leak = false
+        for c in 0..7u64 { s.parts[c].as_six = false }
+    }
+    s.parts[0].hissing = false
+    s.parts[l].hissing = false
+    s.parts[l].quick = false
+    for b in 0..s.blocks { s.block(mut t, b, mut k, even)? }
+}
+
+/// What a plain head says besides; none of it changes the sound.
+priv fn told_plain(mut t: Taps, mode: u32, mixes: bool) {
+    for _ in 0..(if mode == 0 { 2u64 } else { 1 }) {
+        t.at += 5
+        if t.bit() { t.at += 8 }
+        if t.bit() { t.at += 8 }
+        if t.bit() { t.at += 7 }
+    }
+    t.at += 2
+    for _ in 0..2 { if t.bit() { t.at += 14 } }
+    if t.bit() { t.pass((t.n(6).to_u64() + 1) * 8) }
+}
+
+/// The same for the newer kind, up to where the sound begins.
+priv fn DolbyStream.told_plus(mut s: DolbyStream, mut t: Taps) {
+    let twice = if s.mode == 0 { 2u64 } else { 1 }
+    for _ in 0..twice {
+        t.at += 5
+        if t.bit() { t.at += 8 }
+    }
+    if s.kind == 1 { if t.bit() { s.map = t.n(16) } }
+    if t.bit() {
+        // How to mix it down.
+        if s.mode > 2 { t.at += 2 }
+        if s.mode > 2 && s.mode & 1 == 1 { t.at += 6 }
+        if s.mode & 4 == 4 { t.at += 6 }
+        if s.low && t.bit() { t.at += 5 }
+        if s.kind == 0 {
+            for _ in 0..twice { if t.bit() { t.at += 6 } }
+            if t.bit() { t.at += 6 }
+            match t.n(2) {
+                1 => t.at += 5
+                2 => t.at += 12
+                3 => t.pass((t.n(5).to_u64() + 2) * 8)
+                _ => {}
+            }
+            if s.mode < 2 { for _ in 0..twice { if t.bit() { t.at += 14 } } }
+            if t.bit() { for _ in 0..s.blocks { if s.blocks == 1 || t.bit() { t.at += 5 } } }
+        }
+    }
+    if t.bit() {
+        t.at += 5
+        if s.mode == 2 { t.at += 4 }
+        if s.mode >= 6 { t.at += 2 }
+        for _ in 0..twice { if t.bit() { t.at += 8 } }
+        t.at += 1
+    }
+    if s.kind == 0 && s.blocks != 6 { t.at += 1 }
+    if s.kind == 2 && (s.blocks == 6 || t.bit()) { t.at += 6 }
+    if t.bit() { t.pass((t.n(6).to_u64() + 1) * 8) }
+}
+
+/// What the newer kind says once for all its blocks.
+priv fn DolbyStream.ahead(mut s: DolbyStream, mut t: Taps) fails { Trouble } {
+    let (each, sixes) = (true, false)
+    if s.blocks == 6 {
+        each = t.bit()
+        sixes = t.bit()
+    }
+    s.snr_way = t.n(2)
+    let bursts = t.bit()
+    s.tells_quick = t.bit()
+    s.tells_hiss = t.bit()
+    for c in 1..=s.full {
+        if !s.tells_quick { s.parts[c].quick = false }
+        if !s.tells_hiss { s.parts[c].hissing = true }
+    }
+    s.tells_mask = t.bit()
+    if !s.tells_mask {
+        s.slow_fall = 0x13
+        s.fast_fall = 0x53
+        s.slow = 0x4D8
+        s.per = 0x900
+        s.floor = -2048
+    }
+    s.tells_fast = t.bit()
+    s.tells_extra = t.bit()
+    s.tells_skip = t.bit()
+    let fades = t.bit()
+    let shared: u64 = 0
+    for b in 0..s.blocks {
+        s.told[b] = false
+        s.sharing[b] = false
+        if s.mode > 1 {
+            s.told[b] = b == 0 || t.bit()
+            s.sharing[b] = if s.told[b] { t.bit() } else { s.sharing[b - 1] }
+            if s.sharing[b] { shared += 1 }
+        }
+    }
+    if each { for b in 0..s.blocks { for c in (if s.sharing[b] { 0u64 } else { 1 })..=s.full { s.ways[b][c] = t.n(2).to_u8() } } } else {
+        for c in (if shared > 0 { 0u64 } else { 1 })..=s.full {
+            let v = t.n(5).to_u64()
+            for b in 0..6u64 { s.ways[b][c] = DOLBY_SIZES[v * 6 + b] }
+        }
+    }
+    if s.low { for b in 0..s.blocks { s.ways[b][s.full + 1] = t.n(1).to_u8() } }
+    if s.kind == 0 && (s.blocks == 6 || t.bit()) { t.at += 5 * s.full }
+    for c in 0..7u64 { s.parts[c].as_six = false }
+    if sixes { for c in (if shared == 6 { 0u64 } else { 1 })..=s.many {
+        let can = true
+        for b in 1..6u64 { if s.ways[b][c] != 0 || c == 0 && s.told[b] { can = false } }
+        s.parts[c].as_six = can && t.bit()
+    } }
+    if s.snr_way == 0 {
+        let v = (((t.n(6).to_i32() - 15) << 4) + t.n(4).to_i32()) << 2
+        for c in 0..=s.many { s.parts[c].snr = v }
+    }
+    if bursts { for _ in 0..s.full { if t.bit() { t.at += 18 } } }
+    for c in 1..=s.full { s.parts[c].fade = if fades && t.bit() { t.n(5).to_i32() } else { -1 } }
+    if s.blocks > 1 && t.bit() { t.at += (s.blocks - 1) * (4 + (63 - (s.size - 2).leading_zeros())) }
+    for c in 1..=s.full {
+        s.parts[c].fresh = true
+        s.parts[c].fresh_made = true
+    }
+    s.first_leak = true
+    if t.over() { fail Trouble.Broken }
+}
+
+/// How bands of twelve go together; gives how many there are.
+priv fn joined_bands(mut t: Taps, block: u64, plus: bool, from: u64, to: u64, usual: u32, mut cut: [bool; 24], mut wide: [u8; 24]) -> u64 {
+    if block == 0 { for i in 0..24u64 { cut[i] = usual >> i.to_u32() & 1 == 1 } }
+    if !plus || t.bit() { for i in (from + 1)..to { cut[i] = t.bit() } }
+    let n: u64 = 0
+    wide[0] = 12
+    for i in (from + 1)..to {
+        if cut[i] { wide[n] += 12 } else {
+            n += 1
+            wide[n] = 12
+        }
+    }
+    n + 1
+}
+
+/// Pitches made from lower ones: which, and how loud with how much hiss.
+priv fn DolbyStream.makes(mut s: DolbyStream, mut t: Taps, block: u64) fails { Trouble } {
+    if s.mode == 1 { s.parts[1].made = true } else { for c in 1..=s.full { s.parts[c].made = t.bit() } }
+    let from = t.n(2).to_u64() * 12 + 25
+    let start = t.n(3).to_u64() + 2
+    if start > 7 { start += start - 7 }
+    let end = t.n(3).to_u64() + 5
+    if end > 7 { end += end - 7 }
+    if start >= end || from >= start * 12 + 25 { fail Trouble.Broken }
+    s.from = from
+    s.start = start * 12 + 25
+    s.end = end * 12 + 25
+    s.made_pieces = joined_bands(mut t, block, true, start, end, 0x15500, mut s.made_cut, mut s.made_wide)
+}
+
+priv fn DolbyStream.block(mut s: DolbyStream, mut t: Taps, b: u64, mut k: DolbyKit, even: bool) fails { Trouble } {
+    for c in 0..7u64 { s.parts[c].news = 0 }
+    if s.tells_quick { for c in 1..=s.full { s.parts[c].quick = t.bit() } }
+    if s.tells_hiss { for c in 1..=s.full { s.parts[c].hissing = t.bit() } }
+    for i in 0..(if s.mode == 0 { 2u64 } else { 1 }) {
+        if t.bit() {
+            let v = t.n(8)
+            let e = (v >> 5).to_i32() - (v >> 7 << 3).to_i32() - 5
+            s.range[i] = std.f64.pow(2.0, e.to_f64()).to_f32() * (v & 31 | 32).to_f32()
+        } else if b == 0 { s.range[i] = 1.0 }
+    }
+    if s.plus {
+        if b == 0 || t.bit() {
+            s.making = t.bit()
+            if s.making { s.makes(mut t, b)? }
+        }
+    } else { s.making = false }
+    if s.making { s.coordinates(mut t) } else { for c in 1..=s.full {
+        s.parts[c].made = false
+        s.parts[c].fresh_made = true
+    } }
+    let news = if s.plus { s.told[b] } else { t.bit() }
+    if news {
+        for c in 0..7u64 { s.parts[c].news = 3 }
+        if !s.plus { s.sharing[b] = t.bit() }
+        if s.sharing[b] {
+            if s.mode < 2 { fail Trouble.Broken }
+            // A finer way of sharing exists on paper only.
+            if s.plus && t.bit() { fail Trouble.Unsupported }
+            for c in 1..=s.full { s.parts[c].shares = if s.plus && s.mode == 2 { true } else { t.bit() } }
+            if s.mode == 2 { s.turning = t.bit() }
+            let from = t.n(4).to_u64()
+            let to = if s.making { (s.start - 37) / 12 } else { t.n(4).to_u64() + 3 }
+            if from >= to { fail Trouble.Broken }
+            s.parts[0].first = from * 12 + 37
+            s.parts[0].last = to * 12 + 37
+            s.pieces = joined_bands(mut t, b, s.plus, from, to, 0x3ED00, mut s.cut, mut s.wide)
+        } else {
+            for c in 1..=s.full {
+                s.parts[c].shares = false
+                s.parts[c].fresh = true
+            }
+            s.first_leak = s.plus
+            s.turning = false
+        }
+    } else if !s.plus {
+        if b == 0 { fail Trouble.Broken }
+        s.sharing[b] = s.sharing[b - 1]
+    }
+    let shared = s.sharing[b]
+    if shared {
+        let any = false
+        for c in 1..=s.full { if s.parts[c].shares {
+            if s.plus && s.parts[c].fresh || t.bit() {
+                s.parts[c].fresh = false
+                any = true
+                let all = 3 * t.n(2)
+                for i in 0..s.pieces {
+                    let (e, m) = (t.n(4), t.n(4))
+                    let v = if e == 15 { m << 1 } else { m + 16 }
+                    s.parts[c].share[i] = v.to_f32() * 0.25 / (1u64 << (e + all)).to_f32()
+                }
+            } else if b == 0 { fail Trouble.Broken }
+        } else { s.parts[c].fresh = true } }
+        if s.mode == 2 && any { for i in 0..s.pieces { s.turned[i] = s.turning && t.bit() } }
+    }
+    if s.mode == 2 {
+        if s.plus && b == 0 || t.bit() {
+            s.sums = 4
+            if shared && s.parts[0].first <= 61 { s.sums -= if s.parts[0].first == 37 { 2 } else { 1 } } else if s.making && s.start <= 61 { s.sums -= 1 }
+            for i in 0..s.sums { s.sum[i] = t.bit() }
+        } else if b == 0 { s.sums = 0 }
+    }
+    let lead = if shared { 0u64 } else { 1 }
+    for c in lead..=s.many {
+        if !s.plus { s.ways[b][c] = t.n(if s.low && c == s.many { 1 } else { 2 }).to_u8() }
+        if s.ways[b][c] != 0 { s.parts[c].news = 3 }
+    }
+    for c in 1..=s.full {
+        s.parts[c].first = 0
+        if s.ways[b][c] == 0 { continue }
+        let was = s.parts[c].last
+        s.parts[c].last = if s.parts[c].shares && shared { s.parts[0].first } else if s.parts[c].made { s.start } else {
+            let v = t.n(6).to_u64()
+            if v > 60 { fail Trouble.Broken }
+            v * 3 + 73
+        }
+        if b > 0 && s.parts[c].last != was { for i in 0..7u64 { s.parts[i].news = 3 } }
+    }
+    for c in lead..=s.many { if s.ways[b][c] != 0 {
+        s.smalls(mut t, k, c, s.ways[b][c].to_u64())?
+        if c != 0 && !(s.low && c == s.many) { t.at += 2 }
+    } }
+    if s.tells_mask {
+        if t.bit() {
+            s.slow_fall = 0x0F + 2 * t.n(2).to_i32() >> s.half
+            s.fast_fall = 0x3F + 20 * t.n(2).to_i32() >> s.half
+            s.slow = [0x540i32, 0x4D8, 0x478, 0x410][t.n(2).to_u64()]
+            s.per = [0i32, 0x700, 0x900, 0xB00][t.n(2).to_u64()]
+            s.floor = [0x2F0i32, 0x2B0, 0x270, 0x230, 0x1F0, 0x170, 0xF0, -2048][t.n(3).to_u64()]
+            for c in lead..=s.many { s.parts[c].at_least(2) }
+        } else if b == 0 { fail Trouble.Broken }
+    }
+    if !s.plus || b == 0 {
+        if s.snr_way > 0 && t.bit() {
+            let (coarse, v) = ((t.n(6).to_i32() - 15) << 4, 0i32)
+            for c in lead..=s.many {
+                if c == lead || s.snr_way == 2 { v = (coarse + t.n(4).to_i32()) << 2 }
+                if s.parts[c].snr != v { s.parts[c].at_least(1) }
+                s.parts[c].snr = v
+                if !s.plus { s.faster(mut t, c) }
+            }
+        } else if !s.plus && b == 0 { fail Trouble.Broken }
+    }
+    if s.tells_fast && t.bit() { for c in lead..=s.many { s.faster(mut t, c) } } else if s.plus && b == 0 { for c in lead..=s.many {
+        s.parts[c].fast = 0x280
+        s.parts[c].at_least(2)
+    } }
+    if s.kind == 0 && s.plus && t.bit() { t.at += 10 }
+    if shared {
+        if s.first_leak || t.bit() {
+            let (f, l) = (t.n(3).to_i32(), t.n(3).to_i32())
+            if f != s.leak_fast || l != s.leak_slow { s.parts[0].at_least(2) }
+            s.leak_fast = f
+            s.leak_slow = l
+        } else if !s.plus && b == 0 { fail Trouble.Broken }
+        s.first_leak = false
+    }
+    if s.tells_extra && t.bit() {
+        for c in lead..=s.full {
+            s.parts[c].extra = t.n(2)
+            if s.parts[c].extra == 3 { fail Trouble.Broken }
+            s.parts[c].at_least(2)
+        }
+        for c in lead..=s.full { if s.parts[c].extra == 1 {
+            let n = t.n(3).to_u64() + 1
+            s.parts[c].extras = n
+            for i in 0..n {
+                s.parts[c].skips[i] = t.n(5).to_u8()
+                s.parts[c].runs[i] = t.n(4).to_u8()
+                s.parts[c].by[i] = t.n(3).to_u8()
+            }
+        } }
+    } else if b == 0 { for c in 0..7u64 { s.parts[c].extra = 2 } }
+    for c in lead..=s.many { if s.parts[c].news > 0 { s.heard(c, s.low && c == s.many)? } }
+    if s.tells_skip && t.bit() { t.pass(t.n(9).to_u64() * 8) }
+    s.pitches(mut t, b, mut k)?
+    s.sounds(b, mut k, even)
+}
+
+priv fn DolbyPart.at_least(mut p: DolbyPart, n: u8) { if p.news < n { p.news = n } }
+
+priv fn DolbyStream.faster(mut s: DolbyStream, mut t: Taps, c: u64) {
+    let v = (t.n(3).to_i32() + 1) << 7
+    if v != s.parts[c].fast { s.parts[c].at_least(2) }
+    s.parts[c].fast = v
+}
+
+/// How loud the made pitches are, and how much of them is hiss.
+priv fn DolbyStream.coordinates(mut s: DolbyStream, mut t: Taps) {
+    for c in 1..=s.full {
+        if !s.parts[c].made {
+            s.parts[c].fresh_made = true
+            continue
+        }
+        if !s.parts[c].fresh_made && !t.bit() { continue }
+        s.parts[c].fresh_made = false
+        let blend = t.n(5).to_f32() / 32.0
+        let all = t.n(2) * 3
+        let at = s.start
+        for i in 0..s.made_pieces {
+            let w = s.made_wide[i].to_u64()
+            let part = std.num.max(std.num.min((at + w / 2).to_f32() / s.end.to_f32() - blend, 1.0), 0.0)
+            at += w
+            let (e, m) = (t.n(4), t.n(2))
+            let v = (if e == 15 { m << 1 } else { m + 4 }).to_f32() * 4.0 / (1u64 << (e + all)).to_f32()
+            s.parts[c].noise[i] = std.f32.sqrt(3.0 * part) * v
+            s.parts[c].tone[i] = std.f32.sqrt(1.0 - part) * v
+        }
+    }
+}
+
+/// How small each pitch is, as steps from the one before.
+@overflow(wrap)
+priv fn DolbyStream.smalls(mut s: DolbyStream, mut t: Taps, k: DolbyKit, c: u64, way: u64) fails { Trouble } {
+    let (first, last) = (s.parts[c].first, s.parts[c].last)
+    let size = 1u64 << (way - 1)
+    let v = t.n(4)
+    // How many codes of three.
+    let n = if c == 0 { (last - first) / (3 * size) } else if s.low && c == s.many { 2 } else { (last + 3 * size - 4) / (3 * size) }
+    let p = std.mem.take(mut s.parts[c].small)
+    let at = first
+    if c == 0 { v = v << 1 } else {
+        p[0] = v.to_u8()
+        at = 1
+    }
+    let good = at + n * 3 * size <= p.len()
+    if good {
+        for _ in 0..n {
+            let g = t.n(7).to_u64()
+            if g >= 125 { good = false }
+            for i in 0..3u64 {
+                v = v + k.ups[(g * 3 + i) % 384].to_u32() - 2
+                if v > 24 { good = false }
+                for _ in 0..size {
+                    p[at] = v.to_u8()
+                    at += 1
+                }
+            }
+        }
+    }
+    let z = std.mem.take(mut s.parts[c].size)
+    if good { for i in first..last { z[i] = std.f32.from_bits(127 - 23 - p[i].to_u32() << 23) } }
+    s.parts[c].size = move z
+    s.parts[c].small = move p
+    if !good { fail Trouble.Broken }
+}
+
+@inline(always)
+priv fn lower(a: i32, one: i32, two: i32, to: i32) -> i32 { if one + 256 == two { to } else if one > two { std.num.max(a - 64, 0) } else { a } }
+
+/// What's heard beside what: from that both sides know how each pitch is written.
+@overflow(wrap)
+priv fn DolbyStream.heard(mut s: DolbyStream, c: u64, deep: bool) fails { Trouble } {
+    let (first, last, news) = (s.parts[c].first, s.parts[c].last, s.parts[c].news)
+    if last <= first || last > 256 { fail Trouble.Broken }
+    let band = 0u64
+    while DOLBY_BAND[band + 1] <= first { band += 1 }
+    let lead = band
+    let small = std.mem.take(mut s.parts[c].small)
+    if news > 2 {
+        let i = first
+        while i < last {
+            let v = 3072 - (small[i].to_i32() << 7)
+            i += 1
+            let end = std.num.min(DOLBY_BAND[band + 1], last)
+            while i < end {
+                let p = 3072 - (small[i].to_i32() << 7)
+                let most = std.num.max(v, p)
+                v = most + DOLBY_ADD[std.num.min(most - (v + p + 1 >> 1), 255).to_u64() & 255]
+                i += 1
+            }
+            s.parts[c].bands[band] = v
+            band += 1
+        }
+    } else { while DOLBY_BAND[band] < last { band += 1 } }
+    let end = band
+    if news > 1 {
+        let (quick, slow, fall, creep, gain) = (0i32, 0i32, s.fast_fall, s.slow_fall, s.slow)
+        let fast = s.parts[c].fast
+        let p = s.parts[c].bands
+        let m: [i32; 52] = [0; 52]
+        let at = lead
+        if lead == 0 {
+            let low = lower(0, p[0], p[1], 384)
+            m[0] = p[0] - fast - low
+            low = lower(low, p[1], p[2], 384)
+            m[1] = p[1] - fast - low
+            at = 7
+            for b in 2..7u64 {
+                let skip = deep && b == 6
+                if !skip { low = lower(low, p[b], p[b + 1], 384) }
+                quick = p[b] - fast
+                slow = p[b] - gain
+                m[b] = quick - low
+                if !skip && p[b] <= p[b + 1] {
+                    at = b + 1
+                    break
+                }
+            }
+            let stop = std.num.min(end, 22)
+            while at < stop {
+                if !(deep && at == 6) { low = if at < 7 { lower(low, p[at], p[at + 1], 384) } else if at < 20 { lower(low, p[at], p[at + 1], 320) } else { std.num.max(low - 128, 0) } }
+                quick = std.num.max(quick - fall, p[at] - fast)
+                slow = std.num.max(slow - creep, p[at] - gain)
+                m[at] = std.num.max(quick - low, slow)
+                at += 1
+            }
+            at = 22
+        } else {
+            quick = (s.leak_fast << 8) + 768
+            slow = (s.leak_slow << 8) + 768
+        }
+        while at < end {
+            quick = std.num.max(quick - fall, p[at] - fast)
+            slow = std.num.max(slow - creep, p[at] - gain)
+            m[at] = std.num.max(quick, slow)
+            at += 1
+        }
+        for b in lead..end {
+            let under = s.per - p[b]
+            if under > 0 { m[b] += under >> 2 }
+            m[b] = std.num.max(m[b], DOLBY_QUIET[(b >> s.half.to_u64()) * 3 + s.index])
+        }
+        if s.parts[c].extra < 2 {
+            let at = lead
+            for i in 0..s.parts[c].extras {
+                at += s.parts[c].skips[i].to_u64()
+                let v = s.parts[c].by[i].to_i32()
+                let by = (if v >= 4 { v - 3 } else { v - 4 }) * 128
+                for _ in 0..s.parts[c].runs[i] {
+                    if at >= 50 { fail Trouble.Broken }
+                    m[at] += by
+                    at += 1
+                }
+            }
+        }
+        s.parts[c].mask = m
+    }
+    let way = std.mem.take(mut s.parts[c].way)
+    let snr = s.parts[c].snr
+    if snr == -960 { for i in 0..256u64 { way[i] = 0 } } else {
+        let table = if s.parts[c].as_six { DOLBY_WAY6 } else { DOLBY_WAY }
+        let i = first
+        for b in lead..end {
+            let m = (std.num.max(s.parts[c].mask[b] - snr - s.floor, 0) & 0x1FE0) + s.floor
+            let top = 3072 - m >> 5
+            let stop = std.num.min(DOLBY_BAND[b + 1], last)
+            while i < stop {
+                way[i] = table[std.num.max(std.num.min(top - (small[i].to_i32() << 2), 63), 0).to_u64() & 63]
+                i += 1
+            }
+        }
+    }
+    // Where nothing is written there's hiss instead, as loud as the size says.
+    let hiss = std.mem.take(mut s.parts[c].hiss)
+    if !s.parts[c].as_six { for i in first..last { hiss[i] = if way[i] == 0 { std.f32.from_bits(127 - small[i].to_u32() << 23) * 3.2926817e-10 } else { 0.0 } } } else { for i in first..last { hiss[i] = 0.0 } }
+    s.parts[c].hiss = move hiss
+    s.parts[c].way = move way
+    s.parts[c].small = move small
+}
+
+/// The next eight of eight rows of chance.
+@inline(always)
+@overflow(wrap)
+priv fn next_chance(s: simd<i32, 8>) -> simd<i32, 8> { s * std.simd.i32x8.splat(1664525) + std.simd.i32x8.splat(1013904223) }
+
+/// All pitches of one block.
+priv fn DolbyStream.pitches(mut s: DolbyStream, mut t: Taps, b: u64, mut k: DolbyKit) fails { Trouble } {
+    let (turn, got) = (0u64, !s.sharing[b])
+    let held: [u32; 16] = [0; 16]
+    for c in 1..=s.many {
+        turn = s.numbers(mut t, b, mut k, c, turn, mut held)
+        if s.parts[c].shares && !got {
+            turn = s.numbers(mut t, b, mut k, 0, turn, mut held)
+            got = true
+        }
+        if t.over() { fail Trouble.Broken }
+        let x = std.mem.take(mut s.parts[c].x)
+        let end = s.parts[c].last
+        if s.parts[c].shares && s.sharing[b] {
+            s.spread(mut x, c)
+            end = s.parts[0].last
+        }
+        for i in end..264u64 { x[i] = 0.0 }
+        s.parts[c].x = move x
+    }
+}
+
+/// The pitches written for one channel.
+@overflow(wrap)
+priv fn DolbyStream.numbers(mut s: DolbyStream, mut t: Taps, b: u64, mut k: DolbyKit, c: u64, turn: u64, mut held: [u32; 16]) -> u64 {
+    let (first, last) = (s.parts[c].first, s.parts[c].last)
+    if s.parts[c].as_six {
+        if b == 0 { s.sixes(mut t, k, c) }
+        let x = std.mem.take(mut s.parts[c].x)
+        let i = first
+        while i < last {
+            to8(mut x, i, at8(s.parts[c].six, b * 264 + i) * at8(s.parts[c].size, i))
+            i += 8
+        }
+        s.parts[c].x = move x
+        return turn
+    }
+    let (turn, at) = (turn, t.at)
+    let raw = std.mem.take(mut k.raw)
+    let end = t.d.len() - 8
+    let i = first
+    while i < last {
+        // Three at a time: they never take more than 48 bits.
+        let w = std.bytes.load_u64_be(t.d, std.num.min(at >> 3, end)) << (at & 7)
+        let stop = std.num.min(i + 3, last)
+        while i < stop {
+            let way = s.parts[c].way[i].to_u64() & 15
+            let e = k.steps[turn + way]
+            let n = e & 255
+            let v = (w >> 1 >> (63 - n & 63)).to_u32()
+            let code = if n > 0 { v } else { held[way] }
+            held[way] = code
+            turn = e >> 8 & 0x3FF
+            let itself = ((w >> 40).to_u32() << 8).cast_signed() >> 8 & (e >> 32).to_u32().cast_signed()
+            let place = e >> 18 & 0x3FFF
+            raw[i] = itself + (if place > 0 { k.says[place + (code & 127).to_u64()] } else { 0 })
+            w = w << n
+            at += n
+            i += 1
+        }
+    }
+    t.at = at
+    let x = std.mem.take(mut s.parts[c].x)
+    let i = first
+    if s.parts[c].hissing {
+        let chance = std.simd.i32x8.from_array(s.seed)
+        while i < last {
+            chance = next_chance(chance)
+            to8(mut x, i, mad(std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(raw, i)), at8(s.parts[c].size, i), std.simd.i32x8.to_f32(chance) * at8(s.parts[c].hiss, i)))
+            i += 8
+        }
+        s.seed = std.simd.i32x8.to_array(chance)
+    } else { while i < last {
+        to8(mut x, i, std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(raw, i)) * at8(s.parts[c].size, i))
+        i += 8
+    } }
+    s.parts[c].x = move x
+    k.raw = move raw
+    turn
+}
+
+/// The shared pitches as loud as they are in this channel, each channel with its own hiss.
+@overflow(wrap)
+priv fn DolbyStream.spread(mut s: DolbyStream, mut x: [f32], c: u64) {
+    let chance = std.simd.i32x8.from_array(s.seed)
+    let hissing = all8(if s.parts[c].hissing { 1.0 } else { 0.0 })
+    let at = s.parts[0].first
+    for p in 0..s.pieces {
+        let by = s.parts[c].share[p]
+        if c == 2 && s.turned[p] { by = 0.0 - by }
+        let (g, h) = (all8(by), all8(by) * hissing)
+        let end = at + s.wide[p].to_u64()
+        while at < end {
+            // The last eight may lie over the ones before.
+            let i = std.num.min(at, end - 8)
+            chance = next_chance(chance)
+            to8(mut x, i, mad(at8(s.parts[0].x, i), g, std.simd.i32x8.to_f32(chance) * at8(s.parts[0].hiss, i) * h))
+            at += 8
+        }
+        at = end
+    }
+    s.seed = std.simd.i32x8.to_array(chance)
+}
+
+const DOLBY_BITS6: [u8; 20] = [0, 2, 3, 4, 5, 7, 8, 9, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16]
+const DOLBY_WIDER: [i16; 12] = [4681, 2185, 1057, 520, 258, 129, 64, 32, 16, 8, 2, 0]
+const DOLBY_FAR: [[i16; 2]; 9] = [[-10923, -4681], [-14043, -6554], [-15292, -7399], [-15855, -7802], [-16124, -7998], [-16255, -8096], [-16320, -8144], [-16352, -8168], [-16368, -8180]]
+const DOLBY_UNDER: [[i16; 2]; 9] = [[-5461, -1170], [-11703, -4915], [-14199, -6606], [-15327, -7412], [-15864, -7805], [-16126, -7999], [-16255, -8096], [-16320, -8144], [-16352, -8168]]
+
+/// Six blocks of one channel written as one, each pitch as a wave over them.
+@overflow(wrap)
+priv fn DolbyStream.sixes(mut s: DolbyStream, mut t: Taps, k: DolbyKit, c: u64) {
+    let (first, last) = (s.parts[c].first, s.parts[c].last)
+    let six = std.mem.take(mut s.parts[c].six)
+    if six.len() < 6 * 264 { six = std.Vec.filled(6 * 264, 0.0f32) }
+    let mode = t.n(2)
+    let end: u8 = if mode < 2 { 12 } else { 17 }
+    let gains: [u8; 260] = [0; 260]
+    let seen: u64 = 0
+    if mode > 0 { for i in first..last { let w = s.parts[c].way[i]; if w > 7 && w < end {
+        if mode < 3 { gains[seen] = (t.n(1) << mode - 1).to_u8() } else if seen % 3 == 0 {
+            let v = std.num.min(t.n(5), 26).to_u8()
+            gains[seen] = v / 9
+            gains[seen + 1] = v / 3 % 3
+            gains[seen + 2] = v % 3
+        }
+        seen += 1
+    } } }
+    seen = 0
+    for i in first..last {
+        let w = s.parts[c].way[i].to_u64()
+        let p: [f32; 6] = [0.0; 6]
+        let bits = DOLBY_BITS6[w % 20].to_u64()
+        if w == 0 {
+            for b in 0..6u64 {
+                s.seed[b] = s.seed[b] * 1664525 + 1013904223
+                p[b] = (s.seed[b] >> 9).to_f32()
+            }
+        } else if w < 8 {
+            let v = DOLBY_SIX_FROM[w] + t.n(bits).to_u64()
+            for b in 0..6u64 { p[b] = (DOLBY_SIX[v * 6 + b].to_i32() << 8).to_f32() }
+        } else {
+            let gain: u64 = 0
+            if mode > 0 && w < end.to_u64() {
+                gain = gains[seen].to_u64()
+                seen += 1
+            }
+            let n = bits - gain
+            for b in 0..6u64 {
+                let v = signed(mut t, n).to_i64()
+                p[b] = (if gain > 0 && v == -(1i64 << (n - 1).to_i64()) {
+                    let wide = bits + gain - 2
+                    let v = signed(mut t, wide).to_i64() << (24 - wide).to_i64()
+                    let by = if v >= 0 { 1i64 << (23 - gain).to_i64() } else { DOLBY_UNDER[w - 8][gain - 1].to_i64() * 256 }
+                    v + (DOLBY_FAR[w - 8][gain - 1].to_i64() * v >> 15) + by
+                } else {
+                    let v = v << (24 - bits).to_i64()
+                    if gain == 0 { v + (DOLBY_WIDER[w - 8].to_i64() * v >> 15) } else { v }
+                }).to_f32()
+            }
+        }
+        let (o1, e2, m) = (p[1] - p[3] - p[5], p[2] * 1.2247449, p[4] * 1.4142135)
+        let o0 = (p[1] + p[5]) * 0.3660254
+        let (a0, e1) = (p[0] + m * 0.5, p[0] - m)
+        let (e0, e2) = (a0 + e2, a0 - e2)
+        let (o0, o2) = (o0 + p[1] + p[3], o0 + p[5] - p[3])
+        for b in 0..6u64 { six[b * 264 + i] = [e0 + o0, e1 + o1, e2 + o2, e2 - o2, e1 - o1, e0 - o0][b] }
+    }
+    s.parts[c].six = move six
+}
+
+/// Two channels written as sum and difference; then all that comes after the pitches are known.
+priv fn DolbyStream.sounds(mut s: DolbyStream, b: u64, mut k: DolbyKit, even: bool) {
+    if s.mode == 2 {
+        let (l, r) = (std.mem.take(mut s.parts[1].x), std.mem.take(mut s.parts[2].x))
+        let end = std.num.min(s.parts[1].last, s.parts[2].last)
+        for i in 0..s.sums { if s.sum[i] {
+            for p in [13u64, 25, 37, 61][i]..std.num.min([25u64, 37, 61, 253][i], end) {
+                let (x, y) = (l[p], r[p])
+                l[p] = x + y
+                r[p] = x - y
+            }
+        } }
+        s.parts[1].x = move l
+        s.parts[2].x = move r
+    }
+    if s.making { for c in 1..=s.full { if s.parts[c].made { s.make(c) } } }
+    for c in 1..=s.many {
+        let gain = if even { s.range[if s.mode == 0 { c - 1 } else { 0 }] * -2.0 } else { -2.0f32 }
+        let x = std.mem.take(mut s.parts[c].x)
+        let over = std.mem.take(mut s.parts[c].over)
+        let to = (c - 1) * 1536 + b * 256
+        if s.parts[c].quick {
+            for i in 0..128u64 {
+                k.line[i] = x[2 * i]
+                k.line[128 + i] = x[2 * i + 1]
+            }
+            k.short.back(k.line, 0, 1, mut k.wave, 0, gain)
+            lapped(over, k.wave, k.rise, mut s.sound, to)
+            k.short.back(k.line, 128, 1, mut over, 0, gain)
+        } else {
+            k.long.back(x, 0, 1, mut k.wave, 0, gain)
+            lapped(over, k.wave, k.rise, mut s.sound, to)
+            let i: u64 = 0
+            while i < 128 {
+                to8(mut over, i, at8(k.wave, 128 + i))
+                i += 8
+            }
+        }
+        s.parts[c].x = move x
+        s.parts[c].over = move over
+    }
+}
+
+/// The end of the block before falls while this one rises.
+priv fn lapped(over: [f32], x: [f32], rise: [f32], mut out: [f32], to: u64) {
+    let i: u64 = 0
+    while i < 128 {
+        let (a, b, up, down) = (at8(over, i), turned_back(at8(x, 120 - i)), at8(rise, i), turned_back(at8(rise, 248 - i)))
+        to8(mut out, to + i, a * down - b * up)
+        to8(mut out, to + 248 - i, turned_back(mad(a, up, b * down)))
+        i += 8
+    }
+}
+
+/// Upper pitches made from lower ones, with some hiss, as loud as told.
+@overflow(wrap)
+priv fn DolbyStream.make(mut s: DolbyStream, c: u64) {
+    let x = std.mem.take(mut s.parts[c].x)
+    let (at, to) = (s.from, s.start)
+    let wraps: [bool; 24] = [false; 24]
+    wraps[0] = true
+    for p in 0..s.made_pieces {
+        let w = s.made_wide[p].to_u64()
+        if at + w > s.start {
+            at = s.from
+            wraps[p] = true
+        }
+        for _ in 0..w {
+            if at == s.start { at = s.from }
+            x[to] = x[at]
+            at += 1
+            to += 1
+        }
+    }
+    let loud: [f32; 24] = [0.0; 24]
+    let at = s.start
+    for p in 0..s.made_pieces {
+        let (w, sum) = (s.made_wide[p].to_u64(), 0.0f32)
+        for i in at..(at + w) { sum += x[i] * x[i] }
+        loud[p] = std.f32.sqrt(sum / w.to_f32())
+        at += w
+    }
+    if s.parts[c].fade >= 0 {
+        // The seams are softened.
+        let f = std.f64.pow(2.0, (s.parts[c].fade + 1).to_f64() / -15.0).to_f32()
+        let at = s.start - 2
+        for p in 0..s.made_pieces {
+            if wraps[p] { for i in 0..5u64 { x[at + i] *= [f, f * f, f * f * f, f * f, f][i] } }
+            at += s.made_wide[p].to_u64()
+        }
+    }
+    let at = s.start
+    let chance = std.simd.i32x8.from_array(s.seed)
+    for p in 0..s.made_pieces {
+        let (tone, hiss) = (all8(s.parts[c].tone[p]), all8(s.parts[c].noise[p] * loud[p] * 4.6566129e-10))
+        let w = s.made_wide[p].to_u64()
+        // By fours, since bands are twelves.
+        let i: u64 = 0
+        while i < w {
+            chance = next_chance(chance)
+            let v = mad(at8(x, at + i), tone, std.simd.i32x8.to_f32(chance) * hiss)
+            if i + 8 <= w { to8(mut x, at + i, v) } else { for j in 0..(w - i) { x[at + i + j] = std.simd.f32x8.to_array(v)[j] } }
+            i += 8
+        }
+        at += w
+    }
+    s.seed = std.simd.i32x8.to_array(chance)
+    s.parts[c].x = move x
+}
