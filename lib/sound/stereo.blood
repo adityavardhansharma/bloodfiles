@@ -109,7 +109,7 @@ struct Stereo {
     wide: bool = false, was_wide: bool = false
     /// The mix at the end of the last packet, and at each moment of this one.
     last: [[f32; 34]; 8] = [[0.0; 34]; 8], ipd_past: [u64; 34] = [0; 34], opd_past: [u64; 34] = [0; 34]
-    curve: Vec<f32> = [], peak: [f32; 34] = [0.0; 34], smooth: [f32; 34] = [0.0; 34], fall: [f32; 34] = [0.0; 34]
+    curve: Vec<f32> = [], peak: [f32; 40] = [0.0; 40], smooth: [f32; 40] = [0.0; 40], fall: [f32; 40] = [0.0; 40]
     /// Moments of each fine band, fourteen from before in front; what goes round in the blur; and the
     /// twin of the lower ones.
     re: Vec<f32> = [], im: Vec<f32> = [], round: Vec<f32> = [], twin_re: Vec<f32> = [], twin_im: Vec<f32> = []
@@ -118,7 +118,7 @@ struct Stereo {
 }
 
 fn Stereo.new() -> Stereo {
-    Stereo { curve: quiet(34 * 8 * 32), re: quiet(91 * ROW), im: quiet(91 * ROW), round: quiet(7 * 3 * 2 * 37 * 8), twin_re: quiet(56 * 32), twin_im: quiet(56 * 32), in_re: quiet(5 * ROW), in_im: quiet(5 * ROW), power: quiet(34 * 32), calm: quiet(34 * 32) }
+    Stereo { curve: quiet(34 * 8 * 32), re: quiet(91 * ROW), im: quiet(91 * ROW), round: quiet(7 * 3 * 2 * 37 * 8), twin_re: quiet(56 * 32), twin_im: quiet(56 * 32), in_re: quiet(5 * ROW), in_im: quiet(5 * ROW), power: quiet(40 * 32), calm: quiet(40 * 32) }
 }
 
 /// Values told from the one before in time or in pitch.
@@ -257,6 +257,21 @@ priv fn fitting(v: [i32; 34], n: u64, wide: bool) -> [i32; 34] {
     out
 }
 
+const STEPS: [f32; 32] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0, 29.0, 30.0, 31.0, 32.0]
+
+@inline(always)
+priv fn ramp(mut out: [f32], was: f32, step: f32) {
+    let (n, i) = (std.num.min(out.len(), 32), 0u64)
+    while i + 8 <= n {
+        to8(mut out, i, mad(at8(STEPS, i), all8(step), all8(was)))
+        i += 8
+    }
+    while i < n {
+        out[i] = was + STEPS[i] * step
+        i += 1
+    }
+}
+
 /// How the two are mixed at every moment.
 priv fn Stereo.curves(mut s: Stereo, t: StereoTables) {
     let bands: u64 = if s.wide { 34 } else { 20 }
@@ -299,7 +314,7 @@ priv fn Stereo.curves(mut s: Stereo, t: StereoTables) {
                 if to > from {
                     let step = (now[j] - was) / (to - from).to_f32()
                     let at = (b * 8 + j) * 32
-                    for i in from..to { s.curve[at + i] = was + (i - from + 1).to_f32() * step }
+                    ramp(mut s.curve[(at + from)..(at + to)], was, step)
                 }
             }
             for j in 0..8u64 { s.last[j][b] = now[j] }
@@ -386,9 +401,9 @@ fn Stereo.spread(mut s: Stereo, mut b: Bench, top: u64) {
         hush(mut s.re[..])
         hush(mut s.im[..])
         hush(mut s.round[..])
-        s.peak = [0.0; 34]
-        s.smooth = [0.0; 34]
-        s.fall = [0.0; 34]
+        s.peak = [0.0; 40]
+        s.smooth = [0.0; 40]
+        s.fall = [0.0; 40]
     }
     s.curves(b.tables)
     s.was_wide = s.wide
@@ -427,19 +442,29 @@ fn Stereo.spread(mut s: Stereo, mut b: Bench, top: u64) {
         let (r, q) = (k * ROW + 14, of[k].to_u64() * 32)
         powers(s.re[r..(r + 32)], s.im[r..(r + 32)], mut s.power[q..(q + 32)])
     }
-    for i in 0..(if s.wide { 34u64 } else { 20 }) {
-        let (peak, smooth, fall) = (s.peak[i], s.smooth[i], s.fall[i])
-        for n in 0..32u64 {
-            let p = s.power[i * 32 + n]
-            peak = std.num.max(peak * 0.76592833836465, p)
-            smooth += 0.25 * (p - smooth)
-            fall += 0.25 * (peak - p - fall)
-            let d = 1.5 * fall
-            s.calm[i * 32 + n] = if d > smooth { smooth / d } else { 1.0 }
+    // Eight bands at once, as each moment needs the one before.
+    for g in 0..(if s.wide { 5u64 } else { 3 }) {
+        let (peak, smooth, fall) = (at8(s.peak, g * 8), at8(s.smooth, g * 8), at8(s.fall, g * 8))
+        let (quarter, tiny) = (all8(0.25), all8(1.0e-30))
+        for n in 0..4u64 {
+            let rows: [u64; 8] = [0; 8]
+            for j in 0..8u64 { rows[j] = (g * 8 + j) * 32 + n * 8 }
+            let v = turned_block(s.power, rows)
+            for i in 0..8u64 {
+                let p = v[i]
+                peak = std.simd.f32x8.max(peak * all8(0.76592833836465), p)
+                smooth = mad(quarter, p - smooth, smooth)
+                fall = mad(quarter, peak - p - fall, fall)
+                let sum = smooth + tiny
+                v[i] = std.simd.f32x8.div(sum, std.simd.f32x8.max(all8(1.5) * fall, sum))
+            }
+            let out: [f32; 64] = [0.0; 64]
+            across(v, mut out, 0)
+            for j in 0..8u64 { to8(mut s.calm, rows[j], at8(out, j * 8)) }
         }
-        s.peak[i] = peak
-        s.smooth[i] = smooth
-        s.fall[i] = fall
+        to8(mut s.peak, g * 8, peak)
+        to8(mut s.smooth, g * 8, smooth)
+        to8(mut s.fall, g * 8, fall)
     }
     if end < blurred { for g in end..blurred { for m in 0..6u64 { for q in 32..37u64 { s.round[g / 8 * (6 * 37 * 8) + (m * 37 + q) * 8 + g % 8] = 0.0 } } } }
     s.blur(b.tables, of, blurred)
