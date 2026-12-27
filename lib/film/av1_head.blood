@@ -1,0 +1,480 @@
+/// The head of an AV1 frame: how it's made, and what it takes over from earlier ones.
+namespace film
+
+/// What a frame has to do with others.
+@derive(Copy)
+struct Told1 {
+    /// 0 a whole one, 1 one made of others, 2 a whole one in between, 3 one to change streams at.
+    kind: u8 = 0
+    /// One that's there already is shown: which.
+    again: bool = false
+    which: u64 = 0
+    shown: bool = true
+    /// Hidden ones that may be shown later.
+    later: bool = false
+    steady: bool = true
+    id: u32 = 0
+    /// When it's due among the others, and when the seven it comes from are.
+    turn: i32 = 0
+    turns: [i32; 8] = [0; 8]
+    /// Those that are later than this one.
+    after: [bool; 8] = [false; 8]
+    /// In which places the seven are, and into which this one goes.
+    from: [u64; 8] = [0; 8]
+    into: u32 = 255
+    /// Whose likelihoods it goes on with: seven are nobody's.
+    heir: u64 = 7
+    /// Learns from itself for those after it, from this tile.
+    learns: bool = false
+    teacher: u64 = 0
+    /// Ways in whole points only, or in eighths.
+    whole: bool = false
+    eighths: bool = false
+    /// Which filter blocks have; four: each tells.
+    filter: u8 = 0
+    /// Blocks tell whether they bend or mix with what's beside them.
+    bends: bool = false
+    warps: bool = false
+    field: bool = false
+    /// Blocks may come from two frames, and some come from these two without a word.
+    two: bool = false
+    pair: [u8; 2] = [0; 2]
+    /// Zones: whether they're told, and whether by what they were before.
+    zones_told: bool = true
+    zones_before: bool = false
+    /// How the picture as a whole has moved, from each of the seven.
+    moved: [Bend; 8] = [Bend {}; 8]
+    grain: Grain1 = Grain1 {}
+}
+
+/// A way that differs from place to place: six numbers. 0 none, 1 moved, 2 turned and larger, 3
+/// anything.
+@derive(Copy)
+struct Bend { kind: u8 = 0, by: [i32; 6] = [0, 0, 65536, 0, 0, 65536] }
+
+/// Noise that's added to a frame when it's shown.
+@derive(Copy)
+struct Grain1 {
+    on: bool = false
+    seed: u32 = 0
+    /// How much there is, by how bright it is: places and strengths.
+    y: [[u8; 2]; 16] = [[0; 2]; 16]
+    u: [[u8; 2]; 16] = [[0; 2]; 16]
+    v: [[u8; 2]; 16] = [[0; 2]; 16]
+    many: [u64; 3] = [0; 3]
+    from_y: bool = false
+    scale: u32 = 8
+    lag: u64 = 0
+    by_y: [i8; 24] = [0; 24]
+    by_u: [i8; 25] = [0; 25]
+    by_v: [i8; 25] = [0; 25]
+    shift: u32 = 6
+    less: u32 = 0
+    mix_u: [i32; 3] = [0; 3]
+    mix_v: [i32; 3] = [0; 3]
+    laps: bool = false
+    narrow: bool = false
+}
+
+const MORES: [i32; 8] = [1, 0, 0, 0, -1, 0, -1, -1]
+
+/// What's remembered of an earlier frame, but for its picture and long lists.
+@derive(Copy)
+struct Past {
+    there: bool = false
+    kind: u8 = 0
+    later: bool = false
+    id: u32 = 0
+    w: u64 = 0
+    shown: u64 = 0
+    h: u64 = 0
+    cols: u64 = 0
+    rows: u64 = 0
+    bits: u32 = 8
+    sub: [u64; 2] = [1; 2]
+    turn: i32 = 0
+    turns: [i32; 8] = [0; 8]
+    moved: [Bend; 8] = [Bend {}; 8]
+    mores: [i32; 8] = MORES
+    way_mores: [i32; 2] = [0; 2]
+    zones: [Stretch; 8] = [Stretch {}; 8]
+    grain: Grain1 = Grain1 {}
+    /// Its place among those that are kept.
+    kept: u64 = 0
+}
+
+/// By how much `a` is due after `b`.
+fn Order.gap(o: Order, a: i32, b: i32) -> i32 {
+    if o.counted == 0 { return 0 }
+    let m = 1i32 << (o.counted - 1).to_i32()
+    let d = a - b
+    (d & m - 1) - (d & m)
+}
+
+/// How large it is, narrower than it's shown or not.
+priv fn Av.narrowed(mut s: Av, mut b: Bits) {
+    s.denom = 8
+    if s.o.narrow { if b.flag() { s.denom = b.n(3).to_u64() + 9 } }
+    s.w = (s.shown * 8 + s.denom / 2) / s.denom
+}
+
+priv fn Av.sized_as(mut s: Av, mut b: Bits, told: bool) {
+    s.shown = s.o.most[0]
+    s.h = s.o.most[1]
+    if told {
+        s.shown = b.n(s.o.wide[0]).to_u64() + 1
+        s.h = b.n(s.o.wide[1]).to_u64() + 1
+    }
+    s.narrowed(mut b)
+    if b.flag() { b.skip(32) }
+}
+
+/// Reads the head. `past`: what's in the eight places.
+fn Av.header(mut s: Av, mut b: Bits, past: [Past; 8]) fails { Trouble } {
+    let o = s.o
+    let f = Told1 {}
+    if !o.still {
+        if b.flag() {
+            f.again = true
+            f.which = b.n(3).to_u64()
+            s.f = f
+            return
+        }
+        f.kind = b.n(2).to_u8()
+        f.shown = b.flag()
+        if f.shown && o.model && !o.even { b.skip(o.due) }
+        f.later = if f.shown { f.kind != 0 } else { b.flag() }
+        if !(f.kind == 3 || f.kind == 0 && f.shown) { f.steady = b.flag() }
+    }
+    let whole = f.kind & 1 == 0
+    s.fixed = b.flag()
+    s.screen = if o.screen == 2 { b.flag() } else { o.screen == 1 }
+    if s.screen { f.whole = if o.whole == 2 { b.flag() } else { o.whole == 1 } }
+    if whole { f.whole = true }
+    if o.ids > 0 { f.id = b.n(o.ids) }
+    let sized = if f.kind == 3 { true } else if o.still { false } else { b.flag() }
+    f.turn = if o.counted > 0 { b.n(o.counted).to_i32() } else { 0 }
+    if !whole && !f.steady { f.heir = b.n(3).to_u64() }
+    if o.model { if b.flag() { for i in 0..o.points {
+        // Which layers a frame is in matters only with several.
+        if o.timed >> i.to_u32() & 1 == 1 { b.skip(o.removal) }
+    } } }
+    if !(f.kind == 3 || f.kind == 0 && f.shown) { f.into = b.n(8) }
+    if (!whole || f.into != 255) && f.steady && o.counted > 0 { b.skip(8 * o.counted) }
+    if whole {
+        s.sized_as(mut b, sized)
+        if s.screen && s.denom == 8 { s.copies = b.flag() }
+    } else {
+        let short = o.counted > 0 && b.flag()
+        if short {
+            let last = b.n(3).to_u64()
+            f.from = o.seven(past, f.turn, last, b.n(3).to_u64())
+        }
+        for i in 1..8u64 {
+            if !short { f.from[i] = b.n(3).to_u64() }
+            if o.ids > 0 { b.skip(o.id_step) }
+        }
+        let same: Option<u64> = .None
+        if sized && !f.steady { for i in 1..8u64 { if same is .None { if b.flag() { same = .Some(f.from[i]) } } } }
+        if same is .Some(i) {
+            s.shown = past[i].shown
+            s.h = past[i].h
+            s.narrowed(mut b)
+        } else { s.sized_as(mut b, sized) }
+        if !f.whole { f.eighths = b.flag() }
+        f.filter = if b.flag() { 4 } else { b.n(2).to_u8() }
+        f.bends = b.flag()
+        if !f.steady && o.field { f.field = b.flag() }
+        for i in 1..8u64 {
+            let p = past[f.from[i]]
+            if !p.there || p.bits != o.bits || p.sub[0] != o.sub[0] || p.sub[1] != o.sub[1] { fail Trouble.Broken }
+            // Not smaller than a sixteenth and not larger than twice.
+            if 2 * s.w < p.shown || 2 * s.h < p.h || s.w > 16 * p.shown || s.h > 16 * p.h { fail Trouble.Broken }
+            f.turns[i] = p.turn
+            f.after[i] = o.gap(p.turn, f.turn) > 0
+        }
+    }
+    s.cols = 2 * (s.w + 7 >> 3)
+    s.rows = 2 * (s.h + 7 >> 3)
+    if s.w * s.h > 100_000_000 || s.shown > 65536 || s.h > 65536 || s.w == 0 || s.h == 0 { fail Trouble.Unsupported }
+    f.learns = if o.still || s.fixed { false } else { !b.flag() }
+    let old: Option<Past> = if f.heir < 7 { .Some(past[f.from[f.heir + 1]]) } else { .None }
+    let before = [Bend {}; 8]
+    if old is .Some(p) {
+        before = p.moved
+        s.mores = p.mores
+        s.way_mores = p.way_mores
+        s.zones = p.zones
+    }
+    s.f = f
+    s.tiles(mut b)?
+    s.planes = if o.grey { 1 } else { 3 }
+    s.top = (1i32 << o.bits.to_i32()) - 1
+    // How fine numbers are.
+    s.q = b.n(8).to_i32()
+    s.qd[0] = maybe(mut b)
+    if s.planes > 1 {
+        let two = o.apart && b.flag()
+        s.qd[1] = maybe(mut b)
+        s.qd[2] = maybe(mut b)
+        s.qd[3] = if two { maybe(mut b) } else { s.qd[1] }
+        s.qd[4] = if two { maybe(mut b) } else { s.qd[2] }
+    }
+    s.weigh = b.flag()
+    if s.weigh {
+        let y = b.n(4).to_u64()
+        let u = b.n(4).to_u64()
+        s.weights = [y, u, if o.apart { b.n(4).to_u64() } else { u }]
+    }
+    s.zones_of(mut b, old is .Some(_))
+    if s.q > 0 { s.finer = b.flag() }
+    if s.finer {
+        s.finer_by = b.n(2).to_i32()
+        if !s.copies { s.leveled = b.flag() }
+        if s.leveled {
+            s.leveled_by = b.n(2).to_i32()
+            s.leveled_each = b.flag()
+        }
+    }
+    s.lossless = true
+    let same = s.qd[0] == 0 && s.qd[1] == 0 && s.qd[2] == 0 && s.qd[3] == 0 && s.qd[4] == 0
+    for i in 0..8u64 {
+        s.zones[i].lossless = same && s.fineness(i, s.q) == 0
+        if !s.zones[i].lossless { s.lossless = false }
+    }
+    s.edges_of(mut b)
+    if !(s.lossless && s.denom == 8) && !s.copies && o.mending {
+        let (any, colour) = (false, false)
+        for i in 0..s.planes {
+            s.mend[i] = [0u8, 3, 1, 2][b.n(2).to_u64()]
+            if s.mend[i] > 0 {
+                any = true
+                if i > 0 { colour = true }
+            }
+        }
+        if any {
+            let k = b.bit().to_u64()
+            if o.big { k += 1 } else if k == 1 { k += b.bit().to_u64() }
+            let less: u64 = if o.sub[0] == 1 && o.sub[1] == 1 && colour { b.bit().to_u64() } else { 0 }
+            s.mend_size = [64u64 << k, 64u64 << k >> less, 64u64 << k >> less]
+        }
+    }
+    if !s.lossless { s.tx_said = b.flag() }
+    if !whole {
+        s.f.two = b.flag()
+        if s.f.two && o.counted > 0 {
+            let pair = s.twins()
+            if pair[1] > 0 { if b.flag() { s.f.pair = pair } }
+        }
+        if !f.steady && o.warped { s.f.warps = b.flag() }
+    }
+    s.few = b.flag()
+    if !whole { for i in 1..8u64 { s.f.moved[i] = bend(mut b, before[i], f.eighths) } }
+    if o.grain && (f.shown || f.later) { s.f.grain = grain(mut b, o, f.kind, past) }
+}
+
+/// Zones, and how they differ.
+priv fn Av.zones_of(mut s: Av, mut b: Bits, old: bool) {
+    s.zoned = b.flag()
+    let new = true
+    if s.zoned && old {
+        s.f.zones_told = b.flag()
+        if s.f.zones_told { s.f.zones_before = b.flag() }
+        new = b.flag()
+    }
+    if !s.zoned || new { s.zones = [Stretch {}; 8] }
+    if !s.zoned { return }
+    if new { for i in 0..8u64 { for j in 0..8u64 { if b.flag() {
+        let n: u64 = [8u64, 6, 6, 6, 6, 3, 0, 0][j]
+        // Of those with a sign, the sign comes first.
+        let below = j < 5 && b.flag()
+        let v = if n > 0 { b.n(n).to_i32() } else { 0 }
+        if below { v = v - (1i32 << n.to_i32()) }
+        let most = [255i32, 63, 63, 63, 63, 7, 0, 0][j]
+        s.zones[i].has[j] = true
+        s.zones[i].by[j] = clamp(0 - most, most, v)
+    } } } }
+    for i in 0..8u64 { for j in 0..8u64 { if s.zones[i].has[j] {
+        s.zone_last = i
+        if j >= 5 { s.zone_first = true }
+    } } }
+}
+
+/// How edges are smoothed, and ringing is taken out.
+priv fn Av.edges_of(mut s: Av, mut b: Bits) {
+    if s.lossless || s.copies {
+        s.mores = MORES
+        s.way_mores = [0; 2]
+        return
+    }
+    s.level[0] = b.n(6).to_i32()
+    s.level[1] = b.n(6).to_i32()
+    if s.planes > 1 && (s.level[0] > 0 || s.level[1] > 0) {
+        s.level[2] = b.n(6).to_i32()
+        s.level[3] = b.n(6).to_i32()
+    }
+    s.sharp = b.n(3).to_i32()
+    s.more = b.flag()
+    if s.more { if b.flag() {
+        for i in 0..8u64 { if b.flag() { s.mores[i] = little(mut b) } }
+        for i in 0..2u64 { if b.flag() { s.way_mores[i] = little(mut b) } }
+    } }
+    if s.o.ringing {
+        s.damping = b.n(2).to_i32() + 3
+        s.ring_bits = b.n(2).to_u64()
+        for i in 0..(1u64 << s.ring_bits) { for k in 0..(if s.planes > 1 { 2u64 } else { 1 }) {
+            s.ring[i][k * 2] = b.n(4).to_i32()
+            let v = b.n(2).to_i32()
+            s.ring[i][k * 2 + 1] = if v == 3 { 4 } else { v }
+        } }
+    }
+}
+
+/// The two frames that blocks come from which don't say so: the last one before and the next one
+/// after, or the last two. Zeros if there aren't any.
+priv fn Av.twins(s: Av) -> [u8; 2] {
+    let (before, after, second): (u64, u64, u64) = (0, 0, 0)
+    for i in 1..8u64 {
+        let d = s.o.gap(s.f.turns[i], s.f.turn)
+        if d < 0 { if before == 0 || s.o.gap(s.f.turns[i], s.f.turns[before]) > 0 { before = i } } else if d > 0 { if after == 0 || s.o.gap(s.f.turns[i], s.f.turns[after]) < 0 { after = i } }
+    }
+    if before == 0 { return [0, 0] }
+    if after == 0 {
+        for i in 1..8u64 { if s.o.gap(s.f.turns[i], s.f.turns[before]) < 0 { if second == 0 || s.o.gap(s.f.turns[i], s.f.turns[second]) > 0 { second = i } } }
+        if second == 0 { return [0, 0] }
+        after = second
+    }
+    [std.num.min(before, after).to_u8(), std.num.max(before, after).to_u8()]
+}
+
+/// Where the seven are, if only the last and the best one are told.
+priv fn Order.seven(o: Order, past: [Past; 8], turn: i32, last: u64, best: u64) -> [u64; 8] {
+    let out: [u64; 8] = [9; 8]
+    let used: [bool; 8] = [false; 8]
+    let when: [i32; 8] = [0; 8]
+    for i in 0..8u64 { when[i] = o.gap(past[i].turn, turn) }
+    out[1] = last
+    out[4] = best
+    used[last] = true
+    used[best] = true
+    // The latest of those after it, then the next ones; then those before it, the last first.
+    for (to, how) in [(7u64, 0u64), (5, 1), (6, 1), (2, 2), (3, 2), (5, 2), (6, 2), (7, 2)] {
+        if out[to] < 9 { continue }
+        let best: u64 = 9
+        for i in 0..8u64 {
+            if used[i] || (when[i] >= 0) == (how == 2) { continue }
+            if best == 9 || (if how == 1 { when[i] < when[best] } else { when[i] >= when[best] }) { best = i }
+        }
+        if best < 9 {
+            out[to] = best
+            used[best] = true
+        }
+    }
+    let first: u64 = 0
+    for i in 1..8u64 { if when[i] < when[first] { first = i } }
+    for i in 1..8u64 { if out[i] == 9 { out[i] = first } }
+    out[0] = 0
+    out
+}
+
+/// How the whole picture has moved: told by how it differs from before.
+priv fn bend(mut b: Bits, old: Bend, eighths: bool) -> Bend {
+    let m = Bend {}
+    if !b.flag() { return m }
+    m.kind = if b.flag() { 2 } else if b.flag() { 1 } else { 3 }
+    if m.kind >= 2 {
+        m.by[2] = bend_by(mut b, old, m.kind, 2, eighths)
+        m.by[3] = bend_by(mut b, old, m.kind, 3, eighths)
+        if m.kind == 3 {
+            m.by[4] = bend_by(mut b, old, m.kind, 4, eighths)
+            m.by[5] = bend_by(mut b, old, m.kind, 5, eighths)
+        } else {
+            m.by[4] = 0 - m.by[3]
+            m.by[5] = m.by[2]
+        }
+    }
+    m.by[0] = bend_by(mut b, old, m.kind, 0, eighths)
+    m.by[1] = bend_by(mut b, old, m.kind, 1, eighths)
+    m
+}
+
+priv fn bend_by(mut b: Bits, old: Bend, kind: u8, i: u64, eighths: bool) -> i32 {
+    let less: i32 = if eighths { 0 } else { 1 }
+    let (size, fine): (i32, i32) = if i >= 2 { (12, 15) } else if kind == 1 { (9 - less, 3 - less) } else { (12, 6) }
+    let (shift, one) = (16 - fine, i % 3 == 2)
+    let most = 1i32 << size
+    let r = (old.by[i] >> shift) - (if one { 1i32 << fine } else { 0 })
+    let v = near1(mut b, (2 * most + 1).to_u32(), r + most)
+    (v - most << shift) + (if one { 65536 } else { 0 })
+}
+
+/// A number below `n`, likely near `r`.
+priv fn near1(mut b: Bits, n: u32, r: i32) -> i32 {
+    let (i, base) = (0u64, 0u32)
+    let v: u32 = 0
+    loop {
+        let w = if i > 0 { 2 + i } else { 3 }
+        let a = 1u32 << w.to_u32()
+        if n <= base + 3 * a {
+            v = under(mut b, (n - base).to_u64()).to_u32() + base
+            break
+        }
+        if !b.flag() {
+            v = b.n(w) + base
+            break
+        }
+        i += 1
+        base += a
+    }
+    // What was before may lie outside of what's possible now.
+    let (n, v) = (n.to_i32(), v.to_i32())
+    if r * 2 <= n { around_any(r, v) } else { n - 1 - around_any(n - 1 - r, v) }
+}
+
+priv fn around_any(r: i32, v: i32) -> i32 { if v > 2 * r { v } else if v & 1 == 1 { r - (v + 1 >> 1) } else { r + (v >> 1) } }
+
+/// The noise that's to be added when it's shown.
+priv fn grain(mut b: Bits, o: Order, kind: u8, past: [Past; 8]) -> Grain1 {
+    let g = Grain1 {}
+    if !b.flag() { return g }
+    let seed = b.n(16)
+    if kind == 1 { if !b.flag() {
+        g = past[b.n(3).to_u64()].grain
+        g.seed = seed
+        return g
+    } }
+    g.on = true
+    g.seed = seed
+    g.many[0] = std.num.min(b.n(4).to_u64(), 15)
+    g.y = dots(mut b, g.many[0])
+    g.from_y = !o.grey && b.flag()
+    if !(o.grey || g.from_y || o.sub[0] == 1 && o.sub[1] == 1 && g.many[0] == 0) {
+        g.many[1] = b.n(4).to_u64()
+        g.u = dots(mut b, g.many[1])
+        g.many[2] = b.n(4).to_u64()
+        g.v = dots(mut b, g.many[2])
+    }
+    g.scale = b.n(2) + 8
+    g.lag = b.n(2).to_u64()
+    let n = 2 * g.lag * (g.lag + 1)
+    let nc = if g.many[0] > 0 { n + 1 } else { n }
+    if g.many[0] > 0 { for i in 0..n { g.by_y[i] = (b.n(8).to_i32() - 128).to_i8() } }
+    if g.from_y || g.many[1] > 0 { for i in 0..nc { g.by_u[i] = (b.n(8).to_i32() - 128).to_i8() } }
+    if g.from_y || g.many[2] > 0 { for i in 0..nc { g.by_v[i] = (b.n(8).to_i32() - 128).to_i8() } }
+    g.shift = b.n(2) + 6
+    g.less = b.n(2)
+    if g.many[1] > 0 { g.mix_u = [b.n(8).to_i32(), b.n(8).to_i32(), b.n(9).to_i32()] }
+    if g.many[2] > 0 { g.mix_v = [b.n(8).to_i32(), b.n(8).to_i32(), b.n(9).to_i32()] }
+    g.laps = b.flag()
+    g.narrow = b.flag()
+    g
+}
+
+priv fn dots(mut b: Bits, n: u64) -> [[u8; 2]; 16] {
+    let out: [[u8; 2]; 16] = [[0; 2]; 16]
+    for i in 0..std.num.min(n, 16) {
+        let at = b.n(8).to_u8()
+        out[i] = [at, b.n(8).to_u8()]
+    }
+    out
+}
