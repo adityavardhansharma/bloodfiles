@@ -1,0 +1,120 @@
+/// Tables that turn each amount of light into another.
+namespace darkroom
+
+/// As light is counted: twice the number is twice the light. Pictures count as eyes do.
+fn linear(g: f64) -> f64 { if g <= 0.04045 { g / 12.92 } else { std.f64.pow((g + 0.055) / 1.055, 2.4) } }
+fn seen(x: f64) -> f64 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 } }
+
+/// Places in a table of light go by its root: as fine in the dark as it's needed there. Up to
+/// four times white.
+const FINE: f32 = 4096.0
+const PLACES: u64 = 8193
+
+/// A smooth line through points that never swings beyond them; `n` places from 0 to 1.
+fn line_through(points: [[f32; 2]], n: u64) -> Vec<f32> {
+    let k = points.len()
+    let out: Vec<f32> = std.Vec.filled(n, 0.0f32)
+    if k == 0 {
+        for i in 0..n { out[i] = i.to_f32() / (n - 1).to_f32() }
+        return move out
+    }
+    // How steep it is between the points, and at each of them.
+    let between: Vec<f32> = []
+    for i in 1..k { between.push((points[i][1] - points[i - 1][1]) / std.num.max(points[i][0] - points[i - 1][0], 0.0001)) }
+    let at: Vec<f32> = std.Vec.filled(k, 0.0f32)
+    for i in 0..k { at[i] = if k == 1 { 0.0 } else if i == 0 { between[0] } else if i == k - 1 { between[k - 2] } else if between[i - 1] * between[i] <= 0.0 { 0.0 } else { 2.0 * between[i - 1] * between[i] / (between[i - 1] + between[i]) } }
+    let j: u64 = 0
+    for i in 0..n {
+        let x = i.to_f32() / (n - 1).to_f32()
+        while j + 2 < k && x > points[j + 1][0] { j += 1 }
+        out[i] = if x <= points[0][0] { points[0][1] } else if x >= points[k - 1][0] { points[k - 1][1] } else {
+            let w = points[j + 1][0] - points[j][0]
+            let t = (x - points[j][0]) / w
+            let (t2, t3) = (t * t, t * t * t)
+            std.num.clamp((2.0 * t3 - 3.0 * t2 + 1.0) * points[j][1] + (t3 - 2.0 * t2 + t) * w * at[j] + (3.0 * t2 - 2.0 * t3) * points[j + 1][1] + (t3 - t2) * w * at[j + 1], 0.0, 1.0)
+        }
+    }
+    move out
+}
+
+/// The same for the window, which draws it.
+pub fn curve(points: [[f32; 2]], n: u64) -> Vec<f32> { line_through(points, n) }
+
+@derive(Copy)
+priv struct Bend { levels: [f32; 3], whites: f32, blacks: f32, contrast: f32, fade: f32, contrast2: f32, fade2: f32 }
+
+priv fn swing(g: f32, c: f32) -> f32 {
+    if c == 0.0 { return g }
+    if c > 0.0 { g + c * 0.8 * (g * g * (3.0 - 2.0 * g) - g) } else { g + c * 0.45 * (g - 0.5) }
+}
+
+priv fn Bend.of(b: Bend, x: f32) -> f32 {
+    let g = std.num.clamp((x - b.levels[0]) / (b.levels[2] - b.levels[0]), 0.0, 1.0)
+    if b.levels[1] != 1.0 { g = std.f64.pow(g.to_f64(), 1.0 / b.levels[1].to_f64()).to_f32() }
+    let (hi, lo) = (g * g * g, (1.0 - g) * (1.0 - g) * (1.0 - g))
+    g = std.num.clamp(g + b.whites * 0.3 * hi + b.blacks * 0.2 * lo, 0.0, 1.0)
+    g = swing(swing(g, b.contrast), b.contrast2)
+    let f = b.fade + b.fade2
+    g * (1.0 - f * 0.22) + f * 0.16
+}
+
+/// For each colour what becomes of light: from a place in the table to what's seen, from 0 to 1.
+struct Tones { light: [Vec<f32>; 3], gains: [f32; 3] }
+
+fn Tones.of(r: Recipe) -> Tones {
+    let l: view Look = LOOKS[r.look.to_u64()]
+    let a = r.amount / 100.0
+    // Warmer: more red and less blue, as much light as before.
+    let (warm, tint) = ((r.warmth + l.warmth * a) / 100.0, (r.tint + l.tint * a) / 100.0)
+    let up = std.f64.exp2((r.light + l.light * a).to_f64())
+    let g: [f64; 3] = [std.f64.exp2((warm * 0.55 + tint * 0.18).to_f64()), std.f64.exp2(-(tint * 0.32).to_f64()), std.f64.exp2((tint * 0.18 - warm * 0.62).to_f64())]
+    let same = 0.2126 * g[0] + 0.7152 * g[1] + 0.0722 * g[2]
+    let gains: [f32; 3] = [1.0; 3]
+    let most: f64 = 1.0
+    for c in 0..3u64 {
+        let k = if warm == 0.0 && tint == 0.0 { up } else { g[c] / same * up }
+        gains[c] = k.to_f32()
+        most = std.num.max(most, k)
+    }
+    if r.shadows > 0.0 { most = std.num.max(most, 1.0 + 0.1 * r.shadows.to_f64() / 100.0) }
+    if r.clarity > 0.0 { most = std.num.max(most, 1.0 + 0.4 * r.clarity.to_f64() / 100.0) }
+    // What would be brighter than white is brought closer together instead of cut off.
+    let top = seen(std.num.min(most, 4.0)).to_f32()
+    let knee: f32 = 0.6
+    let steep = (top - knee) / (1.0 - knee)
+    let b = Bend { levels: r.levels, whites: r.whites / 100.0, blacks: r.blacks / 100.0, contrast: r.contrast / 100.0, contrast2: l.contrast * a / 100.0, fade: r.fade / 100.0, fade2: l.fade * a / 100.0 }
+    let all = line_through(r.curves[0], 4097)
+    let base: Vec<f32> = std.Vec.filled(PLACES, 0.0f32)
+    for i in 0..PLACES {
+        let root = i.to_f64() / FINE.to_f64()
+        let x = seen(root * root).to_f32()
+        if top > 1.0001 && x > knee {
+            let t = std.num.min((x - knee) / (top - knee), 1.0)
+            x = knee + (1.0 - knee) * steep * t / (1.0 + (steep - 1.0) * t)
+        }
+        x = b.of(std.num.clamp(x, 0.0, 1.0))
+        base[i] = if r.curves[0].len() > 0 { between(all, x) } else { x }
+    }
+    let light: [Vec<f32>; 3] = [[], [], []]
+    for c in 0..3u64 {
+        light[c] = base.clone()
+        if r.curves[c + 1].len() > 0 {
+            let own = line_through(r.curves[c + 1], 4097)
+            for i in 0..PLACES { light[c][i] = between(own, light[c][i]) }
+        }
+    }
+    Tones { light: move light, gains }
+}
+
+priv fn between(t: [f32], x: f32) -> f32 {
+    let p = std.num.clamp(x, 0.0, 1.0) * (t.len() - 1).to_f32()
+    let i = std.num.min(p.to_u64(), t.len() - 2)
+    t[i] + (t[i + 1] - t[i]) * (p - i.to_f32())
+}
+
+/// Bytes of a picture as light.
+fn lights() -> Vec<f32> {
+    let out: Vec<f32> = std.Vec.filled(256, 0.0f32)
+    for i in 0..256u64 { out[i] = linear(i.to_f64() / 255.0).to_f32() }
+    move out
+}

@@ -1,0 +1,429 @@
+/// From the plate to the print: every point goes once through all that's wanted, many rows at a time
+/// on all processors.
+namespace darkroom
+
+/// A picture as it's framed, ready to be developed over and over while someone looks for the right
+/// light. `fine`: how many of its points one of the original's is.
+pub struct Plate {
+    pub w: u64, pub h: u64, pub px: Vec<u8>, pub fine: f32 = 1.0
+    /// How light each neighbourhood is, on a coarse grid: `slope` times a point's own light, and `rest`.
+    /// Where it lies in all of what's kept, and how large that is at this size; 0 for all of it.
+    x: f64 = 0.0, y: f64 = 0.0, all_w: f64 = 0.0, all_h: f64 = 0.0
+    gw: u64 = 0, gh: u64 = 0, cell: u64 = 1, slope: Vec<f32> = [], rest: Vec<f32> = []
+}
+
+pub fn Plate.new(w: u64, h: u64, move px: Vec<u8>, fine: f32) -> Plate { Plate { w, h, px: move px, fine, all_w: w.to_f64(), all_h: h.to_f64() } }
+
+/// It's only a part of a larger one, from `x` and `y` on.
+pub fn Plate.within(mut p: Plate, x: f64, y: f64, all_w: f64, all_h: f64) {
+    p.x = x
+    p.y = y
+    p.all_w = all_w
+    p.all_h = all_h
+}
+
+@inline(always)
+fn at8(v: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, i) }
+@inline(always)
+fn to8(mut v: [f32], i: u64, x: simd<f32, 8>) { std.simd.f32x8.store_slice(x, mut v, i) }
+@inline(always)
+fn all8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+
+/// How many rows are done at once.
+fn rows_each(h: u64) -> u64 { std.num.max(h / 64, 8) }
+
+priv fn Plate.luma(p: Plate, at: u64) -> f32 { (p.px[at].to_f32() * 0.299 + p.px[at + 1].to_f32() * 0.587 + p.px[at + 2].to_f32() * 0.114) / 255.0 }
+
+/// Finds out how light the neighbourhoods are, without mixing what an edge keeps apart. Once for
+/// each plate, and only when something asks for it.
+pub fn Plate.study(mut p: Plate) needs { std.tasks.Tasks } {
+    if p.slope.len() > 0 || p.w == 0 || p.h == 0 { return }
+    p.cell = std.num.max((std.num.max(p.w, p.h) + 639) / 640, 1)
+    let c = p.cell
+    p.gw = (p.w + c - 1) / c
+    p.gh = (p.h + c - 1) / c
+    let (gw, gh, w, h) = (p.gw, p.gh, p.w, p.h)
+    let mean: Vec<f32> = std.Vec.filled(gw * gh, 0.0f32)
+    let q: view Plate = p
+    std.tasks.par_for_chunks_mut<f32>(mut mean, gw * 4, |i: u64, mut part: [f32]| for y in 0..(part.len() / gw) { for x in 0..gw {
+        let (y0, x0) = ((i * 4 + y) * c, x * c)
+        let (y1, x1) = (std.num.min(y0 + c, h), std.num.min(x0 + c, w))
+        let sum: f32 = 0.0
+        for yy in y0..y1 { for xx in x0..x1 { sum += q.luma((yy * w + xx) * 4) } }
+        part[y * gw + x] = sum / ((y1 - y0) * (x1 - x0)).to_f32()
+    } })
+    let r: u64 = 12
+    let square: Vec<f32> = std.Vec.filled(gw * gh, 0.0f32)
+    for i in 0..mean.len() { square[i] = mean[i] * mean[i] }
+    let m = boxed(mean, gw, gh, r)
+    let s = boxed(square, gw, gh, r)
+    let (slope, rest): (Vec<f32>, Vec<f32>) = (std.Vec.filled(gw * gh, 0.0f32), std.Vec.filled(gw * gh, 0.0f32))
+    for i in 0..m.len() {
+        let spread = std.num.max(s[i] - m[i] * m[i], 0.0)
+        slope[i] = spread / (spread + 0.006)
+        rest[i] = m[i] * (1.0 - slope[i])
+    }
+    p.slope = boxed(slope, gw, gh, r)
+    p.rest = boxed(rest, gw, gh, r)
+}
+
+/// The mean around each place, `r` to all sides, fewer at the edges.
+fn boxed(d: [f32], w: u64, h: u64, r: u64) -> Vec<f32> {
+    let half: Vec<f32> = std.Vec.filled(w * h, 0.0f32)
+    for y in 0..h {
+        let row = y * w
+        let sum: f32 = 0.0
+        for x in 0..std.num.min(r, w) { sum += d[row + x] }
+        for x in 0..w {
+            if x + r < w { sum += d[row + x + r] }
+            if x > r { sum -= d[row + x - r - 1] }
+            half[row + x] = sum / (std.num.min(x + r + 1, w) - x.saturating_sub(r)).to_f32()
+        }
+    }
+    let out: Vec<f32> = std.Vec.filled(w * h, 0.0f32)
+    let sum: Vec<f32> = std.Vec.filled(w, 0.0f32)
+    for y in 0..std.num.min(r, h) { for x in 0..w { sum[x] += half[y * w + x] } }
+    for y in 0..h {
+        if y + r < h { for x in 0..w { sum[x] += half[(y + r) * w + x] } }
+        if y > r { for x in 0..w { sum[x] -= half[(y - r - 1) * w + x] } }
+        let by = 1.0 / (std.num.min(y + r + 1, h) - y.saturating_sub(r)).to_f32()
+        for x in 0..w { out[y * w + x] = sum[x] * by }
+    }
+    move out
+}
+
+/// Everything that's worked out once for all points.
+priv struct Bath {
+    /// From a byte to what's seen, when points don't need to know their neighbours.
+    quick: [Vec<f32>; 3], tones: Tones, light: Vec<f32>
+    near: bool, lift: Vec<f32>, clarity: f32
+    strong: f32, lively: f32, dark: [f32; 3], bright: [f32; 3], grey: [f32; 3], greys: f32, toned: bool, coloured: bool
+    /// For each degree of colour: turned (as cosine and sine), stronger, lighter.
+    wheel: Vec<[f32; 4]>, wheels: bool
+    vignette: f32, grain: f32
+}
+
+priv const DEGREES: [f32; 9] = [0.0, 30.0, 60.0, 120.0, 180.0, 230.0, 275.0, 320.0, 360.0]
+
+priv fn Bath.of(r: Recipe) -> Bath {
+    let t = Tones.of(r)
+    let l: view Look = LOOKS[r.look.to_u64()]
+    let a = r.amount / 100.0
+    let light = lights()
+    let quick: [Vec<f32>; 3] = [[], [], []]
+    for c in 0..3u64 { for i in 0..256u64 { quick[c].push(t.light[c][place(light[i] * t.gains[c])]) } }
+    let near = r.highlights != 0.0 || r.shadows != 0.0 || r.clarity != 0.0
+    // How much lighter each kind of neighbourhood gets.
+    let lift: Vec<f32> = []
+    for i in 0..1025u64 {
+        let g = i.to_f32() / 1024.0
+        let low = std.num.clamp(1.0 - g / 0.62, 0.0, 1.0)
+        let high = std.num.clamp((g - 0.38) / 0.62, 0.0, 1.0)
+        let up = r.shadows / 100.0 * 1.9 * low * low * (3.0 - 2.0 * low) + r.highlights / 100.0 * 1.5 * high * high * (3.0 - 2.0 * high)
+        lift.push(std.f64.exp2(up.to_f64()).to_f32())
+    }
+    let wheel: Vec<[f32; 4]> = []
+    let wheels = false
+    for h in r.hues { if h != [0.0, 0.0, 0.0] { wheels = true } }
+    if wheels { for d in 0..361u64 {
+        let x = d.to_f32()
+        let k: u64 = 0
+        while k < 7 && x >= DEGREES[k + 1] { k += 1 }
+        let f = std.num.clamp((x - DEGREES[k]) / (DEGREES[k + 1] - DEGREES[k]), 0.0, 1.0)
+        f = f * f * (3.0 - 2.0 * f)
+        let v: [f32; 3] = [0.0; 3]
+        for i in 0..3u64 { v[i] = (r.hues[k][i] * (1.0 - f) + r.hues[(k + 1) % 8][i] * f) / 100.0 }
+        let turn = v[0].to_f64() * std.f64.PI / 5.0
+        wheel.push([std.f64.cos(turn).to_f32(), std.f64.sin(turn).to_f32(), if v[1] > 0.0 { 1.0 + v[1] * 1.2 } else { 1.0 + v[1] }, v[2] * 0.3])
+    } }
+    let greys = l.grey[0] + l.grey[1] + l.grey[2] > 0.0
+    let toned = false
+    for c in 0..3u64 { if (l.dark[c] != 0.0 || l.bright[c] != 0.0) && a > 0.0 { toned = true } }
+    let up = r.saturation / 100.0
+    let strong = (if up > 0.0 { 1.0 + up * 1.2 } else { 1.0 + up }) * (1.0 + l.saturation / 100.0 * a)
+    let b = Bath {
+        quick: move quick, tones: move t, light: move light, near, lift: move lift, clarity: r.clarity / 100.0, strong, lively: r.vibrance / 100.0
+        dark: l.dark, bright: l.bright, grey: l.grey, greys: if greys { a } else { 0.0 }, toned, coloured: false, wheel: move wheel, wheels, vignette: r.vignette / 100.0, grain: r.grain / 100.0
+    }
+    for c in 0..3u64 {
+        b.dark[c] = l.dark[c] * a
+        b.bright[c] = l.bright[c] * a
+    }
+    b.coloured = strong != 1.0 || b.lively != 0.0 || b.greys > 0.0 || toned || wheels || b.vignette != 0.0 || b.grain != 0.0
+    b
+}
+
+@inline(always)
+priv fn place(x: f32) -> u64 { std.num.min((std.f32.sqrt(std.num.max(x, 0.0)) * FINE + 0.5).to_u64(), PLACES - 1) }
+
+/// Develops the plate into `out`, which has room for as many points.
+pub fn Plate.develop(p: Plate, r: Recipe, mut out: Vec<u8>) needs { std.tasks.Tasks } { p.develop_with(r, p, mut out) }
+
+/// The same where another plate, of all that's kept, knows how light it is around everything.
+pub fn Plate.develop_with(p: Plate, r: Recipe, g: Plate, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let size = p.w * p.h * 4
+    if out.len() != size { out = Vec.zeroed_u8(size) }
+    if size == 0 { return }
+    let b = Bath.of(r)
+    if b.near && g.slope.len() == 0 { return }
+    let (stride, each) = (p.w * 4, rows_each(p.h))
+    let sharp = r.sharpness / 100.0 * std.num.clamp(p.fine * 1.6 - 0.4, 0.0, 1.0)
+    if sharp <= 0.0 {
+        std.tasks.par_for_chunks_mut<u8>(mut out, stride * each, |i: u64, mut part: [u8]| {
+            let k = Lanes.new(p.w)
+            for y in 0..(part.len() / stride) { b.row(p, g, i * each + y, mut k, mut part, y * stride) }
+        })
+        return
+    }
+    std.tasks.par_for_chunks_mut<u8>(mut out, stride * each, |i: u64, mut part: [u8]| {
+        let k = Lanes.new(p.w)
+        // Two more rows on either side, since each looks at its neighbours.
+        let n = part.len() / stride
+        let rows = Vec.zeroed_u8(stride * (n + 4))
+        for y in 0..(n + 4) { b.row(p, g, std.num.min((i * each + y).saturating_sub(2), p.h - 1), mut k, mut rows, y * stride) }
+        sharpened(rows, p.w, n, sharp, mut part)
+    })
+}
+
+/// Room for one row of each colour, and for what lies around it.
+priv struct Lanes { c: [Vec<f32>; 3], own: Vec<f32>, base: Vec<f32>, at: Vec<i32> }
+priv fn Lanes.new(w: u64) -> Lanes { let n = (w + 15) & ~7u64; Lanes { c: [std.Vec.filled(n, 0.0f32), std.Vec.filled(n, 0.0f32), std.Vec.filled(n, 0.0f32)], own: std.Vec.filled(n, 0.0f32), base: std.Vec.filled(n, 0.0f32), at: std.Vec.filled(n, 0i32) } }
+
+/// How light it is around each point of a row.
+priv fn Plate.around(p: Plate, g: Plate, y: u64, mut k: Lanes) {
+    // From a point here to one of the coarse grid.
+    let (cx, cy) = ((g.all_w / p.all_w / g.cell.to_f64()).to_f32(), (g.all_h / p.all_h / g.cell.to_f64()).to_f32())
+    let (ox, oy) = (p.x.to_f32() + 0.5, p.y.to_f32() + 0.5)
+    let gy = std.num.clamp((y.to_f32() + oy) * cy - 0.5, 0.0, (g.gh - 1).to_f32())
+    let (j, fy) = (std.num.min(gy.to_u64(), if g.gh > 1 { g.gh - 2 } else { 0 }), 0.0f32)
+    fy = gy - j.to_f32()
+    let (up, down) = (j * g.gw, std.num.min(j + 1, g.gh - 1) * g.gw)
+    let row = y * p.w * 4
+    for x in 0..p.w {
+        let gx = std.num.clamp((x.to_f32() + ox) * cx - 0.5, 0.0, (g.gw - 1).to_f32())
+        let i = std.num.min(gx.to_u64(), if g.gw > 1 { g.gw - 2 } else { 0 })
+        let n = std.num.min(i + 1, g.gw - 1)
+        let fx = gx - i.to_f32()
+        let (a, b, e, f) = ((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy)
+        let own = p.luma(row + x * 4)
+        k.own[x] = own
+        k.base[x] = own * (g.slope[up + i] * a + g.slope[up + n] * b + g.slope[down + i] * e + g.slope[down + n] * f) + g.rest[up + i] * a + g.rest[up + n] * b + g.rest[down + i] * e + g.rest[down + n] * f
+    }
+}
+
+/// One row, to `at` in `out`.
+priv fn Bath.row(b: Bath, p: Plate, g: Plate, y: u64, mut k: Lanes, mut out: [u8], at: u64) {
+    let (w, from) = (p.w, y * p.w * 4)
+    let src = p.px[from..(from + w * 4)]
+    if !b.near {
+        let (u, v, t) = (b.quick[0][0..256], b.quick[1][0..256], b.quick[2][0..256])
+        for x in 0..w {
+            k.c[0][x] = u[src[x * 4].to_u64()]
+            k.c[1][x] = v[src[x * 4 + 1].to_u64()]
+            k.c[2][x] = t[src[x * 4 + 2].to_u64()]
+        }
+    } else {
+        p.around(g, y, mut k)
+        for x in 0..w {
+            let e = k.base[x]
+            let m = b.lift[(std.num.clamp(e, 0.0, 1.0) * 1024.0).to_u64()]
+            if b.clarity != 0.0 {
+                // What stands out of its neighbourhood does so more, least where it's nearly black or white.
+                let d = std.num.clamp((k.own[x] - e) * b.clarity * (1.0 - (2.0 * e - 1.0) * (2.0 * e - 1.0) * 0.7) * 3.2, -0.9, 0.9)
+                m *= 1.0 + d + d * d * 0.5
+            }
+            for c in 0..3u64 { k.c[c][x] = b.tones.light[c][place(b.light[src[x * 4 + c].to_u64()] * b.tones.gains[c] * m)] }
+        }
+    }
+    if b.wheels { b.turned(w, mut k) }
+    if b.coloured { b.colours(p, y, mut k) }
+    // Back to bytes; how see-through it is stays.
+    let (most, half) = (all8(255.0), all8(0.5))
+    let x: u64 = 0
+    while x + 8 <= w {
+        let f = std.simd.i32x8.load(src, x * 4) & std.simd.i32x8.splat(-16777216)
+        let c = f | std.simd.f32x8.to_i32(at8(k.c[0], x) * most + half) | std.simd.f32x8.to_i32(at8(k.c[1], x) * most + half) << std.simd.i32x8.splat(8) | std.simd.f32x8.to_i32(at8(k.c[2], x) * most + half) << std.simd.i32x8.splat(16)
+        std.simd.i32x8.store(c, mut out, at + x * 4)
+        x += 8
+    }
+    while x < w {
+        for c in 0..3u64 { out[at + x * 4 + c] = (k.c[c][x] * 255.0 + 0.5).to_u8() }
+        out[at + x * 4 + 3] = src[x * 4 + 3]
+        x += 1
+    }
+}
+
+/// Each range of colour on its own.
+priv fn Bath.turned(b: Bath, w: u64, mut k: Lanes) {
+    for x in 0..w {
+        let (r, g, u) = (k.c[0][x], k.c[1][x], k.c[2][x])
+        let (hi, lo) = (std.num.max(r, std.num.max(g, u)), std.num.min(r, std.num.min(g, u)))
+        let d = hi - lo
+        if d < 0.004 { continue }
+        let h = if hi == r { (g - u) / d } else if hi == g { (u - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+        if h < 0.0 { h += 6.0 }
+        let t = b.wheel[std.num.min((h * 60.0).to_u64(), 360)]
+        // Greys have no colour to turn.
+        let much = std.num.min(d / std.num.max(hi, 0.02) * 2.5, 1.0)
+        let y = r * 0.299 + g * 0.587 + u * 0.114
+        let mean = (r + g + u) / 3.0
+        let (p, q, s) = (r - mean, g - mean, u - mean)
+        let (co, si) = (t[0], t[1] * 0.57735027)
+        let strong = 1.0 + (t[2] - 1.0) * much
+        let (r2, g2, u2) = ((p * co + (s - q) * si) * strong, (q * co + (p - s) * si) * strong, (s * co + (q - p) * si) * strong)
+        // As light as before, then as much lighter as wanted.
+        let y2 = r2 * 0.299 + g2 * 0.587 + u2 * 0.114
+        let up = y - y2 + t[3] * much * (1.0 - (2.0 * y - 1.0) * (2.0 * y - 1.0) * 0.5)
+        k.c[0][x] = std.num.clamp(r2 + up, 0.0, 1.0)
+        k.c[1][x] = std.num.clamp(g2 + up, 0.0, 1.0)
+        k.c[2][x] = std.num.clamp(u2 + up, 0.0, 1.0)
+    }
+}
+
+@overflow(wrap)
+priv fn Bath.colours(b: Bath, p: Plate, y: u64, mut k: Lanes) {
+    let (w, one, none) = (p.w, all8(1.0), all8(0.0))
+    let steps = std.simd.f32x8.from_array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
+    let v = (y.to_f32() + 0.5 + p.y.to_f32()) / p.all_h.to_f32() * 2.0 - 1.0
+    let across = (2.0 / p.all_w).to_f32()
+    let x: u64 = 0
+    while x < w {
+        let (r, g, u) = (at8(k.c[0], x), at8(k.c[1], x), at8(k.c[2], x))
+        let l = r * all8(0.299) + g * all8(0.587) + u * all8(0.114)
+        let strong = all8(b.strong)
+        if b.lively != 0.0 {
+            let hi = std.simd.f32x8.max(r, std.simd.f32x8.max(g, u))
+            let lo = std.simd.f32x8.min(r, std.simd.f32x8.min(g, u))
+            let calm = one - (hi - lo) / std.simd.f32x8.max(hi, all8(0.02))
+            strong = std.simd.f32x8.max(strong + all8(b.lively) * calm * all8(if b.lively > 0.0 { 1.1 } else { 0.8 }), none)
+        }
+        r = l + (r - l) * strong
+        g = l + (g - l) * strong
+        u = l + (u - l) * strong
+        if b.greys > 0.0 {
+            let m = std.simd.f32x8.min(std.simd.f32x8.max(r * all8(b.grey[0]) + g * all8(b.grey[1]) + u * all8(b.grey[2]), none), one)
+            let a = all8(b.greys)
+            r = r + (m - r) * a
+            g = g + (m - g) * a
+            u = u + (m - u) * a
+        }
+        if b.toned {
+            let (low, high) = ((one - l) * (one - l), l * l)
+            r = r + low * all8(b.dark[0]) + high * all8(b.bright[0])
+            g = g + low * all8(b.dark[1]) + high * all8(b.bright[1])
+            u = u + low * all8(b.dark[2]) + high * all8(b.bright[2])
+        }
+        if b.vignette != 0.0 {
+            let q = (all8(x.to_f32() + p.x.to_f32()) + steps) * all8(across) - one
+            let t = std.simd.f32x8.min((q * q + all8(v * v)) * all8(0.5), one)
+            let s = t * (all8(1.6) - t * all8(0.6)) * t
+            if b.vignette < 0.0 {
+                let m = one + s * all8(b.vignette * 0.85)
+                r = r * m
+                g = g * m
+                u = u * m
+            } else {
+                let m = s * all8(b.vignette * 0.7)
+                r = r + (one - r) * m
+                g = g + (one - g) * m
+                u = u + (one - u) * m
+            }
+        }
+        if b.grain > 0.0 {
+            let n = (all8(x.to_f32()) + steps)
+            let e = (std.simd.f32x8.to_i32(n) + std.simd.i32x8.splat((y * 7919 & 0xFFFFF).to_i32())) * std.simd.i32x8.splat(374761393)
+            let e = (e ^ e >> std.simd.i32x8.splat(13)) * std.simd.i32x8.splat(1274126177)
+            let e = (e ^ e >> std.simd.i32x8.splat(15)) * std.simd.i32x8.splat(-2048144789)
+            // Two throws of a die are more like grain than one.
+            let mask = std.simd.i32x8.splat(0xFFFF)
+            let d = std.simd.i32x8.to_f32(e & mask) + std.simd.i32x8.to_f32(e >> std.simd.i32x8.splat(16) & mask)
+            let much = (d * all8(1.0 / 65536.0) - one) * all8(b.grain * 0.16) * (l * (one - l) * all8(3.0) + all8(0.25))
+            r = r + much
+            g = g + much
+            u = u + much
+        }
+        to8(mut k.c[0], x, std.simd.f32x8.min(std.simd.f32x8.max(r, none), one))
+        to8(mut k.c[1], x, std.simd.f32x8.min(std.simd.f32x8.max(g, none), one))
+        to8(mut k.c[2], x, std.simd.f32x8.min(std.simd.f32x8.max(u, none), one))
+        x += 8
+    }
+}
+
+/// `n` rows of `out`, made crisper: what differs from its close neighbours does so more. `rows` has
+/// two more above and below.
+priv fn sharpened(rows: [u8], w: u64, n: u64, much: f32, mut out: [u8]) {
+    let wide = w + 16
+    // How light every point is, with two more at either end of a row, blurred along it.
+    let light: Vec<f32> = std.Vec.filled(wide * (n + 4), 0.0f32)
+    let soft: Vec<f32> = std.Vec.filled(wide * (n + 4), 0.0f32)
+    let (low, k3, k5, k1) = (std.simd.i32x8.splat(255), all8(0.299), all8(0.587), all8(0.114))
+    for y in 0..(n + 4) {
+        let (from, to) = (y * w * 4, y * wide + 2)
+        let x: u64 = 0
+        while x + 8 <= w {
+            let c = std.simd.i32x8.load(rows, from + x * 4)
+            to8(mut light, to + x, std.simd.i32x8.to_f32(c & low) * k3 + std.simd.i32x8.to_f32(c >> std.simd.i32x8.splat(8) & low) * k5 + std.simd.i32x8.to_f32(c >> std.simd.i32x8.splat(16) & low) * k1)
+            x += 8
+        }
+        while x < w {
+            let i = from + x * 4
+            light[to + x] = rows[i].to_f32() * 0.299 + rows[i + 1].to_f32() * 0.587 + rows[i + 2].to_f32() * 0.114
+            x += 1
+        }
+        for e in 1..3u64 {
+            light[to - e] = light[to]
+            light[to + w - 1 + e] = light[to + w - 1]
+        }
+        x = 0
+        while x < w {
+            to8(mut soft, to + x, (at8(light, to + x - 2) + at8(light, to + x + 2)) * all8(0.0625) + (at8(light, to + x - 1) + at8(light, to + x + 1)) * all8(0.25) + at8(light, to + x) * all8(0.375))
+            x += 8
+        }
+    }
+    let by = all8(much * 2.6)
+    for y in 0..n {
+        let (from, to) = ((y + 2) * w * 4, y * w * 4)
+        let row = (y + 2) * wide + 2
+        let x: u64 = 0
+        let add: [f32; 8] = [0.0; 8]
+        while x < w {
+            let i = row + x
+            let mean = (at8(soft, i - 2 * wide) + at8(soft, i + 2 * wide)) * all8(0.0625) + (at8(soft, i - wide) + at8(soft, i + wide)) * all8(0.25) + at8(soft, i) * all8(0.375)
+            let d = at8(light, i) - mean
+            // Faint differences are noise and stay as they are; strong ones get no halo.
+            let size = std.simd.f32x8.abs(d)
+            let d = d * by * (size / (size + all8(2.5))) * (all8(48.0) / (all8(48.0) + size * by))
+            if x + 8 <= w {
+                let c = std.simd.i32x8.load(rows, from + x * 4)
+                let (none, top) = (all8(0.0), all8(255.0))
+                let d = d + all8(0.5)
+                let r = std.simd.f32x8.to_i32(std.simd.f32x8.min(std.simd.f32x8.max(std.simd.i32x8.to_f32(c & low) + d, none), top))
+                let g = std.simd.f32x8.to_i32(std.simd.f32x8.min(std.simd.f32x8.max(std.simd.i32x8.to_f32(c >> std.simd.i32x8.splat(8) & low) + d, none), top))
+                let u = std.simd.f32x8.to_i32(std.simd.f32x8.min(std.simd.f32x8.max(std.simd.i32x8.to_f32(c >> std.simd.i32x8.splat(16) & low) + d, none), top))
+                std.simd.i32x8.store(c & std.simd.i32x8.splat(-16777216) | r | g << std.simd.i32x8.splat(8) | u << std.simd.i32x8.splat(16), mut out, to + x * 4)
+            } else {
+                to8(mut add, 0, d)
+                for e in 0..(w - x) {
+                    let i = (x + e) * 4
+                    for c in 0..3u64 { out[to + i + c] = std.num.clamp(rows[from + i + c].to_f32() + add[e] + 0.5, 0.0, 255.0).to_u8() }
+                    out[to + i + 3] = rows[from + i + 3]
+                }
+            }
+            x += 8
+        }
+    }
+}
+
+/// The whole way at once: a picture and what's wanted of it, into a new one.
+pub fn make(i: image.Image, r: Recipe) -> image.Image needs { std.tasks.Tasks } {
+    let p = frame(i, r, false, 1.0)
+    if r.colourless() { return image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: std.mem.take(mut p.px) } }
+    p.calm(r.smooth)
+    if r.near() { p.study() }
+    let out: Vec<u8> = []
+    p.develop(r, mut out)
+    image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: move out }
+}
+
+/// Whether points have to know what's around them.
+pub fn Recipe.near(r: Recipe) -> bool { r.highlights != 0.0 || r.shadows != 0.0 || r.clarity != 0.0 }

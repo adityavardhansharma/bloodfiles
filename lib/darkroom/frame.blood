@@ -1,0 +1,209 @@
+/// Which part of the picture is shown, and how it's turned, straightened and leaned back.
+namespace darkroom
+
+/// From a point of what's shown to a point of the picture: nine numbers, as lines stay lines.
+@derive(Copy)
+pub struct Frame { pub w: u64, pub h: u64, m: [f64; 9], straight: bool }
+
+priv fn times(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    let o: [f64; 9] = [0.0; 9]
+    for i in 0..3u64 { for j in 0..3u64 { for k in 0..3u64 { o[i * 3 + j] += a[i * 3 + k] * b[k * 3 + j] } } }
+    o
+}
+priv fn put(m: [f64; 9], x: f64, y: f64) -> (f64, f64) {
+    let w = m[6] * x + m[7] * y + m[8]
+    ((m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w)
+}
+
+/// How large a picture is once it's turned.
+pub fn Recipe.turned(r: Recipe, w: f64, h: f64) -> (f64, f64) { if r.turn % 2 == 1 { (h, w) } else { (w, h) } }
+
+/// From the turned, straightened picture to the turned one.
+priv fn Recipe.tilt(r: Recipe, w: f64, h: f64) -> [f64; 9] {
+    let (tw, th) = r.turned(w, h)
+    let a = r.angle.to_f64() * std.f64.PI / 180.0
+    let (c, s) = (std.f64.cos(a), std.f64.sin(a))
+    let lean: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, r.lean_x.to_f64() / 100.0 * 0.8 / tw, r.lean_y.to_f64() / 100.0 * 0.8 / th, 1.0]
+    times([1.0, 0.0, tw / 2.0, 0.0, 1.0, th / 2.0, 0.0, 0.0, 1.0], times([c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0], times(lean, [1.0, 0.0, -tw / 2.0, 0.0, 1.0, -th / 2.0, 0.0, 0.0, 1.0])))
+}
+
+/// The frame for a picture of `w` by `h` points. `whole`: all of the turned picture instead of what's
+/// kept, with nothing where it doesn't reach.
+pub fn Frame.of(r: Recipe, w: u64, h: u64, whole: bool) -> Frame {
+    let (fw, fh) = (w.to_f64(), h.to_f64())
+    let (tw, th) = r.turned(fw, fh)
+    let c: [f32; 4] = if whole { [0.0, 0.0, 1.0, 1.0] } else { r.crop }
+    let (x0, y0) = (std.f64.round(c[0].to_f64() * tw), std.f64.round(c[1].to_f64() * th))
+    let (x1, y1) = (std.num.max(std.f64.round(c[2].to_f64() * tw), x0 + 1.0), std.num.max(std.f64.round(c[3].to_f64() * th), y0 + 1.0))
+    // Back from the turned picture to the one in the file.
+    let back: [f64; 9] = match r.turn % 4 {
+        0 => [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        1 => [0.0, 1.0, 0.0, -1.0, 0.0, fh, 0.0, 0.0, 1.0]
+        2 => [-1.0, 0.0, fw, 0.0, -1.0, fh, 0.0, 0.0, 1.0]
+        _ => [0.0, -1.0, fw, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    }
+    if r.mirror { back = times([-1.0, 0.0, fw, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], back) }
+    let straight = r.angle == 0.0 && r.lean_x == 0.0 && r.lean_y == 0.0
+    let m = if straight { back } else { times(back, r.tilt(fw, fh)) }
+    Frame { w: (x1 - x0).to_u64(), h: (y1 - y0).to_u64(), m: times(m, [1.0, 0.0, x0, 0.0, 1.0, y0, 0.0, 0.0, 1.0]), straight }
+}
+
+/// Only a part of it, `w` by `h` points from `x` and `y` on, made as `ow` by `oh` points.
+pub fn Frame.part(f: Frame, x: f64, y: f64, w: f64, h: f64, ow: u64, oh: u64) -> Frame { Frame { w: ow, h: oh, m: times(f.m, [w / ow.to_f64(), 0.0, x, 0.0, h / oh.to_f64(), y, 0.0, 0.0, 1.0]), straight: f.straight } }
+/// The same for a smaller or larger copy of the picture.
+pub fn Frame.on(f: Frame, kx: f64, ky: f64) -> Frame { Frame { w: f.w, h: f.h, m: times([kx, 0.0, 0.0, 0.0, ky, 0.0, 0.0, 0.0, 1.0], f.m), straight: f.straight } }
+priv fn near(x: f64) -> bool { x.abs() < 0.002 || x.abs() > 0.998 && x.abs() < 1.002 }
+/// Whether each of its points is just one of the picture's.
+priv fn Frame.exact(f: Frame) -> bool {
+    f.straight && near(f.m[0]) && near(f.m[1]) && near(f.m[3]) && near(f.m[4])
+}
+
+/// Whether the picture fills all of what's kept.
+pub fn Recipe.full(r: Recipe, w: f64, h: f64) -> bool { r.holds(r.crop, w, h) }
+priv fn Recipe.holds(r: Recipe, c: [f32; 4], w: f64, h: f64) -> bool {
+    let (tw, th) = r.turned(w, h)
+    let m = r.tilt(w, h)
+    for i in 0..4u64 {
+        let (px, py) = (c[if i & 1 == 0 { 0u64 } else { 2 }].to_f64() * tw, c[if i & 2 == 0 { 1u64 } else { 3 }].to_f64() * th)
+        if m[6] * px + m[7] * py + m[8] < 0.05 { return false }
+        let (x, y) = put(m, px, py)
+        if x < -0.01 * 0.5 || y < -0.01 * 0.5 || x > tw + 0.005 || y > th + 0.005 { return false }
+    }
+    true
+}
+
+/// What's kept, made smaller around its middle until the picture fills it.
+pub fn Recipe.fit(mut r: Recipe, w: f64, h: f64) {
+    if r.full(w, h) { return }
+    let c = r.crop
+    let (mx, my, hx, hy) = ((c[0] + c[2]) / 2.0, (c[1] + c[3]) / 2.0, (c[2] - c[0]) / 2.0, (c[3] - c[1]) / 2.0)
+    // A middle that isn't in the picture any more goes towards its own.
+    for _ in 0..20 {
+        if r.holds([mx, my, mx, my], w, h) { break }
+        mx += (0.5 - mx) * 0.3
+        my += (0.5 - my) * 0.3
+    }
+    let (a, b): (f32, f32) = (0.0, 1.0)
+    for _ in 0..24 {
+        let k = (a + b) / 2.0
+        if r.holds([mx - hx * k, my - hy * k, mx + hx * k, my + hy * k], w, h) { a = k } else { b = k }
+    }
+    r.crop = [std.num.max(mx - hx * a, 0.0), std.num.max(my - hy * a, 0.0), std.num.min(mx + hx * a, 1.0), std.num.min(my + hy * a, 1.0)]
+}
+
+/// Keeps as much as there can be of a shape; `by`: how many times as wide as high.
+pub fn Recipe.shape(mut r: Recipe, by: f64, w: f64, h: f64) {
+    let (tw, th) = r.turned(w, h)
+    let c = r.crop
+    let (mx, my) = (((c[0] + c[2]) / 2.0).to_f64(), ((c[1] + c[3]) / 2.0).to_f64())
+    let (cw, ch) = ((c[2] - c[0]).to_f64() * tw, (c[3] - c[1]).to_f64() * th)
+    if cw / ch > by { cw = ch * by } else { ch = cw / by }
+    r.crop = [(mx - cw / tw / 2.0).to_f32(), (my - ch / th / 2.0).to_f32(), (mx + cw / tw / 2.0).to_f32(), (my + ch / th / 2.0).to_f32()]
+    for i in 0..4u64 { r.crop[i] = std.num.clamp(r.crop[i], 0.0, 1.0) }
+    r.fit(w, h)
+}
+
+/// How much each of four neighbours counts between the middle two: for 256 places.
+priv fn reaches() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..257u64 {
+        let t = i.to_f32() / 256.0
+        let (t2, t3) = (t * t, t * t * t)
+        for x in [-0.5 * t + t2 - 0.5 * t3, 1.0 - 2.5 * t2 + 1.5 * t3, 0.5 * t + 2.0 * t2 - 1.5 * t3, -0.5 * t2 + 0.5 * t3] { out.push(x) }
+    }
+    move out
+}
+
+/// Takes what the recipe keeps out of `i`. `fine`: how many of its points one of the original's is.
+pub fn frame(i: image.Image, r: Recipe, whole: bool, fine: f32) -> Plate needs { std.tasks.Tasks } { framed(i, Frame.of(r, i.w.to_u64(), i.h.to_u64(), whole), fine) }
+
+/// The same with a frame that's known already.
+pub fn framed(i: image.Image, f: Frame, fine: f32) -> Plate needs { std.tasks.Tasks } {
+    let (w, h) = (i.w.to_u64(), i.h.to_u64())
+    let out = Vec.zeroed_u8(f.w * f.h * 4)
+    let stride = f.w * 4
+    let each = rows_each(f.h)
+    let m = f.m
+    let src: [u8] = i.pixels
+    if f.exact() {
+        let across = m[0].abs() > 0.5
+        let step = if across { if m[0] > 0.0 { 4i64 } else { -4 } } else { (if m[3] > 0.0 { 4i64 } else { -4 }) * w.to_i64() }
+        std.tasks.par_for_chunks_mut<u8>(mut out, stride * each, |k: u64, mut part: [u8]| for y in 0..(part.len() / stride) {
+            // From the middle, so that what's a little off is so least where it counts.
+            let (cx, cy) = put(m, f.w.to_f64() / 2.0, (k * each + y).to_f64() + 0.5)
+            let back = (f.w.to_f64() - 1.0) / 2.0
+            let (sx, sy) = if across { (cx - back * (if step > 0 { 1.0 } else { -1.0 }), cy) } else { (cx, cy - back * (if step > 0 { 1.0 } else { -1.0 })) }
+            let (dx, dy) = (if across { (f.w - 1).to_f64() } else { 0.0 }, if across { 0.0 } else { (f.w - 1).to_f64() })
+            let (sx, sy) = if step > 0 { (std.num.clamp(sx, 0.0, w.to_f64() - 1.0 - dx), std.num.clamp(sy, 0.0, h.to_f64() - 1.0 - dy)) } else { (std.num.clamp(sx, dx, w.to_f64() - 0.5), std.num.clamp(sy, dy, h.to_f64() - 0.5)) }
+            let from = (sy.to_u64() * w + sx.to_u64()) * 4
+            if step == 4 {
+                let _ = std.slice.copy_bytes(mut part[(y * stride)..(y * stride + stride)], src[from..(from + stride)])
+                continue
+            }
+            // Backwards, or across the rows.
+            let at = from.to_i64()
+            for x in 0..f.w {
+                let p = at.to_u64()
+                for c in 0..4u64 { part[y * stride + x * 4 + c] = src[p + c] }
+                at += step
+            }
+        })
+        return Plate.new(f.w, f.h, move out, fine)
+    }
+    let reach = reaches()
+    let clear = false
+    let at: u64 = 3
+    while at < src.len() {
+        if src[at] != 255 {
+            clear = true
+            break
+        }
+        at += 4
+    }
+    std.tasks.par_for_chunks_mut<u8>(mut out, stride * each, |k: u64, mut part: [u8]| for y in 0..(part.len() / stride) {
+        let py = (k * each + y).to_f64() + 0.5
+        for x in 0..f.w {
+            let px = x.to_f64() + 0.5
+            let by = 1.0 / (m[6] * px + m[7] * py + m[8])
+            let (sx, sy) = ((m[0] * px + m[1] * py + m[2]) * by - 0.5, (m[3] * px + m[4] * py + m[5]) * by - 0.5)
+            if by < 0.0 || sx < -0.75 || sy < -0.75 || sx > w.to_f64() - 0.25 || sy > h.to_f64() - 0.25 { continue }
+            let (fx, fy) = (std.f64.floor(sx), std.f64.floor(sy))
+            let (ix, iy) = (fx.to_i64(), fy.to_i64())
+            let (wx, wy) = (((sx - fx) * 256.0 + 0.5).to_u64() * 4, ((sy - fy) * 256.0 + 0.5).to_u64() * 4)
+            let o: [f32; 4] = [0.0; 4]
+            if !clear && ix >= 1 && iy >= 1 && ix + 3 < w.to_i64() && iy + 3 < h.to_i64() {
+                let row = ((iy - 1).to_u64() * w + (ix - 1).to_u64()) * 4
+                let (a, b, c, d) = (reach[wx], reach[wx + 1], reach[wx + 2], reach[wx + 3])
+                let across = std.simd.f32x4.from_array([a, b, c, d])
+                // Four neighbours at a time, one colour after the other.
+                let (red, green, blue) = (std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(0.0))
+                let low = std.simd.i32x4.splat(255)
+                for j in 0..4u64 {
+                    let v = std.simd.i32x4.load(src, row)
+                    let k = across * std.simd.f32x4.splat(reach[wy + j])
+                    red = red + std.simd.i32x4.to_f32(v & low) * k
+                    green = green + std.simd.i32x4.to_f32(v >> std.simd.i32x4.splat(8) & low) * k
+                    blue = blue + std.simd.i32x4.to_f32(v >> std.simd.i32x4.splat(16) & low) * k
+                    row += w * 4
+                }
+                o = [red.lane(0) + red.lane(1) + red.lane(2) + red.lane(3), green.lane(0) + green.lane(1) + green.lane(2) + green.lane(3), blue.lane(0) + blue.lane(1) + blue.lane(2) + blue.lane(3), 255.0]
+            } else {
+                // Beyond the edge it goes on as it ends there; what's clearer counts for less.
+                let s: [f32; 4] = [0.0; 4]
+                for j in 0..4u64 { for n in 0..4u64 {
+                    let qx = std.num.clamp(ix - 1 + n.to_i64(), 0, w.to_i64() - 1).to_u64()
+                    let qy = std.num.clamp(iy - 1 + j.to_i64(), 0, h.to_i64() - 1).to_u64()
+                    let p = (qy * w + qx) * 4
+                    let k = reach[wx + n] * reach[wy + j]
+                    let a = src[p + 3].to_f32()
+                    for c in 0..3u64 { s[c] += src[p + c].to_f32() * a * k }
+                    s[3] += a * k
+                } }
+                if s[3] > 0.5 { for c in 0..3u64 { s[c] /= s[3] } }
+                o = s
+            }
+            for c in 0..4u64 { part[y * stride + x * 4 + c] = (std.num.clamp(o[c], 0.0, 255.0) + 0.5).to_u8() }
+        }
+    })
+    Plate.new(f.w, f.h, move out, fine)
+}
