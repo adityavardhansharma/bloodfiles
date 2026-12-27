@@ -1,0 +1,133 @@
+/// Putting the noise back that AV1 films were freed of (7.18.3), from one picture to another.
+namespace movie.noise1
+
+@inline(always)
+priv fn n_all(v: i32) -> simd<i16, 16> { std.simd.i16x16.splat(v.to_i16()) }
+@inline(always)
+priv fn n_line(mem: movie.World, p: u64, wide: bool) -> simd<i16, 16> { if wide { std.simd.i16x16.load(mem.v, p & movie.SEA) } else { std.simd.i16x16.widen_u8(std.simd.u8x16.load(mem.v, p & movie.SEA)) } }
+/// Pairs of the even places of both, or of the odd ones.
+@inline(always)
+priv fn n_even(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (std.simd.i16x16.to_array(a), std.simd.i16x16.to_array(b))
+    std.simd.i16x16.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11]])
+}
+@inline(always)
+priv fn n_odd(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (std.simd.i16x16.to_array(a), std.simd.i16x16.to_array(b))
+    std.simd.i16x16.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15]])
+}
+/// What those two became, side by side again. They fit.
+@inline(always)
+priv fn n_joined(e: simd<i32, 8>, o: simd<i32, 8>) -> simd<i16, 16> {
+    let (a, b) = (std.simd.i32x8.to_array(e), std.simd.i32x8.to_array(o))
+    std.simd.i16x16.from_array([a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(), b[0].to_i16(), b[1].to_i16(), b[2].to_i16(), b[3].to_i16(), a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(), b[4].to_i16(), b[5].to_i16(), b[6].to_i16(), b[7].to_i16()])
+}
+/// `a` times `k` and `b` times `l`, rounded, `by` places lower.
+@inline(always)
+@overflow(wrap)
+priv fn n_sum(a: simd<i16, 16>, k: simd<i16, 16>, b: simd<i16, 16>, l: simd<i16, 16>, by: i32) -> simd<i16, 16> {
+    let s = std.simd.i32x8.splat(by)
+    n_joined(std.simd.i16x16.madd(n_even(a, b), n_even(k, l)) >> s, std.simd.i16x16.madd(n_odd(a, b), n_odd(k, l)) >> s)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn meeting(old: i16, new: i16, a: i32, b: i32, half: i32) -> i16 { std.num.min(std.num.max(old.to_i32() * a + new.to_i32() * b + 16 >> 5, 0 - half), half - 1).to_i16() }
+
+/// Line `i` of stripe `n`, which goes on for two lines into the next one, cut out of the piece.
+@overflow(wrap)
+priv fn cut(q: film.Noise1, n: u64, i: u64, w: u64, sx: u64, sy: u64, mut to: Vec<i16>) {
+    let r = q.seed ^ ((n.to_u32() * 37 + 178 & 255) << 8) ^ (n.to_u32() * 173 + 105 & 255)
+    let step = 32u64 >> sx
+    let x: u64 = 0
+    while x < w {
+        let v = film.thrown(mut r, 8).to_u64()
+        let (ox, oy) = (if sx == 1 { 6 + (v >> 4) } else { 9 + (v >> 4) * 2 }, if sy == 1 { 6 + (v & 15) } else { 9 + (v & 15) * 2 })
+        let from = (oy + i) * 82 + ox
+        let (a, b) = (to[x], to[x + 1])
+        std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(q.piece, from), mut to, x)
+        if sx == 0 {
+            std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(q.piece, from + 16), mut to, x + 16)
+            to[x + 33] = q.piece[from + 33]
+        }
+        to[x + step] = q.piece[from + step]
+        if q.laps && x > 0 {
+            if sx == 1 { to[x] = meeting(a, to[x], 23, 22, q.half) } else {
+                to[x] = meeting(a, to[x], 27, 17, q.half)
+                to[x + 1] = meeting(b, to[x + 1], 17, 27, q.half)
+            }
+        }
+        x += step
+    }
+}
+
+/// How strong the noise is at sixteen places, by how bright they are.
+@inline(always)
+priv fn strong(t: [i16], v: simd<i16, 16>) -> simd<i16, 16> {
+    let a = std.simd.i16x16.to_array(v)
+    let o: [i16; 16] = [0; 16]
+    for i in 0..16u64 { o[i] = t[a[i].to_u64() & 4095] }
+    std.simd.i16x16.from_array(o)
+}
+
+/// Brightness where colour is: the middle of two, or as it is.
+@inline(always)
+@overflow(wrap)
+priv fn beside_colour(mem: movie.World, p: u64, sx: u64, wide: bool) -> simd<i16, 16> {
+    if sx == 0 { return n_line(mem, p, wide) }
+    let one = n_all(1)
+    if !wide {
+        let v = std.simd.i16x16.load(mem.v, p & movie.SEA)
+        return (v & n_all(255)) + (v >> n_all(8) & n_all(255)) + one >> one
+    }
+    let (r, s) = (std.simd.i32x8.splat(1), std.simd.i32x8.splat(1))
+    let (a, b) = (std.simd.i32x8.to_array(std.simd.i16x16.madd(std.simd.i16x16.load(mem.v, p & movie.SEA), one) + r >> s), std.simd.i32x8.to_array(std.simd.i16x16.madd(std.simd.i16x16.load(mem.v, p + 32 & movie.SEA), one) + r >> s))
+    std.simd.i16x16.from_array([a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(), a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(), b[0].to_i16(), b[1].to_i16(), b[2].to_i16(), b[3].to_i16(), b[4].to_i16(), b[5].to_i16(), b[6].to_i16(), b[7].to_i16()])
+}
+
+/// One line with its noise. It may write some points beyond.
+@inline(always)
+@overflow(wrap)
+priv fn sprinkled(mut mem: movie.World, to: u64, from: u64, luma: u64, w: u64, q: film.Noise1, t: [i16], noise: Vec<i16>, sx: u64, bits: i32, wide: bool) {
+    let two: u64 = if wide { 2 } else { 1 }
+    let (one, r, lo, hi) = (n_all(1), n_all(1i32 << q.by - 1), n_all(q.lowest), n_all(q.highest))
+    let (zero, top) = (n_all(0), n_all((1i32 << bits) - 1))
+    let (of_y, of_c, more) = (n_all(q.mix[1] - 128), n_all(q.mix[0] - 128), n_all((q.mix[2] - 256) * (q.half >> 7)))
+    let x: u64 = 0
+    while x < w {
+        let v = n_line(mem, from + x * two, wide)
+        let like = if q.plane == 0 { v } else {
+            let y = beside_colour(mem, luma + (x << sx) * two, sx, wide)
+            if q.from_y { y } else { std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.sat_add(n_sum(y, of_y, v, of_c, 6), more), zero), top) }
+        }
+        let o = std.simd.i16x16.min(std.simd.i16x16.max(v + n_sum(std.simd.i16x16.load_slice(noise, x), strong(t, like), r, one, q.by), lo), hi)
+        movie.noise1.put(mut mem, to + x * two, o, wide)
+        x += 16
+    }
+}
+@inline(always)
+priv fn put(mut mem: movie.World, p: u64, v: simd<i16, 16>, wide: bool) {
+    if wide { return std.simd.i16x16.store(v, mut mem.v, p & movie.SEA) }
+    let a = std.simd.i16x16.to_array(v)
+    let o: [u8; 16] = [0; 16]
+    for i in 0..16u64 { o[i] = a[i].to_u8() }
+    std.simd.u8x16.store(std.simd.u8x16.from_array(o), mut mem.v, p & movie.SEA)
+}
+
+/// The rows of a plane from `a` to `b`, which begin with a stripe.
+@overflow(wrap)
+fn sprinkle(mut mem: movie.World, to: u64, from: u64, s: u64, luma: u64, ls: u64, w: u64, a: u64, b: u64, q: film.Noise1, sub: [u64; 2], bits: i32, wide: bool, mut noise: Vec<i16>, mut old: Vec<i16>) {
+    let (sx, sy): (u64, u64) = if q.plane == 0 { (0, 0) } else { (sub[0], sub[1]) }
+    let rows = 32u64 >> sy
+    for y in a..b {
+        let (n, i) = (y / rows, y % rows)
+        cut(q, n, i, w, sx, sy, mut noise)
+        if q.laps && n > 0 && i < 2 >> sy {
+            cut(q, n - 1, rows + i, w, sx, sy, mut old)
+            let (k, l): (i32, i32) = if sy == 1 { (23, 22) } else if i == 0 { (27, 17) } else { (17, 27) }
+            for x in 0..w { noise[x] = meeting(old[x], noise[x], k, l, q.half) }
+        }
+        let t: [i16] = q.table[0..4096]
+        if wide { sprinkled(mut mem, to + y * s, from + y * s, luma + (y << sy) * ls, w, q, t, noise, sx, bits, true) } else { sprinkled(mut mem, to + y * s, from + y * s, luma + (y << sy) * ls, w, q, t, noise, sx, 8, false) }
+    }
+}
