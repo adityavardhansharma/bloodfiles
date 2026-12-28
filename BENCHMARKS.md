@@ -191,6 +191,7 @@ with the graphics card's decoder and without.
 | H.265, 10 bit | 6.6–7 %, 207 MB | 15.6 %, 338 MB | 87.6 %, 568 MB |
 | H.264 with sound | 9.8 %, 185 MB | | |
 | AV1, 1080p, 60 a second | 42–49 %, 270–316 MB | no card here has it | 55 %, 409 MB |
+| Television in halves, 1080i, H.264, shown without combs | 36.5 %, 354 MB | | 45.7 %, 524 MB, 22 pictures dropped |
 
 The card decodes films here too, asked directly through the driver. Without it, our own H.264
 needs about 13 % more processor cycles than ffmpeg's. AV1 is decoded by our own code from beginning to
@@ -211,6 +212,14 @@ Decoding alone, one thread, millions of processor cycles. Fewer is better.
 | DivX kind, small, quarter points | 146 | 236 |
 | Xvid, small, bent pictures and quarter points | 158 | 240 |
 | DivX kind, 1080p at 108 Mbit/s | 7,182 | 7,208 |
+| VP8, 1080p, 91 pictures | **1,144** | 1,109 |
+| Motion JPEG, 1080p, 4:2:2, 40 pictures | 672 | 965 |
+| H.264 in halves, 1080i, high quality, 754 pictures | **19,152** | 15,200 |
+| Taking the combs out of those | **4,013** | 3,700 |
+
+VP8 is right to the last bit on all 17 of the format's own test streams, Motion JPEG on five kinds of
+JPEG, and films in halves on every H.264 test stream that ffmpeg can read. The combs are taken out as
+ffmpeg's `bwdif` does it, bit for bit; that is its best filter for it.
 
 The small films are over so quickly that ffmpeg's own start counts there.
 
