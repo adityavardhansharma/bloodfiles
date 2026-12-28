@@ -1,0 +1,206 @@
+/// What stands before the squares of a VP8 picture (RFC 6386, sections 9 and 19.2), and the front
+/// of its decoder: which pictures are kept, how likely everything is, and what's to be made.
+namespace movie
+
+/// What a job of these begins with.
+const VP8: u64 = 14
+
+/// How likely everything is, from picture to picture: numbers, the ways squares are guessed from
+/// what's around them (brightness, colours), and movements, down before across.
+@derive(Copy)
+priv struct Ways8 { coefs: [u8; 1056], bright: [u8; 4] = [112, 86, 140, 37], tint: [u8; 3] = [162, 101, 204], mv: [u8; 38] = MOVES8 }
+
+priv const MOVES8: [u8; 38] = [
+    162, 128, 225, 146, 172, 147, 214, 39, 156, 128, 129, 132, 75, 145, 178, 206, 239, 254, 254
+    164, 128, 204, 170, 119, 235, 140, 230, 228, 128, 130, 130, 74, 148, 180, 203, 236, 254, 254
+]
+/// How likely it is that those stay as they are.
+priv const MOVES8_KEPT: [u8; 38] = [
+    237, 246, 253, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 250, 250, 252, 254, 254
+    231, 243, 245, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 251, 251, 254, 254, 254
+]
+
+/// What stays until it's said anew: zones with a fineness and smoothing of their own, and how much
+/// more or less is smoothed by where a square comes from and how it was made.
+@derive(Copy)
+priv struct Habits8 { zoned: bool = false, plainly: bool = false, q: [i32; 4] = [0; 4], level: [i32; 4] = [0; 4], refs: [i32; 4] = [0; 4], ways: [i32; 4] = [0; 4] }
+
+/// The front: the last picture, the golden one, the other one, and whose map of zones is in force.
+pub struct Front8 {
+    priv rooms: Rooms, priv kept: [Option<Pic>; 4] = [.None; 4], priv ways: Ways8, priv habits: Habits8 = Habits8 {}, priv turned: [bool; 2] = [false; 2], priv look: Look = Look {}
+    pub ahead: u64, pub hasty: bool = false, pub out: Vec<Shown> = []
+}
+
+pub fn Front8.lane(ahead: u64, lane: u64, lanes: u64) -> Front8 { Front8 { rooms: Rooms { lane, lanes }, ways: Ways8 { coefs: image.VP8_DEFAULT_TOKEN_PROB }, ahead } }
+pub fn Front8.end(mut f: Front8, pool: Pool) needs { Own } { f.rooms.end(pool) }
+
+/// Keeps `p` in place `i` instead of what's there.
+priv fn Front8.keep(mut f: Front8, i: u64, p: Option<Pic>, pool: Pool) needs { Own } {
+    if p is .Some(x) { pool.hold(x.slot) }
+    if f.kept[i] is .Some(x) { pool.drop(x.slot) }
+    f.kept[i] = p
+}
+pub fn Front8.flush(mut f: Front8, pool: Pool) -> Option<Vec<u8>> needs { Own } {
+    for i in 0..4u64 { f.keep(i, .None, pool) }
+    .None
+}
+
+/// A number with its sign behind it, or `not` when none is said.
+priv fn Bool9.maybe(mut b: Bool9, d: Vec<u8>, n: u64, not: i32) -> i32 {
+    if !b.yes(d, 128) { return not }
+    let v = b.n(d, n).to_i32()
+    if b.yes(d, 128) { -v } else { v }
+}
+
+/// A picture's worth of the stream, and what's to be made of it.
+@overflow(wrap)
+pub fn Front8.unit(mut f: Front8, u: [u8], time: i64, pool: Pool) -> Option<Vec<u8>> needs { Own } fails { film.Trouble } {
+    if u.len() == 0 {
+        // The last one stays for longer.
+        let Some(p) = f.kept[0] else { return .None }
+        pool.hold(p.slot)
+        f.out.push(Shown { pic: p, time, look: f.look })
+        return .None
+    }
+    if u.len() < 4 { fail film.Trouble.Broken }
+    let tag = u[0].to_u64() | u[1].to_u64() << 8 | u[2].to_u64() << 16
+    let (key, kind, shown, first) = (tag & 1 == 0, tag >> 1 & 7, tag >> 4 & 1 == 1, tag >> 5)
+    let at: u64 = if key { 10 } else { 3 }
+    if at + first > u.len() || kind > 3 { fail film.Trouble.Broken }
+    let d: Vec<u8> = Vec.with_capacity(u.len() + 16)
+    d.push_bytes(u)
+    for _ in 0..16 { d.push(0) }
+    if key {
+        if u[3] != 0x9D || u[4] != 1 || u[5] != 0x2A { fail film.Trouble.Broken }
+        let (w, h) = ((u[6].to_u64() | u[7].to_u64() << 8) & 0x3FFF, (u[8].to_u64() | u[9].to_u64() << 8) & 0x3FFF)
+        if w == 0 || h == 0 { fail film.Trouble.Broken }
+        let (uw, uh) = (w + 15 & ~15u64, h + 15 & ~15u64)
+        if f.look.w != uw || f.look.h != uh { f.keep(3, .None, pool) }
+        f.look = Look { w: uw, h: uh, crop: [0, uw - w, 0, uh - h], matrix: 6 }
+        f.ways = Ways8 { coefs: image.VP8_DEFAULT_TOKEN_PROB }
+        f.habits = Habits8 {}
+        f.turned = [false; 2]
+    } else { for i in 0..3u64 { if f.kept[i] is .None { return .None } } }
+    let b = Bool9.bare(d, at)
+    if key { let _ = b.n(d, 2) }
+    let s = f.habits
+    s.zoned = b.yes(d, 128)
+    let map = false
+    let likely: [u8; 3] = [255; 3]
+    if s.zoned {
+        map = b.yes(d, 128)
+        if b.yes(d, 128) {
+            s.plainly = b.yes(d, 128)
+            for i in 0..4u64 { s.q[i] = b.maybe(d, 7, 0) }
+            for i in 0..4u64 { s.level[i] = b.maybe(d, 6, 0) }
+        }
+        if map { for i in 0..3u64 { if b.yes(d, 128) { likely[i] = b.n(d, 8).to_u8() } } }
+    }
+    let simple = b.one(d, 128)
+    let level = b.n(d, 6).to_i32()
+    let sharp = b.n(d, 3)
+    let more = b.yes(d, 128)
+    if more && b.yes(d, 128) {
+        for i in 0..4u64 { s.refs[i] = b.maybe(d, 6, s.refs[i]) }
+        for i in 0..4u64 { s.ways[i] = b.maybe(d, 6, s.ways[i]) }
+    }
+    f.habits = s
+    let parts = 1u64 << b.n(d, 2)
+    let step = b.n(d, 7).to_i32()
+    let off: [i32; 5] = [0; 5]
+    for i in 0..5u64 { off[i] = b.maybe(d, 4, 0) }
+    // What of it is kept for later ones: 0 nothing new, 1 this one, 2 the last, 3 the other of the two.
+    let (gold, other, last, stays): (u64, u64, bool, bool) = (1, 1, true, true)
+    if key { stays = b.yes(d, 128) } else {
+        gold = b.one(d, 128)
+        other = b.one(d, 128)
+        if gold == 0 { gold = [0u64, 2, 3, 0][b.n(d, 2)] }
+        if other == 0 { other = [0u64, 2, 3, 0][b.n(d, 2)] }
+        f.turned[0] = b.yes(d, 128)
+        f.turned[1] = b.yes(d, 128)
+        stays = b.yes(d, 128)
+        last = b.yes(d, 128)
+    }
+    let before = f.ways
+    for i in 0..1056u64 { if b.yes(d, image.VP8_TOKEN_UPDATE[i].to_u64()) { f.ways.coefs[i] = b.n(d, 8).to_u8() } }
+    let empty = b.one(d, 128)
+    let chances: [u64; 4] = [0; 4]
+    if empty == 1 { chances[0] = b.n(d, 8) }
+    if !key {
+        for i in 1..4u64 { chances[i] = b.n(d, 8) }
+        if b.yes(d, 128) { for i in 0..4u64 { f.ways.bright[i] = b.n(d, 8).to_u8() } }
+        if b.yes(d, 128) { for i in 0..3u64 { f.ways.tint[i] = b.n(d, 8).to_u8() } }
+        for i in 0..38u64 { if b.yes(d, MOVES8_KEPT[i].to_u64()) {
+            let v = b.n(d, 7)
+            f.ways.mv[i] = (if v == 0 { 1 } else { v * 2 }).to_u8()
+        } }
+    }
+    let squares = f.look.w / 16 * (f.look.h / 16)
+    let pic = f.rooms.place(Pic.new(f.look.w, f.look.h, [1, 1], false, 0, 0, squares + 64, 0, 0, false), f.ahead, pool)?
+    let j = Words { d: Vec.with_capacity(d.len() + 4096) }
+    j.n(VP8)
+    j.pic(pic)
+    // Whoever is used stays until it's done.
+    let using: Vec<u64> = [pic.slot.to_u64()]
+    if !key { for i in 0..3u64 { if f.kept[i] is .Some(p) { using.push(p.slot.to_u64()) } } }
+    let zones: Option<Pic> = if s.zoned && !map { f.kept[3] } else { .None }
+    if zones is .Some(p) { using.push(p.slot.to_u64()) }
+    j.n(using.len())
+    for x in using {
+        j.n(x)
+        pool.hold(x.to_u32())
+    }
+    j.n(if key { 1 } else { 0 })
+    if !key { for i in 0..3u64 { j.pic(f.kept[i] ?? pic) } }
+    j.n(if zones is .Some(_) { 1 } else { 0 })
+    if zones is .Some(p) { j.pic(p) }
+    for v in [kind, simple, sharp, if map { 1 } else { 0 }, parts, empty, if f.turned[0] { 1 } else { 0 }, if f.turned[1] { 1 } else { 0 }, if f.hasty { 1 } else { 0 }, at + first, b.value, b.range, (b.left + 8).to_u64(), b.at] { j.n(v) }
+    for v in chances { j.n(v) }
+    // For each zone how much numbers are multiplied by: brightness, its means, colours; the first
+    // and the rest of each.
+    for z in 0..4u64 {
+        let q = if !s.zoned { step } else if s.plainly { s.q[z] } else { step + s.q[z] }
+        let q = std.num.clamp(q, 0, 127)
+        let (dc, ac) = (image.VP8_DEQUANT_DC, image.VP8_DEQUANT_AC)
+        for v in [
+            dc[std.num.clamp(q + off[0], 0, 127).to_u64()].to_u64(), ac[q.to_u64()].to_u64()
+            dc[std.num.clamp(q + off[1], 0, 127).to_u64()].to_u64() * 2, std.num.max(ac[std.num.clamp(q + off[2], 0, 127).to_u64()].to_u64() * 155 / 100, 8)
+            std.num.min(dc[std.num.clamp(q + off[3], 0, 127).to_u64()].to_u64(), 132), ac[std.num.clamp(q + off[4], 0, 127).to_u64()].to_u64()
+        ] { j.n(v) }
+    }
+    // How much is smoothed: by zone, where it's from, and how it was made.
+    let levels: Vec<u8> = []
+    for z in 0..4u64 { for r in 0..4u64 { for m in 0..4u64 {
+        let l = if !s.zoned { level } else if s.plainly { s.level[z] } else { level + s.level[z] }
+        let l = std.num.clamp(l, 0, 63)
+        if more { l += s.refs[r] + (if r == 0 && m > 0 { 0 } else { s.ways[m] }) }
+        levels.push(if level == 0 { 0 } else { std.num.clamp(l, 0, 63).to_u8() })
+    } } }
+    j.bytes(levels)
+    j.bytes(likely)
+    j.bytes(f.ways.bright)
+    j.bytes(f.ways.tint)
+    j.bytes(f.ways.mv)
+    j.bytes(f.ways.coefs)
+    j.bytes(d)
+    if !stays { f.ways = before }
+    // The other one first: it may become what the golden one was.
+    let (was_last, was_gold) = (f.kept[0], f.kept[1])
+    match other {
+        1 => f.keep(2, .Some(pic), pool)
+        2 => f.keep(2, was_last, pool)
+        3 => f.keep(2, was_gold, pool)
+        _ => {}
+    }
+    match gold {
+        1 => f.keep(1, .Some(pic), pool)
+        2 => f.keep(1, was_last, pool)
+        3 => f.keep(1, f.kept[2], pool)
+        _ => {}
+    }
+    if last { f.keep(0, .Some(pic), pool) }
+    if map { f.keep(3, .Some(pic), pool) }
+    if shown { f.out.push(Shown { pic, time, look: f.look }) } else { pool.drop(pic.slot) }
+    let Words { d } = move j
+    .Some(move d)
+}
