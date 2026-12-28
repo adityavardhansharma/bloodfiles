@@ -12,7 +12,7 @@ struct Server {
     /// How much may wait to be written: in pieces.
     credit: std.sync.Semaphore
     room: std.sync.Mutex<(u64, Option<reach.Room>)>
-    jobs: std.sync.Channel<Job>
+    jobs: Pile
     /// Big buffers that were used before: new memory costs as much as what goes into it.
     spare: std.sync.Mutex<Vec<Vec<u8>>>
     /// The same for questions that much is written with.
@@ -34,7 +34,7 @@ fn serve(fd: i32) needs { reach.Far, std.os.Libc, kernel.Calls, std.sys.Clock, s
     let me = kernel.Calls.geteuid()
     let s = Server {
         fd, uid: me, gid: me, tree: std.sync.Mutex.new(Tree.new()), files: std.sync.Mutex.new<Map<u64, File>>(Map.new()), folders: std.sync.Mutex.new<Map<u64, Vec<(Vec<u8>, reach.Look)>>>(Map.new())
-        next: std.sync.Atomic.new(1u64), credit: std.sync.Semaphore.new(PIECES), room: std.sync.Mutex.new<(u64, Option<reach.Room>)>((0, .None)), jobs: std.sync.Channel.unbounded<Job>(), spare: std.sync.Mutex.new<Vec<Vec<u8>>>([]), asks: std.sync.Mutex.new<Vec<Vec<u8>>>([])
+        next: std.sync.Atomic.new(1u64), credit: std.sync.Semaphore.new(PIECES), room: std.sync.Mutex.new<(u64, Option<reach.Room>)>((0, .None)), jobs: Pile.new(HANDS), spare: std.sync.Mutex.new<Vec<Vec<u8>>>([]), asks: std.sync.Mutex.new<Vec<Vec<u8>>>([])
     }
     let _ = std.tasks.run_workers<u8>(HEARERS + HANDS, |k: u64| -> u8 {
         if k < HEARERS { s.hear(k) } else { s.toil(k) }
@@ -47,7 +47,7 @@ fn serve(fd: i32) needs { reach.Far, std.os.Libc, kernel.Calls, std.sys.Clock, s
     let _ = std.sync.Mutex.into_inner(move room)
     let _ = std.sync.Mutex.into_inner(move spare)
     let _ = std.sync.Mutex.into_inner(move asks)
-    std.sync.Channel.release(move jobs)
+    jobs.end()
 }
 
 priv fn Server.hear(s: Server, k: u64) needs { reach.Far, std.os.Libc, kernel.Calls, std.sys.Clock } {
@@ -76,7 +76,7 @@ priv fn Server.hear(s: Server, k: u64) needs { reach.Far, std.os.Libc, kernel.Ca
             .Err(e) => if e.code != std.os.EINTR && e.code != 2 && e.code != std.os.EAGAIN { break }
         }
     }
-    std.sync.Channel.close(s.jobs)
+    s.jobs.close()
 }
 
 /// From this size on, what's to be written isn't copied.
@@ -114,8 +114,8 @@ priv fn Server.write(s: Server, a: fuse.Ask, file: u64, at: u64, move data: Vec<
         let jobs: Vec<Job> = [move job]
         let start = false
         s.files.with(|mut f: Map<u64, File>| -> () { let _ = with(mut f, file, |mut x: File| -> () { start = x.line_up(mut jobs) }) })
-        if start { let _ = std.sync.Channel.send(s.jobs, .Lane { file }) }
-    } else { let _ = std.sync.Channel.send(s.jobs, move job) }
+        if start { s.jobs.put(.Lane { file }) }
+    } else { s.jobs.put(move job) }
     let p = fuse.Pen.to(a.id)
     p.n32(long.to_u32())
     p.n32(0)
@@ -188,7 +188,7 @@ priv fn Server.quiet(s: Server, node: u64) needs { std.sys.Clock } {
     }
 }
 
-priv fn Server.give(s: Server, move all: Vec<Job>) { for j in move all { let _ = std.sync.Channel.send(s.jobs, move j) } }
+priv fn Server.give(s: Server, move all: Vec<Job>) { for j in move all { s.jobs.put(move j) } }
 
 /// Answers a read, straight from where it came in.
 priv fn Server.reply(s: Server, id: u64, move g: Gift) needs { std.os.Libc, kernel.Calls } {
@@ -330,7 +330,7 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             let l = if flags & 0o1000 != 0 { reach.Look { kind: .File } } else if !writes && seen is .Some(x) { x } else { (try reach.Far.look(k, path)).ok() ?? reach.Look { kind: .File } }
             let (id, same) = s.opened(a.node, move file, l, writes)
             let p = fuse.Pen.to(a.id)
-            p.opened(id, same)
+            p.opened(id, same, flags & 3 == 1)
             p.go(s.fd)
         }
         fuse.CREATE => {
@@ -346,7 +346,7 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             let (node, p) = s.found(a.id, a.node, name, l)
             let p = move p
             let (id, _) = s.opened(node, move file, l, true)
-            p.opened(id, false)
+            p.opened(id, false, flags & 3 == 1)
             p.go(s.fd)
         }
         fuse.READ => {
@@ -409,7 +409,7 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             }) })
             if !there { fail no(9) }
             if later { return }
-            if safe && wrong == 0 { let _ = std.sync.Channel.send(s.jobs, .Safe { file, id: a.id }) } else { fuse.say(s.fd, a.id, wrong) }
+            if safe && wrong == 0 { s.jobs.put(.Safe { file, id: a.id }) } else { fuse.say(s.fd, a.id, wrong) }
         }
         fuse.RELEASE => {
             let file = fuse.n64(b, 0)
@@ -418,7 +418,7 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
                 x.over = true
                 now = x.busy == 0
             }) })
-            if now { let _ = std.sync.Channel.send(s.jobs, .Shut { file }) }
+            if now { s.jobs.put(.Shut { file }) }
             fuse.say(s.fd, a.id, 0)
         }
         fuse.OPENDIR => {
@@ -431,7 +431,7 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             let id = s.next.fetch_add(1, .Relaxed)
             s.folders.with(|mut f: Map<u64, Vec<(Vec<u8>, reach.Look)>>| -> () { f.insert(id, std.mem.take(mut lines)) })
             let p = fuse.Pen.to(a.id)
-            p.opened(id, false)
+            p.opened(id, false, false)
             p.go(s.fd)
         }
         fuse.READDIRPLUS => {
@@ -537,8 +537,7 @@ priv fn Server.far(s: Server, file: u64) -> Option<Vec<u8>> { s.files.with(|mut 
 /// Fetches and writes, one job after another.
 priv fn Server.toil(s: Server, k: u64) needs { reach.Far, std.os.Libc, kernel.Calls } {
     loop {
-        let got = try std.sync.Channel.recv(s.jobs)
-        let Ok(job) = move got else { return }
+        let Some(job) = s.jobs.take(k - HEARERS) else { return }
         s.work(k, move job)
     }
 }
@@ -568,7 +567,7 @@ priv fn Server.work(s: Server, k: u64, move job: Job) needs { reach.Far, std.os.
             let stream = reach.Far.habit() == .Stream
             for x in move all {
                 let (w, gift) = move x
-                if stream { let _ = std.sync.Channel.send(s.jobs, .Give { id: w.id, gift: move gift }) } else { s.reply(w.id, move gift) }
+                if stream { s.jobs.put(.Give { id: w.id, gift: move gift }) } else { s.reply(w.id, move gift) }
             }
         }
         .Give { id, gift } => s.reply(id, move gift)
@@ -622,6 +621,6 @@ priv fn Server.stored(s: Server, file: u64, at: u64, long: u64, wrong: i32) need
             }
         }
     }) })
-    for e in ends { if e.safe && bad == 0 { let _ = std.sync.Channel.send(s.jobs, .Safe { file, id: e.id }) } else { fuse.say(s.fd, e.id, bad) } }
-    if shut { let _ = std.sync.Channel.send(s.jobs, .Shut { file }) }
+    for e in ends { if e.safe && bad == 0 { s.jobs.put(.Safe { file, id: e.id }) } else { fuse.say(s.fd, e.id, bad) } }
+    if shut { s.jobs.put(.Shut { file }) }
 }
