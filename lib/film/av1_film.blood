@@ -197,59 +197,65 @@ priv fn Refs1.flow(mut old: Refs1, f: Av, past: [Past; 8], sea: [u8], src: u64, 
 }
 
 /// Follows each way of a frame to where it is now. Most eights have none, and those that have have
-/// the one beside them more often than not.
+/// the one beside them more often than not: whole runs of them go together.
 @overflow(wrap)
 priv fn followed1(whence: [u8], ways: [u32], raws: [u8], span: [i32; 8], by: i32, side: i32, w: u64, h: u64, mut field: Vec<u32>, mut spans: Vec<i8>) {
     let raw = raws.len() >= 4 * w * h
     let (last, dy, dx): (u64, i64, i64) = (0, 0, 0)
     for y in 0..h {
-        let x8: u64 = 0
-        while x8 < w {
-            let at = y * w + x8
-            let froms: u64 = 0
-            if at + 8 <= w * h { froms = std.bytes.load_u64_le(whence, at) } else { for i in 0..(w * h - at) { froms |= whence[at + i].to_u64() << 8 * i } }
-            if x8 + 8 > w { froms &= (1u64 << 8 * (w - x8)) - 1 }
-            // Four beside each other mostly went the same way.
-            if raw && froms != 0 && x8 >= 8 && x8 + 16 <= w { for half in 0..2u64 {
-                // Those further right come later, and win.
-                if half == 1 && froms & 0xFFFF_FFFF != 0 { break }
-                let from = froms >> 32 * half & 7
-                if from == 0 || froms >> 32 * half & 0xFFFF_FFFF != from * 0x0101_0101 { continue }
-                let q = 4 * (at + 4 * half)
-                let v = std.bytes.load_u64_le(raws, q)
-                if v != std.bytes.load_u64_le(raws, q + 8) || v >> 32 != v & 0xFFFF_FFFF { continue }
-                froms &= 0xFFFF_FFFFu64 << 32 - 32 * half
+        let row = y * w
+        let x: u64 = 0
+        while x < w {
+            let at = row + x
+            // Thirty-two that have none.
+            if x + 32 <= w && std.simd.boolx32.bitmask(std.simd.u8x32.load(whence, at) != std.simd.u8x32.splat(0)) == 0 {
+                x += 32
+                continue
+            }
+            let n = std.num.min(w - x, 4)
+            let froms: u32 = 0
+            if n == 4 { froms = std.bytes.load_u32_le(whence, at) } else { for i in 0..n { froms |= whence[at + i].to_u32() << 8 * i.to_u32() } }
+            if froms == 0 {
+                x += n
+                continue
+            }
+            let from = (froms & 7).to_u64()
+            // Those beside each other that went the same way.
+            if raw && n == 4 && from != 0 && froms == from.to_u32() * 0x0101_0101 {
+                let v = std.bytes.load_u32_le(raws, 4 * at)
+                let all = std.simd.u32x4.splat(v)
+                if std.simd.boolx4.bitmask(std.simd.u32x4.load(raws, 4 * at) == all) == 15 {
+                    let end = x + 4
+                    while end + 4 <= w && std.bytes.load_u32_le(whence, row + end) == froms && std.simd.boolx4.bitmask(std.simd.u32x4.load(raws, 4 * (row + end)) == all) == 15 { end += 4 }
+                    let d = span[from]
+                    if d == 0 {
+                        x = end
+                        continue
+                    }
+                    if v.to_u64() << 8 | from != last {
+                        let m = stretched(v, by, d)
+                        dy = (side * sixty_fourth(down2(m))).to_i64()
+                        dx = (side * sixty_fourth(right2(m))).to_i64()
+                        last = v.to_u64() << 8 | from
+                    }
+                    let r = (y.to_i64() + dy).to_u64()
+                    if r >= h || r ^ y > 7 {
+                        x = end
+                        continue
+                    }
+                    // None goes farther than eight beyond the eight that it's in.
+                    if dx >= -8 && dx <= 8 {
+                        let (c0, c1) = (std.num.max(x.to_i64() + dx, 0).to_u64(), std.num.min(std.num.max(end.to_i64() + dx, 0).to_u64(), w))
+                        if c0 < c1 { run1(mut field, mut spans, r * w + c0, c1 - c0, v, d.to_i8()) }
+                        x = end
+                        continue
+                    }
+                }
+            }
+            for i in 0..n {
+                let from = (froms >> 8 * i.to_u32() & 7).to_u64()
                 let d = span[from]
-                if d == 0 { continue }
-                if (v & 0xFFFF_FFFF) << 8 | from != last {
-                    let m = stretched(v.to_u32(), by, d)
-                    dy = (side * sixty_fourth(down2(m))).to_i64()
-                    dx = (side * sixty_fourth(right2(m))).to_i64()
-                    last = (v & 0xFFFF_FFFF) << 8 | from
-                }
-                let r = (y.to_i64() + dy).to_u64()
-                if r >= h || r ^ y > 7 || dx < -15 || dx > 15 { continue }
-                let c = (x8 + 4 * half).to_i64() + dx
-                if c + 4 <= x8.to_i64() - 8 { continue }
-                let (c0, c1) = (std.num.max(c, x8.to_i64() - 8).to_u64(), std.num.min(c + 4, x8.to_i64() + 16).to_u64())
-                if c1 == c0 + 4 {
-                    std.simd.u32x4.store_slice(std.simd.u32x4.splat(v.to_u32()), mut field, r * w + c0)
-                    for i in 0..4u64 { spans[r * w + c0 + i] = d.to_i8() }
-                    continue
-                }
-                let i = c0
-                while i < c1 {
-                    field[r * w + i] = v.to_u32()
-                    spans[r * w + i] = d.to_i8()
-                    i += 1
-                }
-            } }
-            while froms != 0 {
-                let i = froms.trailing_zeros() >> 3
-                let from = froms >> 8 * i & 7
-                froms &= ~(255u64 << 8 * i)
-                let d = span[from]
-                if d == 0 { continue }
+                if from == 0 || d == 0 { continue }
                 let v = if raw { std.bytes.load_u32_le(raws, 4 * (at + i)) } else { ways[at + i] }
                 if v.to_u64() << 8 | from != last {
                     let m = stretched(v, by, d)
@@ -257,15 +263,31 @@ priv fn followed1(whence: [u8], ways: [u32], raws: [u8], span: [i32; 8], by: i32
                     dx = (side * sixty_fourth(right2(m))).to_i64()
                     last = v.to_u64() << 8 | from
                 }
-                let (r, c) = ((y.to_i64() + dy).to_u64(), ((x8 + i).to_i64() + dx).to_u64())
+                let (r, c, x8) = ((y.to_i64() + dy).to_u64(), ((x + i).to_i64() + dx).to_u64(), x + i & ~7)
                 // What's before the first is far beyond the last.
                 if r >= h || c >= w || r ^ y > 7 || c + 8 < x8 || c >= x8 + 16 { continue }
                 field[r * w + c] = v
                 spans[r * w + c] = d.to_i8()
             }
-            x8 += 8
+            x += n
         }
     }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn run1(mut field: [u32], mut spans: [i8], at: u64, n: u64, v: u32, d: i8) {
+    let v4 = std.simd.u32x4.splat(v)
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.u32x4.store_slice(v4, mut field, at + i)
+        i += 4
+    }
+    while i < n {
+        field[at + i] = v
+        i += 1
+    }
+    for j in at..(at + n) { spans[j] = d }
 }
 
 @inline
