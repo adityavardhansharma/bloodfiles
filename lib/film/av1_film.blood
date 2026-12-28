@@ -76,7 +76,7 @@ pub fn Av1.packet(mut s: Av1, data: [u8]) -> Vec<Frame> needs { std.tasks.Tasks 
         } else {
             // A head may be told twice.
             if u.kind == 3 && s.now is .Some(_) { continue }
-            let f = Av { tools: Tools.new(), o: s.o }
+            let f = Av { o: s.o }
             let f = move f
             s.now = .None
             s.tiles.clear()
@@ -129,7 +129,7 @@ priv fn Av1.made(mut s: Av1, move f: Av, mut out: Vec<Frame>) needs { std.tasks.
             old.moved[i] = f.f.moved[i]
             old.good[i] = leans(f.f.moved[i].by) is .Some(_)
         }
-        if f.f.field { old.flows(f, s.past) }
+        if f.f.field { old.flows(f, s.past, []) }
         if f.f.heir < 7 {
             let p = s.past[f.f.from[f.f.heir + 1]]
             if p.cols == f.cols && p.rows == f.rows && old.kept[p.kept].zones.len() > 0 { old.zones = .Some(p.kept) }
@@ -161,25 +161,26 @@ priv fn Av1.made(mut s: Av1, move f: Av, mut out: Vec<Frame>) needs { std.tasks.
 
 /// Follows what moved in earlier frames to where it's now.
 @overflow(wrap)
-fn Refs1.flows(mut old: Refs1, f: Av, past: [Past; 8]) {
+fn Refs1.flows(mut old: Refs1, f: Av, past: [Past; 8], sea: [u8]) {
     let (w, h) = (f.cols >> 1, f.rows >> 1)
     if old.field.len() != w * h { old.field = std.Vec.filled(w * h, 0u32) } else { std.slice.fill(mut old.field[0..(w * h)], 0) }
     if old.span.len() != w * h { old.span = std.Vec.filled(w * h, 0i8) } else { std.slice.fill(mut old.span[0..(w * h)], 0) }
     let turns = f.f.turns
-    if past[f.f.from[1]].turns[7] != turns[4] { let _ = old.flow(f, past, 1, -1) }
+    if past[f.f.from[1]].turns[7] != turns[4] { let _ = old.flow(f, past, sea, 1, -1) }
     let left: u64 = 2
-    for i in 5..8u64 { if (i < 7 || left > 0) && f.o.gap(turns[i], f.f.turn) > 0 { if old.flow(f, past, i, 1) { left -= 1 } } }
-    if left > 0 { let _ = old.flow(f, past, 2, -1) }
+    for i in 5..8u64 { if (i < 7 || left > 0) && f.o.gap(turns[i], f.f.turn) > 0 { if old.flow(f, past, sea, i, 1) { left -= 1 } } }
+    if left > 0 { let _ = old.flow(f, past, sea, 2, -1) }
 }
 
 /// The same for one of them; `side`: whether it lies before (-1) or after.
 @overflow(wrap)
-priv fn Refs1.flow(mut old: Refs1, f: Av, past: [Past; 8], src: u64, side: i32) -> bool {
+priv fn Refs1.flow(mut old: Refs1, f: Av, past: [Past; 8], sea: [u8], src: u64, side: i32) -> bool {
     let p = past[f.f.from[src]]
     if p.rows != f.rows || p.cols != f.cols || p.kind & 1 == 0 { return false }
     let k = old.at[src]
     let (w, h) = (f.cols >> 1, f.rows >> 1)
-    if old.kept[k].from.len() < w * h { return false }
+    let at = old.moves_at[k]
+    if (if at == 0 { old.kept[k].from.len() < w * h } else { at + 5 * w * h > sea.len() }) { return false }
     let to_now = f.o.gap(f.f.turns[src], f.f.turn)
     if to_now.abs() > 31 { return true }
     let span: [i32; 8] = [0; 8]
@@ -189,7 +190,7 @@ priv fn Refs1.flow(mut old: Refs1, f: Av, past: [Past; 8], src: u64, side: i32) 
     }
     let field = std.mem.take(mut old.field)
     let spans = std.mem.take(mut old.span)
-    followed1(old.kept[k], span, to_now * side, side, w, h, mut field, mut spans)
+    if at == 0 { followed1(old.kept[k].from, old.kept[k].mv, [], span, to_now * side, side, w, h, mut field, mut spans) } else { followed1(sea[(at + 4 * w * h)..(at + 5 * w * h)], [], sea[at..(at + 4 * w * h)], span, to_now * side, side, w, h, mut field, mut spans) }
     old.field = move field
     old.span = move spans
     true
@@ -198,15 +199,15 @@ priv fn Refs1.flow(mut old: Refs1, f: Av, past: [Past; 8], src: u64, side: i32) 
 /// Follows each way of a frame to where it is now. Most eights have none, and those that have have
 /// the one beside them more often than not.
 @overflow(wrap)
-priv fn followed1(k: Kept, span: [i32; 8], by: i32, side: i32, w: u64, h: u64, mut field: Vec<u32>, mut spans: Vec<i8>) {
-    let raw = k.raw.len() >= 4 * w * h
+priv fn followed1(whence: [u8], ways: [u32], raws: [u8], span: [i32; 8], by: i32, side: i32, w: u64, h: u64, mut field: Vec<u32>, mut spans: Vec<i8>) {
+    let raw = raws.len() >= 4 * w * h
     let (last, dy, dx): (u64, i64, i64) = (0, 0, 0)
     for y in 0..h {
         let x8: u64 = 0
         while x8 < w {
             let at = y * w + x8
             let froms: u64 = 0
-            if at + 8 <= w * h { froms = std.bytes.load_u64_le(k.from, at) } else { for i in 0..(w * h - at) { froms |= k.from[at + i].to_u64() << 8 * i } }
+            if at + 8 <= w * h { froms = std.bytes.load_u64_le(whence, at) } else { for i in 0..(w * h - at) { froms |= whence[at + i].to_u64() << 8 * i } }
             if x8 + 8 > w { froms &= (1u64 << 8 * (w - x8)) - 1 }
             // Four beside each other mostly went the same way.
             if raw && froms != 0 && x8 >= 8 && x8 + 16 <= w { for half in 0..2u64 {
@@ -215,8 +216,8 @@ priv fn followed1(k: Kept, span: [i32; 8], by: i32, side: i32, w: u64, h: u64, m
                 let from = froms >> 32 * half & 7
                 if from == 0 || froms >> 32 * half & 0xFFFF_FFFF != from * 0x0101_0101 { continue }
                 let q = 4 * (at + 4 * half)
-                let v = std.bytes.load_u64_le(k.raw, q)
-                if v != std.bytes.load_u64_le(k.raw, q + 8) || v >> 32 != v & 0xFFFF_FFFF { continue }
+                let v = std.bytes.load_u64_le(raws, q)
+                if v != std.bytes.load_u64_le(raws, q + 8) || v >> 32 != v & 0xFFFF_FFFF { continue }
                 froms &= 0xFFFF_FFFFu64 << 32 - 32 * half
                 let d = span[from]
                 if d == 0 { continue }
@@ -249,7 +250,7 @@ priv fn followed1(k: Kept, span: [i32; 8], by: i32, side: i32, w: u64, h: u64, m
                 froms &= ~(255u64 << 8 * i)
                 let d = span[from]
                 if d == 0 { continue }
-                let v = if raw { std.bytes.load_u32_le(k.raw, 4 * (at + i)) } else { k.mv[at + i] }
+                let v = if raw { std.bytes.load_u32_le(raws, 4 * (at + i)) } else { ways[at + i] }
                 if v.to_u64() << 8 | from != last {
                     let m = stretched(v, by, d)
                     dy = (side * sixty_fourth(down2(m))).to_i64()
