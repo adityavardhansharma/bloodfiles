@@ -7,7 +7,7 @@ struct Server {
     gid: u32
     tree: std.sync.Mutex<Tree>
     files: std.sync.Mutex<Map<u64, File>>
-    folders: std.sync.Mutex<Map<u64, Vec<(Vec<u8>, reach.Look)>>>
+    folders: std.sync.Mutex<Map<u64, Vec<reach.Thing>>>
     next: std.sync.Atomic<u64>
     /// How much may wait to be written: in pieces.
     credit: std.sync.Semaphore
@@ -33,7 +33,7 @@ const COPIED: u64 = 64 << 20
 fn serve(fd: i32) needs { reach.Far, std.os.Libc, kernel.Calls, std.sys.Clock, std.tasks.Tasks } {
     let me = kernel.Calls.geteuid()
     let s = Server {
-        fd, uid: me, gid: me, tree: std.sync.Mutex.new(Tree.new()), files: std.sync.Mutex.new<Map<u64, File>>(Map.new()), folders: std.sync.Mutex.new<Map<u64, Vec<(Vec<u8>, reach.Look)>>>(Map.new())
+        fd, uid: me, gid: me, tree: std.sync.Mutex.new(Tree.new()), files: std.sync.Mutex.new<Map<u64, File>>(Map.new()), folders: std.sync.Mutex.new<Map<u64, Vec<reach.Thing>>>(Map.new())
         next: std.sync.Atomic.new(1u64), credit: std.sync.Semaphore.new(PIECES), room: std.sync.Mutex.new<(u64, Option<reach.Room>)>((0, .None)), jobs: Pile.new(HANDS), spare: std.sync.Mutex.new<Vec<Vec<u8>>>([]), asks: std.sync.Mutex.new<Vec<Vec<u8>>>([])
     }
     let _ = std.tasks.run_workers<u8>(HEARERS + HANDS, |k: u64| -> u8 {
@@ -143,7 +143,7 @@ priv fn Server.about(s: Server, node: u64, l: reach.Look) -> fuse.About {
 
 /// Tells of a file that was found or made.
 priv fn Server.found(s: Server, id: u64, up: u64, name: [u8], l: reach.Look) -> (u64, fuse.Pen) {
-    let node = s.tree.with(|mut t: Tree| -> u64 { t.tell(up, name) })
+    let node = s.tree.with(|mut t: Tree| -> u64 { t.tell(up, name).0 })
     let p = fuse.Pen.to(id)
     p.entry(s.about(node, s.late(node, l)), KEEP)
     (node, move p)
@@ -426,10 +426,9 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             let all = reach.Far.list(k, s.path(a.node)?)?
             let now = std.sys.Clock.now()
             s.tree.with(|mut t: Tree| -> () { t.see(a.node, all, now, turn) })
-            let lines: Vec<(Vec<u8>, reach.Look)> = []
-            for x in all { lines.push((x.name.clone(), x.look)) }
+            let lines = all.clone()
             let id = s.next.fetch_add(1, .Relaxed)
-            s.folders.with(|mut f: Map<u64, Vec<(Vec<u8>, reach.Look)>>| -> () { f.insert(id, std.mem.take(mut lines)) })
+            s.folders.with(|mut f: Map<u64, Vec<reach.Thing>>| -> () { f.insert(id, std.mem.take(mut lines)) })
             let p = fuse.Pen.to(a.id)
             p.opened(id, false, false)
             p.go(s.fd)
@@ -439,7 +438,7 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             let most = fuse.n32(b, 16).to_u64()
             let folder = fuse.n64(b, 0)
             let p = fuse.Pen.to(a.id)
-            s.folders.with(|mut f: Map<u64, Vec<(Vec<u8>, reach.Look)>>| -> () { s.tree.with(|mut t: Tree| -> () {
+            s.folders.with(|mut f: Map<u64, Vec<reach.Thing>>| -> () { s.tree.with(|mut t: Tree| -> () {
                 if f.get_view(folder) is .Some(all) {
                     let i = from
                     while i < all.len() + 2 {
@@ -448,12 +447,11 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
                             if p.b.len() - 16 + fuse.line_size(dots.len()) > most { return }
                             p.line(fuse.About { node: 0, size: 0, mode: 0o040755, changed: 0, used: 0, uid: 0, gid: 0 }, i + 1, dots, 0)
                         } else {
-                            let (name, look) = all[i - 2]
-                            if p.b.len() - 16 + fuse.line_size(name.len()) > most { return }
-                            let node = t.tell(a.node, name)
-                            let l = look
-                            if t.nodes.get_view(node) is .Some(n) { l.size = std.num.max(l.size, n.wrote) }
-                            p.line(s.about(node, l), i + 1, name, KEEP)
+                            if p.b.len() - 16 + fuse.line_size(all[i - 2].name.len()) > most { return }
+                            let (node, wrote) = t.tell(a.node, all[i - 2].name)
+                            let l = all[i - 2].look
+                            l.size = std.num.max(l.size, wrote)
+                            p.line(s.about(node, l), i + 1, all[i - 2].name, KEEP)
                         }
                         i += 1
                     }
@@ -462,7 +460,7 @@ priv fn Server.answer(s: Server, k: u64, a: fuse.Ask, b: [u8]) needs { reach.Far
             p.go(s.fd)
         }
         fuse.RELEASEDIR => {
-            s.folders.with(|mut f: Map<u64, Vec<(Vec<u8>, reach.Look)>>| -> () { let _ = f.remove(fuse.n64(b, 0)) })
+            s.folders.with(|mut f: Map<u64, Vec<reach.Thing>>| -> () { let _ = f.remove(fuse.n64(b, 0)) })
             fuse.say(s.fd, a.id, 0)
         }
         fuse.STATFS => {
