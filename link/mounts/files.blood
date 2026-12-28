@@ -6,7 +6,11 @@
 namespace mounts
 
 /// A piece of a file that's here or on its way. `n` tells it from an older one of the same place.
-struct Block { n: u64, at: u64, long: u64, data: Option<Vec<u8>>, wrong: i32 }
+/// What came starts at `skip` in `data`.
+struct Block { n: u64, at: u64, long: u64, data: Option<Vec<u8>>, skip: u64, wrong: i32 }
+
+/// How much of it came; none yet.
+priv fn Block.here(b: Block) -> Option<u64> { if b.data is .Some(d) { .Some(d.len() - b.skip) } else { .None } }
 
 /// A read the kernel waits for.
 @derive(Copy)
@@ -61,14 +65,15 @@ priv fn File.gather(mut f: File, w: Want) -> Option<Gift> {
         let at = f.blocks[i].at
         let last = at + f.blocks[i].long
         if w.at < at || w.at >= last || f.blocks[i].wrong != 0 { continue }
-        let long: u64 = if f.blocks[i].data is .Some(d) { d.len() } else { break }
+        let long: u64 = if f.blocks[i].here() is .Some(n) { n } else { break }
         let from = w.at - at
         let ends = at + long < last
         if from >= long || w.long * 2 < long || end < at + long || end > last && !ends { break }
         if f.wants.any(|x: Want| x.id != w.id && x.at < last && at < x.at + x.long) { break }
         let b = (try f.blocks.remove(i)).ok()?
-        let Some(d) = move b.data else { return .None }
-        return .Some(Gift { d: move d, from, to: std.num.min(long, from + w.long), wrong: 0 })
+        let Block { data, skip, .. } = move b
+        let Some(d) = move data else { return .None }
+        return .Some(Gift { d: move d, from: skip + from, to: skip + std.num.min(long, from + w.long), wrong: 0 })
     }
     let out: Vec<u8> = []
     let pos = w.at
@@ -80,11 +85,12 @@ priv fn File.gather(mut f: File, w: Want) -> Option<Gift> {
                 if b.wrong != 0 { return .Some(Gift { d: [], from: 0, to: 0, wrong: b.wrong }) }
                 let from = pos - b.at
                 // It came shorter than asked for: that's where the file ends.
-                if from >= d.len() { return .Some(joined(move out)) }
-                let to = std.num.min(d.len(), end - b.at)
+                let all = d.len() - b.skip
+                if from >= all { return .Some(joined(move out)) }
+                let to = std.num.min(all, end - b.at)
                 // Room for all of it at once, but only when there's something.
                 if out.len() == 0 { out.reserve(w.long) }
-                out.push_bytes(d.view_of()[from..to])
+                out.push_bytes(d.view_of()[(b.skip + from)..(b.skip + to)])
                 pos = b.at + to
                 found = true
                 break
@@ -114,7 +120,7 @@ priv fn File.fetch(mut f: File, file: u64, from: u64, to: u64, step: u64, mut jo
             next = pos / step * step + step
             for b in f.blocks { if b.at > pos && b.at < next { next = b.at } }
             f.count += 1
-            f.blocks.push(Block { n: f.count, at: start, long: next - start, data: .None, wrong: 0 })
+            f.blocks.push(Block { n: f.count, at: start, long: next - start, data: .None, skip: 0, wrong: 0 })
             jobs.push(.Fetch { file, n: f.count, at: start, long: next - start })
         }
         pos = next
@@ -154,12 +160,13 @@ fn File.read(mut f: File, file: u64, w: Want, stream: bool, mut jobs: Vec<Job>) 
 }
 
 /// A piece came. The reads that can be answered now.
-fn File.came(mut f: File, n: u64, move data: Vec<u8>, wrong: i32) -> Vec<(Want, Gift)> {
+fn File.came(mut f: File, n: u64, move data: Vec<u8>, skip: u64, wrong: i32) -> Vec<(Want, Gift)> {
     let i: u64 = 0
     while i < f.blocks.len() && f.blocks[i].n != n { i += 1 }
     // Someone wrote to the file meanwhile, and the piece is of no use.
     if i < f.blocks.len() {
         f.blocks[i].data = .Some(move data)
+        f.blocks[i].skip = skip
         f.blocks[i].wrong = wrong
     }
     let out: Vec<(Want, Gift)> = []
