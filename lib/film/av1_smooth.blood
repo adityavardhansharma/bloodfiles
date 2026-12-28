@@ -748,7 +748,7 @@ const ROOM1: u64 = 400
 
 /// Room to work in. It's kept and used again: given back each time, the system would have to clear
 /// it anew.
-struct Kit { raws: [Vec<i16>; 3] = [[], [], []], long: [Vec<u8>; 4] = [[], [], [], []], strong: [Vec<u8>; 4] = [[], [], [], []], out: Vec<u16> = [], known: Maps1 = Maps1 {}, src: Vec<i32>, tmp: Vec<i32>, sums: [Vec<i32>; 4], near: Vec<i16>, src16: Vec<i16> = [], tmp16: Vec<i16> = [] }
+struct Kit { raws: [Vec<i16>; 3] = [[], [], []], long: [Vec<u8>; 4] = [[], [], [], []], strong: [Vec<u8>; 4] = [[], [], [], []], out: Vec<u16> = [], known: Maps1 = Maps1 {}, src: Vec<i32>, tmp: Vec<i32>, sums: [Vec<i32>; 4], near: Vec<i16>, src16: Vec<i16> = [], next16: Vec<i16> = [], tmp16: Vec<i16> = [] }
 
 priv fn a_kit(kits: std.sync.Channel<Kit>) -> Kit {
     let had = kits.try_recv()
@@ -763,6 +763,8 @@ fn Kit.for_mending(mut kit: Kit) {
     kit.src = std.Vec.filled(ROOM1 * 72, 0i32)
     kit.tmp = std.Vec.filled(ROOM1 * 72, 0i32)
     kit.src16 = std.Vec.filled(ROOM1 * 72, 0i16)
+    kit.next16 = std.Vec.filled(ROOM1 * 72, 0i16)
+    kit.out = std.Vec.filled(ROOM1 * 72, 0u16)
     kit.tmp16 = std.Vec.filled(ROOM1 * 72, 0i16)
     for i in 0..4u64 { kit.sums[i] = std.Vec.filled(ROOM1 * 72, 0i32) }
 }
@@ -805,6 +807,89 @@ fn Av.stripe_of(s: Av, p: u64, n: u64, lines: Vec<u16>, wide: u64, mut kit: Kit,
         guided(kit.src, mut kit.tmp, mut kit.sums, mut out, x0, wide, w, h, m, s.o.bits)
     }
 }
+/// Around a stripe that's mended right where it lies: its lines are `step` bytes apart, the first of
+/// the plane at `at`; two lines above it and two below are `line` points apart.
+@derive(Copy)
+pub struct Rims1 { pub at: u64, pub step: u64, pub line: u64 }
+
+/// Mends a stripe of a picture whose points have one byte, in `sea`.
+@overflow(wrap)
+fn Av.stripe_in(s: Av, p: u64, n: u64, mut sea: [u8], g: Rims1, above: [u16], below: [u16], mut kit: Kit) {
+    let (sx, sy) = s.halves(p)
+    let (pw, ph) = (s.shown + sx >> sx, s.h + sy >> sy)
+    let size = s.mend_size[p]
+    let (across, down) = (s.mend_many[p][0], s.mend_many[p][1])
+    let (first, end) = (if n == 0 { 0 } else { n * 64 - 8 >> sy }, std.num.min(n * 64 + 56 >> sy, ph))
+    let part_y = std.num.min(down - 1, (n * 64 >> sy) / size)
+    kit.for_mending()
+    let h = end - first
+    // Which part is fetched already.
+    let ready = across
+    for part_x in 0..across {
+        let m = s.mended[p][part_y * across + part_x]
+        if m.how == 0 { continue }
+        // The part after this one still needs what's here as it was.
+        if ready != part_x { s.fetched_part(p, part_x, sea, g, above, below, first, h, ph, pw, mut kit.src16) } else { std.mem.swap(mut kit.src16, mut kit.next16) }
+        if part_x + 1 < across && s.mended[p][part_y * across + part_x + 1].how != 0 {
+            s.fetched_part(p, part_x + 1, sea, g, above, below, first, h, ph, pw, mut kit.next16)
+            ready = part_x + 1
+        }
+        let (x0, x1) = (part_x * size, if part_x + 1 == across { pw } else { (part_x + 1) * size })
+        let w = x1 - x0
+        let to = g.at + first * g.step + x0
+        if m.how == 1 {
+            wiener_in(kit.src16, mut kit.tmp16, mut sea, to, g.step, w, h, m)
+            continue
+        }
+        for j in 0..(h + 6) { longer(kit.src16[(j * ROOM1)..(j * ROOM1 + w + 6)], mut kit.src[(j * ROOM1)..(j * ROOM1 + w + 6)]) }
+        guided(kit.src, mut kit.tmp, mut kit.sums, mut kit.out[0..(ROOM1 * 72)], 0, ROOM1, w, h, m, 8)
+        for j in 0..h { shorter(kit.out[(j * ROOM1)..(j * ROOM1 + w)], mut sea[(to + j * g.step)..(to + j * g.step + w)]) }
+    }
+}
+@overflow(wrap)
+priv fn longer(from: [i16], mut to: [i32]) {
+    let n = to.len()
+    if from.len() < n { return }
+    for i in 0..n { to[i] = from[i].to_i32() }
+}
+@overflow(wrap)
+priv fn shorter(from: [u16], mut to: [u8]) {
+    let n = to.len()
+    if from.len() < n { return }
+    for i in 0..n { to[i] = (from[i] & 255).to_u8() }
+}
+
+/// Fetches a part of a stripe, with three points around it.
+@overflow(wrap)
+priv fn Av.fetched_part(s: Av, p: u64, part_x: u64, sea: [u8], g: Rims1, above: [u16], below: [u16], first: u64, h: u64, ph: u64, pw: u64, mut src: Vec<i16>) {
+    let size = s.mend_size[p]
+    let (x0, x1) = (part_x * size, if part_x + 1 == s.mend_many[p][0] { pw } else { (part_x + 1) * size })
+    let w = x1 - x0
+    let (left, right) = (x0 == 0, x1 == pw)
+    for j in 0..(h + 6) {
+        let row = src.slice_mut(j * ROOM1, (j + 1) * ROOM1)
+        // Above there are two lines, the upper one twice; and below the same, the other way round.
+        let k: u64 = if j < 3 { std.num.max(j, 1) - 1 } else { std.num.min(j - h - 3, 1) }
+        let inner = j >= 3 && j < h + 3
+        let y = if inner { first + j - 3 } else if j < 3 { 0 } else { std.num.min(first + h + k, ph - 1) }
+        if inner || j < 3 && first == 0 || j >= 3 && y < first + h {
+            let at = g.at + y * g.step + x0
+            let line = sea[(at - 3)..(at - 3 + (w + 6 + 15 >> 4 << 4))]
+            let i: u64 = 0
+            while i < line.len() {
+                std.simd.i16x16.store_slice(std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(line, i)), mut row, i)
+                i += 16
+            }
+        } else {
+            let from: [u16] = if j < 3 { above[(k * g.line)..((k + 1) * g.line)] } else { below[((y - first - h) * g.line)..((y - first - h + 1) * g.line)] }
+            let (a, b) = (if left { 3u64 } else { 0 }, if right { w + 3 } else { w + 6 })
+            points16(from[(x0 + a - 3)..(x0 + b - 3)], mut row[a..b])
+        }
+        if left { for i in 0..3u64 { row[i] = row[3] } }
+        if right { for i in 0..3u64 { row[w + 3 + i] = row[w + 2] } }
+    }
+}
+
 /// Whether anything is mended in a stripe.
 @overflow(wrap)
 fn Av.mends_in(s: Av, p: u64, n: u64) -> bool {
@@ -922,10 +1007,11 @@ priv fn joined16(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
 @overflow(wrap)
 priv fn wiener16(src: Vec<i16>, mut tmp: Vec<i16>, mut out: [u16], to: u64, wide: u64, w: u64, h: u64, m: Mended, bits: u32) { if bits == 8 { wiener_of(src, mut tmp, mut out, to, wide, w, h, m, 8) } else { wiener_of(src, mut tmp, mut out, to, wide, w, h, m, bits) } }
 
+/// The first half of it: across.
 @inline(always)
 @overflow(wrap)
-priv fn wiener_of(src: Vec<i16>, mut tmp: Vec<i16>, mut out: [u16], to: u64, wide: u64, w: u64, h: u64, m: Mended, bits: u32) {
-    let (r0, r1): (i32, i32) = if bits == 12 { (5, 9) } else { (3, 11) }
+priv fn wiener_across(src: Vec<i16>, mut tmp: Vec<i16>, w: u64, h: u64, m: Mended, bits: u32) {
+    let r0: i32 = if bits == 12 { 5 } else { 3 }
     let less = 1i32 << bits.to_i32() + 6 - r0
     let (lo, hi) = (shorts16(0 - less), shorts16((1i32 << bits.to_i32() + 8 - r0) - 1 - less))
     let (ab, cd) = (two16(m.by[3], m.by[4]), two16(m.by[5], 128 - 2 * (m.by[3] + m.by[4] + m.by[5])))
@@ -943,6 +1029,12 @@ priv fn wiener_of(src: Vec<i16>, mut tmp: Vec<i16>, mut out: [u16], to: u64, wid
             x += 16
         }
     }
+}
+@inline(always)
+@overflow(wrap)
+priv fn wiener_of(src: Vec<i16>, mut tmp: Vec<i16>, mut out: [u16], to: u64, wide: u64, w: u64, h: u64, m: Mended, bits: u32) {
+    wiener_across(src, mut tmp, w, h, m, bits)
+    let (r1, n): (i32, u64) = (if bits == 12 { 9 } else { 11 }, ROOM1)
     let mid = 128 - 2 * (m.by[0] + m.by[1] + m.by[2])
     let (ab, cd, ba, ef) = (two16(m.by[0], m.by[1]), two16(m.by[2], mid), two16(m.by[2], m.by[1]), two16(m.by[0], 0))
     let (round, by, top) = (eights(1i32 << r1 - 1), eights(r1), shorts16((1i32 << bits.to_i32()) - 1))
@@ -969,6 +1061,39 @@ priv fn wiener_of(src: Vec<i16>, mut tmp: Vec<i16>, mut out: [u16], to: u64, wid
             x += 16
         }
     }
+}
+/// The same as `wiener_of` for points of one byte, right into the picture.
+@overflow(wrap)
+priv fn wiener_in(src: Vec<i16>, mut tmp: Vec<i16>, mut sea: [u8], to: u64, wide: u64, w: u64, h: u64, m: Mended) {
+    wiener_across(src, mut tmp, w, h, m, 8)
+    let n = ROOM1
+    let mid = 128 - 2 * (m.by[0] + m.by[1] + m.by[2])
+    let (ab, cd) = (two16(m.by[0], m.by[1]), two16(m.by[2], mid))
+    let (round, by) = (eights(1i32 << 10), eights(11))
+    let (zero, top) = (shorts16(0), shorts16(255))
+    for y in 0..h {
+        let t = tmp[(y * n)..(y * n + 7 * n)]
+        let x: u64 = 0
+        while x < w {
+            let at = x
+            let a = std.simd.i16x16.load_slice(t, at) + std.simd.i16x16.load_slice(t, at + 6 * n)
+            let b = std.simd.i16x16.load_slice(t, at + n) + std.simd.i16x16.load_slice(t, at + 5 * n)
+            let c = std.simd.i16x16.load_slice(t, at + 2 * n) + std.simd.i16x16.load_slice(t, at + 4 * n)
+            let d = std.simd.i16x16.load_slice(t, at + 3 * n)
+            let p = std.simd.i16x16.madd(beside16(a, b, 0), ab) + std.simd.i16x16.madd(beside16(c, d, 0), cd) + round >> by
+            let q = std.simd.i16x16.madd(beside16(a, b, 4), ab) + std.simd.i16x16.madd(beside16(c, d, 4), cd) + round >> by
+            // Only the last part can end within sixteen, and nothing's to its right.
+            std.simd.u8x16.store_slice(slim16(kept16(joined16(p, q), zero, top)), mut sea, to + y * wide + x)
+            x += 16
+        }
+    }
+}
+@inline(always)
+priv fn slim16(v: simd<i16, 16>) -> simd<u8, 16> {
+    let c: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(v, mut c, 0)
+    let (a, b) = (std.simd.u8x16.load(c, 0), std.simd.u8x16.load(c, 16))
+    std.simd.u8x16.from_array([a.lane(0), a.lane(2), a.lane(4), a.lane(6), a.lane(8), a.lane(10), a.lane(12), a.lane(14), b.lane(0), b.lane(2), b.lane(4), b.lane(6), b.lane(8), b.lane(10), b.lane(12), b.lane(14)])
 }
 @inline(always)
 priv fn unsigned16(v: simd<i16, 16>) -> simd<u16, 16> {
