@@ -131,30 +131,31 @@ list of 1,000 names, 1,000 small files.
 | | | here | there |
 |---|---|--:|--:|
 | FTP (vsftpd), curl | one file to disk | 205–211 | 698–812 |
-| | the same, thrown away | **283–296** | 168–171 |
-| | write | 529–548 | 521–528 |
-| | list | **39–58** | 17–20 |
+| | read through the folder; curl throws it away | **195–232** | 123–132 |
+| | write | **375–422** | 336–378 |
+| | list | 14–18 | 12–21 |
 | | small files, down | 170–271 | 596–865 (eight connections: 414–536) |
 | | small files, up | 201–232 | |
-| FTPS, curl | read | 808–835 | 823–881 |
-| | write | **876–1,031** | 790–872 |
-| | small files | 2,442–2,513 | 2,492–2,772 |
-| SMB, smbclient | read | **527–682** | 298–347 |
-| | write | 669–706 | 587–963 |
-| | list | 50 | 96 |
-| | small files | 498 | 590 |
-| SFTP, OpenSSH (test build) | read | 594–599 | 630–637 |
-| | write | 847–981 | 909–957 |
-| | list | 59 | 143 |
-| | small files | 234 | 1,030 |
+| FTPS (vsftpd), curl | read | 381–392 | 364–398 |
+| | write | **486–617** | 449–530 |
+| | list | 21–22 | 23–28 |
+| SMB, sealed (Samba), smbclient | read | **370–383** | 324–352 |
+| | write | 357–380 | 446–511 |
+| | list | 22–29 | 3–34 |
+| | small files | 327 | 591 |
+| SFTP, OpenSSH (test build) | read | 526–662 | 626–635 |
+| | write | 693–866 | 836–886 |
+| | list | 57 | 166 |
+| | small files | 166 | 1,160 |
 | SFTP, 20 ms away (test build) | read | 1,259–1,291 | 5,277 |
 | | write | 1,795–1,825 | 5,230–5,340 |
 | | list | 324 | 747 |
 
-The FTP rows are from 26 December, against vsftpd, which is a real server; the ones before were
-against one in Python that was the limit itself. So is writing over SFTP 20 ms away, which
-goes through four channels. The others are from the 23rd. Since then SMB signs what it sends, and
-was faster than `smbclient` with signing on; the SMB rows are from before, without it.
+From 28 December, except one file to disk and small files over FTP (the 26th) and the server 20 ms
+away. The servers are the real ones, and `smbclient`'s start is left out. Ours goes through a mounted
+folder, as every program sees it, and theirs doesn't: what comes is copied twice more. What's left is
+the servers' own work. Two connections at the same time read over SMB no faster than one, and
+sealing FTPS on four processors took more of them and no less time.
 
 ## Pictures and films
 
