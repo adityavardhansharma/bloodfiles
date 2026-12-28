@@ -193,11 +193,36 @@ with the graphics card's decoder and without.
 | AV1, 1080p, 60 a second | 42–49 %, 270–316 MB | no card here has it | 55 %, 409 MB |
 | Television in halves, 1080i, H.264, shown without combs | 36.5 %, 354 MB | | 45.7 %, 524 MB, 22 pictures dropped |
 
-The card decodes films here too, asked directly through the driver. Without it, our own H.264
-needs about 13 % more processor cycles than ffmpeg's. AV1 is decoded by our own code from beginning to
-end, exactly as dav1d does on all 58 test films. For the decoding alone **dav1d needs about half as many
-cycles** (1.65 billion against 3.1 for 151 pictures of 1080p); the player as a whole still needs less
-than mpv.
+The card decodes films here too, asked directly through the driver. The rows above are from before
+AV1 and H.264 were made faster on 28 December.
+
+### Without the card: H.264 and AV1
+
+Decoding alone, on 28 December. Millions of processor cycles on one thread, the best of three.
+ffmpeg needs about 270 of its own just to start, which counts for much in the short films and for
+nothing in long ones: the last column leaves them out.
+
+| | here | there | there, once started |
+|---|--:|--:|--:|
+| H.264, 1080p, 90 pictures | **1,654** | ffmpeg 1,667 | 1,400 |
+| H.264, 1080p, 90 pictures, at many bits | **2,448** | ffmpeg 2,481 | 2,210 |
+| H.264 in halves, 1080i, high quality, 377 pictures | **16,846** | ffmpeg 15,061 | 14,790 |
+| AV1, 1080p, 151 pictures | **2,633** | dav1d 1,680 | |
+| AV1, 10 bit | **978** | dav1d 651 | |
+
+So theirs still need less for each picture: ffmpeg's H.264 about 10 to 20 %, dav1d about a third.
+AV1 took 3,127 and 1,074 before. Seconds on the clock for the longer H.264 film, and milliseconds for
+the first AV1 film:
+
+| Threads | H.264 here | ffmpeg | AV1 here | dav1d |
+|--:|--:|--:|--:|--:|
+| 1 | **2.03** | 1.94 | | |
+| 4 | 0.70 | 0.82 | **345** | 284 |
+| 8 | 0.56 | 0.65 | | |
+| 16 | 0.47 | 0.59 | **314** | 258 |
+
+AV1 is decoded by our own code from beginning to end, exactly as dav1d does on all 58 test films;
+H.264, H.265, VP9 and VP8 exactly as ffmpeg does on the same test streams as before.
 
 ### Older films
 
@@ -214,7 +239,6 @@ Decoding alone, one thread, millions of processor cycles. Fewer is better.
 | DivX kind, 1080p at 108 Mbit/s | 7,182 | 7,208 |
 | VP8, 1080p, 91 pictures | **1,144** | 1,109 |
 | Motion JPEG, 1080p, 4:2:2, 40 pictures | 672 | 965 |
-| H.264 in halves, 1080i, high quality, 754 pictures | **19,152** | 15,200 |
 | Taking the combs out of those | **4,013** | 3,700 |
 
 VP8 is right to the last bit on all 17 of the format's own test streams, Motion JPEG on five kinds of
