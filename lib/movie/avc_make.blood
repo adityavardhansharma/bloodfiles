@@ -304,14 +304,13 @@ fn Make4.slice(mut h: Make4, mut mem: World, move d: Vec<u8>, first: u64) -> u64
     h.moved = false
     let end = d.len() * 8
     if h.arith {
-        let ctx: Vec<u8> = Vec.with_capacity(512)
+        let ctx: Vec<u8> = Vec.with_capacity(460)
         let q = film.clamp(0, 51, h.head.qp)
         if h.head.kind == I { for i in 0..460u64 { ctx.push(film.state(film.clamp(1, 126, (film.LIKELY[2 * i].to_i32() * q >> 4) + film.LIKELY[2 * i + 1].to_i32()))) } } else {
             let from = (h.head.init - 1) * 920
             for i in 0..460u64 { ctx.push(film.state(film.clamp(1, 126, (LIKELY4[from + 2 * i].to_i32() * q >> 4) + LIKELY4[from + 2 * i + 1].to_i32()))) }
         }
-        for _ in 460..512u64 { ctx.push(0) }
-        h.a.ctx = move ctx
+        h.a.put(ctx)
         h.a.d = move d
         h.a.start(h.head.at + 7 >> 3)
     } else {
@@ -864,119 +863,14 @@ fn Make4.colour(mut h: Make4, mut mem: World, at: u64, mx: u64, my: u64, parts: 
 priv const KIND_AT: [u64; 5] = [0, 15, 29, 44, 47]
 priv const SIZE_AT: [u64; 5] = [0, 10, 20, 30, 39]
 
-/// Where to go after each bin of the 8x8 blocks' map, for whole pictures and halves: which likelihood
-/// is next if it was a zero, or if it says there's a number (upper half).
-priv const WALK8: [u32; 128] = [
-    27328915, 27394452, 27394453, 27394454, 27394455, 27394455, 27394454, 27394454
-    27394453, 27394453, 27394454, 27394454, 27394454, 27394455, 27394455, 27394454
-    27459990, 27459990, 27459990, 27459989, 27459989, 27459992, 27459993, 27459993
-    27459993, 27459994, 27459995, 27459996, 27459995, 27459994, 27459993, 27459993
-    27525528, 27525533, 27525534, 27525535, 27525533, 27525528, 27525529, 27525530
-    27591067, 27591072, 27591068, 27591067, 27591066, 27591064, 27591069, 27591070
-    27656607, 27656605, 27656600, 27656603, 27722144, 27722140, 27722139, 27722141
-    27787678, 27787679, 27787677, 27787680, 27853212, 27853214, 27852800, 0
-    29557173, 29622709, 29622710, 29622710, 29622711, 29622711, 29622712, 29622713
-    29622714, 29622715, 29622715, 29622715, 29622716, 29622712, 29622713, 29622714
-    29688253, 29688254, 29688254, 29688252, 29688255, 29688256, 29688255, 29688253
-    29688253, 29688254, 29688254, 29688252, 29688255, 29688256, 29688255, 29688253
-    29753789, 29753790, 29753790, 29753788, 29753791, 29753792, 29753791, 29753789
-    29819325, 29819326, 29819326, 29819324, 29819329, 29819329, 29819325, 29819325
-    29884862, 29884862, 29884860, 29884865, 29950401, 29950397, 29950397, 29950398
-    30015934, 30015938, 30015938, 30015938, 30081474, 30081474, 30081024, 0
-]
-/// The same for how large they are: the row after, its likelihood (times 16) and whether that's the
-/// one just asked (256), for zero and one.
-/// Rows are how many ones there were, how many larger ones, and those while one's being counted up.
-/// Then for the two by two of colour.
-priv const CLIMB: [u32; 32] = [
-    5767201, 5767218, 5767235, 5767491, 6881540, 7995653, 9109766, 10223879
-    22544388, 23658501, 24772614, 25886727, 27000839, 0, 0, 0
-    5767201, 5767218, 5767235, 5767491, 6881540, 7995653, 9109766, 9175303
-    22544388, 23658501, 24772614, 25886727, 25952263, 0, 0, 0
-]
-
 /// Reads `n` numbers into `spots` and `level`. `near`: which likelihood says whether there are any,
 /// or with plain codes how many the ones beside have. How many there are.
 @overflow(wrap)
 fn Make4.numbers(mut h: Make4, kind: u64, n: u64, near: u64) -> u64 fails { film.Trouble } {
     if !h.arith { return h.plain_numbers(kind, n, near)? }
     if kind != EIGHT && h.a.bin(85 + 4 * kind + near) == 0 { return 0 }
-    let (m, all, d) = (h.a.m, std.mem.take(mut h.a.ctx), std.mem.take(mut h.a.d))
-    // As long as is known now, so what's below 512 needn't be looked at each time.
-    let ctx = all.slice_mut(0, 512)
-    let count: u64 = 0
-    let i: u64 = 0
-    // One bin a turn, and no branch on what it says: `last` is whether it's asked if that was all.
-    // What's known of the two likelihoods that can be next is fetched while the one at hand is still
-    // being read; in the larger blocks the next can be the same one again.
-    let last: u64 = 0
-    if kind == EIGHT {
-        let c = 402 + 34 * h.odd
-        let walk = WALK8[64 * h.odd..64 * h.odd + 64]
-        let row = film.state_of(ctx, c & 511)
-        while i < 63 {
-            let e = walk[i & 63].to_u64()
-            let (c0, c1) = (e & 0xffff, e >> 16)
-            let (one, zero) = (film.state_of(ctx, c1 & 511), film.state_of(ctx, c0 & 511))
-            let (v, next, after) = m.told_on(row)
-            if m.ahead < 16 { m.more(d) }
-            ctx[c & 511] = next
-            h.spots[count & 63] = i.to_u8()
-            if last & v.to_u64() == 1 { break }
-            last = v.to_u64()
-            row = film.pick(last, one, film.pick(if c0 == c { 1 } else { 0 }, after, zero))
-            c = film.pick(last, c1, c0)
-            count += last
-            i += 1 - last
-        }
-    } else {
-        let base = 105 + KIND_AT[kind] + 172 * h.odd
-        let c = base
-        let row = film.state_of(ctx, c & 511)
-        while i < n - 1 {
-            let (one, zero) = (film.state_of(ctx, base + 61 + i & 511), film.state_of(ctx, base + 1 + i & 511))
-            let (v, next) = m.told(row)
-            if m.ahead < 16 { m.more(d) }
-            ctx[c & 511] = next
-            h.spots[count & 63] = i.to_u8()
-            if last & v.to_u64() == 1 { break }
-            last = v.to_u64()
-            row = film.pick(last, one, zero)
-            c = base + 1 + i + 60 * last
-            count += last
-            i += 1 - last
-        }
-    }
-    if i == n - 1 {
-        h.spots[count & 63] = i.to_u8()
-        count += 1
-    }
-    let base = if kind == EIGHT { 426 } else { 227 + SIZE_AT[kind] }
-    let climb = if kind == DC2 { CLIMB[16..32] } else { CLIMB[0..16] }
-    let (k, v): (u64, u32) = (count, 1)
-    let step: u64 = 16
-    while k > 0 {
-        let e = climb[step & 15].to_u64()
-        let more = m.lean(mut ctx, base + (step >> 4 & 15) & 511)
-        v += more
-        if v == 15 {
-            let (o, far) = film.beyond(m.at, m.value, m.ahead, m.range, d)
-            m = o
-            v += far
-            // As if a zero had ended it.
-            more = 0
-        }
-        step = e >> 16 * more.to_u64()
-        let done = 1 - more
-        let sign = m.maybe(done).to_i32()
-        if m.ahead < 16 { m.more(d) }
-        h.level[k - 1 & 63] = (v.to_i32() ^ 0 - sign) + sign
-        k -= done.to_u64()
-        v = if done == 1 { 1 } else { v }
-    }
-    h.a.m = m
-    h.a.ctx = move all
-    h.a.d = move d
+    let count = if kind == EIGHT { h.a.map8(h.odd, mut h.spots) } else { h.a.map4(105 + KIND_AT[kind] + 172 * h.odd, n, mut h.spots) }
+    h.a.sizes(if kind == EIGHT { 426 } else { 227 + SIZE_AT[kind] }, kind == DC2, count, mut h.level)
     count
 }
 

@@ -8,7 +8,15 @@ namespace film
 pub struct Meter { pub at: u64 = 0, pub value: u64 = 0, pub ahead: u32 = 0, pub range: u64 = 0xff00_0000_0000_0000 }
 
 /// A state is twice the probability's number and the likelier value.
-pub struct Arith { pub d: Vec<u8>, pub m: Meter = Meter {}, pub ctx: Vec<u8> = [] }
+/// There are always 512 of them, so none has to be looked for beyond the end.
+pub struct Arith { pub d: Vec<u8>, pub m: Meter = Meter {}, pub ctx: [u8; 512] = [0; 512] }
+
+/// Takes the states of `v`.
+@overflow(wrap)
+pub fn Arith.put(mut a: Arith, v: [u8]) { for i in 0..std.num.min(v.len(), 512) { a.ctx[i] = v[i] } }
+
+/// All of them, to be put back later.
+pub fn Arith.held(a: Arith) -> Vec<u8> { a.ctx[0..512].to_vec() }
 
 /// All there is to know of a state: the state after in the lowest byte, the one if it was the less
 /// likely above it, then the likelier value; and how much of the range that takes, for each quarter of the range, the lowest
@@ -39,6 +47,11 @@ const STATES: [u64; 128] = [
 ]
 priv const BYTE: u64 = 255 << 55
 
+/// Where it is, to be kept in registers: a part at a time, since what was just written in parts can't
+/// be read as a whole without waiting for it to arrive in the cache.
+@inline(always)
+pub fn Arith.lent(a: Arith) -> Meter { Meter { at: a.m.at, value: a.m.value, ahead: a.m.ahead, range: a.m.range } }
+
 /// Starts at the byte `at`.
 @overflow(wrap)
 pub fn Arith.start(mut a: Arith, at: u64) {
@@ -58,6 +71,7 @@ pub fn Meter.more(mut m: Meter, d: [u8]) {
     m.ahead += n << 3
 }
 
+@inline(never)
 @overflow(wrap)
 priv fn tail_of(d: [u8], at: u64) -> u64 {
     let v: u64 = 0
@@ -86,8 +100,8 @@ pub fn Meter.bin(mut m: Meter, mut ctx: [u8], d: [u8], c: u64) -> u32 {
 @inline(always)
 @overflow(wrap)
 pub fn Meter.lean(mut m: Meter, mut ctx: [u8], c: u64) -> u32 {
-    let (v, next) = m.told(STATES[(ctx[c] & 127).to_u64()])
-    ctx[c] = next
+    let (v, next) = m.told(STATES[(ctx[c & 511] & 127).to_u64()])
+    ctx[c & 511] = next
     v
 }
 
@@ -98,7 +112,7 @@ pub fn pick(on: u64, a: u64, b: u64) -> u64 { b ^ ((a ^ b) & 0 - on) }
 
 /// What's known of the state a likelihood is in: to be asked early, and given to `told`.
 @inline(always)
-pub fn state_of(ctx: [u8], c: u64) -> u64 { STATES[(ctx[c] & 127).to_u64()] }
+pub fn state_of(ctx: [u8], c: u64) -> u64 { STATES[(ctx[c & 511] & 127).to_u64()] }
 
 /// The value, and the state after.
 @inline(always)
@@ -162,11 +176,36 @@ pub fn Meter.evens(mut m: Meter, d: [u8], n: u32) -> u32 {
     v
 }
 
-@inline
+/// How far a movement of H.264 is from its guess: counted up to nine, then with bits of their own.
+/// `first` is asked whether it is at all, those from `c` on for the rest.
+@inline(never)
+@overflow(wrap)
+pub fn Arith.apart(mut a: Arith, first: u64, c: u64) -> i32 {
+    let m = a.lent()
+    if m.bin(mut a.ctx[0..512], a.d, first) == 0 {
+        a.m = m
+        return 0
+    }
+    let (v, k): (u32, u64) = (1, c)
+    while v < 9 && m.bin(mut a.ctx[0..512], a.d, k) == 1 {
+        if v < 4 { k += 1 }
+        v += 1
+    }
+    if v >= 9 {
+        let (o, far) = beyond(m.at, m.value, m.ahead, m.range, a.d, 3)
+        m = o
+        v += far
+    }
+    let sign = m.even(a.d).to_i32()
+    a.m = m
+    (v.to_i32() ^ 0 - sign) + sign
+}
+
+@inline(never)
 @overflow(wrap)
 pub fn Arith.bin(mut a: Arith, c: u64) -> u32 {
-    let m = a.m
-    let v = m.bin(mut a.ctx[0..a.ctx.len()], a.d, c)
+    let m = a.lent()
+    let v = m.bin(mut a.ctx[0..512], a.d, c)
     a.m = m
     v
 }
@@ -178,12 +217,13 @@ pub fn Arith.even(mut a: Arith) -> u32 { a.m.even(a.d) }
 @overflow(wrap)
 pub fn Arith.evens(mut a: Arith, n: u32) -> u32 { a.m.evens(a.d, n) }
 
-/// What a number has beyond where counting up ends: how many bits follow is counted up too. Where
+/// What a number has beyond where counting up ends: how many bits follow, `least` or more, is counted
+/// up too. Where
 /// it's at is given in pieces, so that of the loop needn't be in memory for this.
 @inline(never)
 @overflow(wrap)
-pub fn beyond(at: u64, value: u64, ahead: u32, range: u64, d: [u8]) -> (Meter, u32) {
-    let (o, e, v): (Meter, u32, u32) = (Meter { at, value, ahead, range }, 0, 0)
+pub fn beyond(at: u64, value: u64, ahead: u32, range: u64, d: [u8], least: u32) -> (Meter, u32) {
+    let (o, e, v): (Meter, u32, u32) = (Meter { at, value, ahead, range }, least, 0)
     if o.ahead < 16 { o.more(d) }
     while e < 20 && o.even(d) == 1 {
         v += 1u32 << e
@@ -205,4 +245,129 @@ pub fn Arith.last(mut a: Arith) -> bool {
         if a.m.ahead < 16 { a.m.more(a.d) }
     }
     false
+}
+
+/// Where to go after each bin of the 8x8 blocks' map, for whole pictures and halves: which likelihood
+/// is next if it was a zero, or if it says there's a number (upper half).
+priv const WALK8: [u32; 128] = [
+    27328915, 27394452, 27394453, 27394454, 27394455, 27394455, 27394454, 27394454
+    27394453, 27394453, 27394454, 27394454, 27394454, 27394455, 27394455, 27394454
+    27459990, 27459990, 27459990, 27459989, 27459989, 27459992, 27459993, 27459993
+    27459993, 27459994, 27459995, 27459996, 27459995, 27459994, 27459993, 27459993
+    27525528, 27525533, 27525534, 27525535, 27525533, 27525528, 27525529, 27525530
+    27591067, 27591072, 27591068, 27591067, 27591066, 27591064, 27591069, 27591070
+    27656607, 27656605, 27656600, 27656603, 27722144, 27722140, 27722139, 27722141
+    27787678, 27787679, 27787677, 27787680, 27853212, 27853214, 27852800, 0
+    29557173, 29622709, 29622710, 29622710, 29622711, 29622711, 29622712, 29622713
+    29622714, 29622715, 29622715, 29622715, 29622716, 29622712, 29622713, 29622714
+    29688253, 29688254, 29688254, 29688252, 29688255, 29688256, 29688255, 29688253
+    29688253, 29688254, 29688254, 29688252, 29688255, 29688256, 29688255, 29688253
+    29753789, 29753790, 29753790, 29753788, 29753791, 29753792, 29753791, 29753789
+    29819325, 29819326, 29819326, 29819324, 29819329, 29819329, 29819325, 29819325
+    29884862, 29884862, 29884860, 29884865, 29950401, 29950397, 29950397, 29950398
+    30015934, 30015938, 30015938, 30015938, 30081474, 30081474, 30081024, 0
+]
+/// The same for how large they are: the row after, its likelihood (times 16) and whether that's the
+/// one just asked (256), for zero and one.
+/// Rows are how many ones there were, how many larger ones, and those while one's being counted up.
+/// Then for the two by two of colour.
+priv const CLIMB: [u32; 32] = [
+    5767201, 5767218, 5767235, 5767491, 6881540, 7995653, 9109766, 10223879
+    22544388, 23658501, 24772614, 25886727, 27000839, 0, 0, 0
+    5767201, 5767218, 5767235, 5767491, 6881540, 7995653, 9109766, 9175303
+    22544388, 23658501, 24772614, 25886727, 25952263, 0, 0, 0
+]
+
+/// Where the numbers of a square of H.264 are, but for how large: which of `n` places, in order, and
+/// how many. The likelihoods are those from `base` on, and 61 further for whether that was the last.
+/// One bin a turn, and no branch on what it says: `last` is whether it's asked if that was all.
+/// What's known of the two likelihoods that can be next is fetched while the one at hand is still
+/// being read. None is asked twice.
+@inline(never)
+@overflow(wrap)
+pub fn Arith.map4(mut a: Arith, base: u64, n: u64, mut spots: [u8; 64]) -> u64 {
+    let m = a.lent()
+    let (count, i, last, c): (u64, u64, u64, u64) = (0, 0, 0, base)
+    let row = state_of(a.ctx[0..512], c)
+    while i < n - 1 {
+        let (one, zero) = (state_of(a.ctx[0..512], base + 61 + i), state_of(a.ctx[0..512], base + 1 + i))
+        let (v, next) = m.told(row)
+        if m.ahead < 16 { m.more(a.d) }
+        a.ctx[c & 511] = next
+        spots[count & 63] = i.to_u8()
+        if last & v.to_u64() == 1 { break }
+        last = v.to_u64()
+        row = pick(last, one, zero)
+        c = base + 1 + i + 60 * last
+        count += last
+        i += 1 - last
+    }
+    a.m = m
+    if i == n - 1 {
+        spots[count & 63] = i.to_u8()
+        count += 1
+    }
+    count
+}
+
+/// The same for the 64 places of a larger one, where the next likelihood can be the same again.
+/// `odd`: whether it's of half a picture.
+@inline(never)
+@overflow(wrap)
+pub fn Arith.map8(mut a: Arith, odd: u64, mut spots: [u8; 64]) -> u64 {
+    let m = a.lent()
+    let (count, i, last, c): (u64, u64, u64, u64) = (0, 0, 0, 402 + 34 * odd)
+    let from = 64 * (odd & 1)
+    let row = state_of(a.ctx[0..512], c)
+    while i < 63 {
+        let e = WALK8[from + i].to_u64()
+        let (c0, c1) = (e & 511, e >> 16)
+        let (one, zero) = (state_of(a.ctx[0..512], c1), state_of(a.ctx[0..512], c0))
+        let (v, next, after) = m.told_on(row)
+        if m.ahead < 16 { m.more(a.d) }
+        a.ctx[c & 511] = next
+        spots[count & 63] = i.to_u8()
+        if last & v.to_u64() == 1 { break }
+        last = v.to_u64()
+        row = pick(last, one, pick(if c0 == c { 1 } else { 0 }, after, zero))
+        c = pick(last, c1, c0)
+        count += last
+        i += 1 - last
+    }
+    a.m = m
+    if i == 63 {
+        spots[count & 63] = 63
+        count += 1
+    }
+    count
+}
+
+/// How large `count` numbers are, the last one first. `few`: for the two by two of colour.
+@inline(never)
+@overflow(wrap)
+pub fn Arith.sizes(mut a: Arith, base: u64, few: bool, count: u64, mut level: [i32; 64]) {
+    let m = a.lent()
+    let from: u64 = if few { 16 } else { 0 }
+    let (k, v): (u64, u32) = (count, 1)
+    let step: u64 = 16
+    while k > 0 {
+        let e = CLIMB[from + (step & 15)].to_u64()
+        let more = m.lean(mut a.ctx[0..512], base + (step >> 4 & 15))
+        v += more
+        if v == 15 {
+            let (o, far) = beyond(m.at, m.value, m.ahead, m.range, a.d, 0)
+            m = o
+            v += far
+            // As if a zero had ended it.
+            more = 0
+        }
+        step = e >> 16 * more.to_u64()
+        let done = 1 - more
+        let sign = m.maybe(done).to_i32()
+        if m.ahead < 16 { m.more(a.d) }
+        level[k - 1 & 63] = (v.to_i32() ^ 0 - sign) + sign
+        k -= done.to_u64()
+        v = if done == 1 { 1 } else { v }
+    }
+    a.m = m
 }
