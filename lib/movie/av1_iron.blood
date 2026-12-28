@@ -1,0 +1,402 @@
+/// Smoothing the edges of AV1's squares (7.14) where points have one byte: thirty-two at once, in
+/// bytes for as long as sums fit into them.
+namespace movie.iron1
+
+@inline(always)
+priv fn i_all(v: u8) -> simd<u8, 32> { std.simd.u8x32.splat(v) }
+@inline(always)
+priv fn i_signed(v: simd<u8, 32>) -> simd<i8, 32> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u8x32.store(v ^ i_all(128), mut b, 0)
+    std.simd.i8x32.load(b, 0)
+}
+@inline(always)
+priv fn i_masked(v: simd<i8, 32>, m: simd<u8, 32>) -> simd<i8, 32> {
+    let (b, c): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    std.simd.i8x32.store(v, mut b, 0)
+    std.simd.u8x32.store(std.simd.u8x32.load(b, 0) & m, mut c, 0)
+    std.simd.i8x32.load(c, 0)
+}
+@inline(always)
+priv fn i_plain(v: simd<i8, 32>) -> simd<u8, 32> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.i8x32.store(v, mut b, 0)
+    std.simd.u8x32.load(b, 0) ^ i_all(128)
+}
+/// All ones where `a` is larger.
+@inline(always)
+priv fn i_past(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.select(b < a, i_all(255), i_all(0)) }
+@inline(always)
+priv fn i_none(a: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.select(a < i_all(1), i_all(255), i_all(0)) }
+@inline(always)
+priv fn i_gap(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.sat_sub(a, b) | std.simd.u8x32.sat_sub(b, a) }
+@inline(always)
+priv fn i_most(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.max(a, b) }
+@inline(always)
+priv fn i_choose(m: simd<u8, 32>, a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { b ^ (a ^ b) & m }
+@inline(always)
+priv fn i_any(m: simd<u8, 32>) -> bool {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u8x32.store(m, mut b, 0)
+    std.bytes.load_u64_le(b, 0) | std.bytes.load_u64_le(b, 8) | std.bytes.load_u64_le(b, 16) | std.bytes.load_u64_le(b, 24) != 0
+}
+/// Every second point of all, as sums need more than a byte: the first of each two, and the second.
+@inline(always)
+priv fn i_first(v: simd<u8, 32>) -> simd<u16, 16> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u8x32.store(v, mut b, 0)
+    std.simd.u16x16.load(b, 0) & std.simd.u16x16.splat(255)
+}
+@inline(always)
+priv fn i_second(v: simd<u8, 32>) -> simd<u16, 16> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u8x32.store(v, mut b, 0)
+    std.simd.u16x16.load(b, 0) >> std.simd.u16x16.splat(8)
+}
+@inline(always)
+priv fn i_joined(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u8, 32> {
+    let c: [u8; 32] = [0; 32]
+    std.simd.u16x16.store(a | b << std.simd.u16x16.splat(8), mut c, 0)
+    std.simd.u8x32.load(c, 0)
+}
+
+/// What holds for each of eight fours, for all their points.
+@inline(always)
+priv fn i_fours(v: u64) -> simd<u8, 32> {
+    let b: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut b, 0, v)
+    let a = std.simd.u8x16.to_array(std.simd.u8x16.load(b, 0))
+    std.simd.u8x32.from_array([a[0], a[0], a[0], a[0], a[1], a[1], a[1], a[1], a[2], a[2], a[2], a[2], a[3], a[3], a[3], a[3], a[4], a[4], a[4], a[4], a[5], a[5], a[5], a[5], a[6], a[6], a[6], a[6], a[7], a[7], a[7], a[7]])
+}
+
+/// The lower halves of both lanes, one by one by turns.
+@inline(always)
+priv fn low1(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let (a, b) = (std.simd.u8x32.to_array(a), std.simd.u8x32.to_array(b))
+    std.simd.u8x32.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7], a[16], b[16], a[17], b[17], a[18], b[18], a[19], b[19], a[20], b[20], a[21], b[21], a[22], b[22], a[23], b[23]])
+}
+
+/// The same of the upper halves.
+@inline(always)
+priv fn high1(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let (a, b) = (std.simd.u8x32.to_array(a), std.simd.u8x32.to_array(b))
+    std.simd.u8x32.from_array([a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15], a[24], b[24], a[25], b[25], a[26], b[26], a[27], b[27], a[28], b[28], a[29], b[29], a[30], b[30], a[31], b[31]])
+}
+
+/// The lower halves of both lanes, two by two by turns.
+@inline(always)
+priv fn low2(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let (a, b) = (std.simd.u8x32.to_array(a), std.simd.u8x32.to_array(b))
+    std.simd.u8x32.from_array([a[0], a[1], b[0], b[1], a[2], a[3], b[2], b[3], a[4], a[5], b[4], b[5], a[6], a[7], b[6], b[7], a[16], a[17], b[16], b[17], a[18], a[19], b[18], b[19], a[20], a[21], b[20], b[21], a[22], a[23], b[22], b[23]])
+}
+
+/// The same of the upper halves.
+@inline(always)
+priv fn high2(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let (a, b) = (std.simd.u8x32.to_array(a), std.simd.u8x32.to_array(b))
+    std.simd.u8x32.from_array([a[8], a[9], b[8], b[9], a[10], a[11], b[10], b[11], a[12], a[13], b[12], b[13], a[14], a[15], b[14], b[15], a[24], a[25], b[24], b[25], a[26], a[27], b[26], b[27], a[28], a[29], b[28], b[29], a[30], a[31], b[30], b[31]])
+}
+
+/// The lower halves of both lanes, four by four by turns.
+@inline(always)
+priv fn low4(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let (a, b) = (std.simd.u8x32.to_array(a), std.simd.u8x32.to_array(b))
+    std.simd.u8x32.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7], a[16], a[17], a[18], a[19], b[16], b[17], b[18], b[19], a[20], a[21], a[22], a[23], b[20], b[21], b[22], b[23]])
+}
+
+/// The same of the upper halves.
+@inline(always)
+priv fn high4(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let (a, b) = (std.simd.u8x32.to_array(a), std.simd.u8x32.to_array(b))
+    std.simd.u8x32.from_array([a[8], a[9], a[10], a[11], b[8], b[9], b[10], b[11], a[12], a[13], a[14], a[15], b[12], b[13], b[14], b[15], a[24], a[25], a[26], a[27], b[24], b[25], b[26], b[27], a[28], a[29], a[30], a[31], b[28], b[29], b[30], b[31]])
+}
+
+/// The lower halves of both lanes, eight by eight by turns.
+@inline(always)
+priv fn low8(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let (a, b) = (std.simd.u8x32.to_array(a), std.simd.u8x32.to_array(b))
+    std.simd.u8x32.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23], b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]])
+}
+
+/// The same of the upper halves.
+@inline(always)
+priv fn high8(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let (a, b) = (std.simd.u8x32.to_array(a), std.simd.u8x32.to_array(b))
+    std.simd.u8x32.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15], a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31], b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]])
+}
+
+
+/// Thirty-two lines of eight, of which `r` has lines n, n + 8, n + 16 and n + 24 each, become eight
+/// columns.
+@inline(always)
+priv fn i_upended(r: [simd<u8, 32>; 8]) -> [simd<u8, 32>; 8] {
+    let (a0, a1, a2, a3) = (low1(r[0], r[1]), low1(r[2], r[3]), low1(r[4], r[5]), low1(r[6], r[7]))
+    let (b0, b1, b2, b3) = (high1(r[0], r[1]), high1(r[2], r[3]), high1(r[4], r[5]), high1(r[6], r[7]))
+    let (c0, c1, c2, c3) = (low2(a0, a1), high2(a0, a1), low2(a2, a3), high2(a2, a3))
+    let (d0, d1, d2, d3) = (low2(b0, b1), high2(b0, b1), low2(b2, b3), high2(b2, b3))
+    // Two columns each, of eight lines.
+    let (e0, e1, e2, e3) = (low4(c0, c2), high4(c0, c2), low4(c1, c3), high4(c1, c3))
+    let (f0, f1, f2, f3) = (low4(d0, d2), high4(d0, d2), low4(d1, d3), high4(d1, d3))
+    [low8(e0, f0), high8(e0, f0), low8(e1, f1), high8(e1, f1), low8(e2, f2), high8(e2, f2), low8(e3, f3), high8(e3, f3)]
+}
+/// And back: lines n * 2, n * 2 + 1 and the two that are sixteen further.
+@inline(always)
+priv fn i_back(c: [simd<u8, 32>; 8]) -> [simd<u8, 32>; 8] {
+    let (a0, a1, a2, a3) = (low1(c[0], c[1]), low1(c[2], c[3]), low1(c[4], c[5]), low1(c[6], c[7]))
+    let (b0, b1, b2, b3) = (high1(c[0], c[1]), high1(c[2], c[3]), high1(c[4], c[5]), high1(c[6], c[7]))
+    let (d0, d1, d2, d3) = (low2(a0, a1), high2(a0, a1), low2(a2, a3), high2(a2, a3))
+    let (e0, e1, e2, e3) = (low2(b0, b1), high2(b0, b1), low2(b2, b3), high2(b2, b3))
+    [low4(d0, d2), high4(d0, d2), low4(d1, d3), high4(d1, d3), low4(e0, e2), high4(e0, e2), low4(e1, e3), high4(e1, e3)]
+}
+
+/// Eight columns of thirty-two lines, from the `World`.
+@inline(never)
+@overflow(wrap)
+priv fn i_columns(mem: movie.World, at: u64, s: u64) -> [simd<u8, 32>; 8] {
+    let r: [simd<u8, 32>; 8] = [i_all(0); 8]
+    for j in 0..8u64 {
+        let c: [u8; 32] = [0; 32]
+        for k in 0..4u64 { std.bytes.store_u64_le_slice(mut c, k * 8, std.bytes.load_u64_le(mem.v, at + (j + k * 8) * s & movie.SEA)) }
+        r[j] = std.simd.u8x32.load(c, 0)
+    }
+    i_upended(r)
+}
+@inline(never)
+@overflow(wrap)
+priv fn i_put_lines(mut mem: movie.World, at: u64, s: u64, c: [simd<u8, 32>; 8]) {
+    let r = i_back(c)
+    for j in 0..8u64 {
+        let c: [u8; 32] = [0; 32]
+        std.simd.u8x32.store(r[j], mut c, 0)
+        std.bytes.store_u64_le_slice(mut mem.v, at + j * 2 * s & movie.SEA, std.bytes.load_u64_le(c, 0))
+        std.bytes.store_u64_le_slice(mut mem.v, at + (j * 2 + 1) * s & movie.SEA, std.bytes.load_u64_le(c, 8))
+        std.bytes.store_u64_le_slice(mut mem.v, at + (j * 2 + 16) * s & movie.SEA, std.bytes.load_u64_le(c, 16))
+        std.bytes.store_u64_le_slice(mut mem.v, at + (j * 2 + 17) * s & movie.SEA, std.bytes.load_u64_le(c, 24))
+    }
+}
+
+/// How sharp edges may be to be smoothed at all.
+struct Strong8 { limit: simd<u8, 32>, both: simd<u8, 32>, high: simd<u8, 32> }
+
+@inline(always)
+priv fn i_strong(strong: simd<u8, 32>, sharpness: i32) -> Strong8 {
+    let limit = strong
+    if sharpness > 0 {
+        limit = if sharpness > 4 { strong >> i_all(2) } else { strong >> i_all(1) }
+        limit = std.simd.u8x32.min(limit, i_all((9 - sharpness).to_u8()))
+    }
+    limit = i_most(limit, i_all(1))
+    Strong8 { limit, both: std.simd.u8x32.sat_add(std.simd.u8x32.sat_add(std.simd.u8x32.sat_add(strong, strong), i_all(4)), limit), high: strong >> i_all(4) }
+}
+
+/// The means of eight around each of six points in the middle, or (`six`) of six around four.
+@inline(always)
+@overflow(wrap)
+priv fn i_means(p3: simd<u16, 16>, p2: simd<u16, 16>, p1: simd<u16, 16>, p0: simd<u16, 16>, q0: simd<u16, 16>, q1: simd<u16, 16>, q2: simd<u16, 16>, q3: simd<u16, 16>, six: bool) -> [simd<u16, 16>; 6] {
+    let (four, by) = (std.simd.u16x16.splat(4), std.simd.u16x16.splat(3))
+    if six {
+        // Each is the one before with two gone and two come.
+        let a = p2 + p2 + p2 + p1 + p1 + p0 + p0 + q0 + four
+        let b = a - p2 - p2 + q0 + q1
+        let c = b - p2 - p1 + q1 + q2
+        let d = c - p1 - p0 + q2 + q2
+        return [p2, a >> by, b >> by, c >> by, d >> by, q2]
+    }
+    let a = p3 + p3 + p3 + p2 + p2 + p1 + p0 + q0 + four
+    let b = a - p3 - p2 + p1 + q1
+    let c = b - p3 - p1 + p0 + q2
+    let d = c - p3 - p0 + q0 + q3
+    let e = d - p2 - q0 + q1 + q3
+    let f = e - p1 - q1 + q2 + q3
+    [a >> by, b >> by, c >> by, d >> by, e >> by, f >> by]
+}
+
+/// The means of fourteen around twelve points: `t` begins with the outermost.
+@inline(never)
+@overflow(wrap)
+priv fn i_far_means(t: [simd<u16, 16>; 14]) -> [simd<u16, 16>; 12] {
+    let o: [simd<u16, 16>; 12] = [std.simd.u16x16.splat(0); 12]
+    let by = std.simd.u16x16.splat(4)
+    let sum = (t[0] << std.simd.u16x16.splat(2)) + t[0] + t[0] + std.simd.u16x16.splat(8)
+    for j in 1..8u64 { sum = sum + t[j] }
+    for j in 1..13u64 {
+        o[j - 1] = sum + t[j - 1] + t[j] + t[j + 1] >> by
+        sum = sum + t[std.num.min(j + 7, 13)] - t[if j > 6 { j - 6 } else { 0 }]
+    }
+    o
+}
+
+/// Thirty-two points along an edge. `t` has the points across it: eight before it, from the
+/// farthest on, and eight after it. `long` says across how many it's smoothed. Gives how many on
+/// each side became something else, and all of them.
+@inline(always)
+@overflow(wrap)
+priv fn i_smoothed(t: [simd<u8, 32>; 16], long: simd<u8, 32>, g: Strong8, colour: bool) -> (u64, [simd<u8, 32>; 16]) {
+    let (p3, p2, p1, p0, q0, q1, q2, q3) = (t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11])
+    let steep = i_most(i_gap(p1, p0), i_gap(q1, q0))
+    let (d0, d1) = (i_gap(p0, q0), i_gap(p1, q1) >> i_all(1))
+    let six = i_past(long, i_all(4))
+    // What's above its limit isn't smoothed; six and more also have to look further out.
+    let far = std.simd.u8x32.sat_sub(steep, g.limit) | std.simd.u8x32.sat_sub(std.simd.u8x32.sat_add(std.simd.u8x32.sat_add(d0, d0), d1), g.both)
+    let next = i_most(i_gap(p2, p1), i_gap(q2, q1))
+    let calm = i_most(steep, i_most(i_gap(p2, p0), i_gap(q2, q0)))
+    if !colour {
+        next = i_most(next, i_most(i_gap(p3, p2), i_gap(q3, q2)))
+        calm = i_most(calm, i_most(i_gap(p3, p0), i_gap(q3, q0)))
+    }
+    far = far | six & std.simd.u8x32.sat_sub(next, g.limit)
+    let good = i_none(far) & i_past(long, i_all(0))
+    if !i_any(good) { return (0, t) }
+    let flat = good & six & i_none(std.simd.u8x32.sat_sub(calm, i_all(1)))
+    let slight = good & ~flat
+    let o = t
+    let n: u64 = 2
+    if i_any(slight) {
+        let sharp = i_past(steep, g.high)
+        let (a, b, c, d) = (i_signed(p1), i_signed(p0), i_signed(q0), i_signed(q1))
+        let step = std.simd.i8x32.sat_sub(c, b)
+        let f = i_masked(std.simd.i8x32.sat_sub(a, d), sharp)
+        let f = std.simd.i8x32.sat_add(std.simd.i8x32.sat_add(std.simd.i8x32.sat_add(f, step), step), step)
+        let three = std.simd.i8x32.splat(3)
+        let (f1, f2) = (std.simd.i8x32.sat_add(f, std.simd.i8x32.splat(4)) >> three, std.simd.i8x32.sat_add(f, three) >> three)
+        let h = i_masked(f1 + std.simd.i8x32.splat(1) >> std.simd.i8x32.splat(1), ~sharp)
+        o[6] = i_choose(slight, i_plain(std.simd.i8x32.sat_add(a, h)), p1)
+        o[7] = i_choose(slight, i_plain(std.simd.i8x32.sat_add(b, f2)), p0)
+        o[8] = i_choose(slight, i_plain(std.simd.i8x32.sat_sub(c, f1)), q0)
+        o[9] = i_choose(slight, i_plain(std.simd.i8x32.sat_sub(d, h)), q1)
+    }
+    if !i_any(flat) { return (n, o) }
+    n = 3
+    let a = i_means(i_first(p3), i_first(p2), i_first(p1), i_first(p0), i_first(q0), i_first(q1), i_first(q2), i_first(q3), colour)
+    let b = i_means(i_second(p3), i_second(p2), i_second(p1), i_second(p0), i_second(q0), i_second(q1), i_second(q2), i_second(q3), colour)
+    for j in 0..6u64 { o[5 + j] = i_choose(flat, i_joined(a[j], b[j]), o[5 + j]) }
+    if colour { return (n, o) }
+    let long = flat & i_past(long, i_all(8))
+    if !i_any(long) { return (n, o) }
+    let away = i_all(0)
+    for j in 1..4u64 { away = i_most(away, i_most(i_gap(t[j], p0), i_gap(t[15 - j], q0))) }
+    let long = long & i_none(std.simd.u8x32.sat_sub(away, i_all(1)))
+    if !i_any(long) { return (n, o) }
+    let (x, y): ([simd<u16, 16>; 14], [simd<u16, 16>; 14]) = ([std.simd.u16x16.splat(0); 14], [std.simd.u16x16.splat(0); 14])
+    for j in 0..14u64 {
+        x[j] = i_first(t[j + 1])
+        y[j] = i_second(t[j + 1])
+    }
+    let (x, y) = (i_far_means(x), i_far_means(y))
+    for j in 0..12u64 { o[2 + j] = i_choose(long, i_joined(x[j], y[j]), o[2 + j]) }
+    (6, o)
+}
+
+/// Thirty-two lines of an upright edge at `at`; `far`: any of them may be smoothed across fourteen.
+@inline(always)
+@overflow(wrap)
+priv fn i_stands(mut mem: movie.World, at: u64, s: u64, long: u64, strong: u64, sharp: i32, colour: bool, far: bool) {
+    let t: [simd<u8, 32>; 16] = [i_all(0); 16]
+    if far {
+        let (q, r) = (i_columns(mem, at - 8, s), i_columns(mem, at, s))
+        for j in 0..8u64 {
+            t[j] = q[j]
+            t[8 + j] = r[j]
+        }
+    } else {
+        let q = i_columns(mem, at - 4, s)
+        for j in 0..8u64 { t[4 + j] = q[j] }
+    }
+    let (n, o) = i_smoothed(t, i_fours(long), i_strong(i_fours(strong), sharp), colour)
+    if n == 0 { return }
+    if n == 6 {
+        i_put_lines(mut mem, at - 8, s, [o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]])
+        i_put_lines(mut mem, at, s, [o[8], o[9], o[10], o[11], o[12], o[13], o[14], o[15]])
+        return
+    }
+    i_put_lines(mut mem, at - 4, s, [o[4], o[5], o[6], o[7], o[8], o[9], o[10], o[11]])
+}
+@inline(never)
+priv fn stands_far(mut mem: movie.World, at: u64, s: u64, long: u64, strong: u64, sharp: i32) { i_stands(mut mem, at, s, long, strong, sharp, false, true) }
+@inline(never)
+priv fn stands_near(mut mem: movie.World, at: u64, s: u64, long: u64, strong: u64, sharp: i32) { i_stands(mut mem, at, s, long, strong, sharp, false, false) }
+@inline(never)
+priv fn stands_colour(mut mem: movie.World, at: u64, s: u64, long: u64, strong: u64, sharp: i32) { i_stands(mut mem, at, s, long, strong, sharp, true, false) }
+
+/// One that lies, thirty-two points of it.
+@inline(always)
+@overflow(wrap)
+priv fn i_lies(mut mem: movie.World, at: u64, s: u64, long: u64, strong: u64, sharp: i32, colour: bool, far: bool) {
+    let t: [simd<u8, 32>; 16] = [i_all(0); 16]
+    let n: u64 = if far { 7 } else { 4 }
+    for j in (8 - n)..(8 + n) { t[j] = std.simd.u8x32.load(mem.v, at + j * s - 8 * s & movie.SEA) }
+    let (n, o) = i_smoothed(t, i_fours(long), i_strong(i_fours(strong), sharp), colour)
+    if n == 0 { return }
+    for j in 6..10u64 { std.simd.u8x32.store(o[j], mut mem.v, at + j * s - 8 * s & movie.SEA) }
+    if n == 2 { return }
+    for j in [5u64, 10] { std.simd.u8x32.store(o[j], mut mem.v, at + j * s - 8 * s & movie.SEA) }
+    if n == 3 || !far { return }
+    for j in [2u64, 3, 4, 11, 12, 13] { std.simd.u8x32.store(o[j], mut mem.v, at + j * s - 8 * s & movie.SEA) }
+}
+@inline(never)
+priv fn lies_far(mut mem: movie.World, at: u64, s: u64, long: u64, strong: u64, sharp: i32) { i_lies(mut mem, at, s, long, strong, sharp, false, true) }
+@inline(never)
+priv fn lies_near(mut mem: movie.World, at: u64, s: u64, long: u64, strong: u64, sharp: i32) { i_lies(mut mem, at, s, long, strong, sharp, false, false) }
+@inline(never)
+priv fn lies_colour(mut mem: movie.World, at: u64, s: u64, long: u64, strong: u64, sharp: i32) { i_lies(mut mem, at, s, long, strong, sharp, true, false) }
+
+/// Eight rows of eight bytes become columns.
+@inline(always)
+@overflow(wrap)
+priv fn i_swapped(mut a: [u64; 8]) {
+    for i in 0..4u64 {
+        let t = (a[i] >> 32 ^ a[i + 4]) & 0xFFFF_FFFF
+        a[i + 4] ^= t
+        a[i] ^= t << 32
+    }
+    for i in [0u64, 1, 4, 5] {
+        let t = (a[i] >> 16 ^ a[i + 2]) & 0x0000_FFFF_0000_FFFF
+        a[i + 2] ^= t
+        a[i] ^= t << 16
+    }
+    for i in [0u64, 2, 4, 6] {
+        let t = (a[i] >> 8 ^ a[i + 1]) & 0x00FF_00FF_00FF_00FF
+        a[i + 1] ^= t
+        a[i] ^= t << 8
+    }
+}
+
+/// Upright edges of eight rows of fours, whose kinds lie `line` apart, `n` to each.
+@inline(never)
+@overflow(wrap)
+fn upright(mut mem: movie.World, at: u64, s: u64, n: u64, long: [u8], strong: [u8], line: u64, sharp: i32, colour: bool) {
+    let x8: u64 = 0
+    while x8 < n {
+        let (a, any): ([u64; 8], u64) = ([0; 8], 0)
+        for r in 0..8u64 {
+            a[r] = std.bytes.load_u64_le(long, r * line + x8)
+            any |= a[r]
+        }
+        if any != 0 {
+            let b: [u64; 8] = [0; 8]
+            for r in 0..8u64 { b[r] = std.bytes.load_u64_le(strong, r * line + x8) }
+            i_swapped(mut a)
+            i_swapped(mut b)
+            for i in 0..std.num.min(8u64, n - x8) {
+                if a[i] == 0 { continue }
+                let p = at + (x8 + i) * 4
+                if colour { stands_colour(mut mem, p, s, a[i], b[i], sharp) } else if a[i] & 0x0202_0202_0202_0202 != 0 { stands_far(mut mem, p, s, a[i], b[i], sharp) } else { stands_near(mut mem, p, s, a[i], b[i], sharp) }
+            }
+        }
+        x8 += 8
+    }
+}
+/// Edges that lie, above one row of fours.
+@inline(never)
+@overflow(wrap)
+fn lying(mut mem: movie.World, at: u64, s: u64, n: u64, long: [u8], strong: [u8], sharp: i32, colour: bool) {
+    let x: u64 = 0
+    while x < n {
+        let v = std.bytes.load_u64_le(long, x)
+        if v != 0 {
+            let (p, w) = (at + x * 4, std.bytes.load_u64_le(strong, x))
+            if colour { lies_colour(mut mem, p, s, v, w, sharp) } else if v & 0x0202_0202_0202_0202 != 0 { lies_far(mut mem, p, s, v, w, sharp) } else { lies_near(mut mem, p, s, v, w, sharp) }
+        }
+        x += 8
+    }
+}
