@@ -33,17 +33,19 @@ What to know when reading it:
 | | efblood | flushed | EchoFiles today | Nautilus today |
 |---|--:|--:|--:|--:|
 | Copy files | 53 | 60 | 99 | 153 |
-| Copy a folder | 44 | **50** | 49 | 153 |
+| Copy a folder | 33–40 | 43–46 | 48 | 153 |
 | Move | 51 | 61 | 65 | 2,806 |
 | Move to another drive | 70 | 74 | 148 | 2,380 (recorded) |
 | Trash | 67 | 100 | 139 | 947 |
-| Restore | **62** | **69** | 60 | 2,436 |
+| Restore | 53–59 | **65–71** | 60 | 2,436 |
 | Undo a copy | 52 | 85 | 127 | 1,544 (recorded) |
 | Merge a folder, replacing all | 81 | 137 | 740 | 4,451 (recorded) |
 | Trash 1,000 files with one name | 61 | **129** | 117 | 2,324 |
 | Copy beside 1,000 copies | **5.2** | **9.0** | 4.4 | 71 |
 
-Bold: behind EchoFiles.
+Bold: behind EchoFiles. Copying a folder and restoring were measured again on 29 December, in both
+orders: whoever comes after EchoFiles pays for what it left to write. Copying beside 1,000 copies is
+behind by less than the 2 ms that starting the program takes.
 
 ## The command line
 
