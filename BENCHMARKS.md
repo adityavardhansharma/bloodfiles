@@ -242,7 +242,7 @@ Decoding alone, one thread, millions of processor cycles. Fewer is better.
 | DivX kind, 1080p at 108 Mbit/s | 7,182 | 7,208 |
 | VP8, 1080p, 91 pictures | **1,144** | 1,109 |
 | Motion JPEG, 1080p, 4:2:2, 40 pictures | 672 | 965 |
-| Taking the combs out of those | **4,013** | 3,700 |
+| Taking the combs out of those | 4,138–4,198 | 3,802–4,388 |
 
 VP8 is right to the last bit on all 17 of the format's own test streams, Motion JPEG on five kinds of
 JPEG, and films in halves on every H.264 test stream that ffmpeg can read. The combs are taken out as
