@@ -1,0 +1,568 @@
+/// Changing what a page says and shows: its text, its pictures, and blacking out for good.
+namespace paper
+
+/// A piece of text that belongs together: lines below each other, set alike. Places are in points
+/// from the top left of the page as it's seen.
+pub struct Block {
+    pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub text: str, pub size: f64, pub color: [u8; 3]
+    pub family: Family, pub bold: bool, pub slant: bool, pub font: str, pub side: u64
+    /// From one line to the next, and how many there are.
+    pub step: f64, pub lines: u64
+    runs: Vec<u64>, face: u64
+}
+
+/// A picture on a page.
+pub struct Shot { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub n: u64, pub name: str }
+
+priv struct Row { x: f64, y: f64, w: f64, h: f64, base: f64, text: str, runs: Vec<u64>, size: f64, font: u64, color: [u8; 3] }
+
+/// Runs a page's program and notes down what does what. One point is one pixel.
+fn Painter.trace(mut p: Painter, mut doc: Doc, n: u64) needs { std.os.Libc } {
+    p.blind = true
+    p.tracing = true
+    let _ = p.page(mut doc, n, 1.0)
+    p.blind = false
+    p.tracing = false
+}
+
+/// The pieces of text on page `n`.
+pub fn Painter.blocks(mut p: Painter, mut doc: Doc, n: u64) -> Vec<Block> needs { std.os.Libc } {
+    if n >= doc.pages.len() { return [] }
+    p.trace(mut doc, n)
+    // Text in forms can only be changed on the page itself.
+    for t in p.things { if t.what == .Form {
+        if doc.unfold(mut p, n) { p.trace(mut doc, n) }
+        break
+    } }
+    let rows: Vec<Row> = []
+    for i in 0..p.runs.len() {
+        let r: view Run = p.runs[i]
+        // Only what lies level can be changed.
+        if r.way.b.abs() > 0.01 * r.way.a.abs() || r.way.a <= 0.0 { continue }
+        let (x0, x1, y, h): (f64, f64, f64, f64) = (1.0e9, -1.0e9, 0.0, 0.0)
+        let text = ""
+        for k in r.first..r.last {
+            let g = p.glyphs[k]
+            if g.c != 0 { text.push_char(std.text.scalar_char(4, 4, g.c, true)) }
+            x0 = std.num.min(x0, g.x.to_f64())
+            x1 = std.num.max(x1, (g.x + g.w).to_f64())
+            y = g.y.to_f64()
+            h = g.h.to_f64()
+        }
+        if text == "" || h <= 0.5 { continue }
+        let base = y + 0.8 * h
+        let done = false
+        for j in 0..rows.len() {
+            let (qb, qs, qx, qw) = (rows[j].base, rows[j].size, rows[j].x, rows[j].w)
+            if (qb - base).abs() > 0.15 * h || (qs - h).abs() > 0.35 * h { continue }
+            let gap = x0 - (qx + qw)
+            if gap > 1.4 * h || gap < -1.0 * h { continue }
+            let glue = if gap > 0.16 * h && !rows[j].text.ends_with(" ") && !text.starts_with(" ") { " " } else { "" }
+            rows[j].text = "${rows[j].text}$glue$text"
+            rows[j].w = std.num.max(qx + qw, x1) - qx
+            rows[j].runs.push(i)
+            done = true
+            break
+        }
+        if !done { rows.push(Row { x: x0, y, w: x1 - x0, h, base, text: move text, runs: [i], size: h, font: r.font, color: r.color }) }
+    }
+    let out: Vec<Block> = []
+    let ends: Vec<f64> = []
+    for q in rows {
+        if q.text.trim() == "" { continue }
+        let done = false
+        let k = out.len()
+        while k > 0 && k + 4 > out.len() {
+            k -= 1
+            let b = out[k].clone()
+            let fall = q.base - ends[k]
+            if (b.size - q.size).abs() > 0.08 * q.size || b.face != q.font || fall < 0.7 * q.size || fall > 1.75 * q.size { continue }
+            if b.lines > 1 && (fall - b.step).abs() > 0.12 * q.size { continue }
+            let (l, m, r) = ((q.x - b.x).abs(), (q.x + q.w / 2.0 - b.x - b.w / 2.0).abs(), (q.x + q.w - b.x - b.w).abs())
+            if l > 1.6 * q.size && m > 1.0 && r > 1.0 { continue }
+            // A short line before was the end of something.
+            if b.lines >= 1 && l > 0.5 * q.size && m > 1.0 && r > 1.0 { continue }
+            out[k].side = if l <= 0.5 * q.size { 0 } else if m <= 1.0 { 1 } else { 2 }
+            let short = last_line_short(b, q)
+            out[k].text = if short { "${b.text}\n${q.text}" } else { "${b.text.trim_end()} ${q.text}" }
+            let right = std.num.max(b.x + b.w, q.x + q.w)
+            out[k].x = std.num.min(b.x, q.x)
+            out[k].w = right - out[k].x
+            out[k].h = q.y + q.h - b.y
+            out[k].step = fall
+            out[k].lines += 1
+            for i in q.runs { out[k].runs.push(i) }
+            ends[k] = q.base
+            done = true
+            break
+        }
+        if done { continue }
+        let (font, flags) = p.face_name(mut doc, q.font)
+        let low = std.text.ascii_lower_str(font)
+        let bold = low.contains("bold") || low.contains("black") || low.contains("semibold") || low.contains("heavy") || flags >> 18 & 1 != 0
+        let slant = low.contains("italic") || low.contains("oblique") || flags >> 6 & 1 != 0
+        let family: Family = if low.contains("cour") || low.contains("mono") || flags & 1 != 0 { .Even } else if (low.contains("times") || low.contains("serif") && !low.contains("sans") || low.contains("roman") || low.contains("georgia") || low.contains("garamond") || flags >> 1 & 1 != 0) && !low.contains("arial") && !low.contains("helvet") && !low.contains("sans") { .Feet } else { .Plain }
+        out.push(Block { x: q.x, y: q.y, w: q.w, h: q.h, text: q.text.clone(), size: q.size, color: q.color, family, bold, slant, font: move font, side: 0, step: q.size * 1.2, lines: 1, runs: q.runs.clone(), face: q.font })
+        ends.push(q.base)
+    }
+    move out
+}
+
+/// Whether the text before ended well before the edge, so that the next line starts anew.
+priv fn last_line_short(b: Block, q: Row) -> bool { b.lines == 1 && b.w < q.w * 0.7 }
+
+priv fn Painter.face_name(p: Painter, mut doc: Doc, i: u64) -> (str, u64) {
+    let o = doc.fetch(p.fonts[i].id)
+    let about = doc.at(o, b"FontDescriptor")
+    if about.is_nil() {
+        let l = doc.at(o, b"DescendantFonts").list()
+        if l.len() > 0 {
+            let d = doc.solve(l[0].clone())
+            about = doc.at(d, b"FontDescriptor")
+        }
+    }
+    let n = std.text.from_utf8_lossy(doc.at(o, b"BaseFont").bytes())
+    // Six letters and a plus stand before those that were cut down.
+    let name = if (try std.text.split_once(n, "+")).ok() is .Some(s) { s.after.clone() } else { move n }
+    (move name, doc.at(about, b"Flags").whole(0))
+}
+
+/// The codes for `text` in a font of the document, when it has all its letters.
+priv fn Painter.codes(mut p: Painter, i: u64, text: str) -> Option<(Vec<u8>, f64)> {
+    if p.fonts[i].face is .Drawn { .. } || p.fonts[i].spare || p.fonts[i].face is .None { return .None }
+    let to: Map<u32, u32> = Map.new()
+    if p.fonts[i].wide {
+        // Only codes of two bytes that stand for themselves can be written back with certainty.
+        if !p.fonts[i].map.same && p.fonts[i].map.runs.len() == 0 { return .None }
+        for code in p.fonts[i].said.keys() { if code < 65536 {
+            let u = p.fonts[i].said.get(code) ?? 0
+            if u != 0 { let _ = to.insert(u, code) }
+        } }
+    } else { for c in 0..256u64 {
+        let u = p.fonts[i].letter(c.to_u32())
+        if u != 0 && !to.contains(u) && (p.fonts[i].glyphs[c] != 0 || u == 32) { let _ = to.insert(u, c.to_u32()) }
+    } }
+    let out: Vec<u8> = []
+    for c in text.chars() {
+        let u: u32 = c
+        let Some(code) = (try to.get(u)).ok() else { return .None }
+        if p.fonts[i].wide { out.push((code >> 8).to_u8()) }
+        out.push((code & 255).to_u8())
+    }
+    // A glyph that was left out of the font would show as nothing.
+    let w: f64 = 0.0
+    let k: u64 = 0
+    for g in p.fonts[i].signs(out) {
+        w += g.by.to_f64()
+        let u = p.fonts[i].letter(g.code)
+        if u != 32 && u != 160 {
+            if g.glyph == 0 { return .None }
+            let s = p.fonts[i].shape(g.glyph, g.by, p.names)
+            if p.fonts[i].shapes[s].path.steps.len() == 0 { return .None }
+        }
+        k += 1
+    }
+    .Some((move out, w))
+}
+
+/// How a piece of text should be from now on. Without a family it keeps its own font, as far as
+/// that has the letters.
+pub struct Set { pub text: str, pub x: f64, pub y: f64, pub w: f64, pub size: f64, pub color: [u8; 3], pub family: Option<Family> = .None, pub bold: bool = false, pub slant: bool = false, pub side: u64 = 0, pub step: f64 = 0.0 }
+
+/// The step without what it writes: only the pen moves on.
+priv fn skipped(r: Run) -> str {
+    let k = if r.size * r.stretch == 0.0 { 0.0 } else { -r.along * 1000.0 / (r.size * r.stretch) }
+    "${if r.op == 0x27 || r.op == 0x22 { "T* " } else { "" }}[${short(k)}] TJ"
+}
+
+/// Puts new pieces into a program: `(from, to, new)`, in any order.
+priv fn patched(d: [u8], move cuts: Vec<(u64, u64, str)>) -> Vec<u8> {
+    cuts.sort_by_key(|a| a.0)
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let at: u64 = 0
+    for c in cuts {
+        if c.0 < at { continue }
+        out.push_bytes(d[at..c.0])
+        out.push(' ')
+        out.push_bytes(c.2)
+        out.push(' ')
+        at = std.num.min(c.1, d.len())
+    }
+    out.push_bytes(d[at..d.len()])
+    out
+}
+
+/// Changes, moves or removes a piece of text. `was` is one of those `blocks` gave just now, or
+/// nothing to write something new.
+pub fn Painter.retext(mut p: Painter, mut doc: Doc, n: u64, was: Option<Block>, set: Set) needs { std.os.Libc } {
+    if n >= doc.pages.len() { return }
+    if was is .Some(b) {
+        let program = doc.script(n)
+        let cuts: Vec<(u64, u64, str)> = []
+        for i in b.runs { if i < p.runs.len() { cuts.push((p.runs[i].from, p.runs[i].to, skipped(p.runs[i]))) } }
+        let new = patched(program, move cuts)
+        doc.reprogram(n, new)
+    }
+    if set.text.trim() == "" { return }
+    let step = if set.step > 0.0 { set.step } else { set.size * 1.2 }
+    let s = Script.new()
+    s.op([], "q")
+    let up = doc.inside(n)
+    // Upright on the page, from its top left.
+    s.op([up.a, up.b, -up.c, -up.d, up.e, up.f], "cm")
+    s.ink(set.color, false)
+    let own = if set.family is .None { match was { .Some(b) => {
+        let flat = set.text.replace("\n", "")
+        if p.codes(b.face, flat) is .Some(_) { Option<u64>.Some(b.face) } else { Option<u64>.None }
+    }, .None => Option<u64>.None } } else { Option<u64>.None }
+    if own is .Some(f) {
+        let name = doc.lend(n, "Font", ref_to(p.fonts[f].id))
+        let y = set.y + 0.8 * set.size
+        s.op([], "BT")
+        s.op([], "/$name ${short(set.size)} Tf")
+        let (px, py): (f64, f64) = (0.0, 0.0)
+        for line in p.broken(f, set.text, set.size, set.w) {
+            let Some((codes, w)) = p.codes(f, line) else { continue }
+            let x = set.x + (if set.side == 1 { (set.w - w * set.size) / 2.0 } else if set.side == 2 { set.w - w * set.size } else { 0.0 })
+            s.op([x - px, -y - py], "Td")
+            px = x
+            py = -y
+            text_out(codes, mut s.out)
+            s.out.push_bytes(b" Tj\n")
+            y += step
+        }
+        s.op([], "ET")
+    } else {
+        let (family, bold, slant) = match was { .Some(b) => if set.family is .None { (b.family, b.bold, b.slant) } else { (set.family ?? .Plain, set.bold, set.slant) }, .None => (set.family ?? .Plain, set.bold, set.slant) }
+        let Some(h) = doc.hand(face_file(family, bold, slant), set.text) else { return }
+        let h = move h
+        let name = doc.lend(n, "Font", ref_to(h.id))
+        let lines = h.lines(set.text, set.size, set.w)
+        // The first line stands where the old one did.
+        let top = -(set.y + 0.8 * set.size) + (h.f.ascent / h.f.units).to_f64() * set.size
+        s.write(mut h, name, lines, set.size, set.x, top, set.w, set.side, step)
+        h.close(mut doc)
+    }
+    s.op([], "Q")
+    doc.around(n, b"q\n", "\nQ\n${std.text.from_utf8_lossy(s.out)}")
+}
+
+/// Lines in a font of the document.
+priv fn Painter.broken(mut p: Painter, f: u64, text: str, size: f64, room: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    for para in text.split("\n") {
+        let line = ""
+        for word in para.split(" ") {
+            let longer = if line == "" { word.clone() } else { "$line $word" }
+            let w = match p.codes(f, longer) { .Some(c) => c.1 * size, .None => 0.0 }
+            // A little more than there was is no reason to break.
+            if w > room * 1.015 + 0.5 && line != "" && room > 0.0 {
+                out.push(line.clone())
+                line = word.clone()
+            } else { line = move longer }
+        }
+        out.push(move line)
+    }
+    out
+}
+
+/// The pictures on page `n`, as `blocks` found them.
+pub fn Painter.shots(mut p: Painter, mut doc: Doc, n: u64) -> Vec<Shot> needs { std.os.Libc } {
+    if n >= doc.pages.len() { return [] }
+    p.trace(mut doc, n)
+    let out: Vec<Shot> = []
+    for i in 0..p.things.len() { if p.things[i].what == .Picture {
+        let b = p.things[i].box
+        out.push(Shot { x: b[0], y: b[1], w: b[2] - b[0], h: b[3] - b[1], n: i, name: std.text.from_utf8_lossy(p.things[i].name) })
+    } }
+    move out
+}
+
+/// Moves a picture of the page, puts another in its place, or takes it away (`to` is nothing).
+pub fn Painter.reshoot(mut p: Painter, mut doc: Doc, n: u64, which: u64, to: Option<[f64; 4]>, new: Option<image.Image>) needs { std.os.Libc, std.tasks.Tasks } {
+    if n >= doc.pages.len() || which >= p.things.len() { return }
+    let program = doc.script(n)
+    let (from, end, way, box) = (p.things[which].from, p.things[which].to, p.things[which].way, p.things[which].box)
+    let name = std.text.from_utf8_lossy(p.things[which].name)
+    let text = ""
+    if to is .Some(r) {
+        if new is .Some(i) {
+            let id = doc.picture_put(i)
+            name = doc.lend(n, "XObject", ref_to(id))
+        }
+        let (kx, ky) = (r[2] / std.num.max(box[2] - box[0], 0.01), r[3] / std.num.max(box[3] - box[1], 0.01))
+        let moved = way.then(Turn { a: kx, b: 0.0, c: 0.0, d: ky, e: r[0] - box[0] * kx, f: r[1] - box[1] * ky })
+        let m = moved.then(way.back() ?? SAME)
+        text = "q ${short(m.a)} ${short(m.b)} ${short(m.c)} ${short(m.d)} ${short(m.e)} ${short(m.f)} cm /$name Do Q"
+    }
+    let new = patched(program, [(from, end, text)])
+    doc.reprogram(n, new)
+}
+
+/// Puts a picture on the page itself, over what's there or under it.
+pub fn Doc.put_picture(mut doc: Doc, n: u64, i: image.Image, at: [f64; 4], alpha: f64, under: bool) needs { std.tasks.Tasks } {
+    if n >= doc.pages.len() { return }
+    let id = doc.picture_put(i)
+    let name = doc.lend(n, "XObject", ref_to(id))
+    let s = Script.new()
+    s.op([], "q")
+    if alpha < 0.999 {
+        let g = doc.lend(n, "ExtGState", dict_of([("ca", num_of(alpha)), ("CA", num_of(alpha))]))
+        s.op([], "/$g gs")
+    }
+    let up = doc.inside(n)
+    s.op([up.a, up.b, -up.c, -up.d, up.e, up.f], "cm")
+    s.op([at[2], 0.0, 0.0, at[3], at[0], -at[1] - at[3]], "cm")
+    s.op([], "/$name Do")
+    s.op([], "Q")
+    let text = std.text.from_utf8_lossy(s.out)
+    if under { doc.around(n, text, "") } else { doc.around(n, b"q\n", "\nQ\n$text") }
+}
+
+/// Lays the insides of forms open on the page, with new names for what they use. False when there
+/// were none.
+fn Doc.unfold(mut doc: Doc, mut p: Painter, n: u64) -> bool needs { std.os.Libc } {
+    let any = false
+    for _ in 0..6 {
+        let program = doc.script(n)
+        let cuts: Vec<(u64, u64, str)> = []
+        let forms: Vec<(u64, u64, Vec<u8>)> = []
+        for t in p.things { if t.what == .Form { forms.push((t.from, t.to, t.name.clone())) } }
+        if forms.len() == 0 || forms.len() > 400 { break }
+        let bodies: Vec<(u64, u64, Vec<u8>)> = []
+        for f in forms {
+            let res = doc.pages[n].res.clone()
+            let all = doc.at(res, b"XObject")
+            let o = doc.at(all, f.2)
+            let inner = doc.at(o, b"Resources")
+            if inner.is_nil() { inner = move res }
+            let (d, _) = doc.unpack(o)
+            let s = Script.new()
+            s.op([], "q")
+            let m = doc.nums(o, b"Matrix")
+            if m.len() >= 6 { s.op(m, "cm") }
+            let b = doc.nums(o, b"BBox")
+            if b.len() >= 4 {
+                s.op([b[0], b[1], b[2] - b[0], b[3] - b[1]], "re")
+                s.op([], "W n")
+            }
+            s.out.push_bytes(doc.renamed(n, d, inner))
+            s.op([], "\nQ")
+            bodies.push((f.0, f.1, move s.out))
+        }
+        // Bytes may be anything in there: no text.
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        for b in bodies {
+            if b.0 < at { continue }
+            out.push_bytes(program[at..b.0])
+            out.push(10)
+            out.push_bytes(b.2)
+            out.push(10)
+            at = b.1
+        }
+        out.push_bytes(program[at..program.len()])
+        let _ = move cuts
+        doc.reprogram(n, out)
+        any = true
+        p.trace(mut doc, n)
+    }
+    any
+}
+
+/// A form's program with the names the page has for its things.
+priv fn Doc.renamed(mut doc: Doc, n: u64, d: [u8], res: Obj) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len() + 256)
+    let known: Map<Vec<u8>, str> = Map.new()
+    let at: u64 = 0
+    let last: u64 = 0
+    let names: Vec<(u64, u64, Vec<u8>)> = []
+    loop {
+        let from = skip_space(d, at)
+        let o = read(d, mut at, false, 0)
+        let w = match o { .End => break, .Word { w } => w, .Name { n: x } => {
+            names.push((from, at, x.clone()))
+            continue
+        }, _ => { continue } }
+        if w == 0x4249 {
+            let head = pairs(d, mut at, false, 0)
+            if at < d.len() && is_space(d[at]) { at += 1 }
+            at = std.num.min(inline_end(d, at, head) + 2, d.len())
+            names = []
+            continue
+        }
+        let kind = match w { 0x5466 => "Font", 0x446F => "XObject", 0x6773 => "ExtGState", 0x4353 | 0x6373 => "ColorSpace", 0x53434E | 0x73636E => "Pattern", 0x7368 => "Shading", 0x424443 | 0x4450 => "Properties", _ => "" }
+        if kind != "" && names.len() > 0 {
+            let x = names[names.len() - 1].clone()
+            let all = doc.at(res, std.bytes.of_str(kind))
+            let thing = all.raw(x.2)
+            if !thing.is_nil() {
+                let key = std.bytes.of_str(kind)
+                key.push_bytes(x.2)
+                let new = known.get(key.clone()) ?? ""
+                if new == "" {
+                    new = doc.lend(n, kind, move thing)
+                    let _ = known.insert(move key, new.clone())
+                }
+                out.push_bytes(d[last..x.0])
+                out.push_bytes("/$new")
+                last = x.1
+            }
+        }
+        names = []
+    }
+    out.push_bytes(d[last..d.len()])
+    out
+}
+
+/// Blacks out areas of a page for good: letters, pictures and shapes under them are taken out of the
+/// file. `says` is written over them, in white.
+pub fn Painter.redact(mut p: Painter, mut doc: Doc, n: u64, areas: Vec<[f64; 4]>, color: [u8; 3], says: str) needs { std.os.Libc, std.tasks.Tasks } {
+    if n >= doc.pages.len() || areas.len() == 0 { return }
+    let boxes: Vec<[f64; 4]> = []
+    for a in areas { boxes.push([a[0], a[1], a[0] + a[2], a[1] + a[3]]) }
+    p.trace(mut doc, n)
+    for t in p.things { if t.what == .Form && touches(t.box, boxes) {
+        let _ = doc.unfold(mut p, n)
+        break
+    } }
+    let program = doc.script(n)
+    let cuts: Vec<(u64, u64, str)> = []
+    for r in p.runs {
+        let hit = false
+        for k in r.first..r.last { if p.glyphs[k].under(boxes) { hit = true } }
+        if hit { cuts.push((r.from, r.to, p.without(program, r, boxes))) }
+    }
+    let pictures: Vec<(u64, u64, Vec<u8>, Turn, [f64; 4])> = []
+    for t in p.things {
+        if !touches(t.box, boxes) { continue }
+        if t.what == .Shape && !t.keep && covered(t.box, boxes) { cuts.push((t.from, t.to, "")) }
+        if t.what == .Picture { pictures.push((t.from, t.to, t.name.clone(), t.way, t.box)) }
+    }
+    for t in pictures {
+        if covered(t.4, boxes) {
+            cuts.push((t.0, t.1, ""))
+            continue
+        }
+        let res = doc.pages[n].res.clone()
+        let all = doc.at(res, b"XObject")
+        let o = doc.at(all, t.2)
+        let (w, h) = (doc.at(o, b"Width").whole(1), doc.at(o, b"Height").whole(1))
+        let got = doc.picture(o, res, (w, h), [0, 0, 0], 0)
+        let Some(i) = move got else {
+            cuts.push((t.0, t.1, ""))
+            continue
+        }
+        let px = i.px.clone()
+        for y in 0..i.h { for x in 0..i.w {
+            let (u, v) = t.3.of64((x.to_f64() + 0.5) / i.w.to_f64(), 1.0 - (y.to_f64() + 0.5) / i.h.to_f64())
+            for b in boxes { if u >= b[0] - 1.0 && u <= b[2] + 1.0 && v >= b[1] - 1.0 && v <= b[3] + 1.0 {
+                let k = 4 * (y * i.w + x)
+                px[k] = color[0]
+                px[k + 1] = color[1]
+                px[k + 2] = color[2]
+                px[k + 3] = 255
+            } }
+        } }
+        let id = doc.picture_put(image.Image { w: i.w.to_u32(), h: i.h.to_u32(), pixels: move px })
+        let name = doc.lend(n, "XObject", ref_to(id))
+        cuts.push((t.0, t.1, "/$name Do"))
+    }
+    let new = patched(program, move cuts)
+    doc.reprogram(n, new)
+    // Notes there would tell what it said.
+    for a in doc.notes(n) { if a.id != 0 && a.kind != .Field && touches([a.x, a.y, a.x + a.w, a.y + a.h], boxes) { doc.drop_note(n, a.id) } }
+    for f in doc.fields() { if f.page == n && touches([f.x, f.y, f.x + f.w, f.y + f.h], boxes) { doc.drop_field(n, f.id) } }
+    let s = Script.new()
+    s.op([], "q")
+    let up = doc.inside(n)
+    s.op([up.a, up.b, -up.c, -up.d, up.e, up.f], "cm")
+    s.ink(color, false)
+    for a in areas { s.op([a[0], -a[1] - a[3], a[2], a[3]], "re f") }
+    if says != "" { if doc.hand(face_file(.Plain, true, false), says) is .Some(h) {
+        let h = move h
+        let name = doc.lend(n, "Font", ref_to(h.id))
+        let dark = color[0].to_u32() + color[1].to_u32() + color[2].to_u32() < 380
+        s.ink(if dark { [255, 255, 255] } else { [0, 0, 0] }, false)
+        for a in areas {
+            let size = std.num.min(a[3] * 0.6, a[2] * 0.9 / std.num.max(h.wide(says), 0.1))
+            s.write(mut h, name, [says.clone()], size, a[0], -a[1] - a[3] / 2.0 + size * 0.6, a[2], 1, size)
+        }
+        h.close(mut doc)
+    } }
+    s.op([], "Q")
+    doc.around(n, b"q\n", "\nQ\n${std.text.from_utf8_lossy(s.out)}")
+}
+
+priv fn touches(b: [f64; 4], all: Vec<[f64; 4]>) -> bool {
+    for a in all { if b[2] > a[0] && b[0] < a[2] && b[3] > a[1] && b[1] < a[3] { return true } }
+    false
+}
+
+priv fn covered(b: [f64; 4], all: Vec<[f64; 4]>) -> bool {
+    for a in all { if b[0] >= a[0] - 1.0 && b[2] <= a[2] + 1.0 && b[1] >= a[1] - 1.0 && b[3] <= a[3] + 1.0 { return true } }
+    false
+}
+
+/// A letter is gone when a fair part of it is under a box.
+priv fn Glyph.under(g: Glyph, all: Vec<[f64; 4]>) -> bool {
+    let (x0, x1) = (g.x.to_f64(), (g.x + g.w).to_f64())
+    let (y0, y1) = ((g.y + g.h * 0.2).to_f64(), (g.y + g.h * 0.85).to_f64())
+    for a in all {
+        let w = std.num.min(x1, a[2]) - std.num.max(x0, a[0])
+        let h = std.num.min(y1, a[3]) - std.num.max(y0, a[1])
+        if w >= 0.0 && h > 0.0 && w >= (x1 - x0) * 0.2 && h >= (y1 - y0) * 0.2 { return true }
+    }
+    false
+}
+
+/// A step that writes, without the letters under the boxes; the others stay where they are.
+priv fn Painter.without(p: Painter, d: [u8], r: Run, boxes: Vec<[f64; 4]>) -> str {
+    let args: Vec<Obj> = []
+    let at = r.from
+    while at < r.to {
+        let o = read(d, mut at, false, 0)
+        if o is .Word { .. } || o is .End { break }
+        args.push(move o)
+    }
+    if args.len() == 0 { return "" }
+    let last = args[args.len() - 1].clone()
+    let parts: Vec<Obj> = if last is .List { v } { v.clone() } else { [move last] }
+    let out: Vec<u8> = std.bytes.of_str(if r.op == 0x27 || r.op == 0x22 { "T* [" } else { "[" })
+    let part: u64 = 0
+    let k = r.first
+    let by = r.size * r.stretch
+    for x in parts { match x {
+        .Num { x: v } => {
+            number_text(v, mut out)
+            out.push(' ')
+        }
+        .Text { b } => {
+            let held: Vec<u8> = []
+            while k < r.last && p.glyphs[k].part == part {
+                let g = p.glyphs[k]
+                k += 1
+                if g.under(boxes) {
+                    if held.len() > 0 { hex_text(held, mut out) }
+                    held = []
+                    number_text(if by == 0.0 { 0.0 } else { -g.by * r.stretch * 1000.0 / by }, mut out)
+                    out.push(' ')
+                } else { held.push_bytes(b[std.num.min(g.from, b.len())..std.num.min(g.to, b.len())]) }
+            }
+            if held.len() > 0 { hex_text(held, mut out) }
+            part += 1
+        }
+        _ => {}
+    } }
+    out.push_bytes(b"] TJ")
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_text(b: [u8], mut out: Vec<u8>) {
+    out.push('<')
+    for c in b {
+        out.push(HEX[(c >> 4).to_u64()])
+        out.push(HEX[(c & 15).to_u64()])
+    }
+    out.push('>')
+}

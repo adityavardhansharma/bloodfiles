@@ -54,7 +54,27 @@ pub struct Painter {
     steps: u64
     /// Only the letters count: nothing is drawn.
     blind: bool
+    /// Notes down which step of the program put what where, for changing it.
+    tracing: bool = false
+    runs: Vec<Run> = []
+    glyphs: Vec<Glyph> = []
+    things: Vec<Thing> = []
+    part: u64 = 0
 }
+
+/// A step that writes: its bytes in the page's program, its glyphs, and how it was set.
+struct Run { from: u64, to: u64, first: u64, last: u64, way: Turn, font: u64, size: f64, stretch: f64, along: f64, color: [u8; 3], op: u64, seen: bool }
+
+/// One glyph: in which string of its step, at which bytes there, the letter, where, how far it moves.
+@derive(Copy)
+struct Glyph { part: u64, from: u64, to: u64, c: u32, x: f32, y: f32, w: f32, h: f32, by: f64 }
+
+@derive(Copy, Eq, Show)
+enum What { Picture, Form, Shape }
+
+/// A step that draws: a picture, a form, or a shape from its first point to its colour. `way` is
+/// from its own measure to the page.
+struct Thing { what: What, from: u64, to: u64, name: Vec<u8>, way: Turn, box: [f64; 4], keep: bool }
 
 pub fn Painter.new() -> Painter {
     Painter { names: Names.new(), fonts: [], sheet: Sheet.new(), layers: [], masks: [], spaces: [], inks: [], letters: [], base: SAME, steps: 0, blind: false }
@@ -80,14 +100,8 @@ pub fn Painter.page(mut p: Painter, mut doc: Doc, n: u64, scale: f64) -> Drawn n
     let wide = std.num.max((w * scale).round(), 1.0).to_i64()
     let high = std.num.max((h * scale).round(), 1.0).to_i64()
     let (dict, res) = (doc.pages[n].dict.clone(), doc.pages[n].res.clone())
-    let (x, y, pw, ph, turn) = (doc.pages[n].x, doc.pages[n].y, doc.pages[n].w, doc.pages[n].h, doc.pages[n].turn)
     let s = scale
-    let base = match turn {
-        0 => Turn { a: s, b: 0.0, c: 0.0, d: -s, e: -x * s, f: (y + ph) * s }
-        1 => Turn { a: 0.0, b: s, c: s, d: 0.0, e: -y * s, f: -x * s }
-        2 => Turn { a: -s, b: 0.0, c: 0.0, d: s, e: (x + pw) * s, f: -y * s }
-        _ => Turn { a: 0.0, b: -s, c: -s, d: 0.0, e: (y + ph) * s, f: (x + pw) * s }
-    }
+    let base = doc.pages[n].base(s)
     let all = Area { x0: 0, y0: 0, x1: wide, y1: high }
     p.layers = [Layer.new(if p.blind { Area { x0: 0, y0: 0, x1: 1, y1: 1 } } else { all }, 255)]
     p.masks = []
@@ -96,6 +110,9 @@ pub fn Painter.page(mut p: Painter, mut doc: Doc, n: u64, scale: f64) -> Drawn n
     p.spaces = [.Gray, .Rgb, .Cmyk]
     p.base = base
     p.steps = 0
+    p.runs = []
+    p.glyphs = []
+    p.things = []
     // The page's program may come in pieces.
     let program: Vec<u8> = []
     let c = doc.at(dict, b"Contents")
@@ -110,7 +127,7 @@ pub fn Painter.page(mut p: Painter, mut doc: Doc, n: u64, scale: f64) -> Drawn n
     }
     let state = start(base, all)
     p.run(mut doc, program, res, mut state, 0)
-    p.notes(mut doc, dict, all)
+    if !p.tracing { p.notes(mut doc, dict, all) }
     let px = if p.layers.len() > 0 { std.mem.take(mut p.layers[0].px) } else { [] }
     p.layers = []
     Drawn { w: wide.to_u32(), h: high.to_u32(), px: move px, letters: std.mem.take(mut p.letters) }
@@ -431,7 +448,11 @@ fn Painter.run(mut p: Painter, mut doc: Doc, d: [u8], res: Obj, mut s: State, de
     let parts: u64 = 0
     let hidden: u64 = 0
     let at: u64 = 0
+    // Where this step starts, and where the shape did.
+    let (step, drew): (u64, u64) = (0, 0)
+    let trace = p.tracing && deep == 0
     while p.steps < LONG {
+        if trace && args.len() == 0 { step = skip_space(d, at) }
         let o = read(d, mut at, false, 0)
         let w = match o { .Word { w } => w, .End => { break }, _ => {
             if args.len() < 64 { args.push(move o) }
@@ -442,6 +463,9 @@ fn Painter.run(mut p: Painter, mut doc: Doc, d: [u8], res: Obj, mut s: State, de
         let see = hidden == 0
         let paint: u64 = 0
         let shut = false
+        let (first, was) = (p.glyphs.len(), text)
+        p.part = 0
+        if trace && path.steps.len() == 0 && (w == 'm' || w == 0x7265) { drew = step }
         match w {
             0x71 => { if saved.len() < 512 { saved.push(s.clone()) } }
             0x51 => { if saved.len() > 0 { if (try saved.remove(saved.len() - 1)).ok() is .Some(old) { s = old.clone() } } }
@@ -542,6 +566,12 @@ fn Painter.run(mut p: Painter, mut doc: Doc, d: [u8], res: Obj, mut s: State, de
                 let o = doc.at(all, args[0].bytes())
                 let kind = doc.at(o, b"Subtype")
                 if !doc.is_off(o.raw(b"OC")) {
+                    if trace && (kind.is_name(b"Form") || kind.is_name(b"Image")) {
+                        let form = kind.is_name(b"Form")
+                        let b: Vec<f64> = if form { doc.nums(o, b"BBox") } else { [0.0, 0.0, 1.0, 1.0] }
+                        let way = if form { turn_from(doc.nums(o, b"Matrix")).then(s.turn) } else { s.turn }
+                        if b.len() >= 4 { p.things.push(Thing { what: if form { .Form } else { .Picture }, from: step, to: at, name: args[0].bytes(), way: s.turn, box: way.around([b[0], b[1], b[2], b[3]]), keep: false }) }
+                    }
                     if kind.is_name(b"Form") { p.form(mut doc, o, res, mut s, deep + 1) } else if kind.is_name(b"Image") { p.show(mut doc, o, res, s) }
                 }
             } }
@@ -612,7 +642,10 @@ fn Painter.run(mut p: Painter, mut doc: Doc, d: [u8], res: Obj, mut s: State, de
                     let down = s.font != NONE && p.fonts[s.font].down
                     text = (if down { Turn { f: k, ..SAME } } else { Turn { e: k * s.stretch, ..SAME } }).then(text)
                 }
-                .Text { b } => { p.write(mut doc, b, s, mut text, mut shapes, see, deep) }
+                .Text { b } => {
+                    p.write(mut doc, b, s, mut text, mut shapes, see, deep)
+                    p.part += 1
+                }
                 _ => {}
             } } } } }
             // BMC BDC EMC
@@ -629,8 +662,25 @@ fn Painter.run(mut p: Painter, mut doc: Doc, d: [u8], res: Obj, mut s: State, de
             }
             _ => {}
         }
+        if trace && (w == 0x546A || w == 0x27 || w == 0x22 || w == 0x544A) && p.glyphs.len() > first && s.font != NONE {
+            // From letters of size 1 to the page.
+            let start = if w == 0x27 || w == 0x22 { row } else { was }
+            let along = if start.a.abs() + start.b.abs() > 0.0 { ((text.e - start.e) * start.a + (text.f - start.f) * start.b) / (start.a * start.a + start.b * start.b) } else { 0.0 }
+            p.runs.push(Run { from: step, to: at, first, last: p.glyphs.len(), way: start.then(s.turn), font: s.font, size: s.size, stretch: s.stretch, along, color: s.fill, op: w, seen: see && s.show != 3 })
+        }
         if shut { path.shut() }
         if paint != 0 {
+            if trace && path.pts.len() > 0 {
+                let (x0, y0, x1, y1): (f64, f64, f64, f64) = (1.0e12, 1.0e12, -1.0e12, -1.0e12)
+                for q in path.pts {
+                    let (u, v) = s.turn.of64(q.0, q.1)
+                    x0 = std.num.min(x0, u)
+                    x1 = std.num.max(x1, u)
+                    y0 = std.num.min(y0, v)
+                    y1 = std.num.max(y1, v)
+                }
+                p.things.push(Thing { what: .Shape, from: drew, to: at, name: [], way: s.turn, box: [x0, y0, x1, y1], keep: cut_next != 0 || paint == 8 })
+            }
             if see && paint != 8 { p.draw(mut doc, path, s, paint, deep) }
             if cut_next != 0 { p.cut(path, cut_next == 2, mut s) }
             cut_next = 0
@@ -641,7 +691,7 @@ fn Painter.run(mut p: Painter, mut doc: Doc, d: [u8], res: Obj, mut s: State, de
 }
 
 /// Where the bytes of a picture in the program end.
-priv fn inline_end(d: [u8], from: u64, head: Vec<Pair>) -> u64 {
+fn inline_end(d: [u8], from: u64, head: Vec<Pair>) -> u64 {
     let at = from
     // Without a way of packing, how many there are is known.
     let f = find_in(head, b"F")
@@ -762,12 +812,19 @@ priv fn Painter.write(mut p: Painter, mut doc: Doc, b: [u8], s: State, mut text:
     let see = see && !p.blind
     let em = Turn { a: s.size * s.stretch, b: 0.0, c: if slant { 0.2 * s.size } else { 0.0 }, d: s.size, e: 0.0, f: s.rise }
     let flat = Lines.new()
-    // One color for all of it can go down at once, as long as letters don't lie on each other.
+    let taken: u64 = 0
     for g in signs {
         let here = em.then(text).then(s.turn)
         let by = g.by.to_f64()
         let along = by * s.size + s.apart + (if g.space { s.words_apart } else { 0.0 })
         let u = p.fonts[s.font].letter(g.code)
+        if p.tracing && deep == 0 {
+            let (x, y) = here.of(0.0, 0.0)
+            let (x1, y1) = here.of(by, 0.0)
+            let high = (here.c * here.c + here.d * here.d).sqrt().to_f32()
+            p.glyphs.push(Glyph { part: p.part, from: taken, to: taken + g.long, c: u, x: std.num.min(x, x1), y: std.num.min(y, y1) - 0.8 * high, w: (x1 - x).abs(), h: high, by: if down { 0.0 } else { along } })
+            taken += g.long
+        }
         if deep < 8 && u != 0 && p.letters.len() < 2_000_000 {
             let (x, y) = here.of(0.0, 0.0)
             let (x1, y1) = here.of(by, 0.0)

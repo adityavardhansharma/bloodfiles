@@ -1,0 +1,534 @@
+/// Changing a document, and writing it out: as a whole, packed as tightly as PDF can, or as an
+/// addition to the file there was, which keeps signatures on it whole.
+///
+/// Nothing is ever changed in place. A changed object is a new one that takes the old one's number,
+/// so that a step back is only the old places again.
+namespace paper
+
+/// What can be taken back at once: which numbers changed, and what they were.
+pub struct Turned { pub name: str, was: Vec<(u64, Spot)>, head: Obj }
+
+/// Begins a step. Everything that changes until the next one belongs to it.
+pub fn Doc.step(mut doc: Doc, name: str) {
+    doc.next = []
+    doc.past.push(Turned { name: name.clone(), was: [], head: doc.head.clone() })
+    if doc.past.len() > 1000 { let _ = (try doc.past.remove(0)).ok() }
+}
+
+/// Forgets the last step when nothing came of it.
+pub fn Doc.unstep(mut doc: Doc) {
+    let n = doc.past.len()
+    if n > 0 && doc.past[n - 1].was.len() == 0 { doc.past.truncate(n - 1) }
+}
+
+pub fn Doc.undo(mut doc: Doc) -> bool {
+    if doc.past.len() == 0 { return false }
+    let Ok(s) = move (try doc.past.remove(doc.past.len() - 1)) else { return false }
+    let back = doc.swap(s)
+    doc.next.push(move back)
+    true
+}
+
+pub fn Doc.redo(mut doc: Doc) -> bool {
+    if doc.next.len() == 0 { return false }
+    let Ok(s) = move (try doc.next.remove(doc.next.len() - 1)) else { return false }
+    let back = doc.swap(s)
+    doc.past.push(move back)
+    true
+}
+
+/// Puts the places of a step back, and gives a step that does the opposite.
+priv fn Doc.swap(mut doc: Doc, s: Turned) -> Turned {
+    let out = Turned { name: s.name.clone(), was: [], head: doc.head.clone() }
+    let i = s.was.len()
+    while i > 0 {
+        i -= 1
+        let (id, spot) = s.was[i]
+        out.was.push((id, doc.spots[id]))
+        doc.spots[id] = spot
+    }
+    doc.head = s.head.clone()
+    doc.find_pages()
+    doc.find_layers()
+    move out
+}
+
+/// Whether anything was changed since it was opened.
+pub fn Doc.changed(doc: Doc) -> bool { doc.past.len() > 0 }
+
+/// Object `id` is this from now on.
+fn Doc.put(mut doc: Doc, id: u64, move o: Obj) {
+    while doc.spots.len() <= id { doc.spots.push(Spot { how: 0, a: 0, b: 0 }) }
+    let n = doc.past.len()
+    if n > 0 { doc.past[n - 1].was.push((id, doc.spots[id])) }
+    doc.made.push(move o)
+    doc.spots[id] = Spot { how: 3, a: doc.made.len() - 1, b: 0 }
+}
+
+/// A new object; its number.
+fn Doc.add(mut doc: Doc, move o: Obj) -> u64 {
+    if doc.spots.len() == 0 { doc.spots.push(Spot { how: 0, a: 0, b: 0 }) }
+    let id = doc.spots.len()
+    doc.put(id, move o)
+    id
+}
+
+fn name_of(n: [u8]) -> Obj { .Name { n: n.to_vec() } }
+fn num_of(x: f64) -> Obj { .Num { x } }
+fn ref_to(id: u64) -> Obj { .Ref { id } }
+fn nums_of(v: [f64]) -> Obj {
+    let out: Vec<Obj> = []
+    for x in v { out.push(.Num { x }) }
+    .List { v: move out }
+}
+fn dict_of(move d: Vec<(str, Obj)>) -> Obj {
+    let out: Vec<Pair> = []
+    for p in d { out.push(Pair { key: std.bytes.of_str(p.0), val: p.1.clone() }) }
+    .Dict { d: move out }
+}
+
+/// The same with `key` being this; `Nil` takes it away.
+fn with(o: Obj, key: [u8], move val: Obj) -> Obj {
+    let d: Vec<Pair> = match o { .Dict { d } => d.clone(), .Stream { d, .. } => d.clone(), _ => [] }
+    d.retain(|p| p.key.view_of() != key)
+    if !(val is .Nil) { d.push(Pair { key: key.to_vec(), val: move val }) }
+    match o { .Stream { from, to, id, .. } => .Stream { d: move d, from, to, id }, _ => .Dict { d: move d } }
+}
+
+/// A string as PDF has it: one byte a letter as far as that goes, else UTF-16.
+pub fn said(s: str) -> Obj {
+    let one: Vec<u8> = []
+    let plain = true
+    for c in s.chars() {
+        let u: u32 = c
+        if u >= 32 && u < 127 || u == 10 || u == 13 || u == 9 { one.push(u.to_u8()) } else { plain = false }
+    }
+    if plain { return .Text { b: move one } }
+    let out: Vec<u8> = [254, 255]
+    for c in s.chars() {
+        let u: u32 = c
+        if u >= 0x10000 {
+            let v = u - 0x10000
+            for w in [0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF)] {
+                out.push((w >> 8).to_u8())
+                out.push((w & 255).to_u8())
+            }
+        } else {
+            out.push((u >> 8).to_u8())
+            out.push((u & 255).to_u8())
+        }
+    }
+    .Text { b: move out }
+}
+
+/// A stream with these bytes in it. They are kept behind the file.
+fn Doc.stream(mut doc: Doc, d: Obj, bytes: [u8]) -> Obj {
+    let packed = std.compress.deflate.deflate_zlib_level(bytes, 6)
+    let small = packed.len() < bytes.len()
+    let head = with(with(d, b"Filter", if small { name_of(b"FlateDecode") } else { .Nil }), b"DecodeParms", .Nil)
+    doc.stream_raw(head, if small { packed.view_of() } else { bytes })
+}
+
+/// The same for bytes that are packed as `d` says.
+fn Doc.stream_raw(mut doc: Doc, d: Obj, bytes: [u8]) -> Obj {
+    let from = doc.data.len()
+    doc.data.push_bytes(bytes)
+    let d: Vec<Pair> = match with(d, b"Length", num_of(bytes.len().to_f64())) { .Dict { d } => d.clone(), .Stream { d, .. } => d.clone(), _ => [] }
+    .Stream { d: move d, from, to: from + bytes.len(), id: 0 }
+}
+
+/// The bytes of a stream as they are packed, but not locked.
+fn Doc.packed(mut doc: Doc, s: Obj) -> Vec<u8> {
+    let (from, to, id) = match s { .Stream { from, to, id, .. } => (from, to, id), _ => { return [] } }
+    if from >= to || to > doc.data.len() { return [] }
+    let f = doc.at(s, b"Filter")
+    let first = match f { .Name { n } => n.clone(), .List { v } => if v.len() > 0 { v[0].bytes() } else { [] }, _ => [] }
+    let skip = id == 0 || s.raw(b"Type").is_name(b"XRef") || first.view_of() == b"Crypt"
+    match doc.lock {
+        .Some(l) => if skip || (l.plain_meta && s.raw(b"Type").is_name(b"Metadata")) { owned(doc.data[from..to]) } else { l.open(id >> 16, id & 0xFFFF, doc.data[from..to]) }
+        .None => owned(doc.data[from..to])
+    }
+}
+
+/// A number as short as it can be said.
+fn number_text(x: f64, mut out: Vec<u8>) {
+    if x != x || x.abs() > 1.0e15 { return out.push('0') }
+    let v = (x.abs() * 100000.0).round().to_u64()
+    if v == 0 { return out.push('0') }
+    if x < 0.0 { out.push('-') }
+    let (whole, part) = (v / 100000, v % 100000)
+    if whole > 0 || part == 0 { out.push_bytes("$whole") }
+    if part > 0 {
+        out.push('.')
+        let by: u64 = 10000
+        while part > 0 {
+            out.push('0' + (part / by).to_u8())
+            part %= by
+            by /= 10
+        }
+    }
+}
+
+/// What locks strings and streams while they're written.
+struct Seal { on: bool, lock: Lock, seed: Vec<u8>, n: u64 }
+
+fn Seal.none() -> Seal { Seal { on: false, lock: Lock { how: .Open, key: [], plain_meta: false }, seed: [], n: 0 } }
+
+fn Seal.close(mut s: Seal, id: u64, g: u64, d: [u8]) -> Vec<u8> {
+    if s.lock.how == .Open { return owned(d) }
+    let key = s.lock.key_for(id, g)
+    if s.lock.how == .Rc4 { return rc4(key, d) }
+    s.n += 1
+    let salt = s.seed.clone()
+    for i in 0..8u64 { salt.push((s.n >> (8 * i) & 255).to_u8()) }
+    let h = std.crypto.sha256(salt)
+    let full = owned(d)
+    let fill = 16 - d.len() % 16
+    for _ in 0..fill { full.push(fill.to_u8()) }
+    let out = h[0..16].to_vec()
+    out.push_bytes(Aes.new(key).lock_chain(h[0..16], full))
+    out
+}
+
+const HEX: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70]
+
+fn text_out(b: [u8], mut out: Vec<u8>) {
+    let odd: u64 = 0
+    for c in b { if c < 32 || c > 126 { odd += 1 } }
+    if odd * 4 > b.len() {
+        out.push('<')
+        for c in b {
+            out.push(HEX[(c >> 4).to_u64()])
+            out.push(HEX[(c & 15).to_u64()])
+        }
+        return out.push('>')
+    }
+    out.push('(')
+    for c in b { match c {
+        '(' | ')' | '\\' => {
+            out.push('\\')
+            out.push(c)
+        }
+        10 => out.push_bytes(b"\\n")
+        13 => out.push_bytes(b"\\r")
+        _ => out.push(c)
+    } }
+    out.push(')')
+}
+
+fn name_out(n: [u8], mut out: Vec<u8>) {
+    out.push('/')
+    for c in n { if c <= 32 || c > 126 || is_edge(c) || c == '#' {
+        out.push('#')
+        out.push(HEX[(c >> 4).to_u64()])
+        out.push(HEX[(c & 15).to_u64()])
+    } else { out.push(c) } }
+}
+
+/// How references are written: `now[old]` is the new number, 0 for what's gone. Empty keeps them.
+fn put_out(o: Obj, now: [u64], mut seal: Seal, id: u64, mut out: Vec<u8>) {
+    match o {
+        .Nil | .End | .Word { .. } => out.push_bytes(b"null")
+        .Bool { on } => out.push_bytes(if on { "true" } else { "false" })
+        .Num { x } => number_text(x, mut out)
+        .Name { n } => name_out(n, mut out)
+        .Text { b } => if seal.on {
+            let shut = seal.close(id, 0, b)
+            text_out(shut, mut out)
+        } else { text_out(b, mut out) }
+        .Ref { id: r } => {
+            let to = if now.len() == 0 { r } else if r < now.len() { now[r] } else { 0 }
+            if to == 0 { out.push_bytes(b"null") } else { out.push_bytes("$to 0 R") }
+        }
+        .List { v } => {
+            out.push('[')
+            for i in 0..v.len() {
+                if i > 0 { gap(v[i], mut out) }
+                put_out(v[i], now, mut seal, id, mut out)
+            }
+            out.push(']')
+        }
+        .Dict { d } => pairs_out(d, now, mut seal, id, mut out)
+        .Stream { d, .. } => pairs_out(d, now, mut seal, id, mut out)
+    }
+}
+
+priv fn gap(o: Obj, mut out: Vec<u8>) { match o { .Name { .. } | .Text { .. } | .List { .. } | .Dict { .. } => {}, _ => out.push(' ') } }
+
+priv fn pairs_out(d: Vec<Pair>, now: [u64], mut seal: Seal, id: u64, mut out: Vec<u8>) {
+    out.push_bytes(b"<<")
+    for p in d {
+        if p.val is .Nil { continue }
+        name_out(p.key, mut out)
+        gap(p.val, mut out)
+        put_out(p.val, now, mut seal, id, mut out)
+    }
+    out.push_bytes(b">>")
+}
+
+/// Everything in `o` that refers to something.
+fn refs_in(o: Obj, mut out: Vec<u64>) { match o {
+    .Ref { id } => out.push(id)
+    .List { v } => for x in v { refs_in(x, mut out) }
+    .Dict { d } => for p in d { refs_in(p.val, mut out) }
+    .Stream { d, .. } => for p in d { refs_in(p.val, mut out) }
+    _ => {}
+} }
+
+/// A lock to put on a file: who may open it, who may do everything, and what the first may do.
+pub struct Guard {
+    pub user: Vec<u8> = []
+    pub owner: Vec<u8> = []
+    /// Bits as PDF has them: 4 prints, 8 changes, 16 copies, 32 notes, 256 fills in, 1024 takes
+    /// apart, 2048 prints finely.
+    pub may: u64 = 0xFFC
+    /// 64 bytes nobody can guess.
+    pub seed: Vec<u8> = []
+}
+
+pub struct Way { pub guard: Option<Guard> = .None, pub plain: bool = false }
+
+/// The whole document, only with what's still needed.
+pub fn Doc.save(mut doc: Doc, way: Way) -> Vec<u8> {
+    // Who is still there, from the root on.
+    let now: Vec<u64> = std.Vec.filled<u64>(doc.spots.len(), 0)
+    let order: Vec<u64> = []
+    let todo: Vec<u64> = []
+    refs_in(doc.head.raw(b"Root"), mut todo)
+    refs_in(doc.head.raw(b"Info"), mut todo)
+    let k: u64 = 0
+    while k < todo.len() {
+        let id = todo[k]
+        k += 1
+        if id >= now.len() || now[id] != 0 || doc.spots[id].how == 0 { continue }
+        order.push(id)
+        now[id] = order.len()
+        let o = doc.fetch(id)
+        // How long a stream is gets written anew.
+        refs_in(if o is .Stream { .. } { with(o, b"Length", .Nil) } else { move o }, mut todo)
+        if k > 65536 {
+            todo = todo[k..todo.len()].to_vec()
+            k = 0
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(doc.data.len() + 4096)
+    let seal = Seal.none()
+    let lock_dict: Obj = .Nil
+    if way.guard is .Some(g) {
+        let (l, d) = lock_of(g)
+        seal = Seal { on: true, lock: move l, seed: g.seed.clone(), n: 0 }
+        lock_dict = move d
+    }
+    out.push_bytes(if way.guard is .Some(_) { b"%PDF-2.0\n" } else { b"%PDF-1.7\n" })
+    out.push_bytes([37, 226, 227, 207, 211, 10])
+    let n = order.len()
+    // Where each is: in the file, or the second number in the first one's bunch.
+    let spots: Vec<Spot> = std.Vec.filled<Spot>(n + 1, Spot { how: 0, a: 0, b: 0 })
+    let bunch: Vec<u64> = []
+    let nobody = Seal.none()
+    for i in 0..n {
+        let o = doc.fetch(order[i])
+        let whole = o is .Stream { .. }
+        if !whole && !way.plain {
+            bunch.push(i)
+            continue
+        }
+        spots[i + 1] = Spot { how: 1, a: out.len(), b: 0 }
+        out.push_bytes("${i + 1} 0 obj\n")
+        if whole { doc.stream_out(o, now, mut seal, i + 1, mut out) } else { put_out(o, now, mut seal, i + 1, mut out) }
+        out.push_bytes(b"\nendobj\n")
+    }
+    let next = n + 1
+    let at: u64 = 0
+    while at < bunch.len() {
+        let till = std.num.min(at + 200, bunch.len())
+        let (heads, body): (Vec<u8>, Vec<u8>) = ([], [])
+        for j in at..till {
+            let i = bunch[j]
+            spots[i + 1] = Spot { how: 2, a: next, b: j - at }
+            heads.push_bytes("${i + 1} ${body.len()} ")
+            put_out(doc.fetch(order[i]), now, mut nobody, 0, mut body)
+            body.push(10)
+        }
+        let first = heads.len()
+        heads.push_bytes(body)
+        spots.push(Spot { how: 1, a: out.len(), b: 0 })
+        out.push_bytes("$next 0 obj\n")
+        raw_out(dict_of([("Type", name_of(b"ObjStm")), ("N", num_of((till - at).to_f64())), ("First", num_of(first.to_f64()))]), heads, mut seal, next, mut out)
+        out.push_bytes(b"\nendobj\n")
+        next += 1
+        at = till
+    }
+    let head: Vec<(str, Obj)> = []
+    for key in ["Root", "Info"] { if doc.head.raw(std.bytes.of_str(key)) is .Ref { id } { if id < now.len() && now[id] != 0 { head.push((key.clone(), ref_to(now[id]))) } } }
+    let mark = std.crypto.sha256(out)
+    let ids: Obj = .List { v: [.Text { b: mark[0..16].to_vec() }, .Text { b: mark[16..32].to_vec() }] }
+    let old = doc.head.raw(b"ID").list()
+    if old.len() == 2 { if doc.solve(old[0].clone()).bytes().len() == 16 { ids = .List { v: [doc.solve(old[0].clone()), .Text { b: mark[16..32].to_vec() }] } } }
+    head.push(("ID", move ids))
+    if !lock_dict.is_nil() {
+        spots.push(Spot { how: 1, a: out.len(), b: 0 })
+        out.push_bytes("$next 0 obj\n")
+        put_out(lock_dict, [], mut nobody, 0, mut out)
+        out.push_bytes(b"\nendobj\n")
+        head.push(("Encrypt", ref_to(next)))
+        next += 1
+    }
+    let all: Vec<(u64, Spot)> = []
+    for i in 0..spots.len() { all.push((i, spots[i])) }
+    if way.plain { table_out(all, move head, next, mut out) } else { packed_table_out(all, move head, next, mut out) }
+    out
+}
+
+/// A stream object, locked if need be.
+priv fn Doc.stream_out(mut doc: Doc, o: Obj, now: [u64], mut seal: Seal, id: u64, mut out: Vec<u8>) {
+    let bytes = doc.packed(o)
+    if seal.on { bytes = seal.close(id, 0, bytes) }
+    let d = with(o, b"Length", num_of(bytes.len().to_f64()))
+    put_out(d, now, mut seal, id, mut out)
+    out.push_bytes(b"\nstream\n")
+    out.push_bytes(bytes)
+    out.push_bytes(b"\nendstream")
+}
+
+/// Bytes of ours as a packed stream.
+priv fn raw_out(d: Obj, bytes: [u8], mut seal: Seal, id: u64, mut out: Vec<u8>) {
+    let z = std.compress.deflate.deflate_zlib_level(bytes, 9)
+    if seal.on { z = seal.close(id, 0, z) }
+    let nobody = Seal.none()
+    put_out(with(with(d, b"Filter", name_of(b"FlateDecode")), b"Length", num_of(z.len().to_f64())), [], mut nobody, 0, mut out)
+    out.push_bytes(b"\nstream\n")
+    out.push_bytes(z)
+    out.push_bytes(b"\nendstream")
+}
+
+/// The table in letters that every program can read. `all` is in the order of the numbers.
+priv fn table_out(all: Vec<(u64, Spot)>, move head: Vec<(str, Obj)>, size: u64, mut out: Vec<u8>) {
+    let start = out.len()
+    out.push_bytes(b"xref\n")
+    let i: u64 = 0
+    while i < all.len() {
+        let j = i + 1
+        while j < all.len() && all[j].0 == all[j - 1].0 + 1 { j += 1 }
+        out.push_bytes("${all[i].0} ${j - i}\n")
+        for k in i..j {
+            let s = all[k].1
+            let t = "${s.a}"
+            while t.len() < 10 { t = "0$t" }
+            out.push_bytes(if s.how == 1 { "$t 00000 n \n" } else { "0000000000 65535 f \n" })
+        }
+        i = j
+    }
+    head.push(("Size", num_of(size.to_f64())))
+    out.push_bytes(b"trailer\n")
+    let nobody = Seal.none()
+    put_out(dict_of(move head), [], mut nobody, 0, mut out)
+    out.push_bytes("\nstartxref\n$start\n%%EOF\n")
+}
+
+/// The table as a stream, which is itself the last object.
+priv fn packed_table_out(move all: Vec<(u64, Spot)>, move head: Vec<(str, Obj)>, own: u64, mut out: Vec<u8>) {
+    let start = out.len()
+    all.push((own, Spot { how: 1, a: start, b: 0 }))
+    let rows: Vec<u8> = []
+    let parts: Vec<Obj> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let j = i + 1
+        while j < all.len() && all[j].0 == all[j - 1].0 + 1 { j += 1 }
+        parts.push(num_of(all[i].0.to_f64()))
+        parts.push(num_of((j - i).to_f64()))
+        for k in i..j {
+            let s = all[k].1
+            rows.push(s.how)
+            for b in 0..5u64 { rows.push((s.a >> (32 - 8 * b) & 255).to_u8()) }
+            rows.push((s.b >> 8 & 255).to_u8())
+            rows.push((s.b & 255).to_u8())
+        }
+        i = j
+    }
+    // Each row less the one above packs much better.
+    let less: Vec<u8> = []
+    for r in 0..rows.len() / 8 {
+        less.push(2)
+        for c in 0..8u64 { less.push(((rows[r * 8 + c].to_u32() + 256 - (if r > 0 { rows[r * 8 + c - 8].to_u32() } else { 0 })) & 255).to_u8()) }
+    }
+    head.push(("Type", name_of(b"XRef")))
+    head.push(("W", nums_of([1.0, 5.0, 2.0])))
+    head.push(("Index", .List { v: move parts }))
+    head.push(("Size", num_of((own + 1).to_f64())))
+    head.push(("DecodeParms", dict_of([("Predictor", num_of(12.0)), ("Columns", num_of(8.0))])))
+    out.push_bytes("$own 0 obj\n")
+    let nobody = Seal.none()
+    raw_out(dict_of(move head), less, mut nobody, 0, mut out)
+    out.push_bytes("\nendobj\nstartxref\n$start\n%%EOF\n")
+}
+
+/// The file as it was, with what changed behind it. Signatures on it stay whole.
+pub fn Doc.append(mut doc: Doc, seed: [u8]) -> Vec<u8> {
+    if doc.rebuilt || doc.start == 0 { return doc.save(Way {}) }
+    let out = owned(doc.data[0..doc.base])
+    if out.len() > 0 && out[out.len() - 1] != 10 { out.push(10) }
+    let seal = Seal.none()
+    if doc.lock is .Some(l) { seal = Seal { on: true, lock: l.clone(), seed: seed.to_vec(), n: 0 } }
+    let all: Vec<(u64, Spot)> = []
+    for id in 1..doc.spots.len() {
+        if doc.spots[id].how != 3 { continue }
+        all.push((id, Spot { how: 1, a: out.len(), b: 0 }))
+        out.push_bytes("$id 0 obj\n")
+        let o = doc.fetch(id)
+        if o is .Stream { .. } { doc.stream_out(o, [], mut seal, id, mut out) } else { put_out(o, [], mut seal, id, mut out) }
+        out.push_bytes(b"\nendobj\n")
+    }
+    let head: Vec<(str, Obj)> = [("Prev", num_of(doc.start.to_f64()))]
+    for key in ["Root", "Info", "ID", "Encrypt"] {
+        let o = doc.head.raw(std.bytes.of_str(key))
+        if !o.is_nil() { head.push((key.clone(), move o)) }
+    }
+    let p = skip_space(doc.data, doc.start)
+    if p + 4 <= doc.base && doc.data[p..(p + 4)] == b"xref" { table_out(all, move head, doc.spots.len(), mut out) } else { packed_table_out(move all, move head, doc.spots.len(), mut out) }
+    out
+}
+
+priv fn picked(seed: [u8], n: u64) -> Vec<u8> {
+    let s = seed.to_vec()
+    s.push(n.to_u8())
+    let h = std.crypto.sha256(s)
+    h[0..32].to_vec()
+}
+
+/// What unlocks a file with these passwords, and what the file says about it: AES with 256 bits, as
+/// PDF 2.0 has it.
+priv fn lock_of(g: Guard) -> (Lock, Obj) {
+    let key = picked(g.seed, 1)
+    let salts = picked(g.seed, 2)
+    let none = std.Vec.zeroed_u8(16)
+    let empty: Vec<u8> = []
+    let user = g.user[0..std.num.min(g.user.len(), 127)].to_vec()
+    // Without one of its own the owner's is one nobody has.
+    let owner = if g.owner.len() == 0 { picked(g.seed, 3) } else { g.owner[0..std.num.min(g.owner.len(), 127)].to_vec() }
+    let u = hash5(user, salts[0..8], empty, 6)
+    u.push_bytes(salts[0..16])
+    let ue = Aes.new(hash5(user, salts[8..16], empty, 6)).lock_chain(none, key)
+    let o = hash5(owner, salts[16..24], u, 6)
+    o.push_bytes(salts[16..32])
+    let oe = Aes.new(hash5(owner, salts[24..32], u, 6)).lock_chain(none, key)
+    // Bits nobody uses are set.
+    let p = (g.may & 0xF3C) | 0xFFFF_F0C0
+    let perms: Vec<u8> = []
+    for i in 0..4u64 { perms.push((p >> (8 * i) & 255).to_u8()) }
+    perms.push_bytes([255, 255, 255, 255, 'T', 'a', 'd', 'b'])
+    perms.push_bytes(salts[4..8])
+    let sealed = Aes.new(key).lock_chain(none, perms)
+    let cf = dict_of([("StdCF", dict_of([("CFM", name_of(b"AESV3")), ("AuthEvent", name_of(b"DocOpen")), ("Length", num_of(32.0))]))])
+    let d = dict_of([("Filter", name_of(b"Standard")), ("V", num_of(5.0)), ("R", num_of(6.0)), ("Length", num_of(256.0)), ("CF", move cf), ("StmF", name_of(b"StdCF")), ("StrF", name_of(b"StdCF")), ("O", .Text { b: move o }), ("U", .Text { b: move u }), ("OE", .Text { b: move oe }), ("UE", .Text { b: move ue }), ("P", num_of(p.to_f64() - 4294967296.0)), ("Perms", .Text { b: move sealed })])
+    (Lock { how: .Aes256, key: move key, plain_meta: false }, move d)
+}
+
+/// Whether it's locked, and what whoever opened it may do with it.
+pub fn Doc.may(mut doc: Doc) -> Option<u64> {
+    let e = doc.top(b"Encrypt")
+    if e.is_nil() { return .None }
+    let p = doc.at(e, b"P").num(-1.0).to_i64()
+    .Some((p & 0xFFF).to_u64())
+}

@@ -1,0 +1,373 @@
+/// Forms: which fields a document has, filling them in, making new ones.
+namespace paper
+
+@derive(Copy, Eq, Show)
+pub enum Ask { Words, Check, Radio, Pick, List, Push, Sign }
+
+/// A place on a page that asks for something. `on`: for boxes, what stands for "yes".
+pub struct Field {
+    pub id: u64, pub page: u64, pub name: str, pub label: str, pub ask: Ask
+    pub x: f64, pub y: f64, pub w: f64, pub h: f64
+    pub value: str, pub on: str, pub choices: Vec<(str, str)>
+    pub many_lines: bool, pub fixed: bool, pub needed: bool, pub secret: bool, pub comb: bool, pub longest: u64
+    /// The object that holds the value: this one, or the one above it.
+    root: u64
+}
+
+/// Every field of the document, in the order of the pages.
+pub fn Doc.fields(mut doc: Doc) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let root = doc.top(b"Root")
+    if doc.at(root, b"AcroForm").is_nil() { return move out }
+    for n in 0..doc.pages.len() {
+        let dict = doc.pages[n].dict.clone()
+        for x in doc.at(dict, b"Annots").list() {
+            let id = match x { .Ref { id } => id, _ => { continue } }
+            let a = doc.fetch(id)
+            if !doc.at(a, b"Subtype").is_name(b"Widget") { continue }
+            if doc.field(n, id, a) is .Some(f) { out.push(move f) }
+        }
+    }
+    move out
+}
+
+priv fn Doc.field(mut doc: Doc, n: u64, id: u64, a: Obj) -> Option<Field> {
+    let kind = doc.from_above(a, b"FT").bytes()
+    let flags = doc.from_above(a, b"Ff").whole(0)
+    let ask: Ask = match std.text.from_utf8_lossy(kind) {
+        "Tx" => .Words
+        "Btn" => if flags >> 16 & 1 != 0 { .Push } else if flags >> 15 & 1 != 0 { .Radio } else { .Check }
+        "Ch" => if flags >> 17 & 1 != 0 { .Pick } else { .List }
+        "Sig" => .Sign
+        _ => { return .None }
+    }
+    // Its whole name, and who holds the value.
+    let name = ""
+    let (o, holder, at) = (a.clone(), id, id)
+    for _ in 0..20 {
+        let t = o.raw(b"T")
+        if !t.is_nil() {
+            let part = words(doc.solve(move t).bytes())
+            if name == "" { holder = at }
+            name = if name == "" { part } else { "$part.$name" }
+        }
+        let up = o.raw(b"Parent")
+        match up {
+            .Ref { id: p } => {
+                o = doc.fetch(p)
+                at = p
+            }
+            _ => break
+        }
+    }
+    let r = doc.nums(a, b"Rect")
+    if r.len() < 4 { return .None }
+    let q = doc.rect_out(n, [r[0], r[1], r[2], r[3]])
+    let value = doc.from_above(a, b"V")
+    let said = match value { .List { v } => if v.len() > 0 { lined(doc.solve(v[0].clone()).bytes()) } else { "" }, .Name { n: x } => std.text.from_utf8_lossy(x), .Stream { .. } => {
+        let (d, _) = doc.unpack(value)
+        lined(d)
+    }, x => lined(x.bytes()) }
+    let on = ""
+    if ask == .Check || ask == .Radio {
+        let look = doc.at(a, b"AP")
+        let all = doc.at(look, b"N")
+        if all is .Dict { d } { for p in d { if p.key.view_of() != b"Off" { on = std.text.from_utf8_lossy(p.key) } } }
+        if on == "" { on = "Yes" }
+        // What this one shows counts.
+        let state = doc.at(a, b"AS").bytes()
+        if state.len() > 0 && ask == .Check { said = std.text.from_utf8_lossy(state) }
+        if said == "" { said = "Off" }
+    }
+    let choices: Vec<(str, str)> = []
+    for x in doc.from_above(a, b"Opt").list() {
+        let y = doc.solve(x.clone())
+        if y is .List { v } { if v.len() >= 2 { choices.push((words(doc.solve(v[0].clone()).bytes()), words(doc.solve(v[1].clone()).bytes()))) } } else {
+            let s = words(y.bytes())
+            choices.push((s.clone(), s.clone()))
+        }
+    }
+    let label = words(doc.from_above(a, b"TU").bytes())
+    .Some(Field { id, page: n, name: move name, label, ask, x: q[0], y: q[1], w: q[2], h: q[3], value: move said, on: move on, choices: move choices, many_lines: flags >> 12 & 1 != 0, fixed: flags & 1 != 0, needed: flags & 2 != 0, secret: flags >> 13 & 1 != 0, comb: flags >> 24 & 1 != 0, longest: doc.from_above(a, b"MaxLen").whole(0), root: holder })
+}
+
+/// Fields have much from those above them.
+fn Doc.from_above(mut doc: Doc, a: Obj, key: [u8]) -> Obj {
+    let had = doc.inherited(a, key)
+    doc.solve(move had)
+}
+
+/// Fills in a field, everywhere it stands. False when there's no such field or it takes no such value.
+pub fn Doc.fill(mut doc: Doc, name: str, value: str) -> bool needs { std.os.Libc } {
+    let all = doc.fields()
+    let done = false
+    for f in all { if f.name == name && f.ask != .Push && f.ask != .Sign {
+        match f.ask {
+            .Check | .Radio => {
+                let yes = value == f.on || (f.ask == .Check && (value == "yes" || value == "on" || value == "true" || value == "1" || value == "Yes"))
+                let state = if yes { f.on.clone() } else { "Off" }
+                // One of several radio buttons that isn't meant.
+                let a = doc.fetch(f.id)
+                doc.look_box(f, mut a)
+                a = with(a, b"AS", name_of(std.bytes.of_str(state)))
+                if f.root == f.id { a = with(a, b"V", name_of(std.bytes.of_str(state))) }
+                doc.put(f.id, move a)
+                if f.root != f.id && (yes || value == "Off" || value == "") {
+                    let r = doc.fetch(f.root)
+                    doc.put(f.root, with(r, b"V", name_of(std.bytes.of_str(state))))
+                }
+                if yes || value == "Off" || value == "" || value == "no" { done = true }
+            }
+            _ => {
+                let kept = value.clone()
+                if f.ask != .Words { for c in f.choices { if c.1 == value { kept = c.0.clone() } } }
+                if f.longest > 0 && f.ask == .Words {
+                    let cut = ""
+                    let n: u64 = 0
+                    for c in value.chars() {
+                        if n < f.longest { cut.push_char(c) }
+                        n += 1
+                    }
+                    kept = move cut
+                }
+                let r = doc.fetch(f.root)
+                doc.put(f.root, with(with(r, b"V", said(kept)), b"I", .Nil))
+                doc.look_words(f, kept)
+                done = true
+            }
+        }
+    } }
+    if done { doc.look_is_ours() }
+    done
+}
+
+/// The looks are made here: nobody needs to make them again.
+priv fn Doc.look_is_ours(mut doc: Doc) {
+    let (id, form) = doc.form()
+    let had = !form.raw(b"NeedAppearances").is_nil() || !form.raw(b"XFA").is_nil()
+    if had { doc.put(id, with(with(form, b"NeedAppearances", .Nil), b"XFA", .Nil)) }
+}
+
+/// Makes the look of a field with words in it.
+priv fn Doc.look_words(mut doc: Doc, f: Field, value: str) needs { std.os.Libc } {
+    let a = doc.fetch(f.id)
+    let da = doc.from_above(a, b"DA").bytes()
+    if da.len() == 0 {
+        let root = doc.top(b"Root")
+        let form = doc.at(root, b"AcroForm")
+        da = doc.at(form, b"DA").bytes()
+    }
+    let (size, c, name) = look_of(da)
+    let text = value.clone()
+    for o in f.choices { if o.0 == value { text = o.1.clone() } }
+    if f.secret {
+        let stars = ""
+        for _ in value.chars() { stars.push("•") }
+        text = move stars
+    }
+    let family: Family = if holds(name, b"Ti") || holds(name, b"imes") { .Feet } else if holds(name, b"Co") || holds(name, b"our") { .Even } else { .Plain }
+    let files = face_file(family, holds(name, b"Bold") || holds(name, b"Bd"), false)
+    let Some(h) = doc.hand(files, text) else { return }
+    let h = move h
+    let side = doc.from_above(a, b"Q").whole(0)
+    let mk = doc.at(a, b"MK")
+    let bs = doc.at(a, b"BS")
+    let edge = if doc.nums(mk, b"BC").len() > 0 { doc.at(bs, b"W").num(1.0) } else { 0.0 }
+    let s = Script.new()
+    if colour(doc.nums(mk, b"BG")) is .Some(b) {
+        s.ink(b, false)
+        s.op([0.0, 0.0, f.w, f.h], "re")
+        s.op([], "f")
+    }
+    if edge > 0.0 { if colour(doc.nums(mk, b"BC")) is .Some(b) {
+        s.ink(b, true)
+        s.op([edge], "w")
+        s.op([edge / 2.0, edge / 2.0, f.w - edge, f.h - edge], "re")
+        s.op([], "S")
+    } }
+    let pad = std.num.max(edge * 2.0, 2.0)
+    let room = std.num.max(f.w - 2.0 * pad, 1.0)
+    s.out.push_bytes(b"/Tx BMC\nq\n")
+    s.op([edge, edge, f.w - 2.0 * edge, f.h - 2.0 * edge], "re")
+    s.op([], "W n")
+    s.ink(c, false)
+    // As large as fits, when it doesn't say how large.
+    if size <= 0.0 {
+        size = if f.many_lines { 12.0 } else { clamp(f.h * 0.68, 4.0, 14.0) }
+        if f.many_lines { while size > 4.0 && h.lines(text, size, room).len().to_f64() * size * 1.16 > f.h - 2.0 * pad { size -= 0.5 } } else {
+            let w = h.wide(text)
+            if w * size > room { size = std.num.max(room / w, 4.0) }
+        }
+    }
+    let up = (h.f.ascent / h.f.units).to_f64() * size
+    let down = (h.f.descent / h.f.units).to_f64().abs() * size
+    if f.comb && f.longest > 0 {
+        let cell = f.w / f.longest.to_f64()
+        let i: u64 = 0
+        for ch in text.chars() {
+            let one = ""
+            one.push_char(ch)
+            s.write(mut h, "F", [one], size, i.to_f64() * cell, (f.h + up + down) / 2.0, cell, 1, size)
+            i += 1
+        }
+    } else if f.many_lines {
+        let l = h.lines(text, size, room)
+        s.write(mut h, "F", l, size, pad, f.h - pad, room, side, size * 1.16)
+    } else if f.ask == .List {
+        // All of them, with the one that's picked marked.
+        let top = f.h - pad
+        for o in f.choices {
+            if top < 0.0 { break }
+            if o.0 == value {
+                s.op([0.6, 0.75, 0.86], "rg")
+                s.op([edge, top - size * 1.16, f.w - 2.0 * edge, size * 1.16], "re")
+                s.op([], "f")
+                s.ink(c, false)
+            }
+            s.write(mut h, "F", [o.1.clone()], size, pad, top, room, side, size)
+            top -= size * 1.16
+        }
+    } else { s.write(mut h, "F", [text], size, pad, (f.h + up + down) / 2.0, room, side, size) }
+    s.out.push_bytes(b"Q\nEMC\n")
+    let ap = doc.look(f.page, f.w, f.h, s.out, [("Font", dict_of([("F", ref_to(h.id))]))], false)
+    h.close(mut doc)
+    let a = doc.fetch(f.id)
+    doc.put(f.id, with(a, b"AP", dict_of([("N", ref_to(ap))])))
+}
+
+/// A box that has no look for "yes" gets one.
+priv fn Doc.look_box(mut doc: Doc, f: Field, mut a: Obj) {
+    let look = doc.at(a, b"AP")
+    let n = doc.at(look, b"N")
+    if !doc.at(n, std.bytes.of_str(f.on)).is_nil() { return }
+    let on = doc.look(f.page, f.w, f.h, tick(f, true), [], false)
+    let off = doc.look(f.page, f.w, f.h, tick(f, false), [], false)
+    let d: Vec<(str, Obj)> = [(f.on.clone(), ref_to(on)), ("Off", ref_to(off))]
+    a = with(a, b"AP", dict_of([("N", dict_of(move d))]))
+}
+
+priv fn tick(f: Field, on: bool) -> Vec<u8> {
+    let s = Script.new()
+    s.op([1.0, 1.0, 1.0], "rg")
+    s.op([0.25, 0.25, 0.25], "RG")
+    s.op([1.0], "w")
+    let round = f.ask == .Radio
+    if round { s.oval(0.5, 0.5, f.w - 1.0, f.h - 1.0) } else { s.rounded(0.5, 0.5, f.w - 1.0, f.h - 1.0, std.num.min(f.h * 0.16, 3.0)) }
+    s.op([], "B")
+    if on {
+        s.op([0.08, 0.08, 0.08], "rg")
+        s.op([0.08, 0.08, 0.08], "RG")
+        if round {
+            s.oval(f.w * 0.28, f.h * 0.28, f.w * 0.44, f.h * 0.44)
+            s.op([], "f")
+        } else {
+            s.op([f.h * 0.12], "w")
+            s.op([1.0], "J")
+            s.op([1.0], "j")
+            s.op([f.w * 0.24, f.h * 0.52], "m")
+            s.op([f.w * 0.43, f.h * 0.30], "l")
+            s.op([f.w * 0.77, f.h * 0.72], "l")
+            s.op([], "S")
+        }
+    }
+    s.out
+}
+
+/// Empties every field, or gives it what it had at the start.
+pub fn Doc.reset(mut doc: Doc) needs { std.os.Libc } {
+    let names: Vec<str> = []
+    for f in doc.fields() { if !names.contains(f.name) { names.push(f.name.clone()) } }
+    for n in names {
+        let start = ""
+        for f in doc.fields() { if f.name == n {
+            let a = doc.fetch(f.id)
+            let d = doc.from_above(a, b"DV")
+            if !d.is_nil() { start = if d is .Name { n: x } { std.text.from_utf8_lossy(x) } else { lined(d.bytes()) } }
+            break
+        } }
+        let _ = doc.fill(n, start)
+    }
+}
+
+/// Makes a new field on page `n`. Radio buttons of the same name belong together.
+pub fn Doc.new_field(mut doc: Doc, n: u64, ask: Ask, name: str, at: [f64; 4], choices: Vec<str>, many_lines: bool) -> u64 needs { std.os.Libc } {
+    if n >= doc.pages.len() { return 0 }
+    let (_, _) = doc.form()
+    let (kind, flags): (str, u64) = match ask { .Words => ("Tx", if many_lines { 1 << 12 } else { 0 }), .Check => ("Btn", 0), .Radio => ("Btn", 1 << 15 | 1 << 14), .Push => ("Btn", 1 << 16), .Pick => ("Ch", 1 << 17), .List => ("Ch", 0), .Sign => ("Sig", 0) }
+    let d: Vec<(str, Obj)> = [("Type", name_of(b"Annot")), ("Subtype", name_of(b"Widget")), ("F", num_of(4.0)), ("P", ref_to(doc.pages[n].id)), ("Rect", nums_of(doc.rect_in(n, at)))]
+    let own: Vec<(str, Obj)> = [("FT", name_of(std.bytes.of_str(kind))), ("T", said(name)), ("Ff", num_of(flags.to_f64())), ("DA", .Text { b: b"/Helv 0 Tf 0 g".to_vec() })]
+    if choices.len() > 0 && (ask == .Pick || ask == .List) {
+        let v: Vec<Obj> = []
+        for c in choices { v.push(said(c)) }
+        own.push(("Opt", .List { v: move v }))
+    }
+    if ask != .Radio && ask != .Check && ask != .Sign { d.push(("MK", dict_of([("BC", nums_of([0.55, 0.55, 0.55])), ("BG", nums_of([1.0, 1.0, 1.0]))]))) }
+    // Another button of a group that's there.
+    let group: u64 = 0
+    let count: u64 = 0
+    if ask == .Radio { for f in doc.fields() { if f.name == name && f.ask == .Radio {
+        group = f.root
+        count += 1
+    } } }
+    let id = doc.add(.Nil)
+    let on = if ask == .Radio { if choices.len() > 0 { choices[0].clone() } else { "Choice${count + 1}" } } else { "Yes" }
+    if ask == .Radio {
+        if group == 0 {
+            own.push(("Kids", .List { v: [ref_to(id)] }))
+            own.push(("V", name_of(b"Off")))
+            group = doc.add(dict_of(move own))
+            doc.join_fields(group)
+        } else {
+            let g = doc.fetch(group)
+            let kids = doc.at(g, b"Kids").list()
+            kids.push(ref_to(id))
+            doc.put(group, with(g, b"Kids", .List { v: move kids }))
+        }
+        d.push(("Parent", ref_to(group)))
+    } else {
+        for p in own { d.push((p.0.clone(), p.1.clone())) }
+        doc.join_fields(id)
+    }
+    if ask == .Radio || ask == .Check { d.push(("AS", name_of(b"Off"))) }
+    let a = dict_of(move d)
+    let f = Field { id, page: n, name: name.clone(), label: "", ask, x: at[0], y: at[1], w: at[2], h: at[3], value: "", on, choices: [], many_lines, fixed: false, needed: false, secret: false, comb: false, longest: 0, root: if group == 0 { id } else { group } }
+    if ask == .Radio || ask == .Check { doc.look_box(f, mut a) }
+    doc.put(id, move a)
+    if ask == .Words || ask == .Pick || ask == .List || ask == .Push {
+        for c in choices { f.choices.push((c.clone(), c.clone())) }
+        doc.look_words(f, if ask == .Push { name.clone() } else { "" })
+    }
+    doc.hang(n, id)
+    id
+}
+
+priv fn Doc.join_fields(mut doc: Doc, id: u64) {
+    let (form_id, form) = doc.form()
+    let all = doc.at(form, b"Fields").list()
+    all.push(ref_to(id))
+    let form = with(form, b"Fields", .List { v: move all })
+    if form.raw(b"DR").is_nil() {
+        let font = dict_of([("Type", name_of(b"Font")), ("Subtype", name_of(b"Type1")), ("BaseFont", name_of(b"Helvetica")), ("Encoding", name_of(b"WinAnsiEncoding"))])
+        form = with(form, b"DR", dict_of([("Font", dict_of([("Helv", ref_to(doc.add(move font)))]))]))
+        form = with(form, b"DA", .Text { b: b"/Helv 0 Tf 0 g".to_vec() })
+    }
+    doc.put(form_id, move form)
+}
+
+/// Takes a field away: from its page, and from the form.
+pub fn Doc.drop_field(mut doc: Doc, n: u64, id: u64) {
+    let a = doc.fetch(id)
+    let gone = id
+    if a.raw(b"Parent") is .Ref { id: p } {
+        let up = doc.fetch(p)
+        let kids: Vec<Obj> = []
+        for k in doc.at(up, b"Kids").list() { if k is .Ref { id: i } { if i != id { kids.push(k.clone()) } } }
+        if kids.len() == 0 { gone = p }
+        doc.put(p, with(up, b"Kids", .List { v: move kids }))
+    }
+    doc.drop_note(n, id)
+    let (form_id, form) = doc.form()
+    let left: Vec<Obj> = []
+    for f in doc.at(form, b"Fields").list() { if f is .Ref { id: i } { if i != gone { left.push(f.clone()) } } }
+    doc.put(form_id, with(form, b"Fields", .List { v: move left }))
+}

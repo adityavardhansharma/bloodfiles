@@ -1,0 +1,414 @@
+/// The pages as a stack of paper: turned, taken out, put elsewhere, cut, and brought from other
+/// documents.
+namespace paper
+
+/// From points in the file to points on the page as it's seen, `s` times as large.
+fn Page.base(p: Page, s: f64) -> Turn { match p.turn {
+    0 => Turn { a: s, b: 0.0, c: 0.0, d: -s, e: -p.x * s, f: (p.y + p.h) * s }
+    1 => Turn { a: 0.0, b: s, c: s, d: 0.0, e: -p.y * s, f: -p.x * s }
+    2 => Turn { a: -s, b: 0.0, c: 0.0, d: s, e: (p.x + p.w) * s, f: -p.y * s }
+    _ => Turn { a: 0.0, b: -s, c: -s, d: 0.0, e: (p.y + p.h) * s, f: (p.x + p.w) * s }
+} }
+
+/// The other way: from what's seen to what's in the file.
+fn Doc.inside(doc: Doc, n: u64) -> Turn { doc.pages[n].base(1.0).back() ?? SAME }
+
+/// A rectangle seen on page `n` as the file has it: left, bottom, right, top.
+fn Doc.rect_in(doc: Doc, n: u64, r: [f64; 4]) -> [f64; 4] {
+    let t = doc.inside(n)
+    let (a, b) = (t.of64(r[0], r[1]), t.of64(r[0] + r[2], r[1] + r[3]))
+    [std.num.min(a.0, b.0), std.num.min(a.1, b.1), std.num.max(a.0, b.0), std.num.max(a.1, b.1)]
+}
+
+/// And back: left, top, width, height.
+fn Doc.rect_out(doc: Doc, n: u64, r: [f64; 4]) -> [f64; 4] {
+    let t = doc.pages[n].base(1.0)
+    let (a, b) = (t.of64(r[0], r[1]), t.of64(r[2], r[3]))
+    [std.num.min(a.0, b.0), std.num.min(a.1, b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs()]
+}
+
+fn Turn.of64(t: Turn, x: f64, y: f64) -> (f64, f64) { (x * t.a + y * t.c + t.e, x * t.b + y * t.d + t.f) }
+
+/// The box around a box that was moved.
+fn Turn.around(t: Turn, b: [f64; 4]) -> [f64; 4] {
+    let (x0, y0, x1, y1): (f64, f64, f64, f64) = (1.0e12, 1.0e12, -1.0e12, -1.0e12)
+    for i in 0..4u64 {
+        let (u, v) = t.of64(b[(i & 1) * 2], b[(i & 2) + 1])
+        x0 = std.num.min(x0, u)
+        x1 = std.num.max(x1, u)
+        y0 = std.num.min(y0, v)
+        y1 = std.num.max(y1, v)
+    }
+    [x0, y0, x1, y1]
+}
+
+/// What a page has under `key`, or what it has from the branches it hangs on.
+fn Doc.inherited(mut doc: Doc, page: Obj, key: [u8]) -> Obj {
+    let o = page.clone()
+    for _ in 0..60 {
+        let x = o.raw(key)
+        if !x.is_nil() { return x }
+        o = doc.at(o, b"Parent")
+        if o.is_nil() { break }
+    }
+    .Nil
+}
+
+/// Changes the dictionary of page `n`, and what's known of it.
+fn Doc.page_put(mut doc: Doc, n: u64, move o: Obj) {
+    let id = doc.pages[n].id
+    doc.pages[n].dict = o.clone()
+    doc.put(id, move o)
+}
+
+/// Lays the pages in this order, all on one branch.
+priv fn Doc.stack(mut doc: Doc, ids: Vec<u64>) {
+    let root_id = match doc.head.raw(b"Root") { .Ref { id } => id, _ => 0 }
+    let root = doc.fetch(root_id)
+    let top = match root.raw(b"Pages") { .Ref { id } => id, _ => doc.add(.Nil) }
+    let kids: Vec<Obj> = []
+    for id in ids {
+        kids.push(ref_to(id))
+        let o = doc.fetch(id)
+        if o.raw(b"Parent") is .Ref { id: p } { if p == top { continue } }
+        for key in ["Resources", "MediaBox", "CropBox", "Rotate"] {
+            let k = std.bytes.of_str(key)
+            if o.raw(k).is_nil() {
+                let had = doc.inherited(o, k)
+                o = with(o, k, move had)
+            }
+        }
+        doc.put(id, with(o, b"Parent", ref_to(top)))
+    }
+    let long = kids.len().to_f64()
+    let was = doc.fetch(top)
+    let now: Vec<(str, Obj)> = [("Type", name_of(b"Pages")), ("Kids", .List { v: move kids }), ("Count", num_of(long))]
+    for key in ["Resources", "MediaBox", "CropBox", "Rotate"] {
+        let x = was.raw(std.bytes.of_str(key))
+        if !x.is_nil() { now.push((key.clone(), move x)) }
+    }
+    doc.put(top, dict_of(move now))
+    if !(root.raw(b"Pages") is .Ref { .. }) { doc.put(root_id, with(root, b"Pages", ref_to(top))) }
+    doc.find_pages()
+}
+
+/// The pages in this order. One that comes twice is copied; one that doesn't come is gone.
+pub fn Doc.arrange(mut doc: Doc, order: Vec<u64>) -> bool {
+    let ids: Vec<u64> = []
+    let had: Map<u64, bool> = Map.new()
+    for n in order {
+        if n >= doc.pages.len() { return false }
+        let id = doc.pages[n].id
+        if had.contains(n) || id == 0 {
+            // Its notes are its own, too.
+            let o = doc.pages[n].dict.clone()
+            let notes: Vec<Obj> = []
+            for x in doc.at(o, b"Annots").list() {
+                let a = doc.solve(x.clone())
+                if doc.at(a, b"Subtype").is_name(b"Widget") { continue }
+                notes.push(ref_to(doc.add(with(with(a, b"P", .Nil), b"Popup", .Nil))))
+            }
+            id = doc.add(with(o, b"Annots", if notes.len() > 0 { .List { v: move notes } } else { .Nil }))
+        }
+        let _ = had.insert(n, true)
+        ids.push(id)
+    }
+    if ids.len() == 0 { return false }
+    doc.stack(ids)
+    true
+}
+
+/// Turns pages by quarters to the right.
+pub fn Doc.turn(mut doc: Doc, pages: Vec<u64>, quarters: u64) {
+    for n in pages { if n < doc.pages.len() {
+        let t = (doc.pages[n].turn + quarters) % 4
+        let o = doc.pages[n].dict.clone()
+        doc.page_put(n, with(o, b"Rotate", num_of((t * 90).to_f64())))
+        doc.pages[n].turn = t
+    } }
+}
+
+/// Shows only this part of a page: left, top, width, height as it's seen. The rest stays in the
+/// file, unless it's blacked out.
+pub fn Doc.crop(mut doc: Doc, n: u64, r: [f64; 4]) {
+    if n >= doc.pages.len() || r[2] < 4.0 || r[3] < 4.0 { return }
+    let b = doc.rect_in(n, r)
+    let o = doc.pages[n].dict.clone()
+    doc.page_put(n, with(o, b"CropBox", nums_of(b)))
+    doc.find_pages()
+}
+
+/// All of the paper again.
+pub fn Doc.uncrop(mut doc: Doc, n: u64) {
+    if n >= doc.pages.len() { return }
+    let o = doc.pages[n].dict.clone()
+    let all = doc.inherited(o, b"MediaBox")
+    doc.page_put(n, with(o, b"CropBox", move all))
+    doc.find_pages()
+}
+
+/// Makes the paper this large, with what's on it in the middle, as large as fits.
+pub fn Doc.resize(mut doc: Doc, n: u64, w: f64, h: f64) {
+    if n >= doc.pages.len() || w < 10.0 || h < 10.0 { return }
+    let (pw, ph) = doc.size(n)
+    let k = std.num.min(w / pw, h / ph)
+    let sideways = doc.pages[n].turn % 2 == 1
+    let (iw, ih) = if sideways { (h, w) } else { (w, h) }
+    let p: view Page = doc.pages[n]
+    let (x, y, ow, oh) = (p.x, p.y, p.w, p.h)
+    let (dx, dy) = ((iw - ow * k) / 2.0 - x * k, (ih - oh * k) / 2.0 - y * k)
+    let head: Vec<u8> = b"q ".to_vec()
+    for v in [k, 0.0, 0.0, k, dx, dy] {
+        number_text(v, mut head)
+        head.push(' ')
+    }
+    head.push_bytes(b"cm\n")
+    doc.around(n, head, b"\nQ\n")
+    // Notes go along.
+    let t = Turn { a: k, b: 0.0, c: 0.0, d: k, e: dx, f: dy }
+    let o = doc.pages[n].dict.clone()
+    for a in doc.at(o, b"Annots").list() { if a is .Ref { id } {
+        let note = doc.fetch(id)
+        for key in ["Rect", "QuadPoints", "L", "Vertices"] {
+            let kb = std.bytes.of_str(key)
+            let v = doc.nums(note, kb)
+            if v.len() < 2 { continue }
+            for i in 0..v.len() / 2 {
+                let q = t.of64(v[2 * i], v[2 * i + 1])
+                v[2 * i] = q.0
+                v[2 * i + 1] = q.1
+            }
+            note = with(note, kb, nums_of(v))
+        }
+        doc.put(id, move note)
+    } }
+    let box = nums_of([0.0, 0.0, iw, ih])
+    doc.page_put(n, with(with(o, b"MediaBox", box.clone()), b"CropBox", move box))
+    doc.find_pages()
+}
+
+/// An empty page before page `at`.
+pub fn Doc.blank(mut doc: Doc, at: u64, w: f64, h: f64) {
+    let id = doc.add(dict_of([("Type", name_of(b"Page")), ("MediaBox", nums_of([0.0, 0.0, w, h])), ("Resources", dict_of([]))]))
+    let ids: Vec<u64> = []
+    for i in 0..doc.pages.len() {
+        if i == at { ids.push(id) }
+        ids.push(doc.pages[i].id)
+    }
+    if at >= doc.pages.len() { ids.push(id) }
+    doc.stack(ids)
+}
+
+/// A document of nothing but one empty page.
+pub fn empty(w: f64, h: f64) -> Doc {
+    let d = Doc { data: b"%PDF-1.7\n".to_vec(), spots: [], head: .Nil, bunches: [], lock: .None, rebuilt: true, pages: [], off: [] }
+    let page = doc_page(w, h)
+    let _ = d.add(.Nil)
+    d.put(1, dict_of([("Type", name_of(b"Catalog")), ("Pages", ref_to(2))]))
+    d.put(2, dict_of([("Type", name_of(b"Pages")), ("Kids", .List { v: [ref_to(3)] }), ("Count", num_of(1.0))]))
+    d.put(3, with(page, b"Parent", ref_to(2)))
+    d.head = dict_of([("Root", ref_to(1))])
+    d.find_pages()
+    d
+}
+
+priv fn doc_page(w: f64, h: f64) -> Obj { dict_of([("Type", name_of(b"Page")), ("MediaBox", nums_of([0.0, 0.0, w, h])), ("Resources", dict_of([]))]) }
+
+/// Copies something from another document, with all it refers to. `known`: old numbers to new ones.
+fn Doc.bring(mut doc: Doc, mut from: Doc, o: Obj, mut known: Map<u64, u64>) -> Obj {
+    let todo: Vec<(u64, u64)> = []
+    let out = doc.brought(mut from, o, mut known, mut todo)
+    while todo.len() > 0 {
+        let (old, new) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let x = from.fetch(old)
+        // Another page isn't taken along because something points at it.
+        if x.raw(b"Type").is_name(b"Page") || x.raw(b"Type").is_name(b"Pages") { continue }
+        let y = doc.brought(mut from, x, mut known, mut todo)
+        doc.put(new, move y)
+    }
+    out
+}
+
+priv fn Doc.brought(mut doc: Doc, mut from: Doc, o: Obj, mut known: Map<u64, u64>, mut todo: Vec<(u64, u64)>) -> Obj { match o {
+    .Ref { id } => {
+        let new = known.get(id) ?? 0
+        if new == 0 {
+            new = doc.add(.Nil)
+            let _ = known.insert(id, new)
+            todo.push((id, new))
+        }
+        ref_to(new)
+    }
+    .List { v } => {
+        let out: Vec<Obj> = []
+        for x in v { out.push(doc.brought(mut from, x, mut known, mut todo)) }
+        .List { v: move out }
+    }
+    .Dict { d } => {
+        let out: Vec<Pair> = []
+        for p in d { out.push(Pair { key: p.key.clone(), val: doc.brought(mut from, p.val, mut known, mut todo) }) }
+        .Dict { d: move out }
+    }
+    .Stream { d, .. } => {
+        let out: Vec<Pair> = []
+        for p in d { if p.key.view_of() != b"Length" { out.push(Pair { key: p.key.clone(), val: doc.brought(mut from, p.val, mut known, mut todo) }) } }
+        let bytes = from.packed(o)
+        doc.stream_raw(.Dict { d: move out }, bytes)
+    }
+    x => x.clone()
+} }
+
+/// Puts pages of another document before page `at`.
+pub fn Doc.take(mut doc: Doc, mut from: Doc, pages: Vec<u64>, at: u64) {
+    let known: Map<u64, u64> = Map.new()
+    let new: Vec<u64> = []
+    for n in pages { if n < from.pages.len() {
+        let id = doc.add(.Nil)
+        new.push(id)
+        if from.pages[n].id != 0 && !known.contains(from.pages[n].id) { let _ = known.insert(from.pages[n].id, id) }
+    } }
+    let k: u64 = 0
+    let fields: Vec<Obj> = []
+    for n in pages { if n < from.pages.len() {
+        let o = from.pages[n].dict.clone()
+        for key in ["Resources", "MediaBox", "CropBox", "Rotate"] {
+            let kb = std.bytes.of_str(key)
+            let had = from.inherited(o, kb)
+            o = with(o, kb, move had)
+        }
+        // Fields stay fields: whoever is at the root of one is known to the form.
+        for x in from.at(o, b"Annots").list() {
+            let a = from.solve(x.clone())
+            if !from.at(a, b"Subtype").is_name(b"Widget") { continue }
+            let root = x.clone()
+            for _ in 0..20 {
+                let up = a.raw(b"Parent")
+                if !(up is .Ref { .. }) { break }
+                root = up.clone()
+                a = from.solve(move up)
+            }
+            let r = doc.bring(mut from, root, mut known)
+            if r is .Ref { id } {
+                let there = false
+                for f in fields { if f is .Ref { id: j } { if j == id { there = true } } }
+                if !there { fields.push(move r) }
+            }
+        }
+        let bare = with(with(o, b"Parent", .Nil), b"StructParents", .Nil)
+        let copy = doc.bring(mut from, bare, mut known)
+        doc.put(new[k], move copy)
+        k += 1
+    } }
+    if fields.len() > 0 { doc.join_form(mut from, move fields, mut known) }
+    let ids: Vec<u64> = []
+    for i in 0..doc.pages.len() {
+        if i == at { for x in new { ids.push(x) } }
+        ids.push(doc.pages[i].id)
+    }
+    if at >= doc.pages.len() { for x in new { ids.push(x) } }
+    doc.stack(ids)
+}
+
+priv fn Doc.join_form(mut doc: Doc, mut from: Doc, move fields: Vec<Obj>, mut known: Map<u64, u64>) {
+    let old = from.top(b"Root")
+    let theirs = from.at(old, b"AcroForm")
+    let (id, form) = doc.form()
+    let all = doc.at(form, b"Fields").list()
+    for f in move fields { all.push(f.clone()) }
+    form = with(form, b"Fields", .List { v: move all })
+    if form.raw(b"DR").is_nil() {
+        let r = doc.bring(mut from, theirs.raw(b"DR"), mut known)
+        form = with(form, b"DR", move r)
+    }
+    doc.put(id, move form)
+}
+
+/// The dictionary of the form, made when there's none, and its number.
+fn Doc.form(mut doc: Doc) -> (u64, Obj) {
+    let root = doc.top(b"Root")
+    match root.raw(b"AcroForm") {
+        .Ref { id } => {
+            let o = doc.fetch(id)
+            if o is .Dict { .. } { return (id, move o) }
+            return (id, dict_of([("Fields", .List { v: [] })]))
+        }
+        .Dict { d } => {
+            let o = Obj.Dict { d: d.clone() }
+            let id = doc.add(o.clone())
+            doc.root_put(b"AcroForm", ref_to(id))
+            return (id, move o)
+        }
+        _ => {}
+    }
+    let o = dict_of([("Fields", .List { v: [] })])
+    let id = doc.add(o.clone())
+    doc.root_put(b"AcroForm", ref_to(id))
+    (id, move o)
+}
+
+/// Sets something in the root of the document.
+fn Doc.root_put(mut doc: Doc, key: [u8], move val: Obj) { if doc.head.raw(b"Root") is .Ref { id } {
+    let o = doc.fetch(id)
+    doc.put(id, with(o, key, move val))
+} }
+
+/// The whole program of a page, in one piece.
+fn Doc.script(mut doc: Doc, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let dict = doc.pages[n].dict.clone()
+    let c = doc.at(dict, b"Contents")
+    if c is .List { v } { for o in v {
+        let one = doc.solve(o.clone())
+        let (d, _) = doc.unpack(one)
+        out.push_bytes(d)
+        out.push(10)
+    } } else {
+        let (d, _) = doc.unpack(c)
+        out = move d
+    }
+    out
+}
+
+/// Gives a page a new program.
+fn Doc.reprogram(mut doc: Doc, n: u64, program: [u8]) {
+    let s = doc.stream(dict_of([]), program)
+    let id = doc.add(move s)
+    let o = doc.pages[n].dict.clone()
+    doc.page_put(n, with(o, b"Contents", ref_to(id)))
+}
+
+/// Puts steps before and after those of a page.
+fn Doc.around(mut doc: Doc, n: u64, before: [u8], after: [u8]) {
+    let dict = doc.pages[n].dict.clone()
+    let parts: Vec<Obj> = []
+    if before.len() > 0 {
+        let s = doc.stream(dict_of([]), before)
+        parts.push(ref_to(doc.add(move s)))
+    }
+    let c = dict.raw(b"Contents")
+    let whole = doc.solve(c.clone())
+    if whole is .List { v } { for x in v { parts.push(x.clone()) } } else if !whole.is_nil() { parts.push(move c) }
+    if after.len() > 0 {
+        let s = doc.stream(dict_of([]), after)
+        parts.push(ref_to(doc.add(move s)))
+    }
+    doc.page_put(n, with(dict, b"Contents", .List { v: move parts }))
+}
+
+/// Gives a page something to draw with, under a name it doesn't have yet. `kind` is `Font`,
+/// `XObject`, `ExtGState`.
+fn Doc.lend(mut doc: Doc, n: u64, kind: str, move o: Obj) -> str {
+    let k = std.bytes.of_str(kind)
+    let dict = doc.pages[n].dict.clone()
+    let had = doc.inherited(dict, b"Resources")
+    let res = doc.solve(move had)
+    let all = doc.at(res, k)
+    let i: u64 = 1
+    while !all.raw("Bf$i").is_nil() { i += 1 }
+    let name = "Bf$i"
+    let res = with(res, k, with(all, std.bytes.of_str(name), move o))
+    doc.pages[n].res = res.clone()
+    doc.page_put(n, with(dict, b"Resources", move res))
+    name
+}

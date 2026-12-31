@@ -1,0 +1,724 @@
+/// What people put on pages: marked words, notes, drawings, stamps, pictures. Every one gets a look
+/// of its own in the file, so that all programs show it as it was made.
+///
+/// Places are in points from the top left of the page as it's seen.
+namespace paper
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Highlight, Underline, Strike, Squiggle, Sticky, Words, Ink, Line, Arrow, Measure, Box, Oval, Polygon, Trail, Stamp, Picture, Blackout, Link, Field, File, Reply, Other }
+
+pub struct Note {
+    pub id: u64 = 0
+    pub kind: Kind = .Sticky
+    pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0
+    /// Strokes, corners, or the four corners of each marked line.
+    pub pts: Vec<Vec<(f64, f64)>> = []
+    pub color: [u8; 3] = [232, 50, 76]
+    pub fill: Option<[u8; 3]> = .None
+    pub wide: f64 = 2.0
+    pub alpha: f64 = 1.0
+    pub text: str = "", pub who: str = "", pub when: str = ""
+    /// For words: how large, which kind of letters, which side they lean to (0 left, 1 middle, 2 right).
+    pub size: f64 = 12.0, pub family: Family = .Plain, pub bold: bool = false, pub slant: bool = false, pub side: u64 = 0
+    /// Where a link leads: a page, or an address.
+    pub to: u64 = NOWHERE, pub address: str = ""
+    /// The picture of a stamp.
+    pub picture: Option<image.Image> = .None
+    /// Which note this one answers.
+    pub on: u64 = 0
+    /// What a review said of it: Accepted, Rejected, Completed.
+    pub state: str = ""
+    pub locked: bool = false
+}
+
+priv fn colour(v: Vec<f64>) -> Option<[u8; 3]> {
+    match v.len() {
+        1 => .Some([lit(v[0]), lit(v[0]), lit(v[0])])
+        3 => .Some([lit(v[0]), lit(v[1]), lit(v[2])])
+        4 => .Some([lit((1.0 - v[0]) * (1.0 - v[3])), lit((1.0 - v[1]) * (1.0 - v[3])), lit((1.0 - v[2]) * (1.0 - v[3]))])
+        _ => .None
+    }
+}
+
+priv fn lit(x: f64) -> u8 { (clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+fn shares(c: [u8; 3]) -> [f64; 3] { [c[0].to_f64() / 255.0, c[1].to_f64() / 255.0, c[2].to_f64() / 255.0] }
+
+/// The notes on page `n`, from the lowest to the topmost.
+pub fn Doc.notes(mut doc: Doc, n: u64) -> Vec<Note> {
+    let out: Vec<Note> = []
+    if n >= doc.pages.len() { return move out }
+    let dict = doc.pages[n].dict.clone()
+    let ids: Map<u64, u64> = Map.new()
+    let base = doc.pages[n].base(1.0)
+    for x in doc.at(dict, b"Annots").list() {
+        let id = match x { .Ref { id } => id, _ => 0 }
+        let a = doc.solve(x.clone())
+        let sub = doc.at(a, b"Subtype").bytes()
+        let kind: Kind = match std.text.from_utf8_lossy(sub) {
+            "Highlight" => .Highlight, "Underline" => .Underline, "StrikeOut" => .Strike, "Squiggly" => .Squiggle, "Text" => .Sticky, "FreeText" => .Words, "Ink" => .Ink, "Line" => .Line, "Square" => .Box, "Circle" => .Oval
+            "Polygon" => .Polygon, "PolyLine" => .Trail, "Stamp" => .Stamp, "Redact" => .Blackout, "Link" => .Link, "Widget" => .Field, "FileAttachment" => .File, "Popup" => { continue }
+            _ => .Other
+        }
+        let r = doc.nums(a, b"Rect")
+        if r.len() < 4 { continue }
+        let q = doc.rect_out(n, [r[0], r[1], r[2], r[3]])
+        let note = Note { id, kind, x: q[0], y: q[1], w: q[2], h: q[3] }
+        if colour(doc.nums(a, b"C")) is .Some(c) { note.color = c }
+        note.fill = colour(doc.nums(a, b"IC"))
+        let bs = doc.at(a, b"BS")
+        note.wide = doc.at(bs, b"W").num(1.0)
+        note.alpha = clamp(doc.at(a, b"CA").num(1.0), 0.0, 1.0)
+        note.text = lined(doc.at(a, b"Contents").bytes())
+        note.who = words(doc.at(a, b"T").bytes())
+        note.when = words(doc.at(a, b"M").bytes())
+        note.locked = doc.at(a, b"F").whole(0) & 128 != 0
+        note.on = match a.raw(b"IRT") { .Ref { id: i } => i, _ => 0 }
+        note.state = words(doc.at(a, b"State").bytes())
+        if note.on != 0 && !doc.at(a, b"RT").is_name(b"Group") { note.kind = .Reply }
+        if kind == .Line {
+            let ends = doc.at(a, b"LE").list()
+            if ends.len() == 2 { if !ends[1].is_name(b"None") { note.kind = .Arrow } }
+            if doc.at(a, b"IT").is_name(b"LineDimension") { note.kind = .Measure }
+        }
+        if kind == .Stamp && doc.at(a, b"BloodPicture") is .Bool { .. } { note.kind = .Picture }
+        for key in ["QuadPoints", "L", "Vertices"] {
+            let v = doc.nums(a, std.bytes.of_str(key))
+            let step: u64 = if key == "QuadPoints" { 8 } else { v.len() }
+            let i: u64 = 0
+            while step >= 4 && i + step <= v.len() {
+                let one: Vec<(f64, f64)> = []
+                for k in 0..step / 2 { one.push(base.of64(v[i + 2 * k], v[i + 2 * k + 1])) }
+                note.pts.push(move one)
+                i += step
+            }
+        }
+        for s in doc.at(a, b"InkList").list() {
+            let v = doc.solve(s.clone()).list()
+            let one: Vec<(f64, f64)> = []
+            for k in 0..v.len() / 2 { one.push(base.of64(doc.solve(v[2 * k].clone()).num(0.0), doc.solve(v[2 * k + 1].clone()).num(0.0))) }
+            note.pts.push(move one)
+        }
+        if kind == .Words {
+            // The letters are set in the way of a page's program.
+            let da = doc.at(a, b"DA").bytes()
+            let (size, c, name) = look_of(da)
+            note.size = if size > 0.0 { size } else { 12.0 }
+            note.color = c
+            note.family = if holds(name, b"Ti") || holds(name, b"Serif") { .Feet } else if holds(name, b"Co") || holds(name, b"Mono") { .Even } else { .Plain }
+            note.bold = holds(name, b"Bold") || holds(name, b"Bd")
+            note.slant = holds(name, b"Ital") || holds(name, b"Obl")
+            note.side = doc.at(a, b"Q").whole(0)
+            note.wide = if bs.is_nil() { 0.0 } else { note.wide }
+            if note.fill is .None { note.fill = colour(doc.nums(a, b"C")) }
+        }
+        if kind == .Link {
+            if ids.len() == 0 { ids = doc.numbers() }
+            let act = doc.at(a, b"A")
+            note.address = std.text.from_utf8_lossy(doc.at(act, b"URI").bytes())
+            if note.address == "" { note.to = doc.goal(a, ids).0 }
+        }
+        out.push(move note)
+    }
+    move out
+}
+
+/// A string for people that may have more than one line.
+fn lined(b: [u8]) -> str {
+    let out: str = ""
+    let wide = b.len() >= 2 && b[0] == 254 && b[1] == 255
+    let step: u64 = if wide { 2 } else { 1 }
+    let from: u64 = if wide { 2 } else { 0 }
+    let i = from
+    // `words` makes one line of it.
+    while i <= b.len() {
+        let end = i + step > b.len()
+        let c = if end { 10u64 } else { big(b, i, step) }
+        if c == 10 || c == 13 {
+            let part: Vec<u8> = if wide { [254, 255] } else { [] }
+            if i > from { part.push_bytes(b[from..i]) }
+            out.push(words(part))
+            if end { break }
+            out.push("\n")
+            if c == 13 && i + 2 * step <= b.len() && big(b, i + step, step) == 10 { i += step }
+            from = i + step
+        }
+        i += step
+    }
+    out
+}
+
+/// What a line of settings says: size, colour, name of the font.
+fn look_of(da: [u8]) -> (f64, [u8; 3], Vec<u8>) {
+    let at: u64 = 0
+    let args: Vec<Obj> = []
+    let (size, c, name): (f64, [u8; 3], Vec<u8>) = (0.0, [0, 0, 0], [])
+    loop {
+        let o = read(da, mut at, false, 0)
+        match o {
+            .End => break
+            .Word { w } => {
+                if w == 0x5466 && args.len() >= 2 {
+                    name = args[args.len() - 2].bytes()
+                    size = args[args.len() - 1].num(0.0)
+                }
+                if w == 'g' || w == 0x7267 || w == 'k' {
+                    let v: Vec<f64> = []
+                    for a in args { v.push(a.num(0.0)) }
+                    if colour(v) is .Some(x) { c = x }
+                }
+                args = []
+            }
+            _ => args.push(move o)
+        }
+    }
+    (size, c, move name)
+}
+
+/// Writes steps of a page's program.
+struct Script { out: Vec<u8> }
+
+fn Script.new() -> Script { Script { out: [] } }
+
+fn Script.op(mut s: Script, v: [f64], what: str) {
+    for x in v {
+        number_text(x, mut s.out)
+        s.out.push(' ')
+    }
+    s.out.push_bytes(what)
+    s.out.push(10)
+}
+
+fn Script.ink(mut s: Script, c: [u8; 3], line: bool) { s.op(shares(c), if line { "RG" } else { "rg" }) }
+
+/// A shape through these points, bent softly where it was drawn by hand.
+fn Script.along(mut s: Script, p: [(f64, f64)], soft: bool) {
+    if p.len() == 0 { return }
+    s.op([p[0].0, p[0].1], "m")
+    if p.len() == 1 { return s.op([p[0].0 + 0.01, p[0].1], "l") }
+    if !soft || p.len() < 3 {
+        for i in 1..p.len() { s.op([p[i].0, p[i].1], "l") }
+        return
+    }
+    for i in 0..p.len() - 1 {
+        let a = p[if i > 0 { i - 1 } else { 0 }]
+        let (b, c) = (p[i], p[i + 1])
+        let d = p[std.num.min(i + 2, p.len() - 1)]
+        s.op([b.0 + (c.0 - a.0) / 6.0, b.1 + (c.1 - a.1) / 6.0, c.0 - (d.0 - b.0) / 6.0, c.1 - (d.1 - b.1) / 6.0, c.0, c.1], "c")
+    }
+}
+
+const ROUND: f64 = 0.5522847498
+
+fn Script.oval(mut s: Script, x: f64, y: f64, w: f64, h: f64) {
+    let (rx, ry) = (w / 2.0, h / 2.0)
+    let (cx, cy) = (x + rx, y + ry)
+    let (kx, ky) = (rx * ROUND, ry * ROUND)
+    s.op([cx + rx, cy], "m")
+    s.op([cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry], "c")
+    s.op([cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy], "c")
+    s.op([cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry], "c")
+    s.op([cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy], "c")
+    s.op([], "h")
+}
+
+fn Script.rounded(mut s: Script, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let k = r * (1.0 - ROUND)
+    s.op([x + r, y], "m")
+    s.op([x + w - r, y], "l")
+    s.op([x + w - k, y, x + w, y + k, x + w, y + r], "c")
+    s.op([x + w, y + h - r], "l")
+    s.op([x + w, y + h - k, x + w - k, y + h, x + w - r, y + h], "c")
+    s.op([x + r, y + h], "l")
+    s.op([x + k, y + h, x, y + h - k, x, y + h - r], "c")
+    s.op([x, y + r], "l")
+    s.op([x, y + k, x + k, y, x + r, y], "c")
+    s.op([], "h")
+}
+
+/// Lines of text from `top` down, each on its side of the room.
+fn Script.write(mut s: Script, mut h: Hand, font: str, lines: Vec<str>, size: f64, x: f64, top: f64, room: f64, side: u64, step: f64) {
+    s.op([], "BT")
+    s.op([], "/$font ${short(size)} Tf")
+    let up = h.f.ascent.to_f64() / h.f.units.to_f64()
+    let (px, py): (f64, f64) = (0.0, 0.0)
+    for i in 0..lines.len() {
+        let w = if side == 0 { 0.0 } else { h.wide(lines[i]) * size }
+        let lx = x + (if side == 1 { (room - w) / 2.0 } else if side == 2 { room - w } else { 0.0 })
+        let ly = top - up * size - i.to_f64() * step
+        s.op([lx - px, ly - py], "Td")
+        px = lx
+        py = ly
+        s.out.push_bytes(h.codes(lines[i]))
+        s.out.push_bytes(b" Tj\n")
+    }
+    s.op([], "ET")
+}
+
+fn short(x: f64) -> str {
+    let b: Vec<u8> = []
+    number_text(x, mut b)
+    std.text.from_utf8_lossy(b)
+}
+
+/// A picture as something that can be drawn; its number.
+pub fn Doc.picture_put(mut doc: Doc, i: image.Image) -> u64 needs { std.tasks.Tasks } {
+    let n = i.w.to_u64() * i.h.to_u64()
+    let (rgb, a): (Vec<u8>, Vec<u8>) = (Vec.with_capacity(n * 3), Vec.with_capacity(n))
+    let clear = false
+    for k in 0..n {
+        rgb.push(i.pixels[4 * k])
+        rgb.push(i.pixels[4 * k + 1])
+        rgb.push(i.pixels[4 * k + 2])
+        let v = i.pixels[4 * k + 3]
+        if v != 255 { clear = true }
+        a.push(v)
+    }
+    let head = dict_of([("Type", name_of(b"XObject")), ("Subtype", name_of(b"Image")), ("Width", num_of(i.w.to_f64())), ("Height", num_of(i.h.to_f64())), ("BitsPerComponent", num_of(8.0))])
+    let mask: Obj = .Nil
+    if clear {
+        let m = doc.stream(with(head, b"ColorSpace", name_of(b"DeviceGray")), a)
+        mask = ref_to(doc.add(move m))
+    }
+    let head = with(with(head, b"ColorSpace", name_of(b"DeviceRGB")), b"SMask", move mask)
+    // Photos are far smaller as JPEG; drawings and writing are better left as they are.
+    if !clear && n > 90000 { if (try image.jpeg_write_wide(i, image.jpeg.Way { quality: 90 })).ok() is .Some(j) { if j.len() * 3 < std.compress.deflate.deflate_zlib_level(rgb, 1).len() * 2 {
+        let s = doc.stream_raw(with(head, b"Filter", name_of(b"DCTDecode")), j)
+        return doc.add(move s)
+    } } }
+    let s = doc.stream(head, rgb)
+    doc.add(move s)
+}
+
+/// A look: a little page `w` by `h`, upright on page `n` however that is turned.
+fn Doc.look(mut doc: Doc, n: u64, w: f64, h: f64, program: [u8], move res: Vec<(str, Obj)>, clear: bool) -> u64 {
+    let t = doc.inside(n)
+    let m: [f64; 6] = [t.a, t.b, -t.c, -t.d, 0.0, 0.0]
+    let d: Vec<(str, Obj)> = [("Type", name_of(b"XObject")), ("Subtype", name_of(b"Form")), ("BBox", nums_of([0.0, 0.0, w, h])), ("Matrix", nums_of(m)), ("Resources", dict_of(move res))]
+    if clear { d.push(("Group", dict_of([("S", name_of(b"Transparency"))]))) }
+    let s = doc.stream(dict_of(move d), program)
+    doc.add(move s)
+}
+
+/// Puts a note on page `n`, or changes the one with its number. Gives the number.
+pub fn Doc.note(mut doc: Doc, n: u64, move note: Note) -> u64 needs { std.os.Libc, std.tasks.Tasks } {
+    if n >= doc.pages.len() { return 0 }
+    let a = move note
+    let grow: f64 = match a.kind { .Ink | .Trail | .Polygon | .Line => a.wide / 2.0 + 1.0, .Arrow | .Measure => a.wide * 4.0 + 6.0, _ => 0.0 }
+    if a.pts.len() > 0 {
+        // As large as what's in it.
+        let (x0, y0, x1, y1): (f64, f64, f64, f64) = (1.0e9, 1.0e9, -1.0e9, -1.0e9)
+        for s in a.pts { for p in s {
+            x0 = std.num.min(x0, p.0)
+            x1 = std.num.max(x1, p.0)
+            y0 = std.num.min(y0, p.1)
+            y1 = std.num.max(y1, p.1)
+        } }
+        a.x = x0 - grow
+        a.y = y0 - grow
+        a.w = x1 - x0 + 2.0 * grow
+        a.h = y1 - y0 + 2.0 * grow
+    }
+    if a.kind == .Sticky {
+        a.w = 22.0
+        a.h = 22.0
+    }
+    let hand: Option<Hand> = .None
+    let s = Script.new()
+    let res: Vec<(str, Obj)> = []
+    let mix = a.kind == .Highlight
+    if a.alpha < 0.999 || mix {
+        let g: Vec<(str, Obj)> = [("ca", num_of(a.alpha)), ("CA", num_of(a.alpha))]
+        if mix { g.push(("BM", name_of(b"Multiply"))) }
+        res.push(("ExtGState", dict_of([("G", dict_of(move g))])))
+        s.op([], "/G gs")
+    }
+    // Local points: from the bottom left, up.
+    let (bx, by) = (a.x, a.y + a.h)
+    let local: Vec<Vec<(f64, f64)>> = []
+    for q in a.pts {
+        let one: Vec<(f64, f64)> = []
+        for p in q { one.push((p.0 - bx, by - p.1)) }
+        local.push(move one)
+    }
+    let half = a.wide / 2.0
+    match a.kind {
+        .Highlight | .Underline | .Strike | .Squiggle => {
+            s.ink(a.color, a.kind != .Highlight)
+            for q in local {
+                if q.len() < 4 { continue }
+                // Top left, top right, bottom left, bottom right.
+                let high = std.num.max(((q[0].0 - q[2].0) * (q[0].0 - q[2].0) + (q[0].1 - q[2].1) * (q[0].1 - q[2].1)).sqrt(), 1.0)
+                if a.kind == .Highlight {
+                    s.op([q[0].0, q[0].1], "m")
+                    s.op([q[1].0, q[1].1], "l")
+                    s.op([q[3].0, q[3].1], "l")
+                    s.op([q[2].0, q[2].1], "l")
+                    s.op([], "h f")
+                    continue
+                }
+                let k = if a.kind == .Strike { 0.42 } else { 0.08 }
+                let (ax, ay) = (q[2].0 + (q[0].0 - q[2].0) * k, q[2].1 + (q[0].1 - q[2].1) * k)
+                let (cx, cy) = (q[3].0 + (q[1].0 - q[3].0) * k, q[3].1 + (q[1].1 - q[3].1) * k)
+                s.op([std.num.max(high * 0.07, 0.7)], "w")
+                s.op([ax, ay], "m")
+                if a.kind == .Squiggle {
+                    let long = ((cx - ax) * (cx - ax) + (cy - ay) * (cy - ay)).sqrt()
+                    let steps = std.num.max((long / (high * 0.16)).to_u64(), 2)
+                    let (ux, uy) = ((cx - ax) / long, (cy - ay) / long)
+                    for i in 1..(steps + 1) {
+                        let t = long * i.to_f64() / steps.to_f64()
+                        let up = if i % 2 == 1 { high * 0.10 } else { 0.0 }
+                        s.op([ax + ux * t - uy * up, ay + uy * t + ux * up], "l")
+                    }
+                } else { s.op([cx, cy], "l") }
+                s.op([], "S")
+            }
+        }
+        .Sticky | .Reply => {
+            // A sheet with a corner turned up, and three lines on it.
+            s.op([0.0, 0.0, 0.0], "rg")
+            s.ink(a.color, false)
+            s.rounded(1.0, 4.0, 20.0, 17.0, 4.0)
+            s.op([], "f")
+            s.op([6.0, 5.0], "m")
+            s.op([6.0, 0.5], "l")
+            s.op([11.5, 5.0], "l")
+            s.op([], "h f")
+            s.op([1.0, 1.0, 1.0], "RG")
+            s.op([1.6], "w")
+            s.op([1.0], "J")
+            for i in 0..3u64 {
+                s.op([5.5, 16.5 - i.to_f64() * 4.0], "m")
+                s.op([if i == 2 { 12.0 } else { 16.5 }, 16.5 - i.to_f64() * 4.0], "l")
+            }
+            s.op([], "S")
+        }
+        .Words | .Stamp => {
+            let stamp = a.kind == .Stamp
+            let files = face_file(a.family, a.bold || stamp, a.slant)
+            if doc.hand(files, a.text) is .Some(h) {
+                let h = move h
+                let pad = if stamp { 0.0 } else if a.wide > 0.0 || a.fill is .Some(_) { a.wide + 3.0 } else { 0.0 }
+                if a.fill is .Some(c) {
+                    s.ink(c, false)
+                    s.op([0.0, 0.0, a.w, a.h], "re")
+                    s.op([], "f")
+                }
+                if stamp {
+                    let line = std.num.max(a.h * 0.055, 1.0)
+                    s.ink(a.color, true)
+                    s.op([line], "w")
+                    s.rounded(line / 2.0 + 0.5, line / 2.0 + 0.5, a.w - line - 1.0, a.h - line - 1.0, a.h * 0.18)
+                    s.op([], "S")
+                    // As large as the box lets it be.
+                    let w1 = std.num.max(h.wide(a.text), 0.1)
+                    let size = std.num.min((a.w - a.h * 0.4) / w1, a.h * 0.62)
+                    a.size = std.num.max(size, 1.0)
+                    s.ink(a.color, false)
+                    s.write(mut h, "F", [a.text.clone()], a.size, 0.0, a.h / 2.0 + a.size * 0.36 + (h.f.ascent / h.f.units).to_f64() * a.size - a.size * 0.72, a.w, 1, a.size)
+                } else {
+                    if a.wide > 0.0 {
+                        s.ink(a.color, true)
+                        s.op([a.wide], "w")
+                        s.op([half, half, a.w - a.wide, a.h - a.wide], "re")
+                        s.op([], "S")
+                    }
+                    s.ink(a.color, false)
+                    let lines = h.lines(a.text, a.size, a.w - 2.0 * pad)
+                    s.write(mut h, "F", lines, a.size, pad, a.h - pad, a.w - 2.0 * pad, a.side, a.size * 1.2)
+                }
+                res.push(("Font", dict_of([("F", ref_to(h.id))])))
+                hand = .Some(move h)
+            }
+        }
+        .Ink | .Trail | .Polygon => {
+            s.ink(a.color, true)
+            s.op([a.wide], "w")
+            s.op([1.0], "J")
+            s.op([1.0], "j")
+            if a.fill is .Some(c) { s.ink(c, false) }
+            for q in local { s.along(q, a.kind == .Ink) }
+            s.op([], if a.kind == .Polygon { if a.fill is .Some(_) { "b" } else { "s" } } else { "S" })
+        }
+        .Line | .Arrow | .Measure => { for q in local { if q.len() >= 2 {
+            let (p0, p1) = (q[0], q[1])
+            s.ink(a.color, true)
+            s.op([a.wide], "w")
+            s.op([1.0], "J")
+            s.op([1.0], "j")
+            s.op([p0.0, p0.1], "m")
+            s.op([p1.0, p1.1], "l")
+            let long = std.num.max(((p1.0 - p0.0) * (p1.0 - p0.0) + (p1.1 - p0.1) * (p1.1 - p0.1)).sqrt(), 0.01)
+            let (ux, uy) = ((p1.0 - p0.0) / long, (p1.1 - p0.1) / long)
+            let k = std.num.min(a.wide * 3.0 + 4.0, long * 0.5)
+            if a.kind != .Line {
+                for (p, d) in [(p1, 1.0f64), (p0, -1.0f64)] {
+                    if d < 0.0 && a.kind == .Arrow { continue }
+                    let (vx, vy) = (ux * d, uy * d)
+                    s.op([p.0 - vx * k - vy * k * 0.55, p.1 - vy * k + vx * k * 0.55], "m")
+                    s.op([p.0, p.1], "l")
+                    s.op([p.0 - vx * k + vy * k * 0.55, p.1 - vy * k - vx * k * 0.55], "l")
+                }
+            }
+            s.op([], "S")
+            if a.kind == .Measure && a.text != "" { if doc.hand(face_file(.Plain, false, false), a.text) is .Some(h) {
+                let h = move h
+                let size: f64 = 9.0
+                let w = h.wide(a.text) * size
+                let (mx, my) = ((p0.0 + p1.0) / 2.0, (p0.1 + p1.1) / 2.0)
+                s.op([1.0, 1.0, 1.0], "rg")
+                s.op([mx - w / 2.0 - 3.0, my - 6.0, w + 6.0, 12.0], "re")
+                s.op([], "f")
+                s.ink(a.color, false)
+                s.write(mut h, "F", [a.text.clone()], size, mx - w / 2.0, my + 6.5, w, 0, size)
+                res.push(("Font", dict_of([("F", ref_to(h.id))])))
+                hand = .Some(move h)
+            } }
+        } } }
+        .Box | .Oval => {
+            s.ink(a.color, true)
+            s.op([a.wide], "w")
+            if a.fill is .Some(c) { s.ink(c, false) }
+            if a.kind == .Box { s.op([half, half, std.num.max(a.w - a.wide, 0.1), std.num.max(a.h - a.wide, 0.1)], "re") } else { s.oval(half, half, std.num.max(a.w - a.wide, 0.1), std.num.max(a.h - a.wide, 0.1)) }
+            s.op([], if a.fill is .Some(_) { if a.wide > 0.0 { "B" } else { "f" } } else { "S" })
+        }
+        .Blackout => {
+            s.op([0.9, 0.1, 0.15], "RG")
+            s.op([1.0], "w")
+            let q = local
+            if q.len() == 0 { s.op([0.5, 0.5, a.w - 1.0, a.h - 1.0], "re") }
+            for p in q { if p.len() >= 4 {
+                s.op([p[0].0, p[0].1], "m")
+                for i in [1u64, 3, 2] { s.op([p[i].0, p[i].1], "l") }
+                s.op([], "h")
+            } }
+            s.op([], "S")
+        }
+        .Picture => { if a.picture is .Some(i) {
+            let id = doc.picture_put(i)
+            res.push(("XObject", dict_of([("I", ref_to(id))])))
+            s.op([a.w, 0.0, 0.0, a.h, 0.0, 0.0], "cm")
+            s.op([], "/I Do")
+        } }
+        _ => {}
+    }
+    // What's in the file already keeps what isn't known here.
+    let new = a.id == 0
+    let d: Obj = if new { dict_of([("Type", name_of(b"Annot"))]) } else { doc.fetch(a.id) }
+    let sub: [u8] = match a.kind {
+        .Highlight => "Highlight", .Underline => "Underline", .Strike => "StrikeOut", .Squiggle => "Squiggly", .Sticky | .Reply => "Text", .Words => "FreeText", .Ink => "Ink", .Line | .Arrow | .Measure => "Line", .Box => "Square", .Oval => "Circle"
+        .Polygon => "Polygon", .Trail => "PolyLine", .Stamp | .Picture => "Stamp", .Blackout => "Redact", .Link => "Link", _ => "Text"
+    }
+    let t = doc.inside(n)
+    d = with(d, b"Subtype", name_of(sub))
+    d = with(d, b"Rect", nums_of(doc.rect_in(n, [a.x, a.y, a.w, a.h])))
+    d = with(d, b"F", num_of(4.0 + (if a.kind == .Sticky { 24.0 } else { 0.0 }) + (if a.locked { 128.0 } else { 0.0 })))
+    d = with(d, b"Contents", if a.text == "" { .Nil } else { said(a.text) })
+    if a.who != "" { d = with(d, b"T", said(a.who)) }
+    if a.when != "" {
+        d = with(d, b"M", said(a.when))
+        if new { d = with(d, b"CreationDate", said(a.when)) }
+    }
+    d = with(d, b"C", if a.kind == .Words { if a.fill is .Some(c) { nums_of(shares(c)) } else { .Nil } } else if a.kind == .Link { .Nil } else { nums_of(shares(a.color)) })
+    if a.alpha < 0.999 { d = with(d, b"CA", num_of(a.alpha)) }
+    match a.kind {
+        .Highlight | .Underline | .Strike | .Squiggle | .Blackout => { if a.pts.len() > 0 {
+            let v: Vec<f64> = []
+            for q in a.pts { flatten_into(q, t, mut v) }
+            d = with(d, b"QuadPoints", nums_of(v))
+        } }
+        .Ink => {
+            let v: Vec<Obj> = []
+            for q in a.pts {
+                let one: Vec<f64> = []
+                flatten_into(q, t, mut one)
+                v.push(nums_of(one))
+            }
+            d = with(d, b"InkList", .List { v: move v })
+        }
+        .Line | .Arrow | .Measure | .Polygon | .Trail => { if a.pts.len() > 0 {
+            let v: Vec<f64> = []
+            flatten_into(a.pts[0], t, mut v)
+            let line = a.kind != .Polygon && a.kind != .Trail
+            d = with(d, std.bytes.of_str(if line { "L" } else { "Vertices" }), nums_of(v))
+            if line {
+                d = with(d, b"LE", .List { v: [name_of(if a.kind == .Measure { "OpenArrow" } else { "None" }), name_of(if a.kind == .Line { "None" } else { "OpenArrow" })] })
+                if a.kind == .Measure { d = with(d, b"IT", name_of(b"LineDimension")) }
+            }
+        } }
+        .Words => {
+            let c = shares(a.color)
+            let f = "${match a.family { .Plain => "Helv", .Feet => "TiRo", .Even => "Cour" }}${if a.bold { "Bold" } else { "" }}${if a.slant { "Ital" } else { "" }}"
+            d = with(d, b"DA", .Text { b: std.bytes.of_str("/$f ${short(a.size)} Tf ${short(c[0])} ${short(c[1])} ${short(c[2])} rg") })
+            d = with(d, b"Q", num_of(a.side.to_f64()))
+        }
+        .Picture => { d = with(d, b"BloodPicture", .Bool { on: true }) }
+        .Stamp => { d = with(d, b"Name", name_of(std.bytes.of_str(a.text))) }
+        .Reply => {
+            d = with(with(d, b"IRT", ref_to(a.on)), b"RT", name_of(b"R"))
+            if a.state != "" { d = with(with(d, b"State", said(a.state)), b"StateModel", said("Review")) }
+        }
+        .Link => {
+            d = with(with(d, b"Dest", .Nil), b"A", .Nil)
+            d = with(d, b"Border", nums_of([0.0, 0.0, 0.0]))
+            if a.address != "" { d = with(d, b"A", dict_of([("S", name_of(b"URI")), ("URI", .Text { b: std.bytes.of_str(a.address) })])) } else if a.to < doc.pages.len() { d = with(d, b"Dest", .List { v: [ref_to(doc.pages[a.to].id), name_of(b"Fit")] }) }
+        }
+        _ => {}
+    }
+    if a.kind != .Words && a.kind != .Link { d = with(d, b"IC", if a.fill is .Some(c) { nums_of(shares(c)) } else { .Nil }) }
+    if a.kind != .Link && !(a.kind == .Words && a.wide <= 0.0) { d = with(d, b"BS", dict_of([("W", num_of(a.wide))])) } else { d = with(d, b"BS", .Nil) }
+    // A picture that isn't given again is the one there was.
+    let same = a.kind == .Picture && a.picture is .None
+    if a.kind != .Link && !same {
+        let ap = doc.look(n, a.w, a.h, s.out, move res, mix)
+        d = with(with(d, b"AP", dict_of([("N", ref_to(ap))])), b"AS", .Nil)
+    }
+    if move hand is .Some(h) { h.close(mut doc) }
+    let d = with(d, b"P", ref_to(doc.pages[n].id))
+    if !new {
+        doc.put(a.id, move d)
+        return a.id
+    }
+    let id = doc.add(move d)
+    doc.hang(n, id)
+    id
+}
+
+priv fn flatten_into(q: [(f64, f64)], t: Turn, mut v: Vec<f64>) { for p in q {
+    let (x, y) = t.of64(p.0, p.1)
+    v.push(x)
+    v.push(y)
+} }
+
+/// Adds an object to the notes of a page.
+fn Doc.hang(mut doc: Doc, n: u64, id: u64) {
+    let o = doc.pages[n].dict.clone()
+    let all = doc.at(o, b"Annots").list()
+    all.push(ref_to(id))
+    doc.page_put(n, with(o, b"Annots", .List { v: move all }))
+}
+
+/// Takes a note off a page, with what was answered to it.
+pub fn Doc.drop_note(mut doc: Doc, n: u64, id: u64) {
+    if n >= doc.pages.len() { return }
+    let o = doc.pages[n].dict.clone()
+    let left: Vec<Obj> = []
+    for x in doc.at(o, b"Annots").list() {
+        if x is .Ref { id: i } {
+            if i == id { continue }
+            let a = doc.fetch(i)
+            if a.raw(b"IRT") is .Ref { id: j } { if j == id { continue } }
+            if a.raw(b"Parent") is .Ref { id: j } { if j == id && a.raw(b"Subtype").is_name(b"Popup") { continue } }
+        }
+        left.push(x.clone())
+    }
+    doc.page_put(n, with(o, b"Annots", .List { v: move left }))
+}
+
+/// Moves a note and makes it another size, whatever it is: its look is stretched along.
+pub fn Doc.place_note(mut doc: Doc, n: u64, id: u64, to: [f64; 4]) {
+    if n >= doc.pages.len() || to[2] <= 0.0 || to[3] <= 0.0 { return }
+    let d = doc.fetch(id)
+    let r = doc.nums(d, b"Rect")
+    if r.len() < 4 { return }
+    let was = doc.rect_out(n, [r[0], r[1], r[2], r[3]])
+    let base = doc.pages[n].base(1.0)
+    let back = doc.inside(n)
+    let (kx, ky) = (if was[2] > 0.0 { to[2] / was[2] } else { 1.0 }, if was[3] > 0.0 { to[3] / was[3] } else { 1.0 })
+    let mid = Turn { a: kx, b: 0.0, c: 0.0, d: ky, e: to[0] - was[0] * kx, f: to[1] - was[1] * ky }
+    let t = base.then(mid).then(back)
+    for key in ["QuadPoints", "L", "Vertices"] {
+        let kb = std.bytes.of_str(key)
+        let v = doc.nums(d, kb)
+        if v.len() < 2 { continue }
+        d = with(d, kb, nums_of(moved(v, t)))
+    }
+    let ink = doc.at(d, b"InkList").list()
+    if ink.len() > 0 {
+        let all: Vec<Obj> = []
+        for x in ink {
+            let v: Vec<f64> = []
+            for y in doc.solve(x.clone()).list() { v.push(doc.solve(y.clone()).num(0.0)) }
+            all.push(nums_of(moved(v, t)))
+        }
+        d = with(d, b"InkList", .List { v: move all })
+    }
+    d = with(d, b"Rect", nums_of(doc.rect_in(n, to)))
+    doc.put(id, move d)
+}
+
+priv fn moved(v: Vec<f64>, t: Turn) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..v.len() / 2 {
+        let (x, y) = t.of64(v[2 * i], v[2 * i + 1])
+        out.push(x)
+        out.push(y)
+    }
+    out
+}
+
+/// Makes notes, fields or both part of the page itself, so that nobody can change them.
+pub fn Doc.flatten(mut doc: Doc, n: u64, notes: bool, fields: bool) {
+    if n >= doc.pages.len() { return }
+    let o = doc.pages[n].dict.clone()
+    let left: Vec<Obj> = []
+    let s = Script.new()
+    let drawn: Vec<Obj> = []
+    for x in doc.at(o, b"Annots").list() {
+        let a = doc.solve(x.clone())
+        let kind = doc.at(a, b"Subtype")
+        let field = kind.is_name(b"Widget")
+        if kind.is_name(b"Link") || (field && !fields) || (!field && !notes) {
+            left.push(x.clone())
+            continue
+        }
+        let flags = doc.at(a, b"F").whole(0)
+        if flags & 2 != 0 || flags & 32 != 0 || kind.is_name(b"Popup") { continue }
+        if doc.look_place(a) is .Some(p) {
+            let (look, t) = p
+            drawn.push(move look)
+            s.op([], "q")
+            s.op([t.a, t.b, t.c, t.d, t.e, t.f], "cm")
+            s.out.push_bytes("/@${drawn.len() - 1}@ Do\nQ\n")
+        }
+    }
+    doc.page_put(n, with(o, b"Annots", .List { v: move left }))
+    if drawn.len() == 0 { return }
+    let text = std.text.from_utf8_lossy(s.out)
+    for i in 0..drawn.len() {
+        let name = doc.lend(n, "XObject", drawn[i].clone())
+        text = text.replace("/@$i@ ", "/$name ")
+    }
+    doc.around(n, b"q\n", "\nQ\n$text")
+}
+
+/// The look of a note as something to draw, and where it goes on its page.
+fn Doc.look_place(mut doc: Doc, a: Obj) -> Option<(Obj, Turn)> {
+    let look = doc.at(a, b"AP")
+    let r = look.raw(b"N")
+    let n = doc.solve(r.clone())
+    if n is .Dict { .. } {
+        let which = doc.at(a, b"AS").bytes()
+        r = n.raw(which)
+        n = doc.solve(r.clone())
+    }
+    if !(n is .Stream { .. }) { return .None }
+    if !(r is .Ref { .. }) { r = ref_to(doc.add(n.clone())) }
+    let (rx, ry, rw, rh) = doc.area(a.raw(b"Rect"))
+    let box = doc.nums(n, b"BBox")
+    if box.len() < 4 || rw <= 0.0 || rh <= 0.0 { return .None }
+    let m = turn_from(doc.nums(n, b"Matrix"))
+    let (x0, y0): (f64, f64) = (1.0e12, 1.0e12)
+    let (x1, y1): (f64, f64) = (-1.0e12, -1.0e12)
+    for i in 0..4u64 {
+        let (u, v) = m.of64(box[(i & 1) * 2], box[(i & 2) + 1])
+        x0 = std.num.min(x0, u)
+        x1 = std.num.max(x1, u)
+        y0 = std.num.min(y0, v)
+        y1 = std.num.max(y1, v)
+    }
+    if x1 - x0 <= 0.0 || y1 - y0 <= 0.0 { return .None }
+    let (sx, sy) = (rw / (x1 - x0), rh / (y1 - y0))
+    .Some((r, Turn { a: sx, b: 0.0, c: 0.0, d: sy, e: rx - x0 * sx, f: ry - y0 * sy }))
+}
