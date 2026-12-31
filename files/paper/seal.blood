@@ -1,0 +1,325 @@
+/// Signatures: a certificate's word that a document is as it was. Made and checked here.
+namespace paper
+
+/// Who signs, and how it says so.
+pub struct Oath { pub name: str, pub reason: str = "", pub place: str = "", pub address: str = "" }
+
+/// A signature in a document.
+pub struct Signed {
+    pub field: str, pub name: str, pub reason: str, pub place: str, pub when: str
+    /// Nothing it covers was changed; the certificate's key made it.
+    pub whole: bool, pub good: bool
+    /// It covers the whole file; otherwise something was added after it.
+    pub last: bool
+    /// Why it can't be told, if so.
+    pub why: str
+    pub issuer: str, pub own: bool, pub page: u64, pub x: f64, pub y: f64, pub w: f64, pub h: f64
+}
+
+/// Room for a signature, in bytes.
+const ROOM: u64 = 6144
+
+/// Signs the document: everything that was changed is written behind what was there, and the
+/// signature over all of it. `field` is a field for it that is there, or 0 for a new one at `at`
+/// (points from the top left; no size: nothing is seen). `look` is drawn in it.
+pub fn Doc.sign(mut doc: Doc, n: u64, field: u64, at: [f64; 4], key: sign.Key, oath: Oath, look: Option<image.Image>, now: std.time.Timestamp, seed: [u8]) -> Option<Vec<u8>> needs { std.os.Libc, std.tasks.Tasks } {
+    if n >= doc.pages.len() { return .None }
+    let t = std.time.utc(now)
+    let date = "${t.date.year}${two(t.date.month.to_u64())}${two(t.date.day.to_u64())}"
+    let clock = "${two(t.time.hour.to_u64())}${two(t.time.minute.to_u64())}${two(t.time.second.to_u64())}"
+    let id = field
+    let at = at
+    if id == 0 {
+        let count: u64 = 1
+        for f in doc.fields() { if f.ask == .Sign { count += 1 } }
+        id = doc.new_field(n, .Sign, "Signature$count", at, [], false)
+    } else { for f in doc.fields() { if f.id == id { at = [f.x, f.y, f.w, f.h] } } }
+    let size: Vec<u8> = std.Vec.zeroed_u8(ROOM)
+    // Found again by these when the file is written.
+    for i in 0..32u64 { size[i] = 0xB1 }
+    let d: Vec<(str, Obj)> = [("Type", name_of(b"Sig")), ("Filter", name_of(b"Adobe.PPKLite")), ("SubFilter", name_of(b"adbe.pkcs7.detached")), ("ByteRange", nums_of([0.0, 9999999991.0, 9999999992.0, 9999999993.0])), ("Contents", .Text { b: move size }), ("M", .Text { b: std.bytes.of_str("D:$date${clock}Z") })]
+    // In a locked file strings here would have to be locked too.
+    if doc.lock is .None {
+        for p in [("Name", oath.name.clone()), ("Reason", oath.reason.clone()), ("Location", oath.place.clone()), ("ContactInfo", oath.address.clone())] { if p.1 != "" { d.push((p.0.clone(), said(p.1))) } }
+    } else { d.retain(|p| p.0 != "M") }
+    let sig = doc.add(dict_of(move d))
+    let w = with(doc.fetch(id), b"V", ref_to(sig))
+    if at[2] > 1.0 && at[3] > 1.0 {
+        let look_id = doc.seal_look(n, at, oath, look, "${t.date.year}-${two(t.date.month.to_u64())}-${two(t.date.day.to_u64())} ${two(t.time.hour.to_u64())}:${two(t.time.minute.to_u64())} UTC")
+        w = with(w, b"AP", dict_of([("N", ref_to(look_id))]))
+    } else { w = with(with(w, b"Rect", nums_of([0.0, 0.0, 0.0, 0.0])), b"F", num_of(132.0)) }
+    doc.put(id, with(w, b"F", num_of(132.0)))
+    let (form_id, form) = doc.form()
+    doc.put(form_id, with(form, b"SigFlags", num_of(3.0)))
+    doc.bare = sig
+    let out = doc.append(seed)
+    if doc.rebuilt || doc.start == 0 { return .None }
+    let mark: Vec<u8> = b"/Contents<".to_vec()
+    for _ in 0..32u64 { mark.push_bytes(b"B1") }
+    let from = seek_back(out, mark, out.len())
+    if from >= out.len() { return .None }
+    let a = from + 9
+    let b = a + 2 * ROOM + 2
+    let place = seek(out, b"9999999991", from - std.num.min(from, 200), from)
+    if place >= from || b > out.len() { return .None }
+    let k: u64 = 0
+    for v in [a, b, out.len() - b] {
+        let text = "$v"
+        while text.len() < 10 { text = "$text " }
+        let at = place + k * 11
+        for i in 0..10u64 { out[at + i] = std.bytes.of_str(text)[i] }
+        k += 1
+    }
+    let all = owned(out[0..a])
+    all.push_bytes(out[b..out.len()])
+    let packed = envelope(std.crypto.sha256(all), key, oath.name, "${date}${clock}Z")
+    if packed.len() > ROOM { return .None }
+    for i in 0..ROOM {
+        let c = if i < packed.len() { packed[i] } else { 0 }
+        out[a + 1 + 2 * i] = HEX[(c >> 4).to_u64()]
+        out[a + 2 + 2 * i] = HEX[(c & 15).to_u64()]
+    }
+    .Some(move out)
+}
+
+/// What a signature looks like: a picture or the name large on the left, who and when on the right.
+priv fn Doc.seal_look(mut doc: Doc, n: u64, at: [f64; 4], oath: Oath, look: Option<image.Image>, when: str) -> u64 needs { std.os.Libc, std.tasks.Tasks } {
+    let (w, h) = (at[2], at[3])
+    let s = Script.new()
+    let res: Vec<(str, Obj)> = []
+    let half = if w > 110.0 { w * 0.46 } else { w }
+    if look is .Some(i) {
+        let id = doc.picture_put(i)
+        res.push(("XObject", dict_of([("Im", ref_to(id))])))
+        let k = std.num.min((half - 6.0) / i.w.to_f64(), (h - 6.0) / i.h.to_f64())
+        let (iw, ih) = (i.w.to_f64() * k, i.h.to_f64() * k)
+        s.op([], "q")
+        s.op([iw, 0.0, 0.0, ih, (half - iw) / 2.0, (h - ih) / 2.0], "cm")
+        s.op([], "/Im Do Q")
+    }
+    let lines: Vec<str> = ["Signed by ${oath.name}", when.clone()]
+    if oath.reason != "" { lines.push(oath.reason.clone()) }
+    if oath.place != "" { lines.push(oath.place.clone()) }
+    let all = oath.name.clone()
+    for l in lines { all.push(l) }
+    if doc.hand(face_file(.Plain, false, false), all) is .Some(f) {
+        let f = move f
+        res.push(("Font", dict_of([("F", ref_to(f.id))])))
+        s.ink([25, 25, 30], false)
+        if look is .None {
+            let big = std.num.min((half - 8.0) / std.num.max(f.wide(oath.name), 0.1), h * 0.6)
+            s.write(mut f, "F", [oath.name.clone()], big, 4.0, h / 2.0 + big * 0.6, half - 8.0, 1, big)
+        }
+        if half < w {
+            let widest: f64 = 0.1
+            for l in lines { widest = std.num.max(widest, f.wide(l)) }
+            let size = std.num.min(std.num.min((w - half - 8.0) / widest, (h - 6.0) / (lines.len().to_f64() * 1.25)), 11.0)
+            let high = lines.len().to_f64() * size * 1.25
+            s.write(mut f, "F", lines, size, half + 4.0, h / 2.0 + high / 2.0, w - half - 8.0, 0, size * 1.25)
+        }
+        f.close(mut doc)
+    }
+    doc.look(n, w, h, s.out, move res, false)
+}
+
+const DATA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 1]
+const SIGNED: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 2]
+const SHA2: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]
+
+priv fn two(x: u64) -> str { if x < 10 { "0$x" } else { "$x" } }
+
+priv fn pkcs9(last: u8) -> Vec<u8> { sign.der(6, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, last]) }
+
+/// The signature as everybody packs it (CMS): the certificate, what was signed, and the signature.
+priv fn envelope(mark: [u8], key: sign.Key, name: str, when: str) -> Vec<u8> {
+    let cert = key.certificate(name)
+    let how = sign.row(0x30, [sign.der(6, SHA2), sign.der(5, [])])
+    let print = std.crypto.sha256(cert)
+    // In the order DER wants a set in: shorter ones first.
+    let parts: Vec<Vec<u8>> = [
+        sign.row(0x30, [pkcs9(3), sign.row(0x31, [sign.der(6, DATA)])])
+        sign.row(0x30, [pkcs9(5), sign.row(0x31, [if when.starts_with("20") && when.len() == 15 { sign.der(0x17, std.bytes.of_str(when)[2..15]) } else { sign.der(0x18, std.bytes.of_str(when)) }])])
+        sign.row(0x30, [pkcs9(4), sign.row(0x31, [sign.der(4, mark)])])
+        // The certificate it was made with, so that no other can be put in its place.
+        sign.row(0x30, [sign.der(6, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 16, 2, 47]), sign.row(0x31, [sign.row(0x30, [sign.row(0x30, [sign.row(0x30, [sign.der(4, print)])])])])])
+    ]
+    let signed = sign.row(0x31, parts)
+    let made = key.sign(signed)
+    let kept = signed.clone()
+    kept[0] = 0xa0
+    let who = sign.row(0x30, [sign.row(0x31, [sign.row(0x30, [sign.der(6, [0x55, 4, 3]), sign.der(12, std.bytes.of_str(name))])])])
+    let signer = sign.row(0x30, [sign.der(2, [1]), sign.row(0x30, [move who, sign.der(2, [1])]), how.clone(), move kept, sign.row(0x30, [sign.der(6, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1]), sign.der(5, [])]), sign.der(4, made)])
+    let body = sign.row(0x30, [sign.der(2, [1]), sign.row(0x31, [move how]), sign.row(0x30, [sign.der(6, DATA)]), sign.der(0xa0, cert), sign.row(0x31, [move signer])])
+    sign.row(0x30, [sign.der(6, SIGNED), sign.der(0xa0, body)])
+}
+
+/// One thing of DER: its kind, where it starts, where its insides are.
+@derive(Copy)
+struct Der { kind: u8, start: u64, from: u64, to: u64 }
+
+priv fn der_at(d: [u8], at: u64, end: u64) -> Option<Der> {
+    if at + 2 > end || end > d.len() { return .None }
+    let n = d[at + 1].to_u64()
+    let from = at + 2
+    if n > 128 {
+        let k = n - 128
+        if k > 4 || from + k > end { return .None }
+        n = 0
+        for i in 0..k { n = n << 8 | d[from + i].to_u64() }
+        from += k
+    } else if n == 128 { return .None }
+    if from + n > end { return .None }
+    .Some(Der { kind: d[at], start: at, from, to: from + n })
+}
+
+priv fn inside_of(d: [u8], x: Der) -> Vec<Der> {
+    let out: Vec<Der> = []
+    let at = x.from
+    while at < x.to {
+        let Some(y) = der_at(d, at, x.to) else { break }
+        out.push(y)
+        at = y.to
+    }
+    out
+}
+
+/// The common name in a distinguished one.
+priv fn person(d: [u8], x: Der) -> str {
+    let any = ""
+    for set in inside_of(d, x) { for one in inside_of(d, set) {
+        let p = inside_of(d, one)
+        if p.len() < 2 { continue }
+        let text = if p[1].kind == 0x1e { "" } else { std.text.from_utf8_lossy(d[p[1].from..p[1].to]) }
+        if d[p[0].from..p[0].to] == [0x55, 4, 3] { return text }
+        if text != "" { any = move text }
+    } }
+    any
+}
+
+priv fn marked_by(kind: [u8], what: [u8]) -> Vec<u8> {
+    if kind == SHA2 { return std.crypto.sha256(what).to_vec() }
+    if kind == [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02] { return std.crypto.sha384(what).to_vec() }
+    if kind == [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03] { return std.crypto.sha512(what).to_vec() }
+    if kind == [0x2b, 0x0e, 0x03, 0x02, 0x1a] { return std.crypto.sha1(what).to_vec() }
+    []
+}
+
+/// The signatures of the document as it was opened.
+pub fn Doc.signatures(mut doc: Doc) -> Vec<Signed> {
+    let out: Vec<Signed> = []
+    for f in doc.fields() {
+        if f.ask != .Sign { continue }
+        let o = doc.fetch(f.root)
+        let v = doc.at(o, b"V")
+        if v.is_nil() { continue }
+        let s = Signed { field: f.name.clone(), name: words(doc.at(v, b"Name").bytes()), reason: words(doc.at(v, b"Reason").bytes()), place: words(doc.at(v, b"Location").bytes()), when: date_said(doc.at(v, b"M").bytes()), whole: false, good: false, last: false, why: "", issuer: "", own: false, page: f.page, x: f.x, y: f.y, w: f.w, h: f.h }
+        let r = doc.nums(v, b"ByteRange")
+        let fine = r.len() == 4
+        for x in r { if x < 0.0 || x > doc.base.to_f64() { fine = false } }
+        if !fine || r[0] + r[1] > r[2] || r[2] + r[3] > doc.base.to_f64() {
+            s.why = "it doesn't say what it covers"
+            out.push(move s)
+            continue
+        }
+        let (a, b, c, d) = (r[0].to_u64(), (r[0] + r[1]).to_u64(), r[2].to_u64(), (r[2] + r[3]).to_u64())
+        let all = owned(doc.data[a..b])
+        all.push_bytes(doc.data[c..d])
+        s.last = a == 0
+        for x in doc.data[d..doc.base] { if x != 10 && x != 13 { s.last = false } }
+        // Strings of a signature are never locked: they're read from the file itself.
+        let at: u64 = 0
+        let raw = read(doc.data[b..c], mut at, false, 0).bytes()
+        checked(raw, all, mut s)
+        out.push(move s)
+    }
+    out
+}
+
+/// `D:20261231120000Z` as people write it.
+fn date_said(b: [u8]) -> str {
+    let d: Vec<u8> = []
+    for c in b { if c >= '0' && c <= '9' { d.push(c) } else if d.len() >= 8 { break } }
+    if d.len() < 8 { return std.text.from_utf8_lossy(b) }
+    let out = "${std.text.from_utf8_lossy(d[0..4])}-${std.text.from_utf8_lossy(d[4..6])}-${std.text.from_utf8_lossy(d[6..8])}"
+    if d.len() >= 12 { "$out ${std.text.from_utf8_lossy(d[8..10])}:${std.text.from_utf8_lossy(d[10..12])}" } else { out }
+}
+
+/// Reads a packed signature and checks it against what it's said to be over.
+priv fn checked(d: [u8], over: [u8], mut s: Signed) {
+    s.why = "its form isn't known here"
+    let Some(top) = der_at(d, 0, d.len()) else { return }
+    let p = inside_of(d, top)
+    if p.len() < 2 || d[p[0].from..p[0].to] != SIGNED { return }
+    let Some(body) = der_at(d, p[1].from, p[1].to) else { return }
+    let parts = inside_of(d, body)
+    let certs: Vec<Der> = []
+    let signers: Option<Der> = .None
+    for i in 0..parts.len() {
+        if parts[i].kind == 0xa0 { certs = inside_of(d, parts[i]) }
+        if i > 2 && parts[i].kind == 0x31 { signers = .Some(parts[i]) }
+    }
+    let Some(all) = signers else { return }
+    let each = inside_of(d, all)
+    if each.len() == 0 { return }
+    let x = inside_of(d, each[0])
+    if x.len() < 5 { return }
+    let who = x[1]
+    let kinds = inside_of(d, x[2])
+    if kinds.len() == 0 { return }
+    let kind = d[kinds[0].from..kinds[0].to].to_vec()
+    let mark = marked_by(kind, over)
+    if mark.len() == 0 { return }
+    let i: u64 = 3
+    let signed: Vec<u8> = []
+    if x[3].kind == 0xa0 {
+        i = 4
+        // As a set, not under its place's tag.
+        signed = d[x[3].start..x[3].to].to_vec()
+        signed[0] = 0x31
+        for a in inside_of(d, x[3]) {
+            let q = inside_of(d, a)
+            if q.len() == 2 { if d[q[0].from..q[0].to] == [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 4] { if der_at(d, q[1].from, q[1].to) is .Some(v) { s.whole = d[v.from..v.to] == mark.view_of() } } }
+        }
+    }
+    if i + 1 >= x.len() { return }
+    let made = d[x[i + 1].from..x[i + 1].to]
+    // The certificate the signer names: by who made it and its number.
+    let named = inside_of(d, who)
+    for c in certs {
+        let outer = inside_of(d, c)
+        if outer.len() < 3 { continue }
+        let q = inside_of(d, outer[0])
+        let k: u64 = if q.len() > 0 && q[0].kind == 0xa0 { 1 } else { 0 }
+        if q.len() < k + 6 { continue }
+        if who.kind == 0x30 && named.len() == 2 { if d[named[1].from..named[1].to] != d[q[k].from..q[k].to] || d[named[0].start..named[0].to] != d[q[k + 2].start..q[k + 2].to] { continue } }
+        let person_name = person(d, q[k + 4])
+        s.issuer = person(d, q[k + 2])
+        s.own = d[q[k + 2].from..q[k + 2].to] == d[q[k + 4].from..q[k + 4].to]
+        // The certificate's word is worth more than what the document says.
+        if person_name != "" { s.name = move person_name }
+        let spki = inside_of(d, q[k + 5])
+        if spki.len() < 2 { return }
+        let alg = inside_of(d, spki[0])
+        if alg.len() == 0 || d[alg[0].from..alg[0].to] != [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1] {
+            s.why = "it's made with a kind of key that isn't known here"
+            return
+        }
+        let Some(nums) = der_at(d, spki[1].from + 1, spki[1].to) else { return }
+        let ne = inside_of(d, nums)
+        if ne.len() < 2 { return }
+        let Some(plain) = sign.undone(d[ne[0].from..ne[0].to], d[ne[1].from..ne[1].to], made) else {
+            s.why = "the signature isn't by that certificate"
+            return
+        }
+        let inner = der_at(plain, 0, plain.len())
+        let want = if signed.len() > 0 { marked_by(kind, signed) } else { mark.clone() }
+        if inner is .Some(o) {
+            let two = inside_of(plain, o)
+            if two.len() == 2 { s.good = plain[two[1].from..two[1].to] == want.view_of() }
+        }
+        if signed.len() == 0 { s.whole = s.good }
+        s.why = if !s.whole { "what it covers was changed" } else if !s.good { "the signature isn't by that certificate" } else { "" }
+        return
+    }
+    s.why = "its certificate isn't in the file"
+}

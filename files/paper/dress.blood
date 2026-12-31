@@ -1,0 +1,216 @@
+/// What goes on many pages at once: lines at the top and bottom, numbers, watermarks, backgrounds.
+namespace paper
+
+/// Lines at the top and at the bottom of pages, each left, in the middle and right. In them
+/// `{page}` is the number of the page, `{pages}` how many there are, `{n}` a number that counts on
+/// from `first` with at least `digits` digits, `{date}` and `{file}` what's given here.
+pub struct Trim {
+    pub head: Vec<str> = [], pub foot: Vec<str> = []
+    pub size: f64 = 9.0, pub color: [u8; 3] = [60, 60, 60], pub family: Family = .Plain, pub bold: bool = false
+    pub margin: f64 = 28.0, pub first: u64 = 1, pub digits: u64 = 1, pub date: str = "", pub file: str = ""
+}
+
+/// How something large lies over or under pages.
+pub struct Wash { pub text: str = "", pub picture: Option<image.Image> = .None, pub size: f64 = 0.0, pub angle: f64 = 45.0, pub alpha: f64 = 0.18, pub color: [u8; 3] = [200, 20, 40], pub under: bool = false, pub bold: bool = true }
+
+/// Puts steps on a page that can be taken off again: they carry a tag.
+priv fn Doc.lay(mut doc: Doc, n: u64, tag: str, under: bool, program: [u8]) {
+    let dict = doc.pages[n].dict.clone()
+    let c = dict.raw(b"Contents")
+    let whole = doc.solve(c.clone())
+    let old: Vec<Obj> = []
+    if whole is .List { v } { for x in v { old.push(x.clone()) } } else if !whole.is_nil() { old.push(move c) }
+    let s = doc.stream(dict_of([("BloodFile", name_of(std.bytes.of_str(tag)))]), program)
+    let own = ref_to(doc.add(move s))
+    let parts: Vec<Obj> = []
+    if under {
+        parts.push(move own)
+        for x in move old { parts.push(x.clone()) }
+    } else {
+        // What the page leaves changed must not reach it.
+        let framed = false
+        if old.len() > 0 { framed = doc.solve(old[0].clone()).raw(b"BloodFile").is_name(b"Frame") || old.len() > 1 && doc.solve(old[1].clone()).raw(b"BloodFile").is_name(b"Frame") }
+        if !framed && old.len() > 0 {
+            let a = doc.stream(dict_of([("BloodFile", name_of(b"Frame"))]), b"q\n")
+            parts.push(ref_to(doc.add(move a)))
+        }
+        for x in move old { parts.push(x.clone()) }
+        if !framed && parts.len() > 0 {
+            let b = doc.stream(dict_of([("BloodFile", name_of(b"Frame"))]), b"\nQ\n")
+            parts.push(ref_to(doc.add(move b)))
+        }
+        parts.push(move own)
+    }
+    doc.page_put(n, with(dict, b"Contents", .List { v: move parts }))
+}
+
+/// Takes off what was put on with a tag: `Trim`, `Wash` or `Ground`. Whether there was any.
+pub fn Doc.strip(mut doc: Doc, n: u64, tag: str) -> bool {
+    if n >= doc.pages.len() { return false }
+    let dict = doc.pages[n].dict.clone()
+    let left: Vec<Obj> = []
+    let any = false
+    for x in doc.at(dict, b"Contents").list() {
+        if doc.solve(x.clone()).raw(b"BloodFile").is_name(std.bytes.of_str(tag)) { any = true } else { left.push(x.clone()) }
+    }
+    if any { doc.page_put(n, with(dict, b"Contents", .List { v: move left })) }
+    any
+}
+
+/// Writes lines at the top and bottom of these pages.
+pub fn Doc.trim(mut doc: Doc, pages: Vec<u64>, t: Trim) -> bool needs { std.os.Libc } {
+    let all = "0123456789 ${t.date}${t.file}"
+    for x in t.head { all.push(x) }
+    for x in t.foot { all.push(x) }
+    let Some(h) = doc.hand(face_file(t.family, t.bold, false), all) else { return false }
+    let h = move h
+    let count = doc.pages.len()
+    let k = t.first
+    for n in pages { if n < count {
+        let name = doc.lend(n, "Font", ref_to(h.id))
+        let (w, high) = doc.size(n)
+        let up = doc.inside(n)
+        let s = Script.new()
+        s.op([], "/Artifact <</Type/Pagination>> BDC q")
+        s.op([up.a, up.b, -up.c, -up.d, up.e, up.f], "cm")
+        s.ink(t.color, false)
+        let num = "$k"
+        while num.len() < t.digits { num = "0$num" }
+        k += 1
+        for row in 0..2u64 {
+            let v = if row == 0 { t.head.clone() } else { t.foot.clone() }
+            for side in 0..std.num.min(v.len(), 3) {
+                if v[side] == "" { continue }
+                let text = v[side].replace("{page}", "${n + 1}").replace("{pages}", "$count").replace("{n}", num).replace("{date}", t.date).replace("{file}", t.file)
+                let y = if row == 0 { -t.margin } else { t.margin + t.size * 1.2 - high }
+                s.write(mut h, name, [text], t.size, t.margin, y, w - 2.0 * t.margin, side, t.size * 1.2)
+            }
+        }
+        s.op([], "Q EMC")
+        doc.lay(n, "Trim", false, s.out)
+    } }
+    h.close(mut doc)
+    true
+}
+
+/// Lays large words or a picture over or under pages.
+pub fn Doc.wash(mut doc: Doc, pages: Vec<u64>, w: Wash) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    let hands: Vec<Hand> = []
+    if w.picture is .None { if doc.hand(face_file(.Plain, w.bold, false), w.text) is .Some(h) { hands.push(move h) } }
+    if w.picture is .None && hands.len() == 0 { return false }
+    let pic: u64 = match w.picture { .Some(i) => doc.picture_put(i), .None => 0 }
+    let turn = w.angle * 3.141592653589793 / 180.0
+    let (co, si) = (turn.cos(), turn.sin())
+    let gs = doc.add(dict_of([("ca", num_of(w.alpha)), ("CA", num_of(w.alpha))]))
+    for n in pages { if n < doc.pages.len() {
+        let (pw, ph) = doc.size(n)
+        let g = doc.lend(n, "ExtGState", ref_to(gs))
+        let up = doc.inside(n)
+        let s = Script.new()
+        s.op([], "/Artifact <</Type/Pagination/Subtype/Watermark>> BDC q")
+        s.op([], "/$g gs")
+        s.op([up.a, up.b, -up.c, -up.d, up.e, up.f], "cm")
+        s.op([co, si, -si, co, pw / 2.0, -ph / 2.0], "cm")
+        // As much as fits along that way.
+        let room = std.num.min(pw / std.num.max(co.abs(), 0.01), ph / std.num.max(si.abs(), 0.01)) * 0.8
+        if w.picture is .Some(i) {
+            let k = i.h.to_f64() / std.num.max(i.w.to_f64(), 1.0)
+            let wide = if w.size > 0.0 { w.size } else { std.num.min(room, ph * 0.8 / k) * 0.7 }
+            let name = doc.lend(n, "XObject", ref_to(pic))
+            s.op([wide, 0.0, 0.0, wide * k, -wide / 2.0, -wide * k / 2.0], "cm")
+            s.op([], "/$name Do")
+        }
+        if hands.len() > 0 {
+            let lines = w.text.split("\n")
+            let widest: f64 = 0.1
+            for l in lines { widest = std.num.max(widest, hands[0].wide(l)) }
+            let size = if w.size > 0.0 { w.size } else { std.num.min(room / widest, 160.0) }
+            let name = doc.lend(n, "Font", ref_to(hands[0].id))
+            s.ink(w.color, false)
+            s.write(mut hands[0], name, lines, size, -room / 2.0, lines.len().to_f64() * size * 0.55, room, 1, size * 1.1)
+        }
+        s.op([], "Q EMC")
+        doc.lay(n, "Wash", w.under, s.out)
+    } }
+    for h in hands { h.close(mut doc) }
+    true
+}
+
+/// Gives pages a colour behind everything.
+pub fn Doc.ground(mut doc: Doc, pages: Vec<u64>, color: [u8; 3]) {
+    for n in pages { if n < doc.pages.len() {
+        let _ = doc.strip(n, "Ground")
+        let p: [f64; 4] = [doc.pages[n].x, doc.pages[n].y, doc.pages[n].w, doc.pages[n].h]
+        let s = Script.new()
+        s.op([], "/Artifact <</Type/Pagination/Subtype/Background>> BDC q")
+        s.ink(color, false)
+        s.op(p, "re f")
+        s.op([], "Q EMC")
+        doc.lay(n, "Ground", true, s.out)
+    } }
+}
+
+/// A document with each picture on a page of its own, as large as `dots` to an inch make it; or,
+/// when `paper` has a size, fitted onto that.
+pub fn of_pictures(all: Vec<image.Image>, dots: f64, sheet: (f64, f64), margin: f64) -> Doc needs { std.tasks.Tasks } {
+    let doc = empty(612.0, 792.0)
+    let first = true
+    for i in all {
+        let (iw, ih) = (i.w.to_f64() * 72.0 / dots, i.h.to_f64() * 72.0 / dots)
+        let (pw, ph) = if sheet.0 <= 0.0 { (iw + 2.0 * margin, ih + 2.0 * margin) } else if (iw > ih) == (sheet.0 > sheet.1) { sheet } else { (sheet.1, sheet.0) }
+        let n = doc.pages.len()
+        doc.blank(n, pw, ph)
+        if first {
+            let _ = doc.arrange([n])
+            first = false
+        }
+        let k = std.num.min((pw - 2.0 * margin) / iw, (ph - 2.0 * margin) / ih)
+        doc.put_picture(doc.pages.len() - 1, i, [(pw - iw * k) / 2.0, (ph - ih * k) / 2.0, iw * k, ih * k], 1.0, false)
+    }
+    doc.past = []
+    doc
+}
+
+/// A document of plain text, on as many pages as it needs. Lines that start with # are headings.
+pub fn of_text(text: str, sheet: (f64, f64), size: f64, family: Family) -> Option<Doc> needs { std.os.Libc } {
+    let doc = empty(sheet.0, sheet.1)
+    let clean = text.replace("\t", "    ")
+    let h = doc.hand(face_file(family, false, false), clean)?
+    let h = move h
+    let bold = doc.hand(face_file(family, true, false), clean)?
+    let bold = move bold
+    let margin: f64 = 56.0
+    let room = sheet.0 - 2.0 * margin
+    // Each line with its size, and whether it's a heading.
+    let lines: Vec<(str, f64, bool)> = []
+    for para in clean.replace("\r\n", "\n").split("\n") {
+        let deep: u64 = 0
+        let b = std.bytes.of_str(para)
+        while deep < b.len() && deep < 6 && b[deep] == '#' { deep += 1 }
+        if deep > 0 && deep < b.len() && b[deep] == ' ' {
+            let s = size * (if deep == 1 { 1.9 } else if deep == 2 { 1.5 } else { 1.2 })
+            for l in bold.lines(std.text.from_utf8_lossy(b[(deep + 1)..b.len()]), s, room) { lines.push((l.clone(), s, true)) }
+        } else { for l in h.lines(para, size, room) { lines.push((l.clone(), size, false)) } }
+    }
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < lines.len() {
+        if n > 0 { doc.blank(n, sheet.0, sheet.1) }
+        let (a, b) = (doc.lend(n, "Font", ref_to(h.id)), doc.lend(n, "Font", ref_to(bold.id)))
+        let s = Script.new()
+        let y = sheet.1 - margin
+        while i < lines.len() {
+            let l = lines[i].clone()
+            if y - l.1 * 1.35 < margin { break }
+            if l.0 != "" { if l.2 { s.write(mut bold, b, [l.0], l.1, margin, y, room, 0, l.1) } else { s.write(mut h, a, [l.0], l.1, margin, y, room, 0, l.1) } }
+            y -= l.1 * 1.35
+            i += 1
+        }
+        doc.reprogram(n, s.out)
+        n += 1
+    }
+    h.close(mut doc)
+    bold.close(mut doc)
+    doc.past = []
+    .Some(move doc)
+}

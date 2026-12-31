@@ -1,0 +1,628 @@
+/// The document as a whole: its list of contents, files that go along, what it says about itself,
+/// numbers of pages, layers; making it clean and small.
+namespace paper
+
+/// Gives the document a new list of contents. Levels start at 1.
+pub fn Doc.set_contents(mut doc: Doc, all: Vec<Mark>) {
+    if all.len() == 0 { return doc.root_put(b"Outlines", .Nil) }
+    let top = doc.add(.Nil)
+    let ids: Vec<u64> = []
+    for _ in all { ids.push(doc.add(.Nil)) }
+    // Who is above each: the last one before it that's less deep.
+    let up: Vec<u64> = []
+    for i in 0..all.len() {
+        let j = i
+        let found = NOWHERE
+        while j > 0 {
+            j -= 1
+            if all[j].level < all[i].level {
+                found = j
+                break
+            }
+        }
+        up.push(found)
+    }
+    for i in 0..all.len() + 1 {
+        let me = if i == all.len() { NOWHERE } else { i }
+        let (first, last): (u64, u64) = (NOWHERE, NOWHERE)
+        let count: u64 = 0
+        for j in 0..all.len() { if up[j] == me {
+            if first == NOWHERE { first = j }
+            last = j
+            count += 1
+        } }
+        let d: Vec<(str, Obj)> = []
+        if first != NOWHERE {
+            d.push(("First", ref_to(ids[first])))
+            d.push(("Last", ref_to(ids[last])))
+        }
+        if me == NOWHERE {
+            d.push(("Type", name_of(b"Outlines")))
+            d.push(("Count", num_of(count.to_f64())))
+            doc.put(top, dict_of(move d))
+            continue
+        }
+        let m: view Mark = all[i]
+        if count > 0 { d.push(("Count", num_of(-count.to_f64()))) }
+        d.push(("Title", said(m.name)))
+        d.push(("Parent", ref_to(if up[i] == NOWHERE { top } else { ids[up[i]] })))
+        for j in 0..i { if up[j] == up[i] && (d[d.len() - 1].0 != "Prev") { d.push(("Prev", ref_to(ids[j]))) } else if up[j] == up[i] { d[d.len() - 1] = ("Prev", ref_to(ids[j])) } }
+        for j in (i + 1)..all.len() { if up[j] == up[i] {
+            d.push(("Next", ref_to(ids[j])))
+            break
+        } }
+        if m.page < doc.pages.len() {
+            let (x, y) = doc.inside(m.page).of64(0.0, m.down)
+            d.push(("Dest", .List { v: [ref_to(doc.pages[m.page].id), name_of(b"XYZ"), num_of(x), num_of(y), .Nil] }))
+        }
+        doc.put(ids[i], dict_of(move d))
+    }
+    doc.root_put(b"Outlines", ref_to(top))
+}
+
+/// Makes a list of contents from what's set largest on the pages.
+pub fn Doc.guess_contents(mut doc: Doc, mut p: Painter) -> Vec<Mark> needs { std.os.Libc } {
+    let all: Vec<(str, f64, u64, f64)> = []
+    let sizes: Map<u64, u64> = Map.new()
+    for n in 0..doc.pages.len() { for b in p.blocks(mut doc, n) {
+        let k = (b.size * 2.0).round().to_u64()
+        let _ = sizes.insert(k, (sizes.get(k) ?? 0) + b.text.len())
+        if b.lines <= 3 && b.text.len() < 160 { all.push((b.text.replace("\n", " "), b.size, n, b.y)) }
+    } }
+    // The size most of it has is the body's.
+    let (body, most): (u64, u64) = (0, 0)
+    for k in sizes.keys() {
+        let c = sizes.get(k) ?? 0
+        if c > most {
+            body = k
+            most = c
+        }
+    }
+    let steps: Vec<u64> = []
+    for a in all {
+        let k = (a.1 * 2.0).round().to_u64()
+        if k > body + 2 && !steps.contains(k) { steps.push(k) }
+    }
+    steps.sort_by_key(|s| 1_000_000 - s)
+    let out: Vec<Mark> = []
+    for a in all {
+        let k = (a.1 * 2.0).round().to_u64()
+        for i in 0..std.num.min(steps.len(), 4) { if steps[i] == k { out.push(Mark { name: a.0.trim().clone(), level: std.num.min(i + 1, (if out.len() == 0 { 1 } else { out[out.len() - 1].level.to_u64() + 1 })).to_u32(), page: a.2, down: std.num.max(a.3 - 8.0, 0.0) }) } }
+    }
+    out
+}
+
+/// A file that goes along in the document.
+pub struct Along { pub name: str, pub about: str, pub size: u64, spec: Obj }
+
+/// The files in the document: those of the whole, and those pinned to pages.
+pub fn Doc.along(mut doc: Doc) -> Vec<Along> {
+    let out: Vec<Along> = []
+    let root = doc.top(b"Root")
+    let names = doc.at(root, b"Names")
+    let tree = doc.at(names, b"EmbeddedFiles")
+    let leaves: Vec<Obj> = []
+    doc.leaves(tree, 0, mut leaves)
+    let i: u64 = 0
+    while i + 1 < leaves.len() {
+        doc.spec(leaves[i + 1].clone(), mut out)
+        i += 2
+    }
+    for n in 0..doc.pages.len() {
+        let d = doc.pages[n].dict.clone()
+        for x in doc.at(d, b"Annots").list() {
+            let a = doc.solve(x.clone())
+            if doc.at(a, b"Subtype").is_name(b"FileAttachment") { doc.spec(a.raw(b"FS"), mut out) }
+        }
+    }
+    move out
+}
+
+priv fn Doc.leaves(mut doc: Doc, node: Obj, deep: u64, mut out: Vec<Obj>) {
+    if deep > 30 { return }
+    for x in doc.at(node, b"Names").list() { out.push(x.clone()) }
+    for k in doc.at(node, b"Kids").list() {
+        let kid = doc.solve(k.clone())
+        doc.leaves(kid, deep + 1, mut out)
+    }
+}
+
+priv fn Doc.spec(mut doc: Doc, move o: Obj, mut out: Vec<Along>) {
+    let s = doc.solve(o.clone())
+    let name = words(doc.at(s, b"UF").bytes())
+    if name == "" { name = words(doc.at(s, b"F").bytes()) }
+    let ef = doc.at(s, b"EF")
+    let f = doc.at(ef, b"F")
+    if !(f is .Stream { .. }) { return }
+    let par = doc.at(f, b"Params")
+    let size = doc.at(par, b"Size").whole(0)
+    if size == 0 {
+        let (d, _) = doc.unpack(f)
+        size = d.len()
+    }
+    out.push(Along { name: if name == "" { "file" } else { move name }, about: words(doc.at(s, b"Desc").bytes()), size, spec: move o })
+}
+
+/// The bytes of a file that goes along.
+pub fn Doc.taken_out(mut doc: Doc, a: Along) -> Vec<u8> {
+    let s = doc.solve(a.spec.clone())
+    let ef = doc.at(s, b"EF")
+    let f = doc.at(ef, b"F")
+    let (d, _) = doc.unpack(f)
+    d
+}
+
+/// Puts a file along; one with that name is replaced.
+pub fn Doc.put_along(mut doc: Doc, name: str, bytes: [u8], about: str) {
+    let f = doc.stream(dict_of([("Type", name_of(b"EmbeddedFile")), ("Params", dict_of([("Size", num_of(bytes.len().to_f64()))]))]), bytes)
+    let id = doc.add(move f)
+    let d: Vec<(str, Obj)> = [("Type", name_of(b"Filespec")), ("F", said(name)), ("UF", said(name)), ("EF", dict_of([("F", ref_to(id)), ("UF", ref_to(id))]))]
+    if about != "" { d.push(("Desc", said(about))) }
+    let spec = doc.add(dict_of(move d))
+    doc.along_put(name, .Some(ref_to(spec)))
+}
+
+pub fn Doc.drop_along(mut doc: Doc, name: str) { doc.along_put(name, .None) }
+
+priv fn Doc.along_put(mut doc: Doc, name: str, move new: Option<Obj>) {
+    let root = doc.top(b"Root")
+    let names = doc.at(root, b"Names")
+    let tree = doc.at(names, b"EmbeddedFiles")
+    let leaves: Vec<Obj> = []
+    doc.leaves(tree, 0, mut leaves)
+    let all: Vec<(str, Obj)> = []
+    let i: u64 = 0
+    while i + 1 < leaves.len() {
+        let there: Vec<Along> = []
+        doc.spec(leaves[i + 1].clone(), mut there)
+        if there.len() > 0 { if there[0].name != name { all.push((words(doc.solve(leaves[i].clone()).bytes()), leaves[i + 1].clone())) } }
+        i += 2
+    }
+    if move new is .Some(o) { all.push((name.clone(), move o)) }
+    all.sort_by_key(|a| a.0.clone())
+    let v: Vec<Obj> = []
+    for a in all {
+        v.push(said(a.0))
+        v.push(a.1.clone())
+    }
+    let tree: Obj = if v.len() == 0 { .Nil } else { dict_of([("Names", .List { v: move v })]) }
+    doc.root_put(b"Names", with(names, b"EmbeddedFiles", move tree))
+    // And those pinned to pages, when one goes.
+    for n in 0..doc.pages.len() {
+        let d = doc.pages[n].dict.clone()
+        for x in doc.at(d, b"Annots").list() { if x is .Ref { id } {
+            let a = doc.fetch(id)
+            if !doc.at(a, b"Subtype").is_name(b"FileAttachment") { continue }
+            let there: Vec<Along> = []
+            doc.spec(a.raw(b"FS"), mut there)
+            if there.len() > 0 { if there[0].name == name { doc.drop_note(n, id) } }
+        } }
+    }
+}
+
+/// Says something about the document: `Title`, `Author`, `Subject`, `Keywords`, `Creator`; empty
+/// takes it away.
+pub fn Doc.tell(mut doc: Doc, key: str, what: str) {
+    let i = doc.top(b"Info")
+    let new = with(if i is .Dict { .. } { move i } else { dict_of([]) }, std.bytes.of_str(key), if what == "" { .Nil } else { said(what) })
+    if doc.head.raw(b"Info") is .Ref { id } { doc.put(id, move new) } else {
+        let id = doc.add(move new)
+        doc.head = with(doc.head, b"Info", ref_to(id))
+    }
+    // The other place where the same is said would now say something else.
+    doc.root_put(b"Metadata", .Nil)
+}
+
+/// What the pages are called: `iv`, `A-3`, or just their number.
+pub fn Doc.labels(mut doc: Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    let root = doc.top(b"Root")
+    let tree = doc.at(root, b"PageLabels")
+    let nums: Vec<Obj> = []
+    doc.number_leaves(tree, 0, mut nums)
+    let (style, before, first, from): (Vec<u8>, str, u64, u64) = (b"D".to_vec(), "", 1, 0)
+    for n in 0..doc.pages.len() {
+        let i: u64 = 0
+        while i + 1 < nums.len() {
+            if nums[i].num(-1.0) == n.to_f64() {
+                let d = doc.solve(nums[i + 1].clone())
+                style = doc.at(d, b"S").bytes()
+                before = words(doc.at(d, b"P").bytes())
+                first = doc.at(d, b"St").whole(1)
+                from = n
+            }
+            i += 2
+        }
+        let k = first + n - from
+        let num = if style.view_of() == b"D" { "$k" } else if style.view_of() == b"r" { std.text.ascii_lower_str(roman(k)) } else if style.view_of() == b"R" { roman(k) } else if style.view_of() == b"A" { lettered(k, 65) } else if style.view_of() == b"a" { lettered(k, 97) } else { "" }
+        out.push("$before$num")
+    }
+    move out
+}
+
+priv fn Doc.number_leaves(mut doc: Doc, node: Obj, deep: u64, mut out: Vec<Obj>) {
+    if deep > 30 { return }
+    for x in doc.at(node, b"Nums").list() { out.push(x.clone()) }
+    for k in doc.at(node, b"Kids").list() {
+        let kid = doc.solve(k.clone())
+        doc.number_leaves(kid, deep + 1, mut out)
+    }
+}
+
+priv fn roman(n: u64) -> str {
+    let out = ""
+    let k = n
+    for p in [(1000u64, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")] { while k >= p.0 && out.len() < 60 {
+        out.push(p.1)
+        k -= p.0
+    } }
+    out
+}
+
+/// A to Z, then AA to ZZ.
+priv fn lettered(n: u64, a: u32) -> str {
+    if n == 0 { return "" }
+    let out = ""
+    for _ in 0..std.num.min((n - 1) / 26 + 1, 20) { out.push_char(std.text.Char(a + ((n - 1) % 26).to_u32())) }
+    out
+}
+
+/// A run of pages that are counted alike. `style`: `D`, `r`, `R`, `a`, `A`, or empty for none.
+pub struct Count { pub from: u64, pub style: str, pub before: str, pub first: u64 }
+
+pub fn Doc.set_labels(mut doc: Doc, all: Vec<Count>) {
+    let v: Vec<Obj> = []
+    for c in all {
+        let d: Vec<(str, Obj)> = [("St", num_of(std.num.max(c.first, 1).to_f64()))]
+        if c.style != "" { d.push(("S", name_of(std.bytes.of_str(c.style)))) }
+        if c.before != "" { d.push(("P", said(c.before))) }
+        v.push(num_of(c.from.to_f64()))
+        v.push(dict_of(move d))
+    }
+    doc.root_put(b"PageLabels", if v.len() == 0 { .Nil } else { dict_of([("Nums", .List { v: move v })]) })
+}
+
+/// The layers of the document: number, name, whether it shows.
+pub fn Doc.sheets(mut doc: Doc) -> Vec<(u64, str, bool)> {
+    let out: Vec<(u64, str, bool)> = []
+    let root = doc.top(b"Root")
+    let o = doc.at(root, b"OCProperties")
+    for x in doc.at(o, b"OCGs").list() { if x is .Ref { id } {
+        let g = doc.fetch(id)
+        out.push((id, words(doc.at(g, b"Name").bytes()), !doc.off.contains(id)))
+    } }
+    move out
+}
+
+/// Shows or hides a layer, and keeps it so in the file.
+pub fn Doc.set_sheet(mut doc: Doc, id: u64, on: bool) {
+    doc.off.retain(|y| y != id)
+    if !on { doc.off.push(id) }
+    let root = doc.top(b"Root")
+    let o = doc.at(root, b"OCProperties")
+    let d = doc.at(o, b"D")
+    let v: Vec<Obj> = []
+    for x in doc.off { v.push(ref_to(x)) }
+    let d = with(with(with(d, b"OFF", .List { v: move v }), b"ON", .Nil), b"BaseState", .Nil)
+    doc.root_put(b"OCProperties", with(o, b"D", move d))
+}
+
+/// What a file gives away beyond its pages.
+pub struct Traces { pub about: u64, pub scripts: u64, pub files: u64, pub hidden: u64, pub notes: u64, pub other: u64 }
+
+/// Takes out what a reader wouldn't see: what it says about itself, scripts, files that go along,
+/// layers that are off, thumbnails, what other programs left. With `notes` those go too.
+pub fn Doc.clean(mut doc: Doc, notes: bool) -> Traces {
+    let t = Traces { about: 0, scripts: 0, files: 0, hidden: 0, notes: 0, other: 0 }
+    let info = doc.top(b"Info")
+    if info is .Dict { d } { t.about += d.len() }
+    doc.head = with(doc.head, b"Info", .Nil)
+    doc.head = with(doc.head, b"ID", .Nil)
+    let root = doc.top(b"Root")
+    if !root.raw(b"Metadata").is_nil() { t.about += 1 }
+    for a in doc.along() {
+        t.files += 1
+        doc.drop_along(a.name)
+    }
+    let names = doc.at(root, b"Names")
+    if !names.raw(b"JavaScript").is_nil() { t.scripts += 1 }
+    for key in ["OpenAction", "AA"] { if !root.raw(std.bytes.of_str(key)).is_nil() { t.scripts += 1 } }
+    for key in ["PieceInfo", "SpiderInfo", "Threads", "LastModified"] { if !root.raw(std.bytes.of_str(key)).is_nil() { t.other += 1 } }
+    let names = with(with(names, b"JavaScript", .Nil), b"EmbeddedFiles", .Nil)
+    doc.root_put(b"Names", if names is .Dict { d } && d.len() > 0 { names.clone() } else { .Nil })
+    for key in ["Metadata", "OpenAction", "AA", "PieceInfo", "SpiderInfo", "Threads", "LastModified"] { doc.root_put(std.bytes.of_str(key), .Nil) }
+    t.hidden = doc.off.len()
+    for n in 0..doc.pages.len() {
+        if doc.off.len() > 0 { doc.without_hidden(n) }
+        let o = doc.pages[n].dict.clone()
+        for key in ["Metadata", "AA", "PieceInfo", "Thumb", "LastModified"] {
+            let kb = std.bytes.of_str(key)
+            if !o.raw(kb).is_nil() {
+                t.other += 1
+                o = with(o, kb, .Nil)
+            }
+        }
+        let left: Vec<Obj> = []
+        for x in doc.at(o, b"Annots").list() {
+            let a = doc.solve(x.clone())
+            let kind = doc.at(a, b"Subtype")
+            let act = doc.at(a, b"A")
+            if !kind.is_name(b"Link") && !kind.is_name(b"Widget") && (notes || doc.at(a, b"F").whole(0) & 2 != 0) {
+                t.notes += 1
+                continue
+            }
+            if !a.raw(b"AA").is_nil() || doc.at(act, b"S").is_name(b"JavaScript") || doc.at(act, b"S").is_name(b"Launch") {
+                t.scripts += 1
+                if x is .Ref { id } { doc.put(id, with(with(a, b"AA", .Nil), b"A", if doc.at(act, b"S").is_name(b"JavaScript") || doc.at(act, b"S").is_name(b"Launch") { .Nil } else { a.raw(b"A") })) }
+            }
+            left.push(x.clone())
+        }
+        doc.page_put(n, with(o, b"Annots", if left.len() == 0 { .Nil } else { .List { v: move left } }))
+    }
+    if t.hidden > 0 { doc.root_put(b"OCProperties", .Nil) }
+    doc.off = []
+    t
+}
+
+/// Takes the steps that belong to hidden layers out of a page's program.
+priv fn Doc.without_hidden(mut doc: Doc, n: u64) {
+    let d = doc.script(n)
+    let res = doc.pages[n].res.clone()
+    let props = doc.at(res, b"Properties")
+    let things = doc.at(res, b"XObject")
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let (at, last): (u64, u64) = (0, 0)
+    let args: Vec<Obj> = []
+    // How deep it is in marks, and at which depth hiding began.
+    let (deep, since): (u64, u64) = (0, 0)
+    let step: u64 = 0
+    loop {
+        if args.len() == 0 { step = skip_space(d, at) }
+        let o = read(d, mut at, false, 0)
+        let w = match o { .End => break, .Word { w } => w, _ => {
+            args.push(move o)
+            continue
+        } }
+        if w == 0x4249 {
+            let head = pairs(d, mut at, false, 0)
+            if at < d.len() && is_space(d[at]) { at += 1 }
+            at = std.num.min(inline_end(d, at, head) + 2, d.len())
+        } else if w == 0x424443 || w == 0x424D43 {
+            deep += 1
+            if since == 0 && args.len() == 2 && args[0].is_name(b"OC") { if props.raw(args[1].bytes()) is .Ref { id } { if doc.off.contains(id) {
+                since = deep
+                out.push_bytes(d[last..step])
+            } } }
+        } else if w == 0x454D43 {
+            if since == deep && since > 0 {
+                since = 0
+                last = at
+            }
+            if deep > 0 { deep -= 1 }
+        } else if w == 0x446F && since == 0 && args.len() == 1 {
+            let x = doc.at(things, args[0].bytes())
+            if x.raw(b"OC") is .Ref { id } { if doc.off.contains(id) {
+                out.push_bytes(d[last..step])
+                last = at
+            } }
+        }
+        args = []
+    }
+    if since == 0 { out.push_bytes(d[last..d.len()]) }
+    doc.reprogram(n, out)
+}
+
+/// Makes pictures as fine as `dots` to an inch at most and packs them at `quality`. How many got
+/// smaller, and by how many bytes.
+pub fn Doc.shrink(mut doc: Doc, mut p: Painter, dots: f64, quality: u32) -> (u64, u64) needs { std.os.Libc, std.tasks.Tasks } {
+    // How large each is drawn at most, in points.
+    let seen: Map<u64, (f64, f64)> = Map.new()
+    for n in 0..doc.pages.len() {
+        p.trace(mut doc, n)
+        let res = doc.pages[n].res.clone()
+        let all = doc.at(res, b"XObject")
+        for t in p.things { if t.what == .Picture { if all.raw(t.name) is .Ref { id } {
+            let (w, h) = ((t.way.a * t.way.a + t.way.b * t.way.b).sqrt(), (t.way.c * t.way.c + t.way.d * t.way.d).sqrt())
+            let was = seen.get(id) ?? (0.0, 0.0)
+            let _ = seen.insert(id, (std.num.max(was.0, w), std.num.max(was.1, h)))
+        } } }
+        doc.page_put(n, with(doc.pages[n].dict.clone(), b"Thumb", .Nil))
+    }
+    let (count, less): (u64, u64) = (0, 0)
+    for id in 1..doc.spots.len() {
+        if doc.spots[id].how == 0 || doc.spots[id].how == 2 { continue }
+        let o = doc.fetch(id)
+        if !(o is .Stream { .. }) || !o.raw(b"Subtype").is_name(b"Image") { continue }
+        if o.raw(b"ImageMask") is .Bool { on } && on || !o.raw(b"Mask").is_nil() || !o.raw(b"Decode").is_nil() { continue }
+        let (w, h) = (doc.at(o, b"Width").whole(0), doc.at(o, b"Height").whole(0))
+        if w * h < 4096 || w * h > 200_000_000 { continue }
+        let old = doc.packed(o).len()
+        let got = doc.picture(with(o, b"SMask", .Nil), .Nil, (w, h), [0, 0, 0], 0)
+        let Some(i) = move got else { continue }
+        let i = move i
+        let gray = doc.at(o, b"ColorSpace").is_name(b"DeviceGray")
+        let size = seen.get(id) ?? (0.0, 0.0)
+        let k = if size.0 > 0.0 { std.num.min(size.0 / 72.0 * dots / w.to_f64(), 1.0) } else { 1.0 }
+        // Only worth it when a fair bit is lost.
+        if k < 0.85 {
+            let (nw, nh) = (std.num.max((w.to_f64() * k).round().to_u64(), 1), std.num.max((h.to_f64() * k).round().to_u64(), 1))
+            i = Pic { w: nw, h: nh, px: halved(i, nw, nh) }
+        }
+        let (nw, nh) = (i.w, i.h)
+        let new: Vec<u8> = []
+        if gray && o.raw(b"SMask").is_nil() == false || nw * nh == 0 { continue }
+        let made = try image.jpeg_write_wide(image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: move i.px }, image.jpeg.Way { quality })
+        if move made is .Ok(j) { new = move j }
+        if new.len() == 0 || new.len() * 10 > old * 9 { continue }
+        less += old - new.len()
+        count += 1
+        let d = with(with(with(with(with(with(o, b"Width", num_of(nw.to_f64())), b"Height", num_of(nh.to_f64())), b"ColorSpace", name_of(b"DeviceRGB")), b"BitsPerComponent", num_of(8.0)), b"DecodeParms", .Nil), b"Filter", name_of(b"DCTDecode"))
+        let s = doc.stream_raw(d, new)
+        doc.put(id, move s)
+    }
+    (count, less)
+}
+
+/// A smaller picture, each pixel the mean of those it covers.
+priv fn halved(i: Pic, w: u64, h: u64) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(w * h * 4)
+    for y in 0..h {
+        let (y0, y1) = (y * i.h / h, std.num.max((y + 1) * i.h / h, y * i.h / h + 1))
+        for x in 0..w {
+            let (x0, x1) = (x * i.w / w, std.num.max((x + 1) * i.w / w, x * i.w / w + 1))
+            let sum: [u64; 4] = [0; 4]
+            for v in y0..y1 { for u in x0..x1 {
+                let k = 4 * (v * i.w + u)
+                for c in 0..4u64 { sum[c] += i.px[k + c].to_u64() }
+            } }
+            let n = (y1 - y0) * (x1 - x0)
+            for c in 0..4u64 { out[4 * (y * w + x) + c] = ((sum[c] + n / 2) / n).to_u8() }
+        }
+    }
+    out
+}
+
+/// A picture of page `n` as it is in the file: `JPEG` bytes when it's one, or its pixels.
+pub fn Painter.shot(mut p: Painter, mut doc: Doc, n: u64, which: u64) -> Option<image.Image> {
+    if which >= p.things.len() { return .None }
+    let res = doc.pages[n].res.clone()
+    let all = doc.at(res, b"XObject")
+    let o = doc.at(all, p.things[which].name)
+    let (w, h) = (doc.at(o, b"Width").whole(1), doc.at(o, b"Height").whole(1))
+    let i = doc.picture(o, res, (w, h), [0, 0, 0], 0)?
+    let i = move i
+    .Some(image.Image { w: i.w.to_u32(), h: i.h.to_u32(), pixels: std.mem.take(mut i.px) })
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shift { Added, Removed }
+
+/// Words that are only in one of two documents, and where on its page.
+pub struct Change { pub how: Shift, pub page: u64, pub text: str, pub boxes: Vec<[f64; 4]> }
+
+struct Said { text: str, page: u64, box: [f64; 4] }
+
+/// The words of the whole document, one by one.
+priv fn Painter.said_words(mut p: Painter, mut doc: Doc) -> Vec<Said> needs { std.os.Libc } {
+    let out: Vec<Said> = []
+    for n in 0..doc.pages.len() {
+        let text = ""
+        let box: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        for l in p.words(mut doc, n, 1.0) {
+            let (x, y, w, h) = (l.x.to_f64(), l.y.to_f64(), l.w.to_f64(), l.h.to_f64())
+            let apart = l.c <= 32 || l.c == 160 || text != "" && (x > box[2] + 0.2 * h || x < box[2] - h || (y - box[1]).abs() > 0.5 * h)
+            if apart && text != "" {
+                out.push(Said { text: text.clone(), page: n, box })
+                text = ""
+            }
+            if l.c <= 32 || l.c == 160 { continue }
+            if text == "" { box = [x, y, x + w, y + h] } else { box = [std.num.min(box[0], x), std.num.min(box[1], y), std.num.max(box[2], x + w), std.num.max(box[3], y + h)] }
+            push_char(mut text, l.c)
+        }
+        if text != "" { out.push(Said { text: move text, page: n, box }) }
+    }
+    out
+}
+
+/// What was added and removed from one document to the other.
+pub fn compare(mut a: Doc, mut b: Doc) -> Vec<Change> needs { std.os.Libc } {
+    let p = Painter.new()
+    let x = p.said_words(mut a)
+    let p = Painter.new()
+    let y = p.said_words(mut b)
+    let (gone, new): (Vec<bool>, Vec<bool>) = (std.Vec.filled<bool>(x.len(), true), std.Vec.filled<bool>(y.len(), true))
+    matched(x, 0, x.len(), y, 0, y.len(), mut gone, mut new, 0)
+    let out: Vec<Change> = []
+    gather(x, gone, .Removed, mut out)
+    gather(y, new, .Added, mut out)
+    out.sort_by_key(|c| c.page * 2 + (if c.how == .Added { 1 } else { 0 }))
+    out
+}
+
+/// Finds what both have, by Myers' shortest way; far apart ones are cut at words that come once.
+priv fn matched(x: Vec<Said>, x0: u64, x1: u64, y: Vec<Said>, y0: u64, y1: u64, mut gone: Vec<bool>, mut new: Vec<bool>, deep: u64) {
+    let (a, b, c, d) = (x0, x1, y0, y1)
+    while a < b && c < d && x[a].text == y[c].text {
+        gone[a] = false
+        new[c] = false
+        a += 1
+        c += 1
+    }
+    while a < b && c < d && x[b - 1].text == y[d - 1].text {
+        b -= 1
+        d -= 1
+        gone[b] = false
+        new[d] = false
+    }
+    if a >= b || c >= d { return }
+    let (n, m) = (b - a, d - c)
+    if n * m > 4_000_000 && deep < 40 {
+        // A word both have once, nearest to the middle, splits the work.
+        let left: Map<str, (u64, u64)> = Map.new()
+        for i in a..b { let _ = left.insert(x[i].text.clone(), ((left.get(x[i].text) ?? (0, 0)).0 + 1, i)) }
+        let right: Map<str, (u64, u64)> = Map.new()
+        for i in c..d { let _ = right.insert(y[i].text.clone(), ((right.get(y[i].text) ?? (0, 0)).0 + 1, i)) }
+        let (best, i0, j0): (u64, u64, u64) = (NOWHERE, 0, 0)
+        for i in a..b {
+            let l = left.get(x[i].text) ?? (0, 0)
+            let r = right.get(x[i].text) ?? (0, 0)
+            if l.0 != 1 || r.0 != 1 { continue }
+            let far = if i * 2 > a + b { i * 2 - a - b } else { a + b - i * 2 }
+            let (p, q) = ((i - a) * m, (r.1 - c) * n)
+            far += (if p > q { p - q } else { q - p }) / std.num.max(m, 1)
+            if far < best {
+                best = far
+                i0 = i
+                j0 = r.1
+            }
+        }
+        if best == NOWHERE { return }
+        gone[i0] = false
+        new[j0] = false
+        matched(x, a, i0, y, c, j0, mut gone, mut new, deep + 1)
+        matched(x, i0 + 1, b, y, j0 + 1, d, mut gone, mut new, deep + 1)
+        return
+    }
+    if n * m > 40_000_000 { return }
+    // How many both have from here on.
+    let wide = m + 1
+    let t = std.Vec.filled<u16>((n + 1) * wide, 0)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            t[i * wide + j] = if x[a + i].text == y[c + j].text { t[(i + 1) * wide + j + 1].saturating_add(1) } else { std.num.max(t[(i + 1) * wide + j], t[i * wide + j + 1]) }
+        }
+    }
+    let (i, j): (u64, u64) = (0, 0)
+    while i < n && j < m {
+        if x[a + i].text == y[c + j].text {
+            gone[a + i] = false
+            new[c + j] = false
+            i += 1
+            j += 1
+        } else if t[(i + 1) * wide + j] >= t[i * wide + j + 1] { i += 1 } else { j += 1 }
+    }
+}
+
+priv fn gather(all: Vec<Said>, marked: Vec<bool>, how: Shift, mut out: Vec<Change>) {
+    let i: u64 = 0
+    while i < all.len() {
+        if !marked[i] {
+            i += 1
+            continue
+        }
+        let c = Change { how, page: all[i].page, text: all[i].text.clone(), boxes: [all[i].box] }
+        i += 1
+        while i < all.len() && marked[i] && all[i].page == c.page {
+            c.text = "${c.text} ${all[i].text}"
+            let k = c.boxes.len() - 1
+            let (l, b) = (c.boxes[k], all[i].box)
+            if (l[1] - b[1]).abs() < 0.5 * (b[3] - b[1]) && b[0] > l[0] { c.boxes[k] = [l[0], std.num.min(l[1], b[1]), std.num.max(b[2], l[2]), std.num.max(l[3], b[3])] } else { c.boxes.push(b) }
+            i += 1
+        }
+        out.push(move c)
+    }
+}
