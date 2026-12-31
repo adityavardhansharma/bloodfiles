@@ -1,0 +1,552 @@
+/// `efblood pdf`: everything the window does with a PDF, for scripts and agents.
+namespace efblood
+
+const PDF_VALUES: [str; 47] = ["-o", "--out", "--password", "--pages", "--page", "--at", "--to", "--text", "--color", "--fill", "--size", "--font", "--side", "--who", "--width", "--alpha", "--url", "--kind", "--choices", "--angle", "--margin", "--first", "--digits", "--left", "--middle", "--right", "--picture", "--paper", "--dots", "--quality", "--owner", "--open", "--allow", "--name", "--reason", "--place", "--look", "--every", "--from", "--field", "--find", "--title", "--about", "--id", "--level", "--points", "--key"]
+
+pub fn is_pdf(first: str, rest: [Vec<u8>]) -> bool { first == "pdf" && rest.len() > 0 }
+
+/// `1-3,7,last`, `odd`, `even`, `all`, `5-`: pages counted from 0, in the order they're said.
+fn pages_said(text: str, all: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    if text == "" || text == "all" {
+        for i in 0..all { out.push(i) }
+        return .Some(move out)
+    }
+    for part in text.split(",") {
+        let p = part.trim()
+        match p {
+            "odd" | "even" => {
+                for i in 0..all { if (i % 2 == 0) == (p == "odd") { out.push(i) } }
+                continue
+            }
+            _ => {}
+        }
+        let b = std.bytes.of_str(p)
+        let dash = b.view_of().find_byte(0, b.len(), '-')
+        let a = page_said(std.text.from_utf8_lossy(b[0..dash]), all, 1)?
+        let z = if dash >= b.len() { a } else { page_said(std.text.from_utf8_lossy(b[(dash + 1)..b.len()]), all, all)? }
+        if a == 0 || z == 0 || a > all || z > all { return .None }
+        if a <= z { for i in a..z + 1 { out.push(i - 1) } } else {
+            let i = a
+            while i >= z {
+                out.push(i - 1)
+                i -= 1
+            }
+        }
+    }
+    .Some(move out)
+}
+
+fn page_said(s: str, all: u64, usual: u64) -> Option<u64> { if s == "" { .Some(usual) } else if s == "last" { .Some(all) } else { (try std.num.parse_u64(s)).ok() } }
+
+/// Numbers with commas between them; one with % is a part of what's in `whole`, in turn.
+fn numbers_said(text: str, whole: [f64]) -> Option<Vec<f64>> {
+    let out: Vec<f64> = []
+    for p in text.replace(" ", ",").split(",") {
+        if p == "" { continue }
+        let part = p.ends_with("%")
+        let x = (try std.num.parse_f64(p.replace("%", "").trim())).ok()?
+        out.push(if part && whole.len() > 0 { x / 100.0 * whole[out.len() % whole.len()] } else { x })
+    }
+    .Some(move out)
+}
+
+fn color_said(s: str) -> Option<[u8; 3]> {
+    match std.text.ascii_lower_str(s) {
+        "red" => return .Some([224, 27, 60]), "yellow" => return .Some([255, 214, 64]), "green" => return .Some([72, 187, 120]), "blue" => return .Some([64, 140, 255]), "black" => return .Some([0, 0, 0]), "white" => return .Some([255, 255, 255]), "orange" => return .Some([255, 145, 48]), "pink" => return .Some([255, 110, 170]), "purple" => return .Some([150, 100, 240]), "grey" | "gray" => return .Some([120, 120, 125])
+        _ => {}
+    }
+    let out: Vec<u8> = []
+    let got = try out.push_hex_decoded(s.replace("#", ""))
+    if got is .Ok(_) && out.len() == 3 { .Some([out[0], out[1], out[2]]) } else { .None }
+}
+
+/// The paper people ask for by name, in points.
+fn paper_said(s: str) -> Option<(f64, f64)> {
+    let low = std.text.ascii_lower_str(s)
+    let flat = low.ends_with("-landscape") || low.ends_with("-l")
+    let name = low.replace("-landscape", "").replace("-l", "")
+    let (w, h): (f64, f64) = match name { "a3" => (841.89, 1190.55), "a4" => (595.28, 841.89), "a5" => (419.53, 595.28), "a6" => (297.64, 419.53), "letter" => (612.0, 792.0), "legal" => (612.0, 1008.0), "tabloid" => (792.0, 1224.0), _ => {
+        let v = numbers_said(name.replace("x", ","), [])?
+        if v.len() != 2 || v[0] < 10.0 || v[1] < 10.0 { return .None }
+        (v[0], v[1])
+    } }
+    .Some(if flat { (h, w) } else { (w, h) })
+}
+
+struct Job { argv: Vec<Vec<u8>>, p: Vec<Vec<u8>>, json: bool, from: Vec<u8> }
+
+fn Job.said(j: Job, name: str) -> Option<str> { match value(j.argv, name) { .Some(v) => .Some(shown(v)), .None => .None } }
+fn Job.text(j: Job, name: str) -> str { j.said(name) ?? "" }
+fn Job.num(j: Job, name: str, usual: f64) -> f64 { match j.said(name) { .Some(s) => (try std.num.parse_f64(s)).ok() ?? usual, .None => usual } }
+fn Job.color(j: Job, name: str, usual: [u8; 3]) -> [u8; 3] { match j.said(name) { .Some(s) => color_said(s) ?? usual, .None => usual } }
+fn Job.family(j: Job) -> paper.Family { match j.text("--font") { "serif" | "times" => .Feet, "mono" | "courier" => .Even, _ => .Plain } }
+fn Job.side(j: Job) -> u64 { match j.text("--side") { "middle" | "center" => 1, "right" => 2, _ => 0 } }
+
+fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } { (try std.sys.Random.bytes(n)).ok() ?? [] }
+
+fn picture_of(path: [u8]) -> Option<image.Image> needs { std.os.Libc } {
+    let s = (try thumbs.shrink(disk.read(path) ?? [], 6000)).ok()?
+    let s = move s
+    .Some(image.Image { w: s.w, h: s.h, pixels: std.mem.take(mut s.px) })
+}
+
+/// What's said in which order for help.
+const PDF_HELP: str = "efblood pdf VERB FILE …   changes the file itself unless -o OUT says where to; --password for locked ones
+Pages are 1-3,7,last, odd, even or all. Places are x,y,width,height in points (72 to an inch) from the top
+left of the page, or with % of it. Questions answer in lines for programs with --json.
+
+Look      info FILE | text FILE [--pages P] | find FILE WORDS | contents FILE | labels FILE | layers FILE
+          blocks FILE [--pages P]        the pieces of text with their numbers, for retext
+          pictures FILE [--pages P]      what pictures are on it; --out FOLDER takes them out
+          notes FILE | fields FILE | files FILE | signatures FILE | compare OLD NEW [-o MARKED]
+Pages     rotate FILE 90 [--pages P] | delete FILE P | keep FILE P | order FILE 3,1,2 | reverse FILE
+          insert FILE OTHER [--pages P] [--to N] | blank FILE [--to N] [--paper a4] | merge A B … -o OUT
+          split FILE [--every N | contents] [--out FOLDER] | crop FILE --at … | uncrop FILE
+          resize FILE a4 | double FILE P
+Text      retext FILE N.K TEXT [--at] [--size] [--color] [--font serif] [--bold]   piece K of page N
+          replace FILE OLD NEW | write FILE TEXT --page N --at … | remove FILE N.K
+          place FILE PICTURE --page N --at … | move-picture FILE N.K --at … | swap-picture FILE N.K PICTURE
+          drop-picture FILE N.K
+Notes     highlight|underline|strike|squiggle FILE WORDS [--color] [--text NOTE]
+          note FILE TEXT --page N --at x,y | words FILE TEXT --at … | box|oval FILE --at … | line|arrow|measure
+          FILE --points x,y,x,y | ink|polygon|trail FILE --points … | stamp FILE Approved --at …
+          link FILE --at … --url … or --to PAGE | reply FILE ID TEXT | unnote FILE ID… or all
+          flatten FILE [--pages P] [--notes|--forms]
+Forms     fill FILE NAME=VALUE … | fill FILE --from DATA.json | data FILE | reset FILE
+          field FILE NAME --kind text|check|radio|pick|list|button|sign --at … [--choices A,B] | drop-field FILE NAME
+Cover     redact FILE WORDS… | redact FILE --at … | redact FILE --find mail,phone,card,date,web,iban,number
+          [--text OVER IT]                gone for good, not only covered
+          clean FILE [--notes]            what it says about itself, scripts, files, hidden layers
+Dress     header|footer FILE [--left T] [--middle T] [--right T]   {page} {pages} {date} {file} {n}
+          bates FILE PREFIX [--first N] [--digits 6] | watermark FILE TEXT or --picture P [--angle] [--alpha]
+          background FILE COLOR | undress FILE
+Whole     about FILE Title=… Author=… | set-contents FILE LIST.txt | guess-contents FILE | bookmark FILE NAME --page N
+          label FILE STYLE --from N [--first N] [--text PREFIX]   STYLE: 1 i I a A none
+          attach FILE OTHER… | take FILE NAME [--out FOLDER] | detach FILE NAME | layer FILE NAME on|off
+          lock FILE [--open PASSWORD] [--owner PASSWORD] [--allow print,copy,change,notes,fill] | unlock FILE
+          sign FILE --name NAME [--at …] [--picture P] [--reason] [--place] | shrink FILE [--dots 150] [--quality 70]
+          repair FILE | plain FILE        written anew; plain: for old programs
+Make      from OUT.pdf PICTURE|TEXT|PDF … [--paper a4] [--margin 0] | export FILE OUT.docx|.html|.md|.txt|.png|.jpg
+          print FILE [--name PRINTER] [--pages P] [--text KEY=VALUE,…] | printers -"
+
+/// Opens the PDF; says why not.
+fn pdf_opened(path: [u8], secret: [u8]) -> Option<paper.Doc> needs { std.os.Libc, std.sys.Stdio } {
+    let Some(d) = disk.read(path) else {
+        say("${shown(path)}: it can't be read")
+        return .None
+    }
+    match move (try paper.open(d, secret)) {
+        .Ok(x) => .Some(move x)
+        .Err(e) => {
+            say("${shown(path)}: ${if e == .Locked { if secret.len() > 0 { "that password doesn't open it" } else { "it's locked; give --password" } } else { "it isn't a PDF that can be read" }}")
+            .None
+        }
+    }
+}
+
+fn pdf_put(path: [u8], bytes: [u8]) -> bool needs { std.os.Libc, kernel.Calls, std.sys.Host } {
+    let there = disk.stat(path) is .Some(_)
+    let done = try std.fs_ops.write_atomic(std.text.from_utf8_lossy(path), bytes)
+    if done is .Err(_) {
+        say("${shown(path)}: it can't be written")
+        return false
+    }
+    if !there { let _ = try kernel.Calls.fchmodat(kernel.HERE, kernel.z(path), 0o644, 0) }
+    true
+}
+
+pub fn pdf_main(rest: [Vec<u8>], at: Place) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, kernel.Calls } {
+    let verb = if rest.len() > 0 { shown(rest[0]) } else { "help" }
+    let argv: Vec<Vec<u8>> = []
+    for i in 1..rest.len() { argv.push(rest[i].clone()) }
+    let p = plain(argv, PDF_VALUES)
+    if verb == "help" || verb == "--help" || verb == "-h" || p.len() == 0 && verb != "printers" {
+        print(PDF_HELP)
+        return if verb == "help" || verb == "--help" || verb == "-h" { 0 } else { 2 }
+    }
+    if verb == "from" { return made_from(argv, p, at) }
+    if verb == "merge" { return merged(argv, p, at) }
+    if verb == "printers" { return printers(flag(argv, "--json")) }
+    let from = at.path(p[0])
+    let secret = value(argv, "--password") ?? []
+    let Some(d) = pdf_opened(from, secret) else { return 1 }
+    let d = move d
+    let j = Job { json: flag(argv, "--json"), argv: move argv, p: move p, from: from.clone() }
+    let asked = j.ask(verb, mut d, at)
+    if asked is .Some(code) { return code }
+    let had = d.signatures().len() > 0
+    let long = d.pages.len()
+    match move j.change(verb, mut d, at) {
+        .Wrong { why } => return failed(why)
+        .Unknown => return failed("there's no pdf $verb; efblood pdf help says what there is")
+        .Done { said } => {
+            let out = value(j.argv, "-o") ?? value(j.argv, "--out") ?? []
+            let to = if out.len() > 0 { at.path(out) } else { from.clone() }
+            // What's signed stays signed: changes go behind it. A lock is kept the same way.
+            let guard = d.may() is .Some(_)
+            let bytes = if verb == "sign" || verb == "lock" || verb == "unlock" || verb == "plain" { std.mem.take(mut said.bytes) } else if had && verb != "clean" && verb != "redact" || guard { d.append(random_bytes(64)) } else { d.save(paper.Way {}) }
+            if verb == "sign" || verb == "lock" || verb == "unlock" || verb == "plain" { if bytes.len() == 0 { return failed("it can't be written so") } }
+            if guard && (verb == "clean" || verb == "redact" || verb == "shrink") { return failed("it's locked; efblood pdf unlock it first, so that nothing old stays in it") }
+            if !pdf_put(to, bytes) { return 1 }
+            if j.json { print("{\"file\":${quote(shown(to))},\"pages\":${d.pages.len()},\"bytes\":${bytes.len()}${if said.json == "" { "" } else { ",${said.json}" }}}") } else if said.words != "" { print(said.words) }
+            0
+        }
+    }
+}
+
+struct PdfTold { words: str = "", json: str = "", bytes: Vec<u8> = [] }
+
+enum Done { Wrong { why: str }, Unknown, Done { said: PdfTold } }
+
+fn wrong(why: str) -> Done { .Wrong { why: why.clone() } }
+fn well(words: str) -> Done { .Done { said: PdfTold { words: words.clone() } } }
+
+fn box_json(b: [f64; 4]) -> str { "[${tenth(b[0])},${tenth(b[1])},${tenth(b[2])},${tenth(b[3])}]" }
+fn tenth(x: f64) -> str {
+    let v = (x.abs() * 10.0).round().to_u64()
+    "${if x < 0.0 && v > 0 { "-" } else { "" }}${v / 10}${if v % 10 > 0 { ".${v % 10}" } else { "" }}"
+}
+
+/// `N.K`: thing K of page N, both counted from 1.
+fn thing_said(s: str) -> Option<(u64, u64)> {
+    let p = s.split(".")
+    if p.len() != 2 { return .None }
+    let (a, b) = ((try std.num.parse_u64(p[0])).ok()?, (try std.num.parse_u64(p[1])).ok()?)
+    if a == 0 || b == 0 { .None } else { .Some((a - 1, b - 1)) }
+}
+
+fn kind_word(k: paper.Kind) -> str { match k { .Highlight => "highlight", .Underline => "underline", .Strike => "strike", .Squiggle => "squiggle", .Sticky => "note", .Words => "words", .Ink => "ink", .Line => "line", .Arrow => "arrow", .Measure => "measure", .Box => "box", .Oval => "oval", .Polygon => "polygon", .Trail => "trail", .Stamp => "stamp", .Picture => "picture", .Blackout => "redaction", .Link => "link", .Field => "field", .File => "file", .Reply => "reply", .Other => "other" } }
+fn field_word(k: paper.Ask) -> str { match k { .Words => "text", .Check => "check", .Radio => "radio", .Pick => "pick", .List => "list", .Push => "button", .Sign => "sign" } }
+
+/// What only looks: the exit code, or nothing when `verb` changes something.
+fn Job.ask(j: Job, verb: str, mut d: paper.Doc, at: Place) -> Option<u8> needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, kernel.Calls } {
+    let all = d.pages.len()
+    let Some(pages) = pages_said(j.text("--pages"), all) else { return .Some(failed("it has $all pages")) }
+    let out: Vec<str> = []
+    match verb {
+        "info" => {
+            let (w, h) = d.size(0)
+            let (notes, pictures): (u64, u64) = (0, 0)
+            for n in 0..all { notes += d.notes(n).len() }
+            let _ = pictures
+            let may = d.may()
+            let rows: Vec<(str, str)> = []
+            for k in ["Title", "Author", "Subject", "Keywords", "Creator", "Producer", "CreationDate", "ModDate"] {
+                let v = d.about(std.bytes.of_str(k))
+                if v != "" { rows.push((k.clone(), move v)) }
+            }
+            let (fields, files, signs, marks, layers) = (d.fields().len(), d.along().len(), d.signatures().len(), d.contents().len(), d.sheets().len())
+            if j.json {
+                let o: Vec<u8> = b"{".to_vec()
+                field(mut o, "file", shown(j.from))
+                for r in rows { field(mut o, std.text.ascii_lower_str(r.0), r.1) }
+                o.push_bytes(std.bytes.of_str(",\"pages\":$all,\"width\":${tenth(w)},\"height\":${tenth(h)},\"locked\":${may is .Some(_)},\"notes\":$notes,\"fields\":$fields,\"files\":$files,\"signatures\":$signs,\"contents\":$marks,\"layers\":$layers}"))
+                out.push(shown(o))
+            } else {
+                for r in rows { out.push("${r.0}: ${r.1}") }
+                out.push("Pages: $all, ${tenth(w)} × ${tenth(h)} points (${tenth(w / 72.0 * 25.4)} × ${tenth(h / 72.0 * 25.4)} mm)")
+                out.push("Notes: $notes  Fields: $fields  Files: $files  Signatures: $signs  Contents: $marks  Layers: $layers")
+                if may is .Some(m) { out.push("Locked: AES or RC4; allowed: ${may_words(m)}") }
+            }
+        }
+        "text" => {
+            let q = paper.Painter.new()
+            for n in pages {
+                let l = q.words(mut d, n, 1.0)
+                let b: Vec<u8> = []
+                for i in 0..l.len() {
+                    if i > 0 && (l[i].y - l[i - 1].y).abs() > 0.6 * l[i].h && b.len() > 0 && b[b.len() - 1] != 10 { b.push(10) } else if i > 0 && l[i].x - l[i - 1].x - l[i - 1].w > 0.18 * l[i].h && l[i].c > 32 && b.len() > 0 && b[b.len() - 1] > 32 { b.push(32) }
+                    if l[i].c >= 32 {
+                        let one = ""
+                        one.push_char(std.text.Char(l[i].c))
+                        b.push_bytes(std.bytes.of_str(one))
+                    }
+                }
+                if j.json { out.push("{\"page\":${n + 1},\"text\":${quote(shown(b))}}") } else { out.push(shown(b)) }
+            }
+        }
+        "find" => {
+            if j.p.len() < 2 { return .Some(failed("say what to find")) }
+            let q = paper.Painter.new()
+            for n in pages {
+                let l = q.words(mut d, n, 1.0)
+                for s in paper.spots_of(l, shown(j.p[1]), flag(j.argv, "--exact"), flag(j.argv, "--whole")) {
+                    let b = paper.boxes_of(l, s.0, s.1)
+                    let near = ""
+                    for i in (if s.0 > 40 { s.0 - 40 } else { 0 })..std.num.min(s.1 + 40, l.len()) { near.push_char(std.text.Char(if l[i].c < 32 { 32 } else { l[i].c })) }
+                    out.push(if j.json { "{\"page\":${n + 1},\"at\":${box_json(b[0])},\"near\":${quote(near)}}" } else { "${n + 1}: ${near.trim()}" })
+                }
+            }
+            for l in out { print(l) }
+            return .Some(if out.len() > 0 { 0 } else { 1 })
+        }
+        "contents" => for m in d.contents() {
+            let pad = ""
+            for _ in 1..m.level { pad.push("  ") }
+            out.push(if j.json { "{\"name\":${quote(m.name)},\"level\":${m.level},\"page\":${m.page + 1}}" } else { "$pad${m.name}\t${m.page + 1}" })
+        }
+        "labels" => for l in d.labels() { out.push(if j.json { quote(l) } else { l.clone() }) }
+        "layers" => for l in d.sheets() { out.push(if j.json { "{\"name\":${quote(l.1)},\"on\":${l.2}}" } else { "${if l.2 { "on " } else { "off" }} ${l.1}" }) }
+        "files" => for a in d.along() { out.push(if j.json { "{\"name\":${quote(a.name)},\"size\":${a.size},\"about\":${quote(a.about)}}" } else { "${a.name}\t${a.size}" }) }
+        "take" => {
+            if j.p.len() < 2 { return .Some(failed("say which file; efblood pdf files lists them")) }
+            let into = match value(j.argv, "--out") { .Some(o) => at.path(o), .None => at.cwd.clone() }
+            let _ = try std.os.mkdir_all(shown(into))
+            let done = false
+            for a in d.along() { if a.name == shown(j.p[1]) || shown(j.p[1]) == "all" {
+                let to = into.clone()
+                to.push('/')
+                // Only its last part: a name in a PDF doesn't say where on this computer.
+                to.push_bytes(disk.name_of(std.bytes.of_str(a.name)))
+                if !pdf_put(to, d.taken_out(a)) { return .Some(1) }
+                out.push(shown(to))
+                done = true
+            } }
+            if !done { return .Some(failed("there's no file ${shown(j.p[1])} in it")) }
+        }
+        "blocks" => {
+            let q = paper.Painter.new()
+            for n in pages {
+                let k: u64 = 0
+                for b in q.blocks(mut d, n) {
+                    k += 1
+                    out.push(if j.json { "{\"id\":\"${n + 1}.$k\",\"at\":${box_json([b.x, b.y, b.w, b.h])},\"size\":${tenth(b.size)},\"font\":${quote(b.font)},\"bold\":${b.bold},\"text\":${quote(b.text)}}" } else { "${n + 1}.$k\t${b.text.replace("\n", " ⏎ ")}" })
+                }
+            }
+        }
+        "pictures" => {
+            let q = paper.Painter.new()
+            let into = value(j.argv, "--out") ?? []
+            for n in pages {
+                let k: u64 = 0
+                for s in q.shots(mut d, n) {
+                    k += 1
+                    let file = ""
+                    if into.len() > 0 { if q.shot(mut d, n, s.n) is .Some(i) {
+                        let b = paper.as_file(i)
+                        let to = at.path(into)
+                        let _ = try std.os.mkdir_all(shown(to))
+                        to.push_bytes(std.bytes.of_str("/page${n + 1}-$k.${if b.len() > 0 && b[0] == 0xFF { "jpg" } else { "png" }}"))
+                        if !pdf_put(to, b) { return .Some(1) }
+                        file = shown(to)
+                    } }
+                    out.push(if j.json { "{\"id\":\"${n + 1}.$k\",\"at\":${box_json([s.x, s.y, s.w, s.h])}${if file == "" { "" } else { ",\"file\":${quote(file)}" }}}" } else { "${n + 1}.$k\t${box_json([s.x, s.y, s.w, s.h])}${if file == "" { "" } else { "\t$file" }}" })
+                }
+            }
+        }
+        "notes" => for n in pages { for a in d.notes(n) { if a.kind != .Field {
+            out.push(if j.json { "{\"id\":${a.id},\"page\":${n + 1},\"kind\":\"${kind_word(a.kind)}\",\"at\":${box_json([a.x, a.y, a.w, a.h])},\"text\":${quote(a.text)},\"who\":${quote(a.who)},\"when\":${quote(a.when)}${if a.on > 0 { ",\"on\":${a.on}" } else { "" }}${if a.address != "" { ",\"url\":${quote(a.address)}" } else { "" }}}" } else { "${a.id}\tpage ${n + 1}\t${kind_word(a.kind)}\t${a.text}${a.address}" })
+        } } }
+        "fields" => for f in d.fields() {
+            let choices = ""
+            for c in f.choices { choices = "$choices${if choices == "" { "" } else { "," }}${if j.json { quote(c.0) } else { c.0 }}" }
+            out.push(if j.json { "{\"name\":${quote(f.name)},\"kind\":\"${field_word(f.ask)}\",\"page\":${f.page + 1},\"at\":${box_json([f.x, f.y, f.w, f.h])},\"value\":${quote(f.value)},\"label\":${quote(f.label)},\"on\":${quote(f.on)},\"choices\":[$choices],\"needed\":${f.needed},\"fixed\":${f.fixed}}" } else { "${f.name}\t${field_word(f.ask)}\t${f.value}${if choices == "" { "" } else { "\t[$choices]" }}" })
+        }
+        "data" => {
+            let o = "{"
+            let had: Vec<str> = []
+            for f in d.fields() { if f.ask != .Push && f.ask != .Sign {
+                let again = false
+                for h in had { if h == f.name { again = true } }
+                if again { continue }
+                had.push(f.name.clone())
+                o = "$o${if o == "{" { "" } else { "," }}\n  ${quote(f.name)}: ${quote(f.value)}"
+            } }
+            out.push("$o\n}")
+        }
+        "signatures" | "verify" => {
+            let bad = false
+            for s in d.signatures() {
+                if !(s.whole && s.good) { bad = true }
+                let words = if s.whole && s.good { if s.last { "good; nothing was changed since" } else { "good for what it covers; something was added after it" } } else { "NOT good: ${s.why}" }
+                out.push(if j.json { "{\"field\":${quote(s.field)},\"name\":${quote(s.name)},\"when\":${quote(s.when)},\"good\":${s.whole && s.good},\"covers_all\":${s.last},\"issuer\":${quote(s.issuer)},\"self_made\":${s.own},\"reason\":${quote(s.reason)},\"place\":${quote(s.place)},\"why\":${quote(s.why)}}" } else { "${s.name}, ${s.when}: $words${if s.own { " (a certificate of their own)" } else { " (certificate by ${s.issuer})" }}" })
+            }
+            if out.len() == 0 { out.push(if j.json { "" } else { "it isn't signed" }) }
+            for l in out { if l != "" { print(l) } }
+            return .Some(if bad { 1 } else { 0 })
+        }
+        "compare" => {
+            if j.p.len() < 2 { return .Some(failed("say what to compare it with")) }
+            let Some(b) = pdf_opened(at.path(j.p[1]), value(j.argv, "--password") ?? []) else { return .Some(1) }
+            let b = move b
+            let c = paper.compare(mut d, mut b)
+            for x in c { out.push(if j.json { "{\"how\":\"${if x.how == .Added { "added" } else { "removed" }}\",\"page\":${x.page + 1},\"text\":${quote(x.text)}}" } else { "${if x.how == .Added { "+" } else { "-" }} ${x.page + 1}: ${x.text}" }) }
+            if value(j.argv, "-o") is .Some(o) {
+                for x in c { if x.how == .Added {
+                    let pts: Vec<Vec<(f64, f64)>> = []
+                    for r in x.boxes { pts.push([(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])]) }
+                    let _ = b.note(x.page, paper.Note { kind: .Highlight, pts: move pts, color: [120, 220, 140], text: "Added" })
+                } }
+                if !pdf_put(at.path(o), b.save(paper.Way {})) { return .Some(1) }
+            }
+            for l in out { print(l) }
+            return .Some(if c.len() > 0 { 1 } else { 0 })
+        }
+        "split" => {
+            let every = std.num.max(number_after(j.argv, "--every", 1), 1)
+            let starts: Vec<(u64, str)> = []
+            if j.p.len() > 1 && shown(j.p[1]) == "contents" { for m in d.contents() { if m.level == 1 && (starts.len() == 0 || starts[starts.len() - 1].0 < m.page) { starts.push((m.page, m.name.clone())) } } } else {
+                let i: u64 = 0
+                while i < all {
+                    starts.push((i, ""))
+                    i += every
+                }
+            }
+            if starts.len() == 0 { return .Some(failed("it has no contents to split by")) }
+            if starts[0].0 > 0 { starts[0].0 = 0 }
+            let into = match value(j.argv, "--out") { .Some(o) => at.path(o), .None => j.from[0..(j.from.len() - disk.name_of(j.from).len() - 1)].to_vec() }
+            let _ = try std.os.mkdir_all(shown(into))
+            let name = shown(disk.name_of(j.from))
+            let stem = if name.ends_with(".pdf") || name.ends_with(".PDF") { shown(std.bytes.of_str(name)[0..name.len() - 4]) } else { name }
+            for i in 0..starts.len() {
+                let end = if i + 1 < starts.len() { starts[i + 1].0 } else { all }
+                let some: Vec<u64> = []
+                for n in starts[i].0..end { some.push(n) }
+                let part = d.only(some)
+                let to = into.clone()
+                to.push_bytes(std.bytes.of_str("/$stem-${i + 1}${if starts[i].1 == "" { "" } else { " ${starts[i].1.replace("/", "-")}" }}.pdf"))
+                if !pdf_put(to, part.save(paper.Way {})) { return .Some(1) }
+                out.push(if j.json { "{\"file\":${quote(shown(to))},\"pages\":${some.len()}}" } else { shown(to) })
+            }
+        }
+        "export" => return .Some(j.export(mut d, pages, at))
+        "print" => return .Some(j.printed(mut d, pages))
+        _ => return .None
+    }
+    for l in out { print(l) }
+    .Some(0)
+}
+
+fn may_words(m: u64) -> str {
+    let out = ""
+    for w in [(4u64, "print"), (8, "change"), (16, "copy"), (32, "notes"), (256, "fill"), (1024, "arrange")] { if m & w.0 != 0 { out = "$out${if out == "" { "" } else { ", " }}${w.1}" } }
+    if out == "" { "nothing" } else { out }
+}
+
+fn Job.export(j: Job, mut d: paper.Doc, pages: Vec<u64>, at: Place) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, kernel.Calls } {
+    if j.p.len() < 2 { return failed("say where to: a docx, html, md, txt, png or jpg") }
+    let to = at.path(j.p[1])
+    let end = std.text.from_utf8_lossy(kind_of(to))
+    let name = shown(disk.name_of(j.from))
+    let q = paper.Painter.new()
+    let form: paper.Form = match end {
+        "docx" => .Word, "html" | "htm" => .Web, "md" => .Markdown
+        "txt" => {
+            let k = Job { argv: j.argv.clone(), p: j.p.clone(), json: false, from: j.from.clone() }
+            let o: Vec<u8> = []
+            for b in pages { for x in q.blocks(mut d, b) { o.push_bytes(std.bytes.of_str("${x.text}\n\n")) } }
+            let _ = move k
+            return if pdf_put(to, o) { 0 } else { 1 }
+        }
+        "png" | "jpg" | "jpeg" => {
+            let dots = j.num("--dots", 150.0)
+            let many = pages.len() > 1
+            for n in pages {
+                let x = q.page(mut d, n, dots / 72.0)
+                let i = image.Image { w: x.w, h: x.h, pixels: std.mem.take(mut x.px) }
+                let made = if end == "png" { try image.png_encode_wide(i) } else { try image.jpeg_write_wide(i, image.jpeg.Way { quality: number_after(j.argv, "--quality", 90).to_u32() }) }
+                let Ok(b) = move made else { return failed("page ${n + 1} can't be drawn") }
+                let file = to.clone()
+                if many {
+                    file.truncate(file.len() - end.len() - 1)
+                    file.push_bytes(std.bytes.of_str("-${n + 1}.$end"))
+                }
+                if !pdf_put(file, b) { return 1 }
+                if j.json { print("{\"page\":${n + 1},\"file\":${quote(shown(file))},\"width\":${x.w},\"height\":${x.h}}") }
+            }
+            return 0
+        }
+        _ => return failed("it can become a docx, html, md, txt, png or jpg")
+    }
+    if pdf_put(to, q.given(mut d, pages, form, name)) { 0 } else { 1 }
+}
+
+/// A new PDF of pictures, texts and other PDFs.
+fn made_from(argv: [Vec<u8>], p: Vec<Vec<u8>>, at: Place) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, kernel.Calls } {
+    if p.len() < 2 { return failed("efblood pdf from OUT.pdf PICTURE|TEXT|PDF …") }
+    let j = Job { argv: argv.to_vec(), p: p.clone(), json: flag(argv, "--json"), from: [] }
+    let sheet: (f64, f64) = match j.said("--paper") { .Some(s) => match paper_said(s) { .Some(x) => x, .None => return failed("paper is a4, a3, a5, letter, legal or WIDTHxHEIGHT in points") }, .None => (0.0, 0.0) }
+    let doc = paper.empty(100.0, 100.0)
+    for i in 1..p.len() {
+        let path = at.path(p[i])
+        let end = std.text.from_utf8_lossy(kind_of(path))
+        let more: paper.Doc = match end {
+            "pdf" => match pdf_opened(path, value(argv, "--password") ?? []) { .Some(x) => move x, .None => return 1 }
+            "txt" | "md" | "log" | "csv" => match paper.of_text(shown(disk.read(path) ?? []), if sheet.0 > 0.0 { sheet } else { (595.28, 841.89) }, j.num("--size", 11.0), j.family()) { .Some(x) => move x, .None => return failed("there's no font to write it with") }
+            _ => match picture_of(path) { .Some(x) => paper.of_pictures([move x], j.num("--dots", 96.0), sheet, j.num("--margin", 0.0)), .None => return failed("${shown(path)}: it isn't a picture that can be read") }
+        }
+        let some: Vec<u64> = []
+        for n in 0..more.pages.len() { some.push(n) }
+        doc.take(mut more, some, doc.pages.len())
+    }
+    let some: Vec<u64> = []
+    for n in 1..doc.pages.len() { some.push(n) }
+    let _ = doc.arrange(some)
+    if j.said("--title") is .Some(t) { doc.tell("Title", t) }
+    let bytes = doc.save(paper.Way {})
+    if !pdf_put(at.path(p[0]), bytes) { return 1 }
+    if j.json { print("{\"file\":${quote(shown(at.path(p[0])))},\"pages\":${doc.pages.len()},\"bytes\":${bytes.len()}}") }
+    0
+}
+
+fn merged(argv: [Vec<u8>], p: Vec<Vec<u8>>, at: Place) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, kernel.Calls } {
+    let Some(out) = value(argv, "-o") else { return failed("say where to with -o OUT.pdf") }
+    let Some(doc) = pdf_opened(at.path(p[0]), value(argv, "--password") ?? []) else { return 1 }
+    let doc = move doc
+    let marks = doc.contents()
+    for i in 1..p.len() {
+        let Some(more) = pdf_opened(at.path(p[i]), value(argv, "--password") ?? []) else { return 1 }
+        let more = move more
+        let before = doc.pages.len()
+        let some: Vec<u64> = []
+        for n in 0..more.pages.len() { some.push(n) }
+        for m in more.contents() { marks.push(paper.Mark { name: m.name.clone(), level: m.level, page: m.page + before, down: m.down }) }
+        doc.take(mut more, some, before)
+    }
+    if marks.len() > 0 { doc.set_contents(marks) }
+    let bytes = if doc.may() is .Some(_) { doc.append(random_bytes(64)) } else { doc.save(paper.Way {}) }
+    if !pdf_put(at.path(out), bytes) { return 1 }
+    if flag(argv, "--json") { print("{\"file\":${quote(shown(at.path(out)))},\"pages\":${doc.pages.len()},\"bytes\":${bytes.len()}}") }
+    0
+}
+
+fn printers(json: bool) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let got = try press.printers()
+    let Ok(all) = move got else { return failed("the printing service (CUPS) can't be reached") }
+    for p in all { print(if json { "{\"name\":${quote(p.name)},\"about\":${quote(p.about)},\"state\":\"${p.state}\",\"usual\":${p.usual},\"color\":${p.color},\"both_sides\":${p.sides},\"paper\":${quote(p.usual_media)}}" } else { "${p.name}${if p.usual { " (usual)" } else { "" }}\t${p.state}\t${p.about}" }) }
+    if all.len() == 0 && !json { print("there's no printer set up") }
+    0
+}
+
+/// `--text copies=2,sides=long,paper=iso_a4_210x297mm,gray,flat,up=2,best,full`
+fn Job.printed(j: Job, mut d: paper.Doc, pages: Vec<u64>) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let got = try press.printers()
+    let Ok(all) = move got else { return failed("the printing service (CUPS) can't be reached") }
+    let name = j.text("--name")
+    if name == "" && all.len() > 0 { name = all[0].name.clone() }
+    let known = false
+    for p in all { if p.name == name { known = true } }
+    if !known { return failed(if name == "" { "there's no printer set up" } else { "there's no printer $name; efblood pdf printers - lists them" }) }
+    let w = press.Way {}
+    for x in j.text("--text").split(",") {
+        let s = (try std.text.split_once(x, "=")).ok()
+        let (k, v) = match s { .Some(y) => (y.before.clone(), y.after.clone()), .None => (x.clone(), "") }
+        let n = (try std.num.parse_u64(v)).ok() ?? 1
+        match k { "copies" => w.copies = n, "sides" => w.sides = move v, "paper" => w.media = move v, "gray" => w.gray = true, "flat" => w.flat = true, "up" => w.up = n, "best" => w.finest = true, "full" => w.fit = false, "" => {}, _ => return failed("$k isn't a way to print: copies, sides, paper, gray, flat, up, best, full") }
+    }
+    // Only the pages that are wanted are sent.
+    let bytes = if pages.len() == d.pages.len() && d.may() is .None { d.save(paper.Way {}) } else {
+        let some = d.only(pages)
+        some.save(paper.Way {})
+    }
+    let done = try press.print(name, std.sys.Env.var("USER") ?? "me", shown(disk.name_of(j.from)), w, bytes)
+    match done {
+        .Ok(id) => {
+            print(if j.json { "{\"job\":$id,\"printer\":${quote(name)}}" } else { "job $id on $name" })
+            0
+        }
+        .Err(press.No.Unreachable) => failed("the printing service went away")
+        .Err(press.No.Refused { code }) => failed("$name refused it (IPP status $code)")
+    }
+}

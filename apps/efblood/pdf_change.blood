@@ -1,0 +1,414 @@
+/// The verbs of `efblood pdf` that change the document.
+namespace efblood
+
+fn Job.spot(j: Job, d: paper.Doc, n: u64) -> Option<[f64; 4]> {
+    let (w, h) = d.size(n)
+    let v = numbers_said(j.said("--at")?, [w, h, w, h])?
+    if v.len() == 2 { .Some([v[0], v[1], 0.0, 0.0]) } else if v.len() == 4 { .Some([v[0], v[1], v[2], v[3]]) } else { .None }
+}
+
+/// Points that go together: `10,10,50,80`; `/` starts a new stroke.
+fn Job.points(j: Job, d: paper.Doc, n: u64) -> Option<Vec<Vec<(f64, f64)>>> {
+    let (w, h) = d.size(n)
+    let out: Vec<Vec<(f64, f64)>> = []
+    for part in j.said("--points")?.split("/") {
+        let v = numbers_said(part, [w, h])?
+        let one: Vec<(f64, f64)> = []
+        for i in 0..v.len() / 2 { one.push((v[2 * i], v[2 * i + 1])) }
+        if one.len() == 0 { return .None }
+        out.push(move one)
+    }
+    .Some(move out)
+}
+
+fn Job.note(j: Job, kind: paper.Kind, text: str, usual: [u8; 3]) -> paper.Note {
+    paper.Note { kind, text: text.clone(), who: j.text("--who"), color: j.color("--color", usual), fill: match j.said("--fill") { .Some(s) => color_said(s), .None => .None }, wide: j.num("--width", 2.0), alpha: j.num("--alpha", 1.0), size: j.num("--size", 12.0), family: j.family(), bold: flag(j.argv, "--bold"), slant: flag(j.argv, "--italic"), side: j.side() }
+}
+
+fn today() -> str needs { std.sys.Clock } { std.time.format_date(std.time.utc(std.time.Timestamp { ns: std.time.wall_ns() }).date) }
+
+/// The key signatures are made with: made once, kept where only its owner reads it.
+pub fn signing_key(places: settings.Places) -> Option<sign.Key> needs { std.sys.Host, std.os.Libc, kernel.Calls } {
+    let path = places.config.clone()
+    path.push_bytes(b"/signing.key")
+    if disk.read(path) is .Some(b) { if sign.Key.read(shown(b)) is .Some(k) { return .Some(move k) } }
+    let k = (try sign.Key.make()).ok()?
+    let _ = try std.os.mkdir_all(shown(places.config))
+    let done = try std.fs_ops.write_atomic(shown(path), std.bytes.of_str(k.written()))
+    if done is .Err(_) { return .None }
+    let _ = try kernel.Calls.fchmodat(kernel.HERE, kernel.z(path), 0o600, 0)
+    .Some(move k)
+}
+
+fn Job.change(j: Job, verb: str, mut d: paper.Doc, at: Place) -> Done needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, kernel.Calls } {
+    let all = d.pages.len()
+    let Some(pages) = pages_said(j.text("--pages"), all) else { return wrong("it has $all pages") }
+    let one = number_after(j.argv, "--page", 1)
+    if one == 0 || one > all { return wrong("it has $all pages") }
+    let n = one - 1
+    let q = paper.Painter.new()
+    match verb {
+        "rotate" => {
+            let deg = (try std.num.parse_f64(if word(j, 1) == "" { "90" } else { word(j, 1) })).ok() ?? 0.0
+            let by = ((deg / 90.0).round().to_i64() % 4 + 4) % 4
+            if deg % 90.0 != 0.0 { return wrong("pages turn by 90, 180 or 270") }
+            d.turn(pages, by.to_u64())
+        }
+        "delete" | "keep" | "order" => {
+            let Some(some) = pages_said(if word(j, 1) == "" { "none" } else { word(j, 1) }, all) else { return wrong("say which pages; it has $all") }
+            let order: Vec<u64> = []
+            if verb == "delete" { for i in 0..all { if !some.contains(i) { order.push(i) } } } else { order = move some }
+            if verb == "keep" { order.sort() }
+            if !d.arrange(order) { return wrong("at least one page has to stay") }
+        }
+        "reverse" => {
+            let order: Vec<u64> = []
+            for i in 0..all { order.push(all - 1 - i) }
+            let _ = d.arrange(order)
+        }
+        "double" => {
+            let Some(some) = pages_said(word(j, 1), all) else { return wrong("it has $all pages") }
+            let order: Vec<u64> = []
+            for i in 0..all {
+                order.push(i)
+                if some.contains(i) { order.push(i) }
+            }
+            let _ = d.arrange(order)
+        }
+        "insert" => {
+            if j.p.len() < 2 { return wrong("say which PDF to put in") }
+            let Some(more) = pdf_opened(at.path(j.p[1]), value(j.argv, "--password") ?? []) else { return wrong("nothing was changed") }
+            let more = move more
+            let Some(some) = pages_said(j.text("--pages"), more.pages.len()) else { return wrong("it has ${more.pages.len()} pages") }
+            d.take(mut more, some, std.num.min(number_after(j.argv, "--to", all + 1), all + 1) - 1)
+        }
+        "blank" => {
+            let to = std.num.max(std.num.min(number_after(j.argv, "--to", all + 1), all + 1), 1) - 1
+            let size = match j.said("--paper") { .Some(s) => match paper_said(s) { .Some(x) => x, .None => return wrong("paper is a4, letter or WIDTHxHEIGHT") }, .None => d.size(std.num.min(to, all - 1)) }
+            d.blank(to, size.0, size.1)
+        }
+        "crop" => {
+            for i in pages {
+                let Some(r) = j.spot(d, i) else { return wrong("say --at x,y,width,height") }
+                d.crop(i, r)
+            }
+        }
+        "uncrop" => for i in pages { d.uncrop(i) }
+        "resize" => {
+            let Some(s) = paper_said(word(j, 1)) else { return wrong("say a4, letter or WIDTHxHEIGHT") }
+            for i in pages {
+                let (w, h) = d.size(i)
+                if (w > h) == (s.0 > s.1) { d.resize(i, s.0, s.1) } else { d.resize(i, s.1, s.0) }
+            }
+        }
+        "retext" | "remove" => {
+            let Some(t) = thing_said(word(j, 1)) else { return wrong("say which: efblood pdf blocks lists them as PAGE.NUMBER") }
+            let v = q.blocks(mut d, t.0)
+            if t.1 >= v.len() { return wrong("page ${t.0 + 1} has ${v.len()} pieces of text") }
+            let b = v[t.1].clone()
+            let place = j.spot(d, t.0) ?? [b.x, b.y, b.w, b.h]
+            let size = j.num("--size", b.size)
+            let font: Option<paper.Family> = if j.said("--font") is .Some(_) || flag(j.argv, "--bold") || flag(j.argv, "--italic") { .Some(if j.said("--font") is .Some(_) { j.family() } else { b.family }) } else { .None }
+            let wide = if place[2] > 0.0 { place[2] } else { b.w }
+            q.retext(mut d, t.0, .Some(b.clone()), paper.Set { text: if verb == "remove" { "" } else { word(j, 2).replace("\\n", "\n") }, x: place[0], y: place[1], w: wide, size, color: j.color("--color", b.color), family: move font, bold: flag(j.argv, "--bold") || b.bold, slant: flag(j.argv, "--italic") || b.slant, side: if j.said("--side") is .Some(_) { j.side() } else { b.side }, step: b.step * size / b.size })
+        }
+        "replace" => {
+            let (old, new) = (word(j, 1), word(j, 2))
+            if old == "" { return wrong("efblood pdf replace FILE OLD NEW") }
+            let count: u64 = 0
+            for i in pages {
+                // Each change moves the others' places: they're looked up anew.
+                let from: u64 = 0
+                loop {
+                    let v = q.blocks(mut d, i)
+                    let hit = v.len()
+                    for k in from..v.len() { if v[k].text.contains(old) {
+                        hit = k
+                        break
+                    } }
+                    if hit == v.len() { break }
+                    let b = v[hit].clone()
+                    count += b.text.split(old).len() - 1
+                    q.retext(mut d, i, .Some(b.clone()), paper.Set { text: b.text.replace(old, new), x: b.x, y: b.y, w: if b.lines == 1 { 0.0 } else { b.w }, size: b.size, color: b.color, side: if b.lines == 1 { 0 } else { b.side }, step: b.step })
+                    if new.contains(old) { from = std.num.min(hit + 1, v.len()) }
+                    if count > 100000 { break }
+                }
+            }
+            if count == 0 { return wrong("\"$old\" isn't in it") }
+            return well("$count replaced")
+        }
+        "write" => {
+            let Some(r) = j.spot(d, n) else { return wrong("say --page N --at x,y") }
+            let (w, _) = d.size(n)
+            q.retext(mut d, n, .None, paper.Set { text: word(j, 1).replace("\\n", "\n"), x: r[0], y: r[1], w: if r[2] > 0.0 { r[2] } else { w - r[0] }, size: j.num("--size", 12.0), color: j.color("--color", [0, 0, 0]), family: .Some(j.family()), bold: flag(j.argv, "--bold"), slant: flag(j.argv, "--italic"), side: j.side() })
+        }
+        "place" => {
+            let Some(i) = picture_of(at.path(j.p[std.num.min(1u64, j.p.len() - 1)])) else { return wrong("${word(j, 1)}: it isn't a picture that can be read") }
+            let Some(r) = j.spot(d, n) else { return wrong("say --page N --at x,y,width,height") }
+            let w = if r[2] > 0.0 { r[2] } else { i.w.to_f64() * 0.75 }
+            let h = if r[3] > 0.0 { r[3] } else { w * i.h.to_f64() / std.num.max(i.w.to_f64(), 1.0) }
+            d.put_picture(n, i, [r[0], r[1], w, h], j.num("--alpha", 1.0), flag(j.argv, "--under"))
+        }
+        "move-picture" | "swap-picture" | "drop-picture" => {
+            let Some(t) = thing_said(word(j, 1)) else { return wrong("say which: efblood pdf pictures lists them as PAGE.NUMBER") }
+            let v = q.shots(mut d, t.0)
+            if t.1 >= v.len() { return wrong("page ${t.0 + 1} has ${v.len()} pictures") }
+            let s: view paper.Shot = v[t.1]
+            let new: Option<image.Image> = if verb == "swap-picture" { picture_of(at.path(j.p[std.num.min(2u64, j.p.len() - 1)])) } else { .None }
+            if verb == "swap-picture" && new is .None { return wrong("${word(j, 2)}: it isn't a picture that can be read") }
+            let r = j.spot(d, t.0) ?? [s.x, s.y, s.w, s.h]
+            if r[2] <= 0.0 { r = [r[0], r[1], s.w, s.h] }
+            q.reshoot(mut d, t.0, s.n, if verb == "drop-picture" { .None } else { .Some(r) }, new)
+        }
+        "highlight" | "underline" | "strike" | "squiggle" => {
+            let kind: paper.Kind = match verb { "highlight" => .Highlight, "underline" => .Underline, "strike" => .Strike, _ => .Squiggle }
+            let count: u64 = 0
+            for i in pages {
+                let l = q.words(mut d, i, 1.0)
+                for s in paper.spots_of(l, word(j, 1), flag(j.argv, "--exact"), flag(j.argv, "--whole")) {
+                    let a = j.note(kind, j.text("--text"), if kind == .Highlight { [255, 214, 64] } else { [224, 27, 60] })
+                    for r in paper.boxes_of(l, s.0, s.1) { a.pts.push([(r[0], r[1]), (r[0] + r[2], r[1]), (r[0], r[1] + r[3]), (r[0] + r[2], r[1] + r[3])]) }
+                    let _ = d.note(i, move a)
+                    count += 1
+                }
+            }
+            if count == 0 { return wrong("\"${word(j, 1)}\" isn't in it") }
+            return well("$count marked")
+        }
+        "note" | "words" | "box" | "oval" | "stamp" | "link" => {
+            let Some(r) = j.spot(d, n) else { return wrong("say --page N --at x,y,width,height") }
+            let kind: paper.Kind = match verb { "note" => .Sticky, "words" => .Words, "box" => .Box, "oval" => .Oval, "stamp" => .Stamp, _ => .Link }
+            let a = j.note(kind, word(j, 1).replace("\\n", "\n"), if verb == "note" { [255, 214, 64] } else if verb == "words" { [0, 0, 0] } else { [224, 27, 60] })
+            a.x = r[0]
+            a.y = r[1]
+            a.w = if r[2] > 0.0 { r[2] } else { 160.0 }
+            a.h = if r[3] > 0.0 { r[3] } else { if verb == "stamp" { 48.0 } else { a.size * 1.5 * a.text.split("\n").len().to_f64() } }
+            if verb == "stamp" { if j.said("--picture") is .Some(f) {
+                a.picture = picture_of(at.path(std.bytes.of_str(f)))
+                if a.picture is .None { return wrong("$f: it isn't a picture that can be read") }
+            } }
+            if verb == "link" {
+                a.address = j.text("--url")
+                let to = number_after(j.argv, "--to", 0)
+                if a.address == "" && (to == 0 || to > all) { return wrong("say --url ADDRESS or --to PAGE") }
+                if a.address == "" { a.to = to - 1 }
+            }
+            let id = d.note(n, move a)
+            return .Done { said: PdfTold { words: "$id", json: "\"id\":$id" } }
+        }
+        "line" | "arrow" | "measure" | "ink" | "polygon" | "trail" => {
+            let Some(v) = j.points(d, n) else { return wrong("say --page N --points x,y,x,y") }
+            let kind: paper.Kind = match verb { "line" => .Line, "arrow" => .Arrow, "measure" => .Measure, "ink" => .Ink, "polygon" => .Polygon, _ => .Trail }
+            let a = j.note(kind, word(j, 1), [224, 27, 60])
+            a.pts = move v
+            let id = d.note(n, move a)
+            return .Done { said: PdfTold { words: "$id", json: "\"id\":$id" } }
+        }
+        "reply" | "unnote" => {
+            let gone: u64 = 0
+            for i in 0..all { for a in d.notes(i) {
+                if a.kind == .Field { continue }
+                if verb == "reply" && word(j, 1) == "${a.id}" {
+                    let r = j.note(.Reply, word(j, 2), [255, 214, 64])
+                    r.on = a.id
+                    r.x = a.x
+                    r.y = a.y
+                    let _ = d.note(i, move r)
+                    return well("")
+                }
+                if verb == "unnote" { for k in 1..j.p.len() { if word(j, k) == "${a.id}" || word(j, k) == "all" && a.kind != .Link {
+                    d.drop_note(i, a.id)
+                    gone += 1
+                } } }
+            } }
+            if gone == 0 { return wrong("there's no such note; efblood pdf notes lists them") }
+            return well("$gone taken off")
+        }
+        "flatten" => {
+            let (a, b) = (flag(j.argv, "--notes"), flag(j.argv, "--forms"))
+            for i in pages { d.flatten(i, a || !b, b || !a) }
+        }
+        "fill" => {
+            let some: Vec<(str, str)> = []
+            for i in 1..j.p.len() {
+                let t = word(j, i)
+                let Some(s) = (try std.text.split_once(t, "=")).ok() else { return wrong("say NAME=VALUE") }
+                some.push((s.before.clone(), s.after.clone()))
+            }
+            if j.said("--from") is .Some(f) {
+                let got = try std.json.decode_bytes<Map<str, str>>(disk.read(at.path(std.bytes.of_str(f))) ?? [])
+                let Ok(m) = move got else { return wrong("$f: it should be {\"name\": \"value\", …}") }
+                for k in m.keys() { some.push((k.clone(), (try m.get(k)).ok() ?? "")) }
+            }
+            for s in some { if !d.fill(s.0, s.1) { return wrong("there's no field ${s.0} that takes \"${s.1}\"; efblood pdf fields lists them") } }
+        }
+        "reset" => d.reset()
+        "field" => {
+            let Some(r) = j.spot(d, n) else { return wrong("say --page N --at x,y,width,height") }
+            let ask: paper.Ask = match j.text("--kind") { "check" => .Check, "radio" => .Radio, "pick" => .Pick, "list" => .List, "button" => .Push, "sign" => .Sign, _ => .Words }
+            let small = ask == .Check || ask == .Radio
+            let choices: Vec<str> = []
+            for c in j.text("--choices").split(",") { if c != "" { choices.push(c.clone()) } }
+            let _ = d.new_field(n, ask, word(j, 1), [r[0], r[1], if r[2] > 0.0 { r[2] } else if small { 14.0 } else { 160.0 }, if r[3] > 0.0 { r[3] } else if small { 14.0 } else { 22.0 }], choices, flag(j.argv, "--lines"))
+        }
+        "drop-field" => {
+            let gone = false
+            for f in d.fields() { if f.name == word(j, 1) {
+                d.drop_field(f.page, f.id)
+                gone = true
+            } }
+            if !gone { return wrong("there's no field ${word(j, 1)}") }
+        }
+        "redact" => {
+            let count: u64 = 0
+            for i in pages {
+                let areas: Vec<[f64; 4]> = []
+                let l = q.words(mut d, i, 1.0)
+                for k in 1..j.p.len() { for s in paper.spots_of(l, word(j, k), flag(j.argv, "--exact"), flag(j.argv, "--whole")) { for r in paper.boxes_of(l, s.0, s.1) { areas.push(r) } } }
+                for k in j.text("--find").split(",") { if k != "" { for s in paper.kinds_of(l, k) { for r in paper.boxes_of(l, s.0, s.1) { areas.push(r) } } } }
+                if j.said("--at") is .Some(_) && (j.said("--page") is .None || i == n) { if j.spot(d, i) is .Some(r) { areas.push(r) } }
+                count += areas.len()
+                q.redact(mut d, i, areas, j.color("--color", [0, 0, 0]), j.text("--text"))
+            }
+            if count == 0 { return wrong("there's nothing like that in it") }
+            return .Done { said: PdfTold { words: "$count taken out", json: "\"redacted\":$count" } }
+        }
+        "clean" => {
+            let t = d.clean(flag(j.argv, "--notes"))
+            return .Done { said: PdfTold { words: "Taken out: ${t.about} things it says about itself, ${t.scripts} scripts, ${t.files} files, ${t.hidden} hidden layers, ${t.notes} notes, ${t.other} other traces", json: "\"about\":${t.about},\"scripts\":${t.scripts},\"files\":${t.files},\"layers\":${t.hidden},\"notes\":${t.notes},\"other\":${t.other}" } }
+        }
+        "header" | "footer" | "bates" => {
+            let row = [j.text("--left"), j.text("--middle"), j.text("--right")]
+            if verb == "bates" { row = ["", "", "${word(j, 1)}{n}"] } else if row[0] == "" && row[1] == "" && row[2] == "" { row[1] = if word(j, 1) == "" { "{page} / {pages}" } else { word(j, 1) } }
+            let v = row.to_vec()
+            let t = paper.Trim { size: j.num("--size", 9.0), color: j.color("--color", [60, 60, 60]), family: j.family(), bold: flag(j.argv, "--bold"), margin: j.num("--margin", 28.0), first: number_after(j.argv, "--first", 1), digits: number_after(j.argv, "--digits", if verb == "bates" { 6 } else { 1 }), date: today(), file: shown(disk.name_of(j.from)) }
+            if verb == "header" { t.head = move v } else { t.foot = move v }
+            if !d.trim(pages, t) { return wrong("there's no font to write it with") }
+        }
+        "watermark" => {
+            let w = paper.Wash { text: word(j, 1).replace("\\n", "\n"), size: j.num("--size", 0.0), angle: j.num("--angle", 45.0), alpha: j.num("--alpha", 0.18), color: j.color("--color", [200, 20, 40]), under: flag(j.argv, "--under") }
+            if j.said("--picture") is .Some(f) {
+                w.picture = picture_of(at.path(std.bytes.of_str(f)))
+                if w.picture is .None { return wrong("$f: it isn't a picture that can be read") }
+                if j.said("--angle") is .None { w.angle = 0.0 }
+            }
+            if !d.wash(pages, w) { return wrong("say what to write") }
+        }
+        "background" => {
+            let Some(c) = color_said(word(j, 1)) else { return wrong("say a colour: #f4efe6 or yellow") }
+            d.ground(pages, c)
+        }
+        "undress" => for i in pages { for t in ["Trim", "Wash", "Ground"] { while d.strip(i, t) { } } }
+        "about" => for i in 1..j.p.len() {
+            let Some(s) = (try std.text.split_once(word(j, i), "=")).ok() else { return wrong("say Title=… Author=… Subject=… Keywords=…") }
+            d.tell(s.before, s.after)
+        }
+        "set-contents" => {
+            // Each line: two blanks for each level, the title, a tab, the page.
+            let marks: Vec<paper.Mark> = []
+            for line in shown(disk.read(at.path(j.p[std.num.min(1u64, j.p.len() - 1)])) ?? []).split("\n") {
+                if line.trim() == "" { continue }
+                let b = std.bytes.of_str(line)
+                let pad: u64 = 0
+                while pad < b.len() && b[pad] == 32 { pad += 1 }
+                let v = line.trim().split("\t")
+                let page = (try std.num.parse_u64(v[v.len() - 1].trim())).ok() ?? 0
+                if v.len() < 2 || page == 0 || page > all { return wrong("each line is TITLE, a tab, PAGE: \"${line.trim()}\"") }
+                marks.push(paper.Mark { name: v[0].trim().clone(), level: (pad / 2 + 1).to_u32(), page: page - 1, down: 0.0 })
+            }
+            d.set_contents(marks)
+        }
+        "guess-contents" => {
+            let m = d.guess_contents(mut q)
+            if m.len() == 0 { return wrong("nothing in it looks like a title") }
+            d.set_contents(m)
+            return well("${m.len()} titles")
+        }
+        "bookmark" => {
+            let m = d.contents()
+            let new = paper.Mark { name: word(j, 1), level: std.num.max(number_after(j.argv, "--level", 1), 1).to_u32(), page: n, down: 0.0 }
+            let i: u64 = 0
+            while i < m.len() && m[i].page <= n { i += 1 }
+            let v: Vec<paper.Mark> = []
+            for k in 0..i { v.push(m[k].clone()) }
+            v.push(move new)
+            for k in i..m.len() { v.push(m[k].clone()) }
+            d.set_contents(v)
+        }
+        "label" => {
+            let style = match word(j, 1) { "1" => "D", "i" => "r", "I" => "R", "a" => "a", "A" => "A", _ => "" }
+            let from = std.num.max(number_after(j.argv, "--from", 1), 1) - 1
+            let was = d.label_runs()
+            let v: Vec<paper.Count> = []
+            for c in was { if c.from < from { v.push(c.clone()) } }
+            v.push(paper.Count { from, style, before: j.text("--text"), first: number_after(j.argv, "--first", 1) })
+            for c in was { if c.from > from { v.push(c.clone()) } }
+            if v[0].from > 0 {
+                let w: Vec<paper.Count> = [paper.Count { from: 0, style: "D", before: "", first: 1 }]
+                for c in v { w.push(c.clone()) }
+                v = move w
+            }
+            d.set_labels(v)
+        }
+        "attach" => for i in 1..j.p.len() {
+            let Some(b) = disk.read(at.path(j.p[i])) else { return wrong("${word(j, i)}: it can't be read") }
+            d.put_along(shown(disk.name_of(j.p[i])), b, j.text("--about"))
+        }
+        "detach" => for i in 1..j.p.len() { d.drop_along(word(j, i)) }
+        "layer" => {
+            let done = false
+            for l in d.sheets() { if l.1 == word(j, 1) {
+                d.set_sheet(l.0, word(j, 2) != "off")
+                done = true
+            } }
+            if !done { return wrong("there's no layer ${word(j, 1)}") }
+        }
+        "lock" => {
+            let may: u64 = 0
+            if j.said("--allow") is .Some(s) { for w in s.split(",") { may |= match w.trim() { "print" => 4 | 2048, "change" => 8, "copy" => 16 | 512, "notes" => 32, "fill" => 256, "arrange" => 1024, _ => 0 } } } else { may = 0xF3C }
+            let (open, owner) = (value(j.argv, "--open") ?? [], value(j.argv, "--owner") ?? [])
+            if open.len() == 0 && owner.len() == 0 { return wrong("say --open PASSWORD, --owner PASSWORD or both") }
+            let b = d.save(paper.Way { guard: .Some(paper.Guard { user: move open, owner: move owner, may, seed: random_bytes(64) }) })
+            return .Done { said: PdfTold { bytes: move b } }
+        }
+        "unlock" => {
+            let b = d.save(paper.Way {})
+            return .Done { said: PdfTold { bytes: move b } }
+        }
+        "plain" => {
+            let b = d.save(paper.Way { plain: true })
+            return .Done { said: PdfTold { bytes: move b } }
+        }
+        "repair" => {}
+        "sign" => {
+            let name = j.text("--name")
+            if name == "" { return wrong("say who signs with --name") }
+            let Some(key) = signing_key(at.places) else { return wrong("the key to sign with can't be made") }
+            let field: u64 = 0
+            let page = n
+            for f in d.fields() { if f.ask == .Sign && f.value == "" && (f.name == j.text("--field") || j.said("--at") is .None && j.said("--field") is .None && field == 0) {
+                field = f.id
+                page = f.page
+            } }
+            let look: Option<image.Image> = match j.said("--picture") { .Some(f) => picture_of(at.path(std.bytes.of_str(f))), .None => .None }
+            let r = j.spot(d, page) ?? [0.0, 0.0, 0.0, 0.0]
+            if r[0] > 0.0 && r[2] == 0.0 { r = [r[0], r[1], 200.0, 60.0] }
+            // A file that was never whole is written anew first: a signature needs one that is.
+            if !d.solid() {
+                let b = d.save(paper.Way {})
+                d = (try paper.open(b, [])).ok() ?? move d
+            }
+            let made = d.sign(page, field, r, key, paper.Oath { name, reason: j.text("--reason"), place: j.text("--place") }, look, std.time.Timestamp { ns: std.time.wall_ns() }, random_bytes(64))
+            let Some(b) = move made else { return wrong("it can't be signed") }
+            return .Done { said: PdfTold { bytes: move b } }
+        }
+        "shrink" => {
+            let (some, less) = d.shrink(mut q, j.num("--dots", 150.0), number_after(j.argv, "--quality", 70).to_u32())
+            return .Done { said: PdfTold { words: "$some pictures made smaller, $less bytes less", json: "\"pictures\":$some,\"saved\":$less" } }
+        }
+        _ => return .Unknown
+    }
+    well("")
+}
+
+fn word(j: Job, i: u64) -> str { if i < j.p.len() { shown(j.p[i]) } else { "" } }

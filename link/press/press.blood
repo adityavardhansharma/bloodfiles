@@ -1,0 +1,212 @@
+/// Printers and what's sent to them, over IPP (RFC 8010) on the service's own socket.
+namespace press
+
+pub struct Printer { pub name: str, pub about: str, pub state: str, pub usual: bool, pub color: bool, pub sides: bool, pub media: Vec<str>, pub usual_media: str }
+
+/// How something is printed. Empty and 0 leave it to the printer.
+pub struct Way { pub copies: u64 = 1, pub sides: str = "", pub media: str = "", pub gray: bool = false, pub ranges: Vec<(u64, u64)> = [], pub fit: bool = true, pub flat: bool = false, pub up: u64 = 1, pub finest: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum No { Unreachable, Refused { code: u64 } }
+
+const SOCKET: str = "/run/cups/cups.sock"
+
+/// One thing that was answered: which group it's in, its kind, name and value.
+struct Attr { group: u8, tag: u8, name: str, val: Vec<u8> }
+
+fn be(x: u64, n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..n { v.push((x >> (8 * (n - 1 - i)) & 255).to_u8()) }
+    v
+}
+
+fn attr(mut out: Vec<u8>, tag: u8, name: str, val: [u8]) {
+    out.push(tag)
+    out.push_bytes(be(name.len(), 2))
+    out.push_bytes(std.bytes.of_str(name))
+    out.push_bytes(be(val.len(), 2))
+    out.push_bytes(val)
+}
+
+/// The head of every request.
+fn head(op: u64) -> Vec<u8> {
+    let out: Vec<u8> = [2, 0]
+    out.push_bytes(be(op, 2))
+    out.push_bytes(be(1, 4))
+    out.push(1)
+    attr(mut out, 0x47, "attributes-charset", b"utf-8")
+    attr(mut out, 0x48, "attributes-natural-language", b"en")
+    out
+}
+
+/// Sends a request, gives what's answered.
+fn ask(path: str, request: [u8], file: [u8]) -> (u64, Vec<Attr>) needs { std.sys.Unix, std.sys.Fs, std.os.Libc } fails { No } {
+    let made = try std.sys.Unix.connect(SOCKET)
+    let Ok(fd) = move made else { fail No.Unreachable }
+    let top = "POST $path HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/ipp\r\nContent-Length: ${request.len() + file.len()}\r\nConnection: close\r\n\r\n"
+    let sent = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(top))?
+        std.sys.Fs.write_all(fd, request)?
+        std.sys.Fs.write_all(fd, file)?
+    }
+    if sent is .Err(_) {
+        std.os.close_quiet(move fd)
+        fail No.Unreachable
+    }
+    let all = std.bytes.Bytes.new()
+    loop {
+        let got = try std.sys.Fs.read_some(fd, mut all)
+        match got { .Ok(n) => if n == 0 { break }, .Err(_) => break }
+        if all.len() > 64 << 20 { break }
+        if whole(all.view_of()) { break }
+    }
+    std.os.close_quiet(move fd)
+    answered(body_of(all.view_of()) ?? [])?
+}
+
+/// Whether everything that was announced is there.
+fn whole(d: [u8]) -> bool {
+    let e = d.find(0, d.len(), b"\r\n\r\n")
+    if e >= d.len() { return false }
+    let top = std.text.ascii_lower_str(std.text.from_utf8_lossy(d[0..e]))
+    // An answer before the answer: go on.
+    if top.starts_with("http/1.1 100") { return whole(d[(e + 4)..d.len()]) }
+    for l in top.split("\r\n") { if l.starts_with("content-length:") { if (try std.num.parse_u64(l.replace("content-length:", "").trim())).ok() is .Some(n) { return d.len() >= e + 4 + n } } }
+    if top.contains("chunked") { return d.ends_with(b"0\r\n\r\n") }
+    false
+}
+
+fn body_of(d: [u8]) -> Option<Vec<u8>> {
+    let e = d.find(0, d.len(), b"\r\n\r\n")
+    if e >= d.len() { return .None }
+    let top = std.text.ascii_lower_str(std.text.from_utf8_lossy(d[0..e]))
+    if top.starts_with("http/1.1 100") { return body_of(d[(e + 4)..d.len()]) }
+    if !top.contains("chunked") { return .Some(d[(e + 4)..d.len()].to_vec()) }
+    let out: Vec<u8> = []
+    let at = e + 4
+    while at < d.len() {
+        let l = d.find(at, d.len(), b"\r\n")
+        let n: u64 = 0
+        for c in d[at..l] {
+            let v = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { break }
+            n = n << 4 | v.to_u64()
+            if n > 1 << 30 { return .None }
+        }
+        if n == 0 || l + 2 + n > d.len() { break }
+        out.push_bytes(d[(l + 2)..(l + 2 + n)])
+        at = l + 4 + n
+    }
+    .Some(move out)
+}
+
+fn answered(d: [u8]) -> (u64, Vec<Attr>) fails { No } {
+    if d.len() < 8 { fail No.Unreachable }
+    let code = d[2].to_u64() << 8 | d[3].to_u64()
+    let out: Vec<Attr> = []
+    let (at, group): (u64, u8) = (8, 0)
+    let name = ""
+    // A new thing of the same kind starts its group again.
+    let count: u8 = 0
+    while at < d.len() {
+        let tag = d[at]
+        at += 1
+        if tag == 3 { break }
+        if tag < 0x10 {
+            group = tag
+            count = count.wrapping_add(1)
+            out.push(Attr { group: tag, tag: 0, name: "", val: [] })
+            continue
+        }
+        if at + 2 > d.len() { break }
+        let n = d[at].to_u64() << 8 | d[at + 1].to_u64()
+        at += 2
+        if at + n + 2 > d.len() { break }
+        if n > 0 { name = std.text.from_utf8_lossy(d[at..(at + n)]) }
+        at += n
+        let m = d[at].to_u64() << 8 | d[at + 1].to_u64()
+        at += 2
+        if at + m > d.len() { break }
+        out.push(Attr { group, tag, name: name.clone(), val: d[at..(at + m)].to_vec() })
+        at += m
+    }
+    (code, move out)
+}
+
+/// The printers of this computer, the usual one first.
+pub fn printers() -> Vec<Printer> needs { std.sys.Unix, std.sys.Fs, std.os.Libc } fails { No } {
+    let usual = ""
+    let q = head(0x4001)
+    attr(mut q, 0x44, "requested-attributes", b"printer-name")
+    q.push(3)
+    let got = try ask("/", q, [])
+    if got is .Ok(a) { for x in a.1 { if x.name == "printer-name" { usual = std.text.from_utf8_lossy(x.val) } } }
+    let q = head(0x4002)
+    let first = true
+    for w in ["printer-name", "printer-info", "printer-state", "color-supported", "sides-supported", "media-supported", "media-default"] {
+        attr(mut q, 0x44, if first { "requested-attributes" } else { "" }, std.bytes.of_str(w))
+        first = false
+    }
+    q.push(3)
+    let (_, all) = ask("/", q, [])?
+    let out: Vec<Printer> = []
+    for x in all {
+        if x.group != 4 { continue }
+        if x.tag == 0 {
+            out.push(Printer { name: "", about: "", state: "", usual: false, color: false, sides: false, media: [], usual_media: "" })
+            continue
+        }
+        let k = out.len() - 1
+        let text = std.text.from_utf8_lossy(x.val)
+        match x.name {
+            "printer-name" => {
+                out[k].usual = text == usual
+                out[k].name = move text
+            }
+            "printer-info" => out[k].about = move text
+            "printer-state" => out[k].state = match if x.val.len() == 4 { x.val[3] } else { 0 } { 3 => "ready", 4 => "printing", 5 => "stopped", _ => "" }
+            "color-supported" => out[k].color = x.val.len() > 0 && x.val[0] == 1
+            "sides-supported" => if text.starts_with("two-sided") { out[k].sides = true }
+            "media-supported" => out[k].media.push(move text)
+            "media-default" => out[k].usual_media = move text
+            _ => {}
+        }
+    }
+    out.retain(|p| p.name != "")
+    out.sort_by_key(|p| if p.usual { 0u64 } else { 1u64 })
+    out
+}
+
+/// What a print request says, without the file.
+fn request(printer: str, user: str, title: str, w: Way) -> Vec<u8> {
+    let q = head(2)
+    attr(mut q, 0x45, "printer-uri", std.bytes.of_str("ipp://localhost/printers/$printer"))
+    attr(mut q, 0x42, "requesting-user-name", std.bytes.of_str(user))
+    attr(mut q, 0x42, "job-name", std.bytes.of_str(title))
+    attr(mut q, 0x49, "document-format", b"application/pdf")
+    q.push(2)
+    attr(mut q, 0x21, "copies", be(std.num.max(w.copies, 1), 4))
+    if w.sides != "" { attr(mut q, 0x44, "sides", std.bytes.of_str(match w.sides { "long" => "two-sided-long-edge", "short" => "two-sided-short-edge", _ => "one-sided" })) }
+    if w.media != "" { attr(mut q, 0x44, "media", std.bytes.of_str(w.media)) }
+    if w.gray { attr(mut q, 0x44, "print-color-mode", b"monochrome") }
+    if w.finest { attr(mut q, 0x23, "print-quality", be(5, 4)) }
+    if w.flat { attr(mut q, 0x23, "orientation-requested", be(4, 4)) }
+    if w.up > 1 { attr(mut q, 0x21, "number-up", be(w.up, 4)) }
+    attr(mut q, 0x44, "print-scaling", if w.fit { b"fit".to_vec() } else { b"none".to_vec() })
+    let first = true
+    for r in w.ranges {
+        let v = be(r.0, 4)
+        v.push_bytes(be(r.1, 4))
+        attr(mut q, 0x33, if first { "page-ranges" } else { "" }, v)
+        first = false
+    }
+    q.push(3)
+    q
+}
+
+/// Prints a PDF; the number of the job.
+pub fn print(printer: str, user: str, title: str, w: Way, pdf: [u8]) -> u64 needs { std.sys.Unix, std.sys.Fs, std.os.Libc } fails { No } {
+    let (code, all) = ask("/printers/$printer", request(printer, user, title, w), pdf)?
+    if code >= 0x100 { fail No.Refused { code } }
+    for x in all { if x.name == "job-id" && x.val.len() == 4 { return x.val[0].to_u64() << 24 | x.val[1].to_u64() << 16 | x.val[2].to_u64() << 8 | x.val[3].to_u64() } }
+    0
+}
